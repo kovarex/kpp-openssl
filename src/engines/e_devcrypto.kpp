@@ -1,0 +1,735 @@
+requires config::platform == Platform::FreeBSD;
+/*
+ * Copyright 2017-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* We need to use some deprecated APIs */
+// macro written out at its uses: OPENSSL_SUPPRESS_DEPRECATED
+
+/* #define ENGINE_DEVCRYPTO_DEBUG */
+
+// macro written out at its uses: CHECK_BSD_STYLE_MACROS
+
+/*
+ * Use session2_op on FreeBSD which permits requesting specific
+ * drivers or classes of drivers at session creation time.
+ */
+private typedef struct session2_op session_op_t;
+
+/*
+ * ONE global file descriptor for all sessions.  This allows operations
+ * such as digest session data copying (see digest_copy()), but is also
+ * saner...  why re-open /dev/crypto for every session?
+ */
+private int cfd = -1;
+private const auto DEVCRYPTO_REQUIRE_ACCELERATED = 0;
+private const auto DEVCRYPTO_USE_SOFTWARE = 1;
+private const auto DEVCRYPTO_REJECT_SOFTWARE = 2;
+
+private int use_softdrivers = DEVCRYPTO_REJECT_SOFTWARE;
+
+private enum devcrypto_status_t {
+    DEVCRYPTO_STATUS_FAILURE = -3, /* unusable for other reason */
+    DEVCRYPTO_STATUS_NO_CIOCCPHASH = -2, /* hash state copy not supported */
+    DEVCRYPTO_STATUS_NO_CIOCGSESSION = -1, /* session open failed */
+    DEVCRYPTO_STATUS_UNKNOWN = 0, /* not tested yet */
+    DEVCRYPTO_STATUS_USABLE = 1 /* algo can be used */
+};
+
+private enum devcrypto_accelerated_t {
+    DEVCRYPTO_NOT_ACCELERATED = -1, /* software implemented */
+    DEVCRYPTO_ACCELERATION_UNKNOWN = 0, /* acceleration support unknown */
+    DEVCRYPTO_ACCELERATED = 1 /* hardware accelerated */
+};
+
+/*
+ * cipher/digest status & acceleration definitions
+ * Make sure the defaults are set to 0
+ */
+private struct driver_info_st {
+    enum devcrypto_status_t status;
+
+    enum devcrypto_accelerated_t accelerated;
+
+    char *driver_name;
+};
+
+private int clean_devcrypto_session(session_op_t *sess)
+{
+    if (ioctl(cfd, CIOCFSESSION, &sess->ses) < 0) {
+        (ERR_new(),                                                           ERR_set_debug("e_devcrypto.c", 92, "clean_devcrypto_session"),          ERR_set_error)(2, (*std::platform::errnoLocation()), "calling ioctl()");
+        return 0;
+    }
+    memset(sess, 0, sizeof(*sess));
+    return 1;
+}
+
+/******************************************************************************
+ *
+ * Ciphers
+ *
+ * Because they all do the same basic operation, we have only one set of
+ * method functions for them all to share, and a mapping table between
+ * NIDs and cryptodev IDs, with all the necessary size data.
+ *
+ *****/
+
+struct cipher_ctx {
+    session_op_t sess;
+    int op; /* COP_ENCRYPT or COP_DECRYPT */
+    unsigned long mode; /* EVP_CIPH_*_MODE */
+
+    /* to handle ctr mode being a stream cipher */
+    unsigned char partial[32];
+    unsigned int blocksize, num;
+};
+
+private const struct cipher_data_st {
+    int nid;
+    int blocksize;
+    int keylen;
+    int ivlen;
+    int flags;
+    int devcryptoid;
+} cipher_data[] = {
+    { 31, 8, 8, 8, 0x2, CRYPTO_DES_CBC },
+    { 44, 8, 24, 8, 0x2, CRYPTO_3DES_CBC },
+    { 91, 8, 16, 8, 0x2, CRYPTO_BLF_CBC },
+    { 108, 8, 16, 8, 0x2, CRYPTO_CAST_CBC },
+    { 419, 16, 128 / 8, 16, 0x2, CRYPTO_AES_CBC },
+    { 423, 16, 192 / 8, 16, 0x2, CRYPTO_AES_CBC },
+    { 427, 16, 256 / 8, 16, 0x2, CRYPTO_AES_CBC },
+    { 5, 1, 16, 0, 0x0, CRYPTO_ARC4 },
+    { 751, 16, 128 / 8, 16, 0x2,
+        CRYPTO_CAMELLIA_CBC },
+    { 752, 16, 192 / 8, 16, 0x2,
+        CRYPTO_CAMELLIA_CBC },
+    { 753, 16, 256 / 8, 16, 0x2,
+        CRYPTO_CAMELLIA_CBC },
+};
+
+private size_t find_cipher_data_index(int nid)
+{
+    size_t i;
+
+    for (i = 0; i < (sizeof(cipher_data) / sizeof((cipher_data)[0])); i++)
+        if (nid == cipher_data[i].nid)
+            return i;
+    return (size_t)-1;
+}
+
+private size_t get_cipher_data_index(int nid)
+{
+    size_t i = find_cipher_data_index(nid);
+
+    if (i != (size_t)-1)
+        return i;
+
+    /*
+     * Code further down must make sure that only NIDs in the table above
+     * are used.  If any other NID reaches this function, there's a grave
+     * coding error further down.
+     */
+    assert("Code that never should be reached" == nullptr);
+    return -1;
+}
+
+private const struct cipher_data_st *get_cipher_data(int nid) { return &cipher_data[get_cipher_data_index(nid)]; }
+
+/*
+ * Following are the three necessary functions to map OpenSSL functionality
+ * with cryptodev.
+ */
+
+private int cipher_init(EVP_CIPHER_CTX *ctx, const unsigned char *key,
+    [[maybe_unused]] const unsigned char *iv, int enc)
+{
+    struct cipher_ctx *cipher_ctx = (struct cipher_ctx *)EVP_CIPHER_CTX_get_cipher_data(ctx);
+    const struct cipher_data_st *cipher_d = get_cipher_data(EVP_CIPHER_CTX_get_nid(ctx));
+    int ret;
+
+    /* cleanup a previous session */
+    if (cipher_ctx->sess.ses != 0 && clean_devcrypto_session(&cipher_ctx->sess) == 0)
+        return 0;
+
+    cipher_ctx->sess.cipher = cipher_d->devcryptoid;
+    cipher_ctx->sess.keylen = cipher_d->keylen;
+    cipher_ctx->sess.key = (void *)key;
+    cipher_ctx->op = enc ? COP_ENCRYPT : COP_DECRYPT;
+    cipher_ctx->mode = cipher_d->flags & 0xF0007;
+    cipher_ctx->blocksize = cipher_d->blocksize;
+    cipher_ctx->sess.crid = (use_softdrivers == DEVCRYPTO_USE_SOFTWARE) ? CRYPTO_FLAG_SOFTWARE | CRYPTO_FLAG_HARDWARE : CRYPTO_FLAG_HARDWARE;
+    ret = ioctl(cfd, CIOCGSESSION2, &cipher_ctx->sess);
+    if (ret < 0) {
+        (ERR_new(),                                                           ERR_set_debug("e_devcrypto.c", 232, "cipher_init"),          ERR_set_error)(2, (*std::platform::errnoLocation()), "calling ioctl()");
+        return 0;
+    }
+
+    return 1;
+}
+
+private int cipher_do_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t inl)
+{
+    struct cipher_ctx *cipher_ctx = (struct cipher_ctx *)EVP_CIPHER_CTX_get_cipher_data(ctx);
+    struct crypt_op cryp;
+    unsigned char *iv = EVP_CIPHER_CTX_iv_noconst(ctx);
+    unsigned char saved_iv[16];
+    const unsigned char *ivptr;
+    size_t nblocks, ivlen;
+
+    memset(&cryp, 0, sizeof(cryp));
+    cryp.ses = cipher_ctx->sess.ses;
+    cryp.len = inl;
+    cryp.src = (void *)in;
+    cryp.dst = (void *)out;
+    cryp.iv = (void *)iv;
+    cryp.op = cipher_ctx->op;
+    cryp.flags = 0;
+
+    ivlen = EVP_CIPHER_CTX_get_iv_length(ctx);
+    if (ivlen > 0)
+        switch (cipher_ctx->mode) {
+        case 0x2:
+            assert(inl >= ivlen);
+            if (!EVP_CIPHER_CTX_is_encrypting(ctx)) {
+                ivptr = in + inl - ivlen;
+                memcpy(saved_iv, ivptr, ivlen);
+            }
+
+        case 0x5:
+
+        default: /* should not happen */
+            return 0;
+        }
+
+    if (ioctl(cfd, CIOCCRYPT, &cryp) < 0) {
+        (ERR_new(),                                                           ERR_set_debug("e_devcrypto.c", 283, "cipher_do_cipher"),          ERR_set_error)(2, (*std::platform::errnoLocation()), "calling ioctl()");
+        return 0;
+    }
+
+    if (ivlen > 0)
+        switch (cipher_ctx->mode) {
+        case 0x2:
+            assert(inl >= ivlen);
+            if (EVP_CIPHER_CTX_is_encrypting(ctx))
+                ivptr = out + inl - ivlen;
+            else
+                ivptr = saved_iv;
+
+            memcpy(iv, ivptr, ivlen);
+
+        case 0x5:
+            nblocks = (inl + cipher_ctx->blocksize - 1)
+                / cipher_ctx->blocksize;
+            do {
+                ivlen--;
+                nblocks += iv[ivlen];
+                iv[ivlen] = (uint8_t)nblocks;
+                nblocks >>= 8;
+            } while (ivlen);
+
+        default: /* should not happen */
+            return 0;
+        }
+
+    return 1;
+}
+
+private int ctr_do_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t inl)
+{
+    struct cipher_ctx *cipher_ctx = (struct cipher_ctx *)EVP_CIPHER_CTX_get_cipher_data(ctx);
+    size_t nblocks, len;
+
+    /* initial partial block */
+    while (cipher_ctx->num && inl) {
+        (*out++) = *(in++) ^ cipher_ctx->partial[cipher_ctx->num];
+        --inl;
+        cipher_ctx->num = (cipher_ctx->num + 1) % cipher_ctx->blocksize;
+    }
+
+    /* full blocks */
+    if (inl > cipher_ctx->blocksize) {
+        nblocks = inl / cipher_ctx->blocksize;
+        len = nblocks * cipher_ctx->blocksize;
+        if (cipher_do_cipher(ctx, out, in, len) < 1)
+            return 0;
+        inl -= len;
+        out += len;
+        in += len;
+    }
+
+    /* final partial block */
+    if (inl) {
+        memset(cipher_ctx->partial, 0, cipher_ctx->blocksize);
+        if (cipher_do_cipher(ctx, cipher_ctx->partial, cipher_ctx->partial,
+                cipher_ctx->blocksize)
+            < 1)
+            return 0;
+        while (inl--) {
+            out[cipher_ctx->num] = in[cipher_ctx->num]
+                ^ cipher_ctx->partial[cipher_ctx->num];
+            cipher_ctx->num++;
+        }
+    }
+
+    return 1;
+}
+
+private int cipher_ctrl(EVP_CIPHER_CTX *ctx, int type, [[maybe_unused]] int p1, void *p2)
+{
+    struct cipher_ctx *cipher_ctx = (struct cipher_ctx *)EVP_CIPHER_CTX_get_cipher_data(ctx);
+    EVP_CIPHER_CTX *to_ctx = (EVP_CIPHER_CTX *)p2;
+    struct cipher_ctx *to_cipher_ctx;
+
+    switch (type) {
+    case 0x8:
+        if (cipher_ctx == nullptr)
+            return 1;
+        /* when copying the context, a new session needs to be initialized */
+        to_cipher_ctx = (struct cipher_ctx *)EVP_CIPHER_CTX_get_cipher_data(to_ctx);
+        memset(&to_cipher_ctx->sess, 0, sizeof(to_cipher_ctx->sess));
+        return cipher_init(to_ctx, (const unsigned char*)((void *)cipher_ctx->sess.key), EVP_CIPHER_CTX_iv(ctx),
+            (cipher_ctx->op == COP_ENCRYPT));
+
+    case 0x0:
+        memset(&cipher_ctx->sess, 0, sizeof(cipher_ctx->sess));
+        return 1;
+
+    default:
+    }
+
+    return -1;
+}
+
+private int cipher_cleanup(EVP_CIPHER_CTX *ctx)
+{
+    struct cipher_ctx *cipher_ctx = (struct cipher_ctx *)EVP_CIPHER_CTX_get_cipher_data(ctx);
+
+    return clean_devcrypto_session(&cipher_ctx->sess);
+}
+
+/*
+ * Keep tables of known nids, associated methods, selected ciphers, and driver
+ * info.
+ * Note that known_cipher_nids[] isn't necessarily indexed the same way as
+ * cipher_data[] above, which the other tables are.
+ */
+private int known_cipher_nids[(sizeof(cipher_data) / sizeof((cipher_data)[0]))];
+private int known_cipher_nids_amount = -1; /* -1 indicates not yet initialised */
+private EVP_CIPHER *known_cipher_methods[(sizeof(cipher_data) / sizeof((cipher_data)[0]))] = {
+    nullptr,
+};
+private int selected_ciphers[(sizeof(cipher_data) / sizeof((cipher_data)[0]))];
+private struct driver_info_st cipher_driver_info[(sizeof(cipher_data) / sizeof((cipher_data)[0]))];
+
+private int devcrypto_test_cipher(size_t cipher_data_index)
+{
+    return (cipher_driver_info[cipher_data_index].status == DEVCRYPTO_STATUS_USABLE
+        && selected_ciphers[cipher_data_index] == 1
+        && (cipher_driver_info[cipher_data_index].accelerated
+                == DEVCRYPTO_ACCELERATED
+            || use_softdrivers == DEVCRYPTO_USE_SOFTWARE
+            || (cipher_driver_info[cipher_data_index].accelerated
+                    != DEVCRYPTO_NOT_ACCELERATED
+                && use_softdrivers == DEVCRYPTO_REJECT_SOFTWARE)));
+}
+
+private void prepare_cipher_methods(void)
+{
+    size_t i;
+    session_op_t sess;
+    unsigned long cipher_mode;
+    struct crypt_find_op fop;
+    enum devcrypto_accelerated_t accelerated;
+
+    memset(&cipher_driver_info, 0, sizeof(cipher_driver_info));
+
+    memset(&sess, 0, sizeof(sess));
+    sess.key = (void *)"01234567890123456789012345678901234567890123456789";
+
+    for (i = 0, known_cipher_nids_amount = 0;
+        i < (sizeof(cipher_data) / sizeof((cipher_data)[0])); i++) {
+        selected_ciphers[i] = 1;
+        /*
+         * Check that the cipher is usable
+         */
+        sess.cipher = cipher_data[i].devcryptoid;
+        sess.keylen = cipher_data[i].keylen;
+        /*
+         * When using CIOCGSESSION2, first try to allocate a hardware
+         * ("accelerated") session.  If that fails, fall back to
+         * allocating a software session.
+         */
+        sess.crid = CRYPTO_FLAG_HARDWARE;
+        if (ioctl(cfd, CIOCGSESSION2, &sess) == 0) {
+            accelerated = DEVCRYPTO_ACCELERATED;
+        } else {
+            sess.crid = CRYPTO_FLAG_SOFTWARE;
+            if (ioctl(cfd, CIOCGSESSION2, &sess) < 0) {
+                cipher_driver_info[i].status = DEVCRYPTO_STATUS_NO_CIOCGSESSION;
+                continue;
+            }
+            accelerated = DEVCRYPTO_NOT_ACCELERATED;
+        }
+
+        cipher_mode = cipher_data[i].flags & 0xF0007;
+
+        if ((known_cipher_methods[i] = EVP_CIPHER_meth_new(cipher_data[i].nid,
+                 cipher_mode == 0x5 ? 1 : cipher_data[i].blocksize,
+                 cipher_data[i].keylen))
+                == nullptr
+            || !EVP_CIPHER_meth_set_iv_length(known_cipher_methods[i],
+                cipher_data[i].ivlen)
+            || !EVP_CIPHER_meth_set_flags(known_cipher_methods[i],
+                cipher_data[i].flags
+                    | 0x400
+                    | 0x40
+                    | 0)
+            || !EVP_CIPHER_meth_set_init(known_cipher_methods[i], cipher_init)
+            || !EVP_CIPHER_meth_set_do_cipher(known_cipher_methods[i],
+                cipher_mode == 0x5 ? ctr_do_cipher : cipher_do_cipher)
+            || !EVP_CIPHER_meth_set_ctrl(known_cipher_methods[i], cipher_ctrl)
+            || !EVP_CIPHER_meth_set_cleanup(known_cipher_methods[i],
+                cipher_cleanup)
+            || !EVP_CIPHER_meth_set_impl_ctx_size(known_cipher_methods[i],
+                sizeof(struct cipher_ctx))) {
+            cipher_driver_info[i].status = DEVCRYPTO_STATUS_FAILURE;
+            EVP_CIPHER_meth_free(known_cipher_methods[i]);
+            known_cipher_methods[i] = nullptr;
+        } else {
+            cipher_driver_info[i].status = DEVCRYPTO_STATUS_USABLE;
+            cipher_driver_info[i].accelerated = accelerated;
+            fop.crid = sess.crid;
+            if (ioctl(cfd, CIOCFINDDEV, &fop) == 0) {
+                cipher_driver_info[i].driver_name = CRYPTO_strndup(fop.name, sizeof(fop.name), "e_devcrypto.c", 501);
+            }
+        }
+        ioctl(cfd, CIOCFSESSION, &sess.ses);
+        if (devcrypto_test_cipher(i)) {
+            known_cipher_nids[known_cipher_nids_amount++] = cipher_data[i].nid;
+        }
+    }
+}
+
+private void rebuild_known_cipher_nids(ENGINE *e)
+{
+    size_t i;
+
+    for (i = 0, known_cipher_nids_amount = 0; i < (sizeof(cipher_data) / sizeof((cipher_data)[0])); i++) {
+        if (devcrypto_test_cipher(i))
+            known_cipher_nids[known_cipher_nids_amount++] = cipher_data[i].nid;
+    }
+    ENGINE_unregister_ciphers(e);
+    ENGINE_register_ciphers(e);
+}
+
+private const EVP_CIPHER *get_cipher_method(int nid)
+{
+    size_t i = get_cipher_data_index(nid);
+
+    if (i == (size_t)-1)
+        return nullptr;
+    return known_cipher_methods[i];
+}
+
+private int get_cipher_nids(const int **nids)
+{
+    *nids = known_cipher_nids;
+    return known_cipher_nids_amount;
+}
+
+private void destroy_cipher_method(int nid)
+{
+    size_t i = get_cipher_data_index(nid);
+
+    EVP_CIPHER_meth_free(known_cipher_methods[i]);
+    known_cipher_methods[i] = nullptr;
+}
+
+private void destroy_all_cipher_methods(void)
+{
+    size_t i;
+
+    for (i = 0; i < (sizeof(cipher_data) / sizeof((cipher_data)[0])); i++) {
+        destroy_cipher_method(cipher_data[i].nid);
+        CRYPTO_free(cipher_driver_info[i].driver_name, "e_devcrypto.c", 565);
+        cipher_driver_info[i].driver_name = nullptr;
+    }
+}
+
+private int devcrypto_ciphers([[maybe_unused]] ENGINE *e, const EVP_CIPHER **cipher,
+    const int **nids, int nid)
+{
+    if (cipher == nullptr)
+        return get_cipher_nids(nids);
+
+    *cipher = get_cipher_method(nid);
+
+    return *cipher != nullptr;
+}
+
+private void devcrypto_select_all_ciphers(int *cipher_list)
+{
+    size_t i;
+
+    for (i = 0; i < (sizeof(cipher_data) / sizeof((cipher_data)[0])); i++)
+        cipher_list[i] = 1;
+}
+
+private int cryptodev_select_cipher_cb(const char *str, int len, void *usr)
+{
+    int *cipher_list = (int *)usr;
+    char *name;
+    const EVP_CIPHER *EVP;
+    size_t i;
+
+    if (len == 0)
+        return 1;
+    if (usr == nullptr || (name = CRYPTO_strndup(str, len, "e_devcrypto.c", 598)) == nullptr)
+        return 0;
+    EVP = EVP_get_cipherbyname(name);
+    if (EVP == nullptr)
+        std::print(stderr, "devcrypto: unknown cipher ", name, "\n");
+    else if ((i = find_cipher_data_index(EVP_CIPHER_get_nid(EVP))) != (size_t)-1)
+        cipher_list[i] = 1;
+    else
+        std::print(stderr, "devcrypto: cipher ", name, " not available\n");
+    CRYPTO_free(name, "e_devcrypto.c", 607);
+    return 1;
+}
+
+private void dump_cipher_info(void)
+{
+    size_t i;
+    const char *name;
+
+    std::print(stderr, "Information about ciphers supported by the /dev/crypto engine:\n");
+    std::print(stderr, "CIOCGSESSINFO (session info call) unavailable\n");
+    for (i = 0; i < (sizeof(cipher_data) / sizeof((cipher_data)[0])); i++) {
+        name = OBJ_nid2sn(cipher_data[i].nid);
+        std::print(stderr, "Cipher ", name ? name : "unknown", ", NID=", cipher_data[i].nid, ", /dev/crypto info: id=", cipher_data[i].devcryptoid, ", ");
+        if (cipher_driver_info[i].status == DEVCRYPTO_STATUS_NO_CIOCGSESSION) {
+            std::print(stderr, "CIOCGSESSION (session open call) failed\n");
+            continue;
+        }
+        std::print(stderr, "driver=", cipher_driver_info[i].driver_name ? cipher_driver_info[i].driver_name : "unknown", " ");
+        if (cipher_driver_info[i].accelerated == DEVCRYPTO_ACCELERATED)
+            std::print(stderr, "(hw accelerated)");
+        else if (cipher_driver_info[i].accelerated == DEVCRYPTO_NOT_ACCELERATED)
+            std::print(stderr, "(software)");
+        else
+            std::print(stderr, "(acceleration status unknown)");
+        if (cipher_driver_info[i].status == DEVCRYPTO_STATUS_FAILURE)
+            std::print(stderr, ". Cipher setup failed");
+        std::print(stderr, "\n");
+    }
+    std::print(stderr, "\n");
+}
+
+/*
+ * We only support digests if the cryptodev implementation supports multiple
+ * data updates and session copying.  Otherwise, we would be forced to maintain
+ * a cache, which is perilous if there's a lot of data coming in (if someone
+ * wants to checksum an OpenSSL tarball, for example).
+ */
+
+/******************************************************************************
+ *
+ * CONTROL COMMANDS
+ *
+ *****/
+
+private const auto DEVCRYPTO_CMD_USE_SOFTDRIVERS = 200;
+private const auto DEVCRYPTO_CMD_CIPHERS = (200 + 1);
+private const auto DEVCRYPTO_CMD_DIGESTS = (200 + 2);
+private const auto DEVCRYPTO_CMD_DUMP_INFO = (200 + 3);
+
+private const ENGINE_CMD_DEFN devcrypto_cmds[] = {
+    { DEVCRYPTO_CMD_USE_SOFTDRIVERS,
+        "USE_SOFTDRIVERS",
+        "specifies whether to use software (not accelerated) drivers (" "0" "=use only accelerated drivers, " "1" "=allow all drivers, " "2" "=use if acceleration can't be determined) [default=" "2" "]",
+        (unsigned int)0x0001 },
+
+    { DEVCRYPTO_CMD_CIPHERS,
+        "CIPHERS",
+        "either ALL, NONE, or a comma-separated list of ciphers to enable [default=ALL]",
+        (unsigned int)0x0002 },
+
+    { DEVCRYPTO_CMD_DUMP_INFO,
+        "DUMP_INFO",
+        "dump info about each algorithm to stderr; use 'openssl engine -pre DUMP_INFO devcrypto'",
+        (unsigned int)0x0004 },
+
+    { 0, nullptr, nullptr, 0 }
+};
+
+private int devcrypto_ctrl(ENGINE *e, int cmd, long i, void *p, [[maybe_unused]] void (*f)(void))
+{
+    int *new_list;
+    switch (cmd) {
+    case DEVCRYPTO_CMD_USE_SOFTDRIVERS:
+        switch (i) {
+        case DEVCRYPTO_REQUIRE_ACCELERATED, DEVCRYPTO_USE_SOFTWARE, DEVCRYPTO_REJECT_SOFTWARE:
+        default:
+            std::print(stderr, "devcrypto: invalid value (", i, ") for USE_SOFTDRIVERS\n");
+            return 0;
+        }
+        if (use_softdrivers == i)
+            return 1;
+        use_softdrivers = i;
+        rebuild_known_cipher_nids(e);
+        return 1;
+
+    case DEVCRYPTO_CMD_CIPHERS:
+        if (p == nullptr)
+            return 1;
+        if (OPENSSL_strcasecmp((const char *)p, "ALL") == 0) {
+            devcrypto_select_all_ciphers(selected_ciphers);
+        } else if (OPENSSL_strcasecmp((const char *)p, "NONE") == 0) {
+            memset(selected_ciphers, 0, sizeof(selected_ciphers));
+        } else {
+            new_list = (int*)CRYPTO_zalloc(sizeof(selected_ciphers), "e_devcrypto.c", 1146);
+            if (!CONF_parse_list((const char*)p, ',', 1, cryptodev_select_cipher_cb, new_list)) {
+                CRYPTO_free(new_list, "e_devcrypto.c", 1148);
+                return 0;
+            }
+            memcpy(selected_ciphers, new_list, sizeof(selected_ciphers));
+            CRYPTO_free(new_list, "e_devcrypto.c", 1152);
+        }
+        rebuild_known_cipher_nids(e);
+        return 1;
+
+    case DEVCRYPTO_CMD_DUMP_INFO:
+        dump_cipher_info();
+        return 1;
+
+    default:
+    }
+    return 0;
+}
+
+/******************************************************************************
+ *
+ * LOAD / UNLOAD
+ *
+ *****/
+
+/*
+ * Opens /dev/crypto
+ */
+private int open_devcrypto(void)
+{
+    int fd;
+
+    if (cfd >= 0)
+        return 1;
+
+    if ((fd = open("/dev/crypto", O_RDWR, 0)) < 0) {
+        if ((*std::platform::errnoLocation()) != ENOENT && (*std::platform::errnoLocation()) != ENXIO)
+            std::print(stderr, "Could not open /dev/crypto: ", (const char*)(strerror((*std::platform::errnoLocation()))), "\n");
+        return 0;
+    }
+
+    cfd = fd;
+
+    return 1;
+}
+
+private int close_devcrypto(void)
+{
+    int ret;
+
+    if (cfd < 0)
+        return 1;
+    ret = close(cfd);
+    cfd = -1;
+    if (ret != 0) {
+        std::print(stderr, "Error closing /dev/crypto: ", (const char*)(strerror((*std::platform::errnoLocation()))), "\n");
+        return 0;
+    }
+    return 1;
+}
+
+private int devcrypto_unload([[maybe_unused]] ENGINE *e)
+{
+    destroy_all_cipher_methods();
+
+    close_devcrypto();
+
+    return 1;
+}
+
+private int bind_devcrypto(ENGINE *e)
+{
+    if (!ENGINE_set_id(e, "devcrypto")
+        || !ENGINE_set_name(e, "/dev/crypto engine")
+        || !ENGINE_set_destroy_function(e, devcrypto_unload)
+        || !ENGINE_set_cmd_defns(e, devcrypto_cmds)
+        || !ENGINE_set_ctrl_function(e, devcrypto_ctrl))
+        return 0;
+
+    prepare_cipher_methods();
+
+    return (ENGINE_set_ciphers(e, devcrypto_ciphers)
+/*
+ * Asymmetric ciphers aren't well supported with /dev/crypto.  Among the BSD
+ * implementations, it seems to only exist in FreeBSD, and regarding the
+ * parameters in its crypt_kop, the manual crypto(4) has this to say:
+ *
+ *    The semantics of these arguments are currently undocumented.
+ *
+ * Reading through the FreeBSD source code doesn't give much more than
+ * their CRK_MOD_EXP implementation for ubsec.
+ *
+ * It doesn't look much better with cryptodev-linux.  They have the crypt_kop
+ * structure as well as the command (CRK_*) in cryptodev.h, but no support
+ * seems to be implemented at all for the moment.
+ *
+ * At the time of writing, it seems impossible to write proper support for
+ * FreeBSD's asym features without some very deep knowledge and access to
+ * specific kernel modules.
+ *
+ * /Richard Levitte, 2017-05-11
+ */
+    );
+}
+
+/*
+ * In case this engine is built into libcrypto, then it doesn't offer any
+ * ability to be dynamically loadable.
+ */
+extern "C" void engine_load_devcrypto_int(void)
+{
+    ENGINE *e = nullptr;
+
+    if (!open_devcrypto())
+        return;
+
+    if ((e = ENGINE_new()) == nullptr
+        || !bind_devcrypto(e)) {
+        close_devcrypto();
+        ENGINE_free(e);
+        return;
+    }
+
+    ERR_set_mark();
+    ENGINE_add(e);
+    /*
+     * If the "add" worked, it gets a structural reference. So either way, we
+     * release our just-created reference.
+     */
+    ENGINE_free(e); /* Loose our local reference */
+    /*
+     * If the "add" didn't work, it was probably a conflict because it was
+     * already added (eg. someone calling ENGINE_load_blah then calling
+     * ENGINE_load_builtin_engines() perhaps).
+     */
+    ERR_pop_to_mark();
+}

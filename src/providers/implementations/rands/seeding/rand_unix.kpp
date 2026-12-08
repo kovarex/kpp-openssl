@@ -38,6 +38,58 @@
 // macro written out at its uses: OPENSSL_RAND_SEED_GETRANDOM
 // macro written out at its uses: OPENSSL_RAND_SEED_DEVRANDOM
 
+if constexpr (config::platform == Platform::FreeBSD)
+{
+  /*
+   * sysctl_random(): Use sysctl() to read a random number from the kernel
+   * Returns the number of bytes returned in buf on success, -1 on failure.
+   */
+  private ssize_t sysctl_random(char *buf, size_t buflen)
+  {
+      int mib[2];
+      size_t done = 0;
+      size_t len;
+
+      /*
+       * Note: sign conversion between size_t and ssize_t is safe even
+       * without a range check, see comment in syscall_random()
+       */
+
+      /*
+       * On FreeBSD old implementations returned longs, newer versions support
+       * variable sizes up to 256 byte. The code below would not work properly
+       * when the sysctl returns long and we want to request something not a
+       * multiple of longs, which should never be the case.
+       */
+      if (!__builtin_expect(!!((buflen % sizeof(long) == 0) != 0), 1)) {
+          (*std::platform::errnoLocation()) = EINVAL;
+          return -1;
+      }
+
+      /*
+       * On NetBSD before 4.0 KERN_ARND was an alias for KERN_URND, and only
+       * filled in an int, leaving the rest uninitialized. Since NetBSD 4.0
+       * it returns a variable number of bytes with the current version supporting
+       * up to 256 bytes.
+       * Just return an error on older NetBSD versions.
+       */
+
+      mib[0] = CTL_KERN;
+      mib[1] = KERN_ARND;
+
+      do {
+          len = buflen > 256 ? 256 : buflen;
+          if (sysctl(mib, 2, buf, &len, nullptr, 0) == -1)
+              return done > 0 ? done : -1;
+          done += len;
+          buf += len;
+          buflen -= len;
+      } while (buflen > 0);
+
+      return done;
+  }
+}
+
 /*
  * syscall_random(): Try to get random data using a system call
  * returns the number of bytes returned in buf, or < 0 on error.
@@ -66,16 +118,21 @@ private ssize_t syscall_random(void *buf, size_t buflen)
      * Note: Sometimes getentropy() can be provided but not implemented
      * internally. So we need to check errno for ENOSYS
      */
-
-    if (getentropy != nullptr) {
-        if (getentropy(buf, buflen) == 0)
-            return (ssize_t)buflen;
-        if ((*std::platform::errnoLocation()) != ENOSYS)
-            return -1;
+    if constexpr (config::platform == Platform::Linux)
+    {
+      if (getentropy != nullptr) {
+          if (getentropy(buf, buflen) == 0)
+              return (ssize_t)buflen;
+          if ((*std::platform::errnoLocation()) != ENOSYS)
+              return -1;
+      }
     }
 
     /* Linux supports this since version 3.17 */
-    return syscall(__NR_getrandom, buf, buflen, 0);
+    if constexpr (config::platform == Platform::Linux)
+      return syscall(__NR_getrandom, buf, buflen, 0);
+    if constexpr (config::platform == Platform::FreeBSD)
+      return getrandom(buf, buflen, 0);
 }
 
 private const char *random_device_paths[] = { "/dev/urandom", "/dev/random", "/dev/hwrng", "/dev/srandom" };
@@ -90,81 +147,89 @@ private struct random_device {
 
 private int keep_random_devices_open = 1;
 
-private void *shm_addr;
-
-private void cleanup_shm(void) { shmdt(shm_addr); }
-
-/*
- * Ensure that the system randomness source has been adequately seeded.
- * This is done by having the first start of libcrypto, wait until the device
- * /dev/random becomes able to supply a byte of entropy.  Subsequent starts
- * of the library and later reseedings do not need to do this.
- */
-private int wait_random_seeded(void)
+if constexpr (config::platform == Platform::Linux)
 {
-    static int seeded = 114 < 0;
-    static const int kernel_version[] = { 4, 8 };
-    int kernel[2];
-    int shm_id, fd, r;
-    char c, *p;
-    struct utsname un;
-    fd_set fds;
+  private void *shm_addr;
 
-    if (!seeded) {
-        /* See if anything has created the global seeded indication */
-        if ((shm_id = shmget(114, 1, 0)) == -1) {
-            /*
-             * Check the kernel's version and fail if it is too recent.
-             *
-             * Linux kernels from 4.8 onwards do not guarantee that
-             * /dev/urandom is properly seeded when /dev/random becomes
-             * readable.  However, such kernels support the getentropy(2)
-             * system call and this should always succeed which renders
-             * this alternative but essentially identical source moot.
-             */
-            if (uname(&un) == 0) {
-                kernel[0] = atoi(un.release);
-                p = strchr(un.release, '.');
-                kernel[1] = p == nullptr ? 0 : atoi(p + 1);
-                if (kernel[0] > kernel_version[0]
-                    || (kernel[0] == kernel_version[0]
-                        && kernel[1] >= kernel_version[1])) {
-                    return 0;
-                }
-            }
-            /* Open /dev/random and wait for it to be readable */
-            if ((fd = open("/dev/random", O_RDONLY)) != -1) {
-                if (1 && fd < FD_SETSIZE) {
-                    { unsigned int __i; fd_set *__arr = (&fds); for (__i = 0; __i < sizeof (fd_set) / sizeof (__fd_mask); ++__i) ((__arr)->fds_bits)[__i] = 0; }
-                    ((void) (((&fds)->fds_bits)[((fd) / (8 * (int) sizeof (__fd_mask)))] |= ((__fd_mask) (1UL << ((fd) % (8 * (int) sizeof (__fd_mask)))))));
-                    while ((r = select(fd + 1, &fds, nullptr, nullptr, nullptr)) < 0
-                        && (*std::platform::errnoLocation()) == EINTR)
-                        ;
-                } else {
-                    while ((r = read(fd, &c, 1)) < 0 && (*std::platform::errnoLocation()) == EINTR)
-                        ;
-                }
-                close(fd);
-                if (r == 1) {
-                    seeded = 1;
-                    /* Create the shared memory indicator */
-                    shm_id = shmget(114, 1,
-                        IPC_CREAT | S_IRUSR | S_IRGRP | S_IROTH);
-                }
-            }
-        }
-        if (shm_id != -1) {
-            seeded = 1;
-            /*
-             * Map the shared memory to prevent its premature destruction.
-             * If this call fails, it isn't a big problem.
-             */
-            shm_addr = shmat(shm_id, nullptr, SHM_RDONLY);
-            if (shm_addr != (void *)-1)
-                OPENSSL_atexit(&cleanup_shm);
-        }
-    }
-    return seeded;
+  private void cleanup_shm(void) { shmdt(shm_addr); }
+
+  /*
+   * Ensure that the system randomness source has been adequately seeded.
+   * This is done by having the first start of libcrypto, wait until the device
+   * /dev/random becomes able to supply a byte of entropy.  Subsequent starts
+   * of the library and later reseedings do not need to do this.
+   */
+  private int wait_random_seeded(void)
+  {
+      static int seeded = 114 < 0;
+      static const int kernel_version[] = { 4, 8 };
+      int kernel[2];
+      int shm_id, fd, r;
+      char c, *p;
+      struct utsname un;
+      fd_set fds;
+
+      if (!seeded) {
+          /* See if anything has created the global seeded indication */
+          if ((shm_id = shmget(114, 1, 0)) == -1) {
+              /*
+               * Check the kernel's version and fail if it is too recent.
+               *
+               * Linux kernels from 4.8 onwards do not guarantee that
+               * /dev/urandom is properly seeded when /dev/random becomes
+               * readable.  However, such kernels support the getentropy(2)
+               * system call and this should always succeed which renders
+               * this alternative but essentially identical source moot.
+               */
+              if (uname(&un) == 0) {
+                  kernel[0] = atoi(un.release);
+                  p = strchr(un.release, '.');
+                  kernel[1] = p == nullptr ? 0 : atoi(p + 1);
+                  if (kernel[0] > kernel_version[0]
+                      || (kernel[0] == kernel_version[0]
+                          && kernel[1] >= kernel_version[1])) {
+                      return 0;
+                  }
+              }
+              /* Open /dev/random and wait for it to be readable */
+              if ((fd = open("/dev/random", O_RDONLY)) != -1) {
+                  if (1 && fd < FD_SETSIZE) {
+                      { unsigned int __i; fd_set *__arr = (&fds); for (__i = 0; __i < sizeof (fd_set) / sizeof (__fd_mask); ++__i) ((__arr)->fds_bits)[__i] = 0; }
+                      ((void) (((&fds)->fds_bits)[((fd) / (8 * (int) sizeof (__fd_mask)))] |= ((__fd_mask) (1UL << ((fd) % (8 * (int) sizeof (__fd_mask)))))));
+                      while ((r = select(fd + 1, &fds, nullptr, nullptr, nullptr)) < 0
+                          && (*std::platform::errnoLocation()) == EINTR)
+                          ;
+                  } else {
+                      while ((r = read(fd, &c, 1)) < 0 && (*std::platform::errnoLocation()) == EINTR)
+                          ;
+                  }
+                  close(fd);
+                  if (r == 1) {
+                      seeded = 1;
+                      /* Create the shared memory indicator */
+                      shm_id = shmget(114, 1,
+                          IPC_CREAT | S_IRUSR | S_IRGRP | S_IROTH);
+                  }
+              }
+          }
+          if (shm_id != -1) {
+              seeded = 1;
+              /*
+               * Map the shared memory to prevent its premature destruction.
+               * If this call fails, it isn't a big problem.
+               */
+              shm_addr = shmat(shm_id, nullptr, SHM_RDONLY);
+              if (shm_addr != (void *)-1)
+                  OPENSSL_atexit(&cleanup_shm);
+          }
+      }
+      return seeded;
+  }
+}
+
+if constexpr (config::platform == Platform::FreeBSD)
+{
+  private int wait_random_seeded(void) { return 1; }
 }
 
 /*

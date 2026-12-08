@@ -6,7 +6,8 @@ version of OpenSSL, not the original: its C sources were converted to kpp, as de
 [LICENSE](LICENSE), the port's own files' in [LICENSE-kpp](LICENSE-kpp).
 
 **The port is meant for Linux and FreeBSD** (x86-64), where programs use OpenSSL; it is not meant for Windows. Its
-conversion is made for Linux; FreeBSD's is next (build.kpp's `targets()` names the platforms converted).
+conversion is made for both (build.kpp's `targets()`): one `src/`, whose code is each platform's where OpenSSL's `#if`
+lines choose by platform.
 
 ```kpp
 // build.kpp
@@ -29,40 +30,47 @@ A release (`kpp publish`) holds build.kpp, `src/` (the converted kpp), `include/
 headers as `make install` installs them: upstream's 114 and the 28 its build generates, unchanged), this README,
 LICENSE and LICENSE-kpp. The repository also keeps:
 
-- `upstream/`: the files of upstream's release that the conversion and the tests read (the library's 1,588, the
+- `upstream/`: the files of upstream's release that the conversion and the tests read (the library's 1,589, the
   tests' 906, their sources and the data files their runs name, and its LICENSE.txt and README.md), unchanged, and
   `upstream.json`: the release's URL, its archive's SHA-256
   (`809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03`, as `upstream()` in build.kpp gives it) and
   each file's SHA-256.
 - `convert/`: the recipe of the conversion (kpp's converter reads it: its `--overrides`), `convert/generated/`, the
-  files OpenSSL's build generates before it compiles, which the conversion reads beside upstream's, and
-  `convert/tests/`, the recipe of the tests' conversion.
+  files OpenSSL's build generates before it compiles, which the conversion reads beside upstream's (each platform's
+  own in `convert/generated-linux/` and `convert/generated-freebsd/`), and `convert/tests/`, the recipe of the tests'
+  conversion.
 - `tests/`: the port's tests (`kpp --test` here, below), OpenSSL's own converted into `tests/converted/`.
 
 ## How src/ was made
 
 kpp's [tools/ports/convert.py](https://github.com/kovarex/kpp/blob/master/tools/ports/README.md) made it from
-`upstream/` and `convert/`, with kpp 0.2.2357 (the version build.kpp's `converter` names), run in kpp's repository:
+`upstream/` and `convert/`, with kpp 0.2.2373 (the version build.kpp's `converter` names), run in kpp's repository on
+Linux, for build.kpp's targets, Linux and FreeBSD (FreeBSD's builds with kpp's FreeBSD sysroot):
 
 ```
-python tools/ports/convert.py PORT --target linux
+python tools/ports/convert.py PORT
 ```
 
-Its converter (its C rules: `kpp --convert --c-sources`) converted OpenSSL's libcrypto and libssl as OpenSSL's C
-build compiles them for Linux (x86-64), the 1,627 files `convert/sources.txt` lists (1,109 C files and their headers),
-into `src/`'s 1,665 files; then two passes, from builds for Linux: each literal `0` that is a pointer written
-`nullptr` (1,082 of them, in 159 files), and every name the unused checks report kept with `[[maybe_unused]]`
-(2,328). Last, the result builds for Linux, debug and release, with the unused checks on. Then it converts OpenSSL's
-tests the same way into `tests/converted/` ([Tests](#tests)). `--check` with the same target makes both again and
+Its converter (its C rules: `kpp --convert --c-sources`) converted OpenSSL's libcrypto and libssl as OpenSSL's C build
+compiles them for each platform (x86-64), the 1,628 files `convert/sources.txt` lists (1,110 C files and their headers;
+Linux's build compiles engines/e_afalg.c, FreeBSD's engines/e_devcrypto.c, which the other platform reads empty). The
+two conversions are one text, `src/`'s 1,673 files: where they differ, in 53 places inside OpenSSL's `#if` lines, an
+`if constexpr (config::platform == ...)` holds each platform's code, and the C headers one platform alone imports are in
+its own file (`c-imports-linux.kpp`, `c-imports-freebsd.kpp`). Then two passes, from builds for both: each literal `0`
+that is a pointer written `nullptr` (1,082 of them, in 159 files), and every name the unused checks report kept with
+`[[maybe_unused]]` (2,333). Last, the result builds for Linux and FreeBSD, debug and release, with the unused checks on.
+Then it converts OpenSSL's tests the same way into `tests/converted/` ([Tests](#tests)). `--check` makes both again and
 compares: this `src/` and `tests/converted/` are what it gives.
 
 ### The C build it mirrors
 
 ```
 ./Configure linux-x86_64-clang no-asm no-shared no-dso no-module --openssldir=/etc/ssl
+./Configure BSD-x86_64 no-asm no-shared no-dso no-module --openssldir=/etc/ssl
 ```
 
-with `-DPEDANTIC -D__STDC_NO_ATOMICS__` added:
+for Linux and for FreeBSD 14.3 (clang for x86_64-unknown-freebsd14 with kpp's FreeBSD sysroot, on Linux), with
+`-DPEDANTIC -D__STDC_NO_ATOMICS__` added:
 
 - `no-asm`: OpenSSL's C code everywhere, none of its assembly (AES-NI, its SHA and bignum assembly): slower than an
   `openssl` built with its assembly, the same results.
@@ -72,19 +80,24 @@ with `-DPEDANTIC -D__STDC_NO_ATOMICS__` added:
 - `__STDC_NO_ATOMICS__`: refcount.h and tsan_assist.h take the GCC `__atomic_*` branch, which kpp compiles; its
   `GET_REF` is a relaxed load where the C11 branch's is an acquire load.
 - `--openssldir=/etc/ssl`, where Linux and FreeBSD keep their certificates; `ENGINESDIR` and `MODULESDIR` are
-  Configure's defaults, unused here (no engines or modules are loaded).
+  Configure's defaults for Linux (`/usr/local/lib64/engines-3`, `/usr/local/lib64/ossl-modules`) on both platforms
+  (FreeBSD's build has `lib`), unused here: no engines or modules are loaded.
 
 ### The recipe, `convert/`
 
-- `defines.txt`: the build's defines (above, and `OPENSSL_BUILDING_OPENSSL`, `NDEBUG`, `L_ENDIAN`, `OPENSSL_PIC`,
-  `OPENSSL_USE_NODELETE`).
+- `defines.txt`: the builds' defines (above, and `OPENSSL_BUILDING_OPENSSL`, `NDEBUG`, `L_ENDIAN`, `OPENSSL_PIC`);
+  `defines-linux.txt` Linux's own (`OPENSSL_USE_NODELETE`), `defines-freebsd.txt` FreeBSD's (`_THREAD_SAFE`,
+  `_REENTRANT`, its configuration's).
 - `generated/`: the 50 files the build generates that the conversion reads, as `make` made them from upstream's
   templates (`include/openssl/*.h` from their `.h.in`, `configuration.h`, `opensslv.h`, the DER and parameter tables),
   except `crypto/buildinf.h`, the port's own: util/mkbuildinf.pl's output for the platform `kpp`, the compiler flags
   `kpp` and the release's date (`SOURCE_DATE_EPOCH` of 1 Dec 2026), so that `OpenSSL_version()` names no build machine.
+  Each platform's `configuration.h` is in `generated-linux/` and `generated-freebsd/`: they differ in the engine each
+  builds, `OPENSSL_NO_DEVCRYPTOENG` on Linux, `OPENSSL_NO_AFALGENG` on FreeBSD.
 - `undefined.txt`: the names the `#if` lines test that no build of OpenSSL here defines (other compilers, systems and
-  assembly, debug switches); each was checked against the C build's preprocessing of its 1,108 compiles. The
-  conversion fails on any other undefined name.
+  assembly, debug switches), and those one platform's build alone defines, in a section each; each was checked against
+  the C builds' preprocessing of their 1,108 compiles, Linux's and FreeBSD's. The conversion fails on any other
+  undefined name.
 - `interface.txt`: the public headers, the library's scope.
 - `written-out-macros.txt`: OpenSSL's macros written out at each use before the converter reads the code, as C expands
   them there: types and declarations a parse cannot read through a macro (`STACK_OF(X509) *chain;`, the ASN.1
@@ -92,10 +105,15 @@ with `-DPEDANTIC -D__STDC_NO_ATOMICS__` added:
 - `in-place-includes.txt`: the files that include another as their own code (the `.inc` files of the providers, des's
   ncbc_enc.c, o_dir.c's LPdir_unix.c).
 - `includer-headers.txt`: headers whose `#if` lines test a macro of a header their includers include first.
-- `system-macros-linux.txt`: OpenSSL's system headers on Linux as its C build finds them (kpp's
-  programs/factorio/system-macros.py), and `import-differences-linux.txt`, the calls of functions kpp's C import
-  declares otherwise than the build (it reads glibc with `_GNU_SOURCE`), each with what the converted code does.
-- `source-edits.txt`: 34 hand edits of upstream's C before the converter reads it, each with its reason. In short:
+- `system-macros-linux.txt` and `system-macros-freebsd.txt`: OpenSSL's system headers on each platform as its C
+  build finds them (kpp's programs/factorio/system-macros.py), and `import-differences-linux.txt`, the calls of
+  functions kpp's C import declares otherwise than Linux's build (it reads glibc with `_GNU_SOURCE`), each with what
+  the converted code does.
+- `source-edits.txt`: 42 hand edits of upstream's C before the converter reads it, each with its reason. In short:
+  - the AF_ALG engine (e_afalg.c and its header, e_afalg.h, which names Linux's AIO types), Linux's, and the
+    /dev/crypto engine (e_devcrypto.c), FreeBSD's, each empty on the other platform, whose configuration.h has its
+    `OPENSSL_NO_` macro, and include/crypto/engine.h's declarations of their functions under the same `#if` lines as
+    their caller's, crypto/init.c;
   - where the C build's result depends on what a compile included before a header, which the converter, converting
     each header once, cannot follow (internal/constant_time.h's `BN_ULONG` functions, e_os2.h's `OSSL_SSIZE_MAX`,
     bio.h's `BIO_ADDRINFO`, thread_posix.c's late `_GNU_SOURCE`);
@@ -123,7 +141,8 @@ with `-DPEDANTIC -D__STDC_NO_ATOMICS__` added:
   `test/recipes/30-test_evp_data/` files, with the environment their recipe gives them (`TEST_CERTS_DIR`, an
   `OPENSSL_CONF` of their own).
 
-They pass on Linux, debug and release: 2,421 tests.
+They pass on Linux, debug and release: 2,421 tests. They build for FreeBSD, debug and release (convert.py's checks),
+and have not run there yet.
 
 ### OpenSSL's tests
 
@@ -167,8 +186,8 @@ names a file below its `-dir`, the 9 whose C program fails (8 failures their rec
 Linux's AF_ALG sockets, which the C baseline's machine lacked), the 10 that list no tests (`PROGRAM -list`: localetest,
 provider_test's `-loaded` and rdcpu_sanitytest register none in the C baseline, memleaktest's and ssl_old_test's lists
 fail), the 7 runs of programs with their own main (aborttest, asynctest, confdump, evp_pkey_ctx_new_from_name,
-versions), 3 that C's run log has none of, bioprinttest (which replaces testutil's output functions), the 95 recipes
-that run the `openssl` command; and plant.py's counts of planted bugs.
+versions), 3 that C's run log has none of, bioprinttest (which replaces testutil's output functions), and the 95
+recipes that run the `openssl` command.
 
 ### The differential harness
 
@@ -187,10 +206,33 @@ output varies from one time to the next (its random keys and nonces, its threads
 results and its exit code.
 
 On Linux, debug and release, all 398 runs give C's output, 71,485 lines, and C's exit codes; 7 of them vary in C and
-are compared by their results.
+are compared by their results. The harness runs on Linux.
 
 `OUT/c-harness` (`build/harness/` by default) is the C build's libcrypto and libssl whole, the program whose coverage
 tools/ports/plant.py reads.
+
+### Planted bugs
+
+How much of the conversion the harness checks: kpp's
+[tools/ports/plant.py](https://github.com/kovarex/kpp/blob/master/tools/ports/README.md#planted-bugs) changes one
+operator at a time on a line of `src/` that is a line of upstream's C that the harness runs (10,919 such places here)
+and makes the harness's runs with the changed port. Seed 808's 40 bugs (`python tools/ports/plant.py PORT 40 808`, in
+kpp's repository): 30 caught, 10 survived, each built; its output is in `tests/harness/planted/`. With each survivor,
+all 398 runs print what upstream's C prints:
+
+- 5 that change nothing OpenSSL does:
+  - `<= 0` made `< 0` where the value is never 0: `i2d_X509_AUX`'s second encoding of what its first measured, and
+    `ossl_asn1_enc_save`'s length of an encoding, where a length of 0 fails all the same (`CRYPTO_malloc(0)`);
+  - `> 1` made `>= 1` on `tls1_cipher`'s explicit IV, whose length is 0, 8 or 16, and `> 0` made `>= 0` on
+    `MDC2_Update`'s remainder, whose 0 copies nothing into an empty block;
+  - `ossl_ec_GFp_simple_points_make_affine` made to return before it converts the points (`num == 0` made `!=`): they
+    stay projective, which makes the additions that follow slower, with the same results.
+- 4 on error paths that OpenSSL's tests do not take: `ASN1_STRING_to_UTF8` given a string type above 30 (`||` made
+  `&&`), a CMS signer's attributes against cms_att.c's rules (`||` made `&&`), `EVP_PKEY_keygen_init` failing for a
+  TLS group (`<= 0` made `< 0`), and a QUIC stream object given to a function for a connection, a listener or a
+  domain (`expect_quic_as`'s `QCTX_AUTO_S` test made `==`).
+- 1 a certificate the tests lack: the code-signing purpose's check that Key Usage is critical, where that extension
+  is the certificate's first (`i_ext >= 0` made `> 0`).
 
 ## Known gaps
 
@@ -199,3 +241,7 @@ tools/ports/plant.py reads.
   padding, the string table's, the string mask's and the address family's values; import-differences-linux.txt).
 - `GET_REF` is a relaxed load (`__STDC_NO_ATOMICS__`, above).
 - `OpenSSL_version(OPENSSL_PLATFORM)` is `platform: kpp`, and the compiler flags it reports are `kpp`.
+- On FreeBSD, `OpenSSL_version(OPENSSL_ENGINES_DIR)` and `OPENSSL_MODULES_DIR` name Linux's `lib64` directories, where
+  FreeBSD's C build names `/usr/local/lib/engines-3` and `/usr/local/lib/ossl-modules`: the converted code has one text
+  of them (no engine or module is loaded from them here).
+- The tests have not run on FreeBSD yet: they build for it.

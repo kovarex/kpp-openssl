@@ -1,0 +1,124 @@
+# The port's tests on FreeBSD 14.3, a part of the port's CI that kpp's docs/library-registry.md plans ("builds and
+# tests it with kpp's Latest on Windows, Linux and FreeBSD"): `kpp --test` built here for FreeBSD, debug and release,
+# by kpp's Latest release for Linux with the FreeBSD sysroot that the same release's Windows zip carries, then run in a
+# FreeBSD 14.3 VM (vmactions/freebsd-vm) from the checkout, as kpp's own CI runs its libraries' tests there (ci.yml's
+# libraries_freebsd_build and libraries_freebsd_run). The tests read upstream's files and tests/build-tree/ from the
+# checkout (tests/OpenSSLTests.kpp), so they run in the port's directory.
+name: FreeBSD tests
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # Clang 19 and its lld, with which kpp's Linux release builds and links (kpp's .github/actions/linux-tools; apt
+      # with time limits, tried 3 times).
+      - name: Clang 19 and lld
+        run: |
+          apt="-q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
+          for attempt in 1 2 3; do
+            if timeout 300 sudo apt-get update $apt && timeout 600 sudo apt-get install -y $apt clang-19 lld-19; then break; fi
+            [ "$attempt" -lt 3 ] || { echo "apt-get failed 3 times"; exit 1; }
+            echo "apt-get attempt $attempt failed; again in 30 s"
+            sleep 30
+          done
+          echo "KPP_CLANG=/usr/bin/clang-19" >> "$GITHUB_ENV"
+
+      # kpp's Latest release: its Linux tarball, and the FreeBSD 14.3 sysroot of its Windows zip, where kpp's own CI
+      # takes it too (FreeBSD's server, from which tools/sysroot/freebsd.sh makes it, was too slow for CI's runners).
+      - name: kpp
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir="$RUNNER_TEMP/kpp"
+          mkdir -p "$dir" && cd "$dir"
+          gh release download --repo kovarex/kpp --pattern 'kpp-*-linux-x86_64.tar.gz' --pattern 'kpp-*[0-9].zip'
+          tar xzf kpp-*-linux-x86_64.tar.gz
+          kpp=$(find "$dir" -maxdepth 2 -type f -name kpp | head -n 1)
+          [ -x "$kpp" ] || { echo "the release's Linux tarball has no kpp"; exit 1; }
+          # (Its names are Windows', with backslashes, which unzip turns into directories, warning with exit code 1.)
+          unzip -q kpp-*[0-9].zip 'sysroots?freebsd-x86_64?*' -d "$dir/zip" || [ $? -eq 1 ]
+          sysroot="$dir/zip/sysroots/freebsd-x86_64"
+          grep -q '^FreeBSD 14.3-RELEASE ' "$sysroot/kpp-sysroot.txt" || { echo "the release has no FreeBSD 14.3 sysroot"; exit 1; }
+          "$kpp" --version
+          echo "KPP=$kpp" >> "$GITHUB_ENV"
+          echo "KPP_FREEBSD_SYSROOT=$sysroot" >> "$GITHUB_ENV"
+
+      - name: Tests built for FreeBSD
+        run: |
+          mkdir -p freebsd-tests
+          for configuration in debug release; do
+            flag=; [ "$configuration" = release ] && flag=--release
+            "$KPP" --no-server --target freebsd --sysroot "$KPP_FREEBSD_SYSROOT" --test $flag --no-run 2>&1 |
+              tee "freebsd-tests/$configuration.build.log"
+            program=$(sed -n 's/^kpp --test: built \(.*\) (not run: --no-run)$/\1/p' "freebsd-tests/$configuration.build.log" | tail -n 1)
+            [ -n "$program" ] && [ -f "$program" ] || { echo "kpp --test names no program ($configuration)"; exit 1; }
+            cp "$program" "freebsd-tests/$configuration.elf"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: freebsd-tests
+          path: |
+            freebsd-tests/*.elf
+            freebsd-tests/*.build.log
+          retention-days: 3
+          if-no-files-found: error
+
+  # Each program from the port's directory in the VM, as `kpp --test` runs it here, its output in freebsd-tests/; the
+  # summary step fails unless each says "N tests, 0 failed".
+  run:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: freebsd-tests
+          path: freebsd-tests
+
+      - name: Tests on FreeBSD 14.3
+        uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1.5.9
+        with:
+          release: '14.3'
+          sync: rsync
+          copyback: true
+          run: |
+            freebsd-version
+            echo "in $(pwd), $(sysctl -n hw.ncpu) processors"
+            for configuration in debug release; do
+              chmod +x "freebsd-tests/$configuration.elf"
+              timeout 2400 "./freebsd-tests/$configuration.elf" > "freebsd-tests/$configuration.log" 2>&1
+              echo "exit code $?" >> "freebsd-tests/$configuration.log"
+              echo "$configuration:"; tail -n 3 "freebsd-tests/$configuration.log"
+            done
+
+      - name: Summary
+        if: always()
+        run: |
+          failed=0
+          for configuration in debug release; do
+            log="freebsd-tests/$configuration.log"
+            last=$(grep -E '^[0-9]+ tests?, [0-9]+ failed$' "$log" 2> /dev/null | tail -n 1)
+            code=$(sed -n 's/^exit code //p' "$log" 2> /dev/null | tail -n 1)
+            echo "### FreeBSD 14.3, $configuration: ${last:-no summary line}, exit code ${code:-none}" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$code" != 0 ] || ! echo "$last" | grep -q ', 0 failed$'; then
+              failed=1
+              echo "FAIL $configuration: ${last:-no summary line}, exit code ${code:-none}"
+              grep -E '^(FAIL|not ok)' "$log" 2> /dev/null | head -n 50 | sed 's/^/    /'
+            else
+              echo "ok   $configuration: $last"
+            fi
+          done
+          exit $failed
