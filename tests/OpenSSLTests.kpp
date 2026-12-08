@@ -23,7 +23,9 @@
 // LANG=C) and the run's own, as its recipe sets it.
 //
 // `--openssl-program RUN` runs one of Programs.kpp's runs as its C program runs: all its tests, printing what the C
-// program prints, its exit code the C program's (tests/harness/run.sh compares the two).
+// program prints, its exit code the C program's; with `--openssl-c DIR` it runs the C program itself, DIR/PROGRAM, in
+// the same scratch tree, directory and environment, with the same arguments. `--openssl-runs` prints the runs' names.
+// tests/harness/run.sh makes each run both ways and compares them.
 
 extern "C" import "unistd.h";
 extern "C" import "stdlib.h";
@@ -488,8 +490,37 @@ private int runAsC(const OpenSSLTestProgram& program)
   return pulldown_test_framework(result);
 }
 
+// A run made by its C program, DIR/PROGRAM (--openssl-c DIR, the C build's test/): in the run's directory, with its
+// environment and its arguments, as runAsC makes it with the converted program. Its exit code, 128 and the signal's
+// number where a signal ended it.
+private int runCProgram(const OpenSSLTestProgram& program, const std::String& directory)
+{
+  enterRunDirectory(program);
+  setRunEnvironment(program);
+  char** argv = runArgv(program);
+  std::String executable = directory + "/" + program.name;
+  fflush(nullptr);
+  int process = fork();
+  if (process == 0)
+  {
+    execv(executable.c_str(), argv);
+    fprintf(stderr, "%s: no such program\n", executable.c_str());
+    _exit(127);
+  }
+  int status = 0;
+  if (process < 0 || waitpid(process, &status, 0) != process)
+    return EXIT_FAILURE;
+  return (status & 0x7f) == 0 ? (status >> 8) & 0xff : 128 + (status & 0x7f);
+}
+
 void testsSetup(const std::Vector<std::String>& arguments)
 {
+  if (arguments.size() == 1 && arguments[0] == "--openssl-runs")
+  {
+    for (const OpenSSLTestProgram& p : openSSLTestPrograms())
+      printf("%s\n", p.run);
+    exit(0);
+  }
   if (arguments.size() == 5 && arguments[0] == "--openssl-serve")
   {
     // (a run's own process: the tests' process made the scratch tree and the environment, which this one inherits)
@@ -497,18 +528,23 @@ void testsSetup(const std::Vector<std::String>& arguments)
     scratchRoot = arguments[2];
     serveRun(arguments[1], atoi(arguments[3].c_str()), atoi(arguments[4].c_str()));
   }
+  bool cProgram = arguments.size() == 4 && arguments[0] == "--openssl-program" && arguments[2] == "--openssl-c";
   makeScratchTree();
-  if (arguments.size() == 2 && arguments[0] == "--openssl-program")
+  if ((arguments.size() == 2 && arguments[0] == "--openssl-program") || cProgram)
   {
     std::Vector<OpenSSLTestProgram> runs = openSSLTestPrograms();
     const OpenSSLTestProgram* program = findRun(runs, arguments[1]);
     int result = EXIT_FAILURE;
-    test_open_streams();
     if (program == nullptr)
       fprintf(stderr, "%s is no run of Programs.kpp's\n", arguments[1].c_str());
+    else if (cProgram)
+      result = runCProgram(*program, arguments[3]);
     else
+    {
+      test_open_streams();
       result = runAsC(*program);
-    test_close_streams();
+      test_close_streams();
+    }
     std::filesystem::current_path(scratchRoot);
     removeScratchTree();
     exit(result);
@@ -519,7 +555,8 @@ void testsSetup(const std::Vector<std::String>& arguments)
       outputShown = true;
     else
     {
-      fprintf(stderr, "unknown argument %s: OpenSSL's tests take --openssl-output, or --openssl-program RUN\n", argument.c_str());
+      fprintf(stderr, "unknown argument %s: OpenSSL's tests take --openssl-output, --openssl-program RUN "
+                      "[--openssl-c DIR] or --openssl-runs\n", argument.c_str());
       removeScratchTree();
       exit(2);
     }
@@ -533,6 +570,8 @@ void testsHelp()
   std::println("OpenSSL's tests (tests/OpenSSLTests.kpp):");
   std::println("  --openssl-output         what OpenSSL's tests print, as they print it (else a failed test's alone)");
   std::println("  --openssl-program RUN    one run of Programs.kpp as its C program runs: all its tests, its exit code");
+  std::println("    --openssl-c DIR        after it: the run made by the C program DIR/PROGRAM (tests/harness/run.sh)");
+  std::println("  --openssl-runs           the runs' names, one a line");
 }
 
 void testsTeardown()

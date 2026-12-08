@@ -42,7 +42,7 @@ LICENSE and LICENSE-kpp. The repository also keeps:
 ## How src/ was made
 
 kpp's [tools/ports/convert.py](https://github.com/kovarex/kpp/blob/master/tools/ports/README.md) made it from
-`upstream/` and `convert/`, with kpp 0.2.2351 (the version build.kpp's `converter` names), run in kpp's repository:
+`upstream/` and `convert/`, with kpp 0.2.2357 (the version build.kpp's `converter` names), run in kpp's repository:
 
 ```
 python tools/ports/convert.py PORT --target linux
@@ -168,8 +168,29 @@ Linux's AF_ALG sockets, which the C baseline's machine lacked), the 10 that list
 provider_test's `-loaded` and rdcpu_sanitytest register none in the C baseline, memleaktest's and ssl_old_test's lists
 fail), the 7 runs of programs with their own main (aborttest, asynctest, confdump, evp_pkey_ctx_new_from_name,
 versions), 3 that C's run log has none of, bioprinttest (which replaces testutil's output functions), the 95 recipes
-that run the `openssl` command; a harness that compares C's results and the port's; and plant.py's counts of planted
-bugs.
+that run the `openssl` command; and plant.py's counts of planted bugs.
+
+### The differential harness
+
+`tests/harness/run.sh [OUT]` makes each of Programs.kpp's runs with upstream's C and with the port, and compares their
+stdout, their stderr and their exit codes. The C is upstream's release with the recipe's source edits
+(`convert/source-edits.txt` and `convert/tests/source-edits.txt`) and the harness's own edits of C's main
+(`tests/harness/c-edits.txt`), built by OpenSSL's own build as above (linux-x86_64-clang, no-asm no-shared no-dso
+no-module, `-DPEDANTIC -D__STDC_NO_ATOMICS__`, and `_GNU_SOURCE`, as kpp's import reads glibc). The kpp tests' program
+makes each run both ways, in the same scratch tree, directory and environment and with the same arguments:
+`--openssl-program RUN` with the converted program, and with `--openssl-c DIR` the C build's. The outputs must be the
+same but for what differs from one process to the next in C too (`tests/harness/compare.py`): the directories of the
+source files that messages name (the conversion's `__FILE__` is the file's name), the scratch tree's name, the
+thread's number that starts each line of OpenSSL's error output, and the addresses that some tests print. The runs
+have one seed of testutil's `test_random` (`OPENSSL_TEST_RAND_SEED`), and the C runs are made twice: a run whose C
+output varies from one time to the next (its random keys and nonces, its threads' order) is compared by its TAP
+results and its exit code.
+
+On Linux, debug and release, all 398 runs give C's output, 71,485 lines, and C's exit codes; 7 of them vary in C and
+are compared by their results.
+
+`OUT/c-harness` (`build/harness/` by default) is the C build's libcrypto and libssl whole, the program whose coverage
+tools/ports/plant.py reads.
 
 ## Known gaps
 
