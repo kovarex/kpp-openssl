@@ -141,8 +141,9 @@ for Linux and for FreeBSD 14.3 (clang for x86_64-unknown-freebsd14 with kpp's Fr
   `test/recipes/30-test_evp_data/` files, with the environment their recipe gives them (`TEST_CERTS_DIR`, an
   `OPENSSL_CONF` of their own).
 
-They pass on Linux, debug and release: 2,421 tests. They build for FreeBSD, debug and release (convert.py's checks),
-and have not run there yet.
+They pass on Linux and on FreeBSD 14.3, debug and release: 2,421 tests. On FreeBSD the repository's CI runs them
+(`.github/workflows/freebsd.yml`): kpp's latest release builds them for FreeBSD on Linux, and a FreeBSD 14.3 virtual
+machine runs them from the checkout, as kpp's own CI runs its libraries' tests there.
 
 ### OpenSSL's tests
 
@@ -215,10 +216,14 @@ tools/ports/plant.py reads.
 
 How much of the conversion the harness checks: kpp's
 [tools/ports/plant.py](https://github.com/kovarex/kpp/blob/master/tools/ports/README.md#planted-bugs) changes one
-operator at a time on a line of `src/` that is a line of upstream's C that the harness runs (10,919 such places here)
-and makes the harness's runs with the changed port. Seed 808's 40 bugs (`python tools/ports/plant.py PORT 40 808`, in
-kpp's repository): 30 caught, 10 survived, each built; its output is in `tests/harness/planted/`. With each survivor,
-all 398 runs print what upstream's C prints:
+operator at a time on a line of `src/` that is a line of upstream's C that the harness runs, and makes the harness's
+runs with the changed port. Seed 808's 40 bugs (`python tools/ports/plant.py PORT 40 808`, in kpp's repository): 30
+caught, 10 survived; seed 909's: 27 caught, 13 survived; each built. Their outputs are in `tests/harness/planted/`.
+The two runs found 10,919 and 10,921 such places: the C runs whose paths vary from one run to the next (their random
+keys, their threads' order) reach a few lines or not, so a seed's picks can differ from one run of plant.py to the
+next. With each survivor, all 398 runs print what upstream's C prints.
+
+Seed 808's survivors:
 
 - 5 that change nothing OpenSSL does:
   - `<= 0` made `< 0` where the value is never 0: `i2d_X509_AUX`'s second encoding of what its first measured, and
@@ -234,6 +239,23 @@ all 398 runs print what upstream's C prints:
 - 1 a certificate the tests lack: the code-signing purpose's check that Key Usage is critical, where that extension
   is the certificate's first (`i_ext >= 0` made `> 0`).
 
+Seed 909's survivors:
+
+- 4 that change nothing OpenSSL does: `>` made `>=` where both sides then give the same value
+  (`X509v3_add_ext`'s index past the end, the datagram pair's ring buffer length, the base64 BIO's block), and
+  tls_pad.c's start of its constant-time scan for the MAC one byte earlier in a record of exactly the MAC's size and
+  257 bytes (`+ 1` made `+ 2`): the scan finds the same MAC from either start.
+- 1 that leaks: TLS 1.3's HKDF label (`prov_tls13_hkdf_expand`'s packet) left unfinished (`||` made `&&` before
+  `WPACKET_finish`), the label the same; the tests do not look for leaks.
+- 3 on error paths that the tests do not take: `EVP_PKEY_Q_keygen`'s `EVP_PKEY_keygen_init` returning 0 (`> 0` made
+  `>= 0`), a GCM tag asked for while decrypting or longer than 16 bytes (`||` made `&&`), and scrypt's `r` or `p`
+  above `UINT32_MAX` (`||` made `&&`).
+- 5 that need what the tests lack: an HTTP response of status 400 (`<` made `<=`); `ASN1_STRING_print` of a string
+  whose length is a multiple of 80 (`n > 0` made `>=`, which then writes 0 bytes and fails); a QUIC server's further
+  connection IDs after it binds the one the client chose (`++` made `--`: it can make none); and two that runs not
+  here yet test: a TLS renegotiation's renegotiation_info from the server (`||` made `&&`: sslapitest's and
+  ssl_test's renegotiations), and a configuration with `.pragma dollarid:on` (`==` made `!=`: confdump's).
+
 ## Known gaps
 
 - `strtoul`'s C23 behaviour: kpp's C import reads glibc with `_GNU_SOURCE`, whose `strtoul` takes a `0b` prefix in
@@ -244,4 +266,4 @@ all 398 runs print what upstream's C prints:
 - On FreeBSD, `OpenSSL_version(OPENSSL_ENGINES_DIR)` and `OPENSSL_MODULES_DIR` name Linux's `lib64` directories, where
   FreeBSD's C build names `/usr/local/lib/engines-3` and `/usr/local/lib/ossl-modules`: the converted code has one text
   of them (no engine or module is loaded from them here).
-- The tests have not run on FreeBSD yet: they build for it.
+- The differential harness runs on Linux: on FreeBSD the tests run, and no run is compared with C's there.
