@@ -1,0 +1,303 @@
+/*
+ * Copyright 2007-2026 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright Nokia 2007-2019
+ * Copyright Siemens AG 2015-2019
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* explicit #includes not strictly needed since implied by the above: */
+
+/*
+ * This function is also used by the internal verify_PBMAC() in cmp_vfy.c.
+ *
+ * Calculate protection for |msg| according to |msg->header->protectionAlg|
+ * using the credentials, library context, and property criteria in the ctx.
+ * Unless |msg->header->protectionAlg| is PasswordBasedMAC,
+ * its value is completed according to |ctx->pkey| and |ctx->digest|,
+ * where the latter irrelevant in the case of Edwards curves.
+ *
+ * returns ASN1_BIT_STRING representing the protection on success, else NULL
+ */
+extern "C" ASN1_BIT_STRING *ossl_cmp_calc_protection(const OSSL_CMP_CTX *ctx,
+    const OSSL_CMP_MSG *msg)
+{
+    ASN1_BIT_STRING *prot = nullptr;
+    OSSL_CMP_PROTECTEDPART prot_part;
+    const ASN1_OBJECT *algorOID = nullptr;
+    const void *ppval = nullptr;
+    int pptype = 0;
+
+    if (!__builtin_expect(!!((ctx != nullptr && msg != nullptr) != 0), 1))
+        return nullptr;
+
+    /* construct data to be signed */
+    prot_part.header = msg->header;
+    prot_part.body = msg->body;
+
+    if (msg->header->protectionAlg == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_protect.c", 50, "ossl_cmp_calc_protection"),          ERR_set_error)((58), (134), nullptr);
+        return nullptr;
+    }
+    X509_ALGOR_get0(&algorOID, &pptype, &ppval, msg->header->protectionAlg);
+
+    if (OBJ_obj2nid(algorOID) == 782) {
+        int len;
+        size_t prot_part_der_len;
+        unsigned char *prot_part_der = nullptr;
+        size_t sig_len;
+        unsigned char *protection = nullptr;
+        OSSL_CRMF_PBMPARAMETER *pbm = nullptr;
+        ASN1_STRING *pbm_str = nullptr;
+        const unsigned char *pbm_str_uc = nullptr;
+
+        if (ctx->secretValue == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_protect.c", 66, "ossl_cmp_calc_protection"),          ERR_set_error)((58), (166), nullptr);
+            return nullptr;
+        }
+        if (pptype != 16 || ppval == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_protect.c", 70, "ossl_cmp_calc_protection"),          ERR_set_error)((58), (115), nullptr);
+            return nullptr;
+        }
+
+        len = i2d_OSSL_CMP_PROTECTEDPART(&prot_part, &prot_part_der);
+        if (len < 0 || prot_part_der == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_protect.c", 76, "ossl_cmp_calc_protection"),          ERR_set_error)((58), (115), nullptr);
+            goto end;
+        }
+        prot_part_der_len = (size_t)len;
+
+        pbm_str = (ASN1_STRING *)ppval;
+        pbm_str_uc = pbm_str->data;
+        pbm = d2i_OSSL_CRMF_PBMPARAMETER(nullptr, &pbm_str_uc, pbm_str->length);
+        if (pbm == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_protect.c", 85, "ossl_cmp_calc_protection"),          ERR_set_error)((58), (138), nullptr);
+            goto end;
+        }
+
+        if (!OSSL_CRMF_pbm_new(ctx->libctx, ctx->propq,
+                pbm, prot_part_der, prot_part_der_len,
+                ctx->secretValue->data, ctx->secretValue->length,
+                &protection, &sig_len))
+            goto end;
+
+        if ((prot = ASN1_BIT_STRING_new()) == nullptr)
+            goto end;
+        /* OpenSSL by default encodes all bit strings as ASN.1 NamedBitList */
+        ossl_asn1_string_set_bits_left(prot, 0);
+        if (!ASN1_BIT_STRING_set(prot, protection, sig_len)) {
+            ASN1_BIT_STRING_free(prot);
+            prot = nullptr;
+        }
+    end:
+        OSSL_CRMF_PBMPARAMETER_free(pbm);
+        CRYPTO_free(protection, "cmp_protect.c", 105);
+        CRYPTO_free(prot_part_der, "cmp_protect.c", 106);
+        return prot;
+    } else {
+        const EVP_MD *md = ctx->digest;
+        char name[80] = "";
+
+        if (ctx->pkey == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_protect.c", 113, "ossl_cmp_calc_protection"),          ERR_set_error)((58), (130), nullptr);
+            return nullptr;
+        }
+        if (EVP_PKEY_get_default_digest_name(ctx->pkey, name, sizeof(name)) > 0
+            && strcmp(name, "UNDEF") == 0) /* at least for Ed25519, Ed448 */
+            md = nullptr;
+
+        if ((prot = ASN1_BIT_STRING_new()) == nullptr)
+            return nullptr;
+        if (ASN1_item_sign_ex((OSSL_CMP_PROTECTEDPART_it()),
+                msg->header->protectionAlg, /* sets X509_ALGOR */
+                nullptr, prot, &prot_part, nullptr, ctx->pkey, md,
+                ctx->libctx, ctx->propq))
+            return prot;
+        ASN1_BIT_STRING_free(prot);
+        return nullptr;
+    }
+}
+
+extern "C" void ossl_cmp_set_own_chain(OSSL_CMP_CTX *ctx)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1))
+        return;
+    /* if not yet done try to build chain using available untrusted certs */
+    if (ctx->chain == nullptr) {
+        ossl_cmp_print_log(7, ctx, "ossl_cmp_set_own_chain", "cmp_protect.c", 139, "DEBUG", "%s", "trying to build chain for own CMP signer cert");
+        ctx->chain = X509_build_chain(ctx->cert, ctx->untrusted, nullptr, 0,
+            ctx->libctx, ctx->propq);
+        if (ctx->chain != nullptr) {
+            ossl_cmp_print_log(7, ctx, "ossl_cmp_set_own_chain", "cmp_protect.c", 143, "DEBUG", "%s", "success building chain for own CMP signer cert");
+        } else {
+            /* dump errors to avoid confusion when printing further ones */
+            OSSL_CMP_CTX_print_errors(ctx);
+            ossl_cmp_print_log(4, ctx, "ossl_cmp_set_own_chain", "cmp_protect.c", 147, "WARN", "%s", "could not build chain for own CMP signer cert");
+        }
+    }
+}
+
+/* ctx is not const just because ctx->chain may get adapted */
+extern "C" int ossl_cmp_msg_add_extraCerts(OSSL_CMP_CTX *ctx, OSSL_CMP_MSG *msg)
+{
+    if (!__builtin_expect(!!((ctx != nullptr && msg != nullptr) != 0), 1))
+        return 0;
+
+    /* Add first ctx->cert and its chain if using signature-based protection */
+    if (!ctx->unprotectedSend && ctx->secretValue == nullptr
+        && ctx->cert != nullptr && ctx->pkey != nullptr) {
+        int prepend = 0x1 | 0x4
+            | 0x2 | 0x8;
+
+        ossl_cmp_set_own_chain(ctx);
+        if (ctx->chain != nullptr) {
+            if (!ossl_x509_add_certs_new(&msg->extraCerts, ctx->chain, prepend))
+                return 0;
+        } else {
+            /* make sure that at least our own signer cert is included first */
+            if (!ossl_x509_add_cert_new(&msg->extraCerts, ctx->cert, prepend))
+                return 0;
+            ossl_cmp_print_log(7, ctx, "ossl_cmp_msg_add_extraCerts", "cmp_protect.c", 172, "DEBUG", "%s", "fallback: adding just own CMP signer cert");
+        }
+    }
+
+    /* add any additional certificates from ctx->extraCertsOut */
+    if (!ossl_x509_add_certs_new(&msg->extraCerts, ctx->extraCertsOut,
+            0x1 | 0x4))
+        return 0;
+
+    /* in case extraCerts are empty list avoid empty ASN.1 sequence */
+    if (OPENSSL_sk_num(ossl_check_const_X509_sk_type(msg->extraCerts)) == 0) {
+        OPENSSL_sk_free(ossl_check_X509_sk_type(msg->extraCerts));
+        msg->extraCerts = nullptr;
+    }
+    return 1;
+}
+
+/*
+ * Create an X509_ALGOR structure for PasswordBasedMAC protection based on
+ * the pbm settings in the context
+ */
+private X509_ALGOR *pbmac_algor(const OSSL_CMP_CTX *ctx)
+{
+    OSSL_CRMF_PBMPARAMETER *pbm = nullptr;
+    unsigned char *pbm_der = nullptr;
+    int pbm_der_len;
+    ASN1_STRING *pbm_str = nullptr;
+    X509_ALGOR *alg = nullptr;
+
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1))
+        return nullptr;
+
+    pbm = OSSL_CRMF_pbmp_new(ctx->libctx, ctx->pbm_slen,
+        EVP_MD_get_type(ctx->pbm_owf), ctx->pbm_itercnt,
+        ctx->pbm_mac);
+    pbm_str = ASN1_STRING_new();
+    if (pbm == nullptr || pbm_str == nullptr)
+        goto err;
+    if ((pbm_der_len = i2d_OSSL_CRMF_PBMPARAMETER(pbm, &pbm_der)) < 0)
+        goto err;
+    if (!ASN1_STRING_set(pbm_str, pbm_der, pbm_der_len))
+        goto err;
+    alg = ossl_X509_ALGOR_from_nid(782,
+        16, pbm_str);
+err:
+    if (alg == nullptr)
+        ASN1_STRING_free(pbm_str);
+    CRYPTO_free(pbm_der, "cmp_protect.c", 219);
+    OSSL_CRMF_PBMPARAMETER_free(pbm);
+    return alg;
+}
+
+private int set_senderKID(const OSSL_CMP_CTX *ctx, OSSL_CMP_MSG *msg,
+    const ASN1_OCTET_STRING *id)
+{
+    if (id == nullptr)
+        id = ctx->referenceValue; /* standard for PBM, fallback for sig-based */
+    return id == nullptr || ossl_cmp_hdr_set1_senderKID(msg->header, id);
+}
+
+/* ctx is not const just because ctx->chain may get adapted */
+extern "C" int ossl_cmp_msg_protect(OSSL_CMP_CTX *ctx, OSSL_CMP_MSG *msg)
+{
+    if (!__builtin_expect(!!((ctx != nullptr && msg != nullptr) != 0), 1))
+        return 0;
+
+    /*
+     * For the case of re-protection remove pre-existing protection.
+     * Does not remove any pre-existing extraCerts.
+     */
+    X509_ALGOR_free(msg->header->protectionAlg);
+    msg->header->protectionAlg = nullptr;
+    ASN1_BIT_STRING_free(msg->protection);
+    msg->protection = nullptr;
+
+    if (ctx->unprotectedSend) {
+        if (!set_senderKID(ctx, msg, nullptr))
+            goto err;
+    } else if (ctx->secretValue != nullptr) {
+        /* use PasswordBasedMac according to 5.1.3.1 if secretValue is given */
+        if ((msg->header->protectionAlg = pbmac_algor(ctx)) == nullptr)
+            goto err;
+        if (!set_senderKID(ctx, msg, nullptr))
+            goto err;
+
+        /*
+         * will add any additional certificates from ctx->extraCertsOut
+         * while not needed to validate the protection certificate,
+         * the option to do this might be handy for certain use cases
+         */
+    } else if (ctx->cert != nullptr && ctx->pkey != nullptr) {
+        /* use MSG_SIG_ALG according to 5.1.3.3 if client cert and key given */
+
+        /* make sure that key and certificate match */
+        if (!X509_check_private_key(ctx->cert, ctx->pkey)) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_protect.c", 267, "ossl_cmp_msg_protect"),          ERR_set_error)((58), (114), nullptr);
+            goto err;
+        }
+
+        if ((msg->header->protectionAlg = X509_ALGOR_new()) == nullptr)
+            goto err;
+        /* set senderKID to keyIdentifier of the cert according to 5.1.1 */
+        if (!set_senderKID(ctx, msg, X509_get0_subject_key_id(ctx->cert)))
+            goto err;
+
+        /*
+         * will add ctx->cert followed, if possible, by its chain built
+         * from ctx->untrusted, and then ctx->extraCertsOut
+         */
+    } else {
+        (ERR_new(),                                                           ERR_set_debug("cmp_protect.c", 282, "ossl_cmp_msg_protect"),          ERR_set_error)((58), (130), nullptr);
+        goto err;
+    }
+    if (!ctx->unprotectedSend
+        /* protect according to msg->header->protectionAlg partly set above */
+        && ((msg->protection = ossl_cmp_calc_protection(ctx, msg)) == nullptr))
+        goto err;
+
+    /*
+     * For signature-based protection add ctx->cert followed by its chain.
+     * Finally add any additional certificates from ctx->extraCertsOut;
+     * even if not needed to validate the protection
+     * the option to do this might be handy for certain use cases.
+     */
+    if (!ossl_cmp_msg_add_extraCerts(ctx, msg))
+        goto err;
+
+    /*
+     * As required by RFC 9810 section 5.1.1., if the sender name is not known
+     * to the client it set to NULL-DN. In this case for identification at least
+     * the senderKID must be set, where we took the referenceValue as fallback.
+     */
+    if (!(ossl_cmp_general_name_is_NULL_DN(msg->header->sender)
+            && msg->header->senderKID == nullptr))
+        return 1;
+    (ERR_new(),                                                           ERR_set_debug("cmp_protect.c", 308, "ossl_cmp_msg_protect"),          ERR_set_error)((58), (111), nullptr);
+
+err:
+    (ERR_new(),                                                           ERR_set_debug("cmp_protect.c", 311, "ossl_cmp_msg_protect"),          ERR_set_error)((58), (127), nullptr);
+    return 0;
+}

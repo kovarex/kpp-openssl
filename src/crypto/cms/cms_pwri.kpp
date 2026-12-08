@@ -1,0 +1,416 @@
+/*
+ * Copyright 2009-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" int CMS_RecipientInfo_set0_password(CMS_RecipientInfo *ri,
+               unsigned char *pass, ssize_t passlen)
+{
+    CMS_PasswordRecipientInfo *pwri;
+    if (ri->type != 3) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 27, "CMS_RecipientInfo_set0_password"),          ERR_set_error)((46), (177), nullptr);
+        return 0;
+    }
+
+    pwri = ri->d.pwri;
+    pwri->pass = pass;
+    if (pass && passlen < 0)
+        passlen = strlen((char *)pass);
+    pwri->passlen = passlen;
+    return 1;
+}
+
+extern "C" CMS_RecipientInfo *CMS_add0_recipient_password(CMS_ContentInfo *cms,
+    int iter, int wrap_nid,
+    int pbe_nid,
+    unsigned char *pass,
+    ssize_t passlen,
+    const EVP_CIPHER *kekciph)
+{
+    struct stack_st_CMS_RecipientInfo *ris;
+    CMS_RecipientInfo *ri = nullptr;
+    CMS_EncryptedContentInfo *ec;
+    CMS_PasswordRecipientInfo *pwri;
+    EVP_CIPHER_CTX *ctx = nullptr;
+    X509_ALGOR *encalg = nullptr;
+    unsigned char iv[16];
+    int ivlen;
+    const CMS_CTX *cms_ctx = ossl_cms_get0_cmsctx(cms);
+
+    ec = ossl_cms_get0_env_enc_content(cms);
+    if (ec == nullptr)
+        return nullptr;
+    ris = CMS_get0_RecipientInfos(cms);
+    if (ris == nullptr)
+        return nullptr;
+
+    if (wrap_nid <= 0)
+        wrap_nid = 893;
+
+    if (pbe_nid <= 0)
+        pbe_nid = 69;
+
+    /* Get from enveloped data */
+    if (kekciph == nullptr)
+        kekciph = ec->cipher;
+
+    if (kekciph == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 74, "CMS_add0_recipient_password"),          ERR_set_error)((46), (126), nullptr);
+        return nullptr;
+    }
+    if (wrap_nid != 893) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 78, "CMS_add0_recipient_password"),          ERR_set_error)((46), (179), nullptr);
+        return nullptr;
+    }
+
+    /* Setup algorithm identifier for cipher */
+    encalg = X509_ALGOR_new();
+    if (encalg == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 85, "CMS_add0_recipient_password"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    ctx = EVP_CIPHER_CTX_new();
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 90, "CMS_add0_recipient_password"),          ERR_set_error)((46), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (EVP_EncryptInit_ex(ctx, kekciph, nullptr, nullptr, nullptr) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 95, "CMS_add0_recipient_password"),          ERR_set_error)((46), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    ivlen = EVP_CIPHER_CTX_get_iv_length(ctx);
+    if (ivlen < 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 101, "CMS_add0_recipient_password"),          ERR_set_error)((46), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (ivlen > 0) {
+        if (RAND_bytes_ex(ossl_cms_ctx_get0_libctx(cms_ctx), iv, ivlen, 0) <= 0)
+            goto err;
+        if (EVP_EncryptInit_ex(ctx, nullptr, nullptr, nullptr, iv) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 109, "CMS_add0_recipient_password"),          ERR_set_error)((46), ((6         | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        encalg->parameter = ASN1_TYPE_new();
+        if (!encalg->parameter) {
+            (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 114, "CMS_add0_recipient_password"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        if (EVP_CIPHER_param_to_asn1(ctx, encalg->parameter) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 118, "CMS_add0_recipient_password"),          ERR_set_error)((46), (102), nullptr);
+            goto err;
+        }
+    }
+
+    encalg->algorithm = OBJ_nid2obj(EVP_CIPHER_get_type(EVP_CIPHER_CTX_get0_cipher(ctx)));
+
+    EVP_CIPHER_CTX_free(ctx);
+    ctx = nullptr;
+
+    /* Initialize recipient info */
+    ri = (CMS_RecipientInfo *)ASN1_item_new((CMS_RecipientInfo_it()));
+    if (ri == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 131, "CMS_add0_recipient_password"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    ri->d.pwri = (CMS_PasswordRecipientInfo *)ASN1_item_new((CMS_PasswordRecipientInfo_it()));
+    if (ri->d.pwri == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 137, "CMS_add0_recipient_password"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    ri->type = 3;
+
+    pwri = ri->d.pwri;
+    pwri->cms_ctx = cms_ctx;
+    /* Since this is overwritten, free up empty structure already there */
+    X509_ALGOR_free(pwri->keyEncryptionAlgorithm);
+    pwri->keyEncryptionAlgorithm = X509_ALGOR_new();
+    if (pwri->keyEncryptionAlgorithm == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 148, "CMS_add0_recipient_password"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    pwri->keyEncryptionAlgorithm->algorithm = OBJ_nid2obj(wrap_nid);
+    pwri->keyEncryptionAlgorithm->parameter = ASN1_TYPE_new();
+    if (pwri->keyEncryptionAlgorithm->parameter == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 154, "CMS_add0_recipient_password"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (!ASN1_item_pack(encalg, (X509_ALGOR_it()),
+            &pwri->keyEncryptionAlgorithm->parameter->value.sequence)) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 160, "CMS_add0_recipient_password"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    pwri->keyEncryptionAlgorithm->parameter->type = 16;
+
+    X509_ALGOR_free(encalg);
+    encalg = nullptr;
+
+    /* Setup PBE algorithm */
+
+    pwri->keyDerivationAlgorithm = PKCS5_pbkdf2_set_ex(iter, nullptr, 0, -1, -1,
+        cms_ctx->libctx);
+
+    if (pwri->keyDerivationAlgorithm == nullptr)
+        goto err;
+
+    CMS_RecipientInfo_set0_password(ri, pass, passlen);
+    pwri->version = 0;
+
+    if (!OPENSSL_sk_push(ossl_check_CMS_RecipientInfo_sk_type(ris), ossl_check_CMS_RecipientInfo_type(ri))) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 180, "CMS_add0_recipient_password"),          ERR_set_error)((46), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    return ri;
+
+err:
+    EVP_CIPHER_CTX_free(ctx);
+    if (ri)
+        ASN1_item_free((ASN1_VALUE*)((void *)(1 ? ri : (CMS_RecipientInfo *)0)), (CMS_RecipientInfo_it()));
+    X509_ALGOR_free(encalg);
+    return nullptr;
+}
+
+/*
+ * This is an implementation of the key wrapping mechanism in RFC3211, at
+ * some point this should go into EVP.
+ */
+
+private int kek_unwrap_key(unsigned char *out, size_t *outlen,
+    const unsigned char *in, size_t inlen,
+    EVP_CIPHER_CTX *ctx)
+{
+    int blocklen = EVP_CIPHER_CTX_get_block_size(ctx);
+    unsigned char *tmp;
+    int outl, rv = 0;
+
+    if (blocklen < 4)
+        return 0;
+
+    if (inlen < 2 * (size_t)blocklen) {
+        /* too small */
+        return 0;
+    }
+    if (inlen > INT_MAX || inlen % blocklen) {
+        /* Invalid size */
+        return 0;
+    }
+    if ((tmp = (unsigned char*)CRYPTO_malloc(inlen, "cms_pwri.c", 218)) == nullptr)
+        return 0;
+    /* setup IV by decrypting last two blocks */
+    if (!EVP_DecryptUpdate(ctx, tmp + inlen - 2 * blocklen, &outl,
+            in + inlen - 2 * blocklen, blocklen * 2)
+        /*
+         * Do a decrypt of last decrypted block to set IV to correct value
+         * output it to start of buffer so we don't corrupt decrypted block
+         * this works because buffer is at least two block lengths long.
+         */
+        || !EVP_DecryptUpdate(ctx, tmp, &outl,
+            tmp + inlen - blocklen, blocklen)
+        /* Can now decrypt first n - 1 blocks */
+        || !EVP_DecryptUpdate(ctx, tmp, &outl, in, inlen - blocklen)
+
+        /* Reset IV to original value */
+        || !EVP_DecryptInit_ex(ctx, nullptr, nullptr, nullptr, nullptr)
+        /* Decrypt again */
+        || !EVP_DecryptUpdate(ctx, tmp, &outl, tmp, inlen))
+        goto err;
+    /* Check check bytes */
+    if (((tmp[1] ^ tmp[4]) & (tmp[2] ^ tmp[5]) & (tmp[3] ^ tmp[6])) != 0xff) {
+        /* Check byte failure */
+        goto err;
+    }
+    if (inlen < 4 + (size_t)tmp[0]) {
+        /* Invalid length value */
+        goto err;
+    }
+    *outlen = (size_t)tmp[0];
+    memcpy(out, tmp + 4, *outlen);
+    rv = 1;
+err:
+    CRYPTO_clear_free(tmp, inlen, "cms_pwri.c", 251);
+    return rv;
+}
+
+private int kek_wrap_key(unsigned char *out, size_t *outlen,
+    const unsigned char *in, size_t inlen,
+    EVP_CIPHER_CTX *ctx, const CMS_CTX *cms_ctx)
+{
+    size_t blocklen = EVP_CIPHER_CTX_get_block_size(ctx);
+    size_t olen;
+    int dummy;
+
+    if (blocklen == 0)
+        return 0;
+
+    /*
+     * First decide length of output buffer: need header and round up to
+     * multiple of block length.
+     */
+    olen = (inlen + 4 + blocklen - 1) / blocklen;
+    olen *= blocklen;
+    if (olen < 2 * blocklen) {
+        /* Key too small */
+        return 0;
+    }
+    if (inlen > 0xFF) {
+        /* Key too large */
+        return 0;
+    }
+    if (out) {
+        /* Set header */
+        out[0] = (unsigned char)inlen;
+        out[1] = in[0] ^ 0xFF;
+        out[2] = in[1] ^ 0xFF;
+        out[3] = in[2] ^ 0xFF;
+        memcpy(out + 4, in, inlen);
+        /* Add random padding to end */
+        if (olen > inlen + 4
+            && RAND_bytes_ex(ossl_cms_ctx_get0_libctx(cms_ctx), out + 4 + inlen,
+                   olen - 4 - inlen, 0)
+                <= 0)
+            return 0;
+        /* Encrypt twice */
+        if (!EVP_EncryptUpdate(ctx, out, &dummy, out, olen)
+            || !EVP_EncryptUpdate(ctx, out, &dummy, out, olen))
+            return 0;
+    }
+
+    *outlen = olen;
+
+    return 1;
+}
+
+/* Encrypt/Decrypt content key in PWRI recipient info */
+
+extern "C" int ossl_cms_RecipientInfo_pwri_crypt(const CMS_ContentInfo *cms,
+               CMS_RecipientInfo *ri, int en_de)
+{
+    CMS_EncryptedContentInfo *ec;
+    CMS_PasswordRecipientInfo *pwri;
+    int r = 0;
+    X509_ALGOR *algtmp, *kekalg = nullptr;
+    EVP_CIPHER_CTX *kekctx = nullptr;
+    char name[50];
+    EVP_CIPHER *kekcipher;
+    unsigned char *key = nullptr;
+    size_t keylen;
+    size_t key_alloc_len = 0;
+    const CMS_CTX *cms_ctx = ossl_cms_get0_cmsctx(cms);
+
+    ec = ossl_cms_get0_env_enc_content(cms);
+
+    pwri = ri->d.pwri;
+
+    if (pwri->pass == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 326, "ossl_cms_RecipientInfo_pwri_crypt"),          ERR_set_error)((46), (178), nullptr);
+        return 0;
+    }
+    algtmp = pwri->keyEncryptionAlgorithm;
+
+    if (!algtmp || OBJ_obj2nid(algtmp->algorithm) != 893) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 332, "ossl_cms_RecipientInfo_pwri_crypt"),          ERR_set_error)((46), (179), nullptr);
+        return 0;
+    }
+
+    kekalg = (X509_ALGOR*)ASN1_TYPE_unpack_sequence((X509_ALGOR_it()),
+        algtmp->parameter);
+
+    if (kekalg == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 340, "ossl_cms_RecipientInfo_pwri_crypt"),          ERR_set_error)((46), (176), nullptr);
+        return 0;
+    }
+
+    OBJ_obj2txt(name, sizeof(name), kekalg->algorithm, 0);
+    kekcipher = EVP_CIPHER_fetch(ossl_cms_ctx_get0_libctx(cms_ctx), name,
+        ossl_cms_ctx_get0_propq(cms_ctx));
+
+    if (kekcipher == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 349, "ossl_cms_RecipientInfo_pwri_crypt"),          ERR_set_error)((46), (148), nullptr);
+        goto err;
+    }
+
+    kekctx = EVP_CIPHER_CTX_new();
+    if (kekctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 355, "ossl_cms_RecipientInfo_pwri_crypt"),          ERR_set_error)((46), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    /* Fixup cipher based on AlgorithmIdentifier to set IV etc */
+    if (!EVP_CipherInit_ex(kekctx, kekcipher, nullptr, nullptr, nullptr, en_de))
+        goto err;
+    EVP_CIPHER_CTX_set_padding(kekctx, 0);
+    if (EVP_CIPHER_asn1_to_param(kekctx, kekalg->parameter) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 363, "ossl_cms_RecipientInfo_pwri_crypt"),          ERR_set_error)((46), (102), nullptr);
+        goto err;
+    }
+
+    algtmp = pwri->keyDerivationAlgorithm;
+
+    /* Finish password based key derivation to setup key in "ctx" */
+
+    if (algtmp == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 372, "ossl_cms_RecipientInfo_pwri_crypt"),          ERR_set_error)(46, 176,
+            "Missing KeyDerivationAlgorithm");
+        goto err;
+    }
+    if (!EVP_PBE_CipherInit_ex(algtmp->algorithm,
+            (char *)pwri->pass, (int)pwri->passlen,
+            algtmp->parameter, kekctx, en_de,
+            cms_ctx->libctx, cms_ctx->propq)) {
+        (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 380, "ossl_cms_RecipientInfo_pwri_crypt"),          ERR_set_error)((46), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    /* Finally wrap/unwrap the key */
+
+    if (en_de) {
+        if (!kek_wrap_key(nullptr, &keylen, ec->key, ec->keylen, kekctx, cms_ctx))
+            goto err;
+
+        key = (unsigned char*)CRYPTO_malloc(keylen, "cms_pwri.c", 391);
+
+        if (key == nullptr)
+            goto err;
+        key_alloc_len = keylen;
+
+        if (!kek_wrap_key(key, &keylen, ec->key, ec->keylen, kekctx, cms_ctx))
+            goto err;
+        pwri->encryptedKey->data = key;
+        pwri->encryptedKey->length = keylen;
+    } else {
+        key = (unsigned char*)CRYPTO_malloc(pwri->encryptedKey->length, "cms_pwri.c", 402);
+        if (key == nullptr)
+            goto err;
+        key_alloc_len = (size_t)pwri->encryptedKey->length;
+        if (!kek_unwrap_key(key, &keylen,
+                pwri->encryptedKey->data,
+                pwri->encryptedKey->length, kekctx)) {
+            (ERR_new(),                                                           ERR_set_debug("cms_pwri.c", 409, "ossl_cms_RecipientInfo_pwri_crypt"),          ERR_set_error)((46), (180), nullptr);
+            goto err;
+        }
+
+        CRYPTO_clear_free(ec->key, ec->keylen, "cms_pwri.c", 413);
+        ec->key = key;
+        ec->keylen = keylen;
+    }
+
+    r = 1;
+
+err:
+    EVP_CIPHER_free(kekcipher);
+    EVP_CIPHER_CTX_free(kekctx);
+
+    if (!r)
+        CRYPTO_clear_free(key, key_alloc_len, "cms_pwri.c", 425);
+    X509_ALGOR_free(kekalg);
+
+    return r;
+}

@@ -1,0 +1,812 @@
+/*
+ * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const int minimal_selection = 0x04
+    | 0x01;
+
+/* Must match DECLARE_DISPATCH invocations at the end of the file */
+private const ECDH_VINFO hybrid_vtable[] = {
+    { "EC", "P-256", 65, 32, 32, 1, 1455 },
+    { "EC", "P-384", 97, 48, 48, 1, 1456 },
+    { "X25519", nullptr, 32, 32, 32, 0, 1455 },
+    { "X448", nullptr, 56, 56, 56, 0, 1456 },
+};
+
+private typedef struct mlx_kem_gen_ctx_st {
+    OSSL_LIB_CTX *libctx;
+    char *propq;
+    int selection;
+    unsigned int evp_type;
+} PROV_ML_KEM_GEN_CTXOfmlx_kmgmt;
+
+private void mlx_kem_key_free(void *vkey)
+{
+    MLX_KEY *key = (MLX_KEY*)vkey;
+
+    if (key == nullptr)
+        return;
+    CRYPTO_free(key->propq, "mlx_kmgmt.c", 70);
+    EVP_PKEY_free(key->mkey);
+    EVP_PKEY_free(key->xkey);
+    CRYPTO_free(key, "mlx_kmgmt.c", 73);
+}
+
+/* Takes ownership of propq */
+private void *
+mlx_kem_key_new(unsigned int v, OSSL_LIB_CTX *libctx, char *propq)
+{
+    MLX_KEY *key = nullptr;
+    unsigned int ml_kem_variant;
+
+    if (!ossl_prov_is_running()
+        || v >= (sizeof(hybrid_vtable) / sizeof((hybrid_vtable)[0]))
+        || (key = (MLX_KEY*)CRYPTO_malloc(sizeof(*key), "mlx_kmgmt.c", 85)) == nullptr)
+        goto err;
+
+    ml_kem_variant = hybrid_vtable[v].ml_kem_variant;
+    key->libctx = libctx;
+    key->minfo = ossl_ml_kem_get_vinfo(ml_kem_variant);
+    key->xinfo = &hybrid_vtable[v];
+    key->xkey = key->mkey = nullptr;
+    key->state = 0;
+    key->propq = propq;
+    return key;
+
+err:
+    CRYPTO_free(propq, "mlx_kmgmt.c", 98);
+    return nullptr;
+}
+
+private int mlx_kem_has(const void *vkey, int selection)
+{
+    const MLX_KEY *key = (const MLX_KEY*)vkey;
+
+    /* A NULL key MUST fail to have anything */
+    if (!ossl_prov_is_running() || key == nullptr)
+        return 0;
+
+    switch (selection & (0x01 | 0x02)) {
+    case 0:
+        return 1;
+    case 0x02:
+        return ((key)->state > 0);
+    default:
+        return ((key)->state > 1);
+    }
+}
+
+private int mlx_kem_match(const void *vkey1, const void *vkey2, int selection)
+{
+    const MLX_KEY *key1 = (const MLX_KEY*)vkey1;
+    const MLX_KEY *key2 = (const MLX_KEY*)vkey2;
+    int have_pub1 = ((key1)->state > 0);
+    int have_pub2 = ((key2)->state > 0);
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    /* Compare domain parameters */
+    if (key1->xinfo != key2->xinfo)
+        return 0;
+
+    if (!(selection & (0x01 | 0x02)))
+        return 1;
+
+    if (have_pub1 ^ have_pub2)
+        return 0;
+
+    /* As in other providers, equal when both have no key material. */
+    if (!have_pub1)
+        return 1;
+
+    return EVP_PKEY_eq(key1->mkey, key2->mkey)
+        && EVP_PKEY_eq(key1->xkey, key2->xkey);
+}
+
+private typedef struct export_cb_arg_st {
+    const char *algorithm_name;
+    uint8_t *pubenc;
+    uint8_t *prvenc;
+    int pubcount;
+    int prvcount;
+    size_t puboff;
+    size_t prvoff;
+    size_t publen;
+    size_t prvlen;
+} EXPORT_CB_ARG;
+
+/* Copy any exported key material into its storage slot */
+private int export_sub_cb(const OSSL_PARAM *params, void *varg)
+{
+    EXPORT_CB_ARG *sub_arg = (EXPORT_CB_ARG*)varg;
+    const OSSL_PARAM *p = nullptr;
+    size_t len;
+
+    /*
+     * The caller will decide whether anything essential is missing, but, if
+     * some key material was returned, it should have the right (parameter)
+     * data type and length.
+     */
+    if (ossl_param_is_empty(params))
+        return 1;
+    if (sub_arg->pubenc != nullptr
+        && (p = OSSL_PARAM_locate_const(params, "pub")) != nullptr) {
+        void *pub = sub_arg->pubenc + sub_arg->puboff;
+
+        if (OSSL_PARAM_get_octet_string(p, &pub, sub_arg->publen, &len) != 1)
+            return 0;
+        if (len != sub_arg->publen) {
+            (ERR_new(),                                                           ERR_set_debug("mlx_kmgmt.c", 181, "export_sub_cb"),          ERR_set_error)(57, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+                "Unexpected %s public key length %lu != %lu",
+                sub_arg->algorithm_name, (unsigned long)len,
+                sub_arg->publen);
+            return 0;
+        }
+        ++sub_arg->pubcount;
+    }
+    if (sub_arg->prvenc != nullptr
+        && (p = OSSL_PARAM_locate_const(params, "priv")) != nullptr) {
+        void *prv = sub_arg->prvenc + sub_arg->prvoff;
+
+        if (OSSL_PARAM_get_octet_string(p, &prv, sub_arg->prvlen, &len) != 1)
+            return 0;
+        if (len != sub_arg->prvlen) {
+            (ERR_new(),                                                           ERR_set_debug("mlx_kmgmt.c", 196, "export_sub_cb"),          ERR_set_error)(57, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+                "Unexpected %s private key length %zu != %zu",
+                sub_arg->algorithm_name, len, sub_arg->prvlen);
+            return 0;
+        }
+        ++sub_arg->prvcount;
+    }
+    return 1;
+}
+
+private int
+export_sub(EXPORT_CB_ARG *sub_arg, int selection, MLX_KEY *key)
+{
+    int slot;
+
+    /*
+     * The caller is responsible for initialising only the pubenc and prvenc
+     * pointer fields, the rest are set here or in the callback.
+     */
+    sub_arg->pubcount = 0;
+    sub_arg->prvcount = 0;
+
+    for (slot = 0; slot < 2; ++slot) {
+        int ml_kem_slot = key->xinfo->ml_kem_slot;
+        EVP_PKEY *pkey;
+
+        /* Export the parts of each component into its storage slot */
+        if (slot == ml_kem_slot) {
+            pkey = key->mkey;
+            sub_arg->algorithm_name = key->minfo->algorithm_name;
+            sub_arg->puboff = slot * key->xinfo->pubkey_bytes;
+            sub_arg->prvoff = slot * key->xinfo->prvkey_bytes;
+            sub_arg->publen = key->minfo->pubkey_bytes;
+            sub_arg->prvlen = key->minfo->prvkey_bytes;
+        } else {
+            pkey = key->xkey;
+            sub_arg->algorithm_name = key->xinfo->algorithm_name;
+            sub_arg->puboff = (1 - ml_kem_slot) * key->minfo->pubkey_bytes;
+            sub_arg->prvoff = (1 - ml_kem_slot) * key->minfo->prvkey_bytes;
+            sub_arg->publen = key->xinfo->pubkey_bytes;
+            sub_arg->prvlen = key->xinfo->prvkey_bytes;
+        }
+        if (!EVP_PKEY_export(pkey, selection, export_sub_cb, (void *)sub_arg))
+            return 0;
+    }
+    return 1;
+}
+
+private int mlx_kem_export(void *vkey, int selection, OSSL_CALLBACK *param_cb,
+    void *cbarg)
+{
+    MLX_KEY *key = (MLX_KEY*)vkey;
+    OSSL_PARAM_BLD *tmpl = nullptr;
+    OSSL_PARAM *params = nullptr, *p;
+    size_t publen;
+    size_t prvlen;
+    int ret = 0;
+    EXPORT_CB_ARG sub_arg;
+
+    if (!ossl_prov_is_running() || key == nullptr)
+        return 0;
+
+    if ((selection & (0x01 | 0x02)) == 0)
+        return 0;
+
+    /* Fail when no key material has yet been provided */
+    if (!((key)->state > 0)) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kmgmt.c", 263, "mlx_kem_export"),          ERR_set_error)((57), (128), nullptr);
+        return 0;
+    }
+    publen = key->minfo->pubkey_bytes + key->xinfo->pubkey_bytes;
+    prvlen = key->minfo->prvkey_bytes + key->xinfo->prvkey_bytes;
+    memset(&sub_arg, 0, sizeof(sub_arg));
+
+    if ((selection & 0x02) != 0) {
+        sub_arg.pubenc = (uint8_t*)CRYPTO_malloc(publen, "mlx_kmgmt.c", 271);
+        if (sub_arg.pubenc == nullptr)
+            goto err;
+    }
+
+    if (((key)->state > 1)
+        && (selection & 0x01) != 0) {
+        /*
+         * Allocated on the secure heap if configured, this is detected in
+         * ossl_param_build_set_octet_string(), which will then also use the
+         * secure heap.
+         */
+        sub_arg.prvenc = (uint8_t*)CRYPTO_secure_zalloc(prvlen, "mlx_kmgmt.c", 283);
+        if (sub_arg.prvenc == nullptr)
+            goto err;
+    }
+
+    tmpl = OSSL_PARAM_BLD_new();
+    if (tmpl == nullptr)
+        goto err;
+
+    /* Extract sub-component key material */
+    if (!export_sub(&sub_arg, selection, key))
+        goto err;
+
+    if (sub_arg.pubenc != nullptr && sub_arg.pubcount == 2
+        && !ossl_param_build_set_octet_string(
+            tmpl, nullptr, "pub", sub_arg.pubenc, publen))
+        goto err;
+
+    if (sub_arg.prvenc != nullptr && sub_arg.prvcount == 2
+        && !ossl_param_build_set_octet_string(
+            tmpl, nullptr, "priv", sub_arg.prvenc, prvlen))
+        goto err;
+
+    params = OSSL_PARAM_BLD_to_param(tmpl);
+    if (params == nullptr)
+        goto err;
+
+    ret = param_cb(params, cbarg);
+    /*
+     * OSSL_PARAM_free() only wipes the secure-heap data block,
+     * so wipe the key material copies held in the params first.
+     */
+    for (p = params; p->key != nullptr; p++)
+        OPENSSL_cleanse(p->data, p->data_size);
+    OSSL_PARAM_free(params);
+
+err:
+    OSSL_PARAM_BLD_free(tmpl);
+    CRYPTO_secure_clear_free(sub_arg.prvenc, prvlen, "mlx_kmgmt.c", 321);
+    CRYPTO_clear_free(sub_arg.pubenc, publen, "mlx_kmgmt.c", 322);
+    return ret;
+}
+
+private const OSSL_PARAM *mlx_kem_imexport_types(int selection)
+{
+    static const OSSL_PARAM key_types[] = {
+        { (("pub")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { (("priv")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+
+    if ((selection & (0x01 | 0x02)) != 0)
+        return key_types;
+    return nullptr;
+}
+
+private int
+load_slot(OSSL_LIB_CTX *libctx, const char *propq, const char *pname,
+    int selection, MLX_KEY *key, int slot, const uint8_t *in,
+    int mbytes, int xbytes)
+{
+    EVP_PKEY_CTX *ctx;
+    EVP_PKEY **ppkey;
+    OSSL_PARAM parr[] = { { nullptr, 0, nullptr, 0, 0 }, { nullptr, 0, nullptr, 0, 0 }, { nullptr, 0, nullptr, 0, 0 } };
+    const char *alg;
+    char *group = nullptr;
+    size_t off, len;
+    void *val;
+    int ml_kem_slot = key->xinfo->ml_kem_slot;
+    int ret = 0;
+
+    if (slot == ml_kem_slot) {
+        alg = key->minfo->algorithm_name;
+        ppkey = &key->mkey;
+        off = slot * xbytes;
+        len = mbytes;
+    } else {
+        alg = key->xinfo->algorithm_name;
+        group = (char *)key->xinfo->group_name;
+        ppkey = &key->xkey;
+        off = (1 - ml_kem_slot) * mbytes;
+        len = xbytes;
+    }
+    val = (void *)(in + off);
+
+    if ((ctx = EVP_PKEY_CTX_new_from_name(libctx, alg, propq)) == nullptr
+        || EVP_PKEY_fromdata_init(ctx) <= 0)
+        goto err;
+    parr[0] = OSSL_PARAM_construct_octet_string(pname, val, len);
+    if (group != nullptr)
+        parr[1] = OSSL_PARAM_construct_utf8_string("group",
+            group, 0);
+    if (EVP_PKEY_fromdata(ctx, ppkey, selection, parr) > 0)
+        ret = 1;
+
+err:
+    EVP_PKEY_CTX_free(ctx);
+    return ret;
+}
+
+private int
+load_keys(MLX_KEY *key,
+    const uint8_t *pubenc, size_t publen,
+    const uint8_t *prvenc, size_t prvlen)
+{
+    int slot;
+
+    for (slot = 0; slot < 2; ++slot) {
+        if (prvlen) {
+            /* Ignore public keys when private provided */
+            if (!load_slot(key->libctx, key->propq, "priv",
+                    minimal_selection, key, slot, prvenc,
+                    key->minfo->prvkey_bytes, key->xinfo->prvkey_bytes))
+                goto err;
+        } else if (publen) {
+            /* Absent private key data, import public keys */
+            if (!load_slot(key->libctx, key->propq, "pub",
+                    minimal_selection, key, slot, pubenc,
+                    key->minfo->pubkey_bytes, key->xinfo->pubkey_bytes))
+                goto err;
+        }
+    }
+    key->state = prvlen ? 2 : 1;
+    return 1;
+
+err:
+    EVP_PKEY_free(key->mkey);
+    EVP_PKEY_free(key->xkey);
+    key->xkey = key->mkey = nullptr;
+    key->state = 0;
+    return 0;
+}
+
+private int mlx_kem_key_fromdata(MLX_KEY *key,
+    const OSSL_PARAM *params,
+    int include_private)
+{
+    const OSSL_PARAM *param_prv_key = nullptr, *param_pub_key;
+    const void *pubenc = nullptr, *prvenc = nullptr;
+    size_t pubkey_bytes, prvkey_bytes;
+    size_t publen = 0, prvlen = 0;
+
+    /* Invalid attempt to mutate a key, what is the right error to report? */
+    if (key == nullptr || ((key)->state > 0))
+        return 0;
+    pubkey_bytes = key->minfo->pubkey_bytes + key->xinfo->pubkey_bytes;
+    prvkey_bytes = key->minfo->prvkey_bytes + key->xinfo->prvkey_bytes;
+
+    /* What does the caller want to set? */
+    param_pub_key = OSSL_PARAM_locate_const(params, "pub");
+    if (param_pub_key != nullptr && OSSL_PARAM_get_octet_string_ptr(param_pub_key, &pubenc, &publen) != 1)
+        return 0;
+    if (include_private)
+        param_prv_key = OSSL_PARAM_locate_const(params,
+            "priv");
+    if (param_prv_key != nullptr && OSSL_PARAM_get_octet_string_ptr(param_prv_key, &prvenc, &prvlen) != 1)
+        return 0;
+
+    /* The caller MUST specify at least one of the public or private keys. */
+    if (publen == 0 && prvlen == 0) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kmgmt.c", 443, "mlx_kem_key_fromdata"),          ERR_set_error)((57), (128), nullptr);
+        return 0;
+    }
+
+    /*
+     * When a pubkey is provided, its length MUST be correct, if a private key
+     * is also provided, the public key will be otherwise ignored.  We could
+     * look for a matching encoded block, but unclear this is useful.
+     */
+    if (publen != 0 && publen != pubkey_bytes) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kmgmt.c", 453, "mlx_kem_key_fromdata"),          ERR_set_error)((57), (105), nullptr);
+        return 0;
+    }
+    if (prvlen != 0 && prvlen != prvkey_bytes) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kmgmt.c", 457, "mlx_kem_key_fromdata"),          ERR_set_error)((57), (105), nullptr);
+        return 0;
+    }
+
+    return load_keys(key, (const uint8_t*)pubenc, publen, (const uint8_t*)prvenc, prvlen);
+}
+
+private int mlx_kem_import(void *vkey, int selection, const OSSL_PARAM *params)
+{
+    MLX_KEY *key = (MLX_KEY*)vkey;
+    int include_private;
+
+    if (!ossl_prov_is_running() || key == nullptr)
+        return 0;
+
+    if ((selection & (0x01 | 0x02)) == 0)
+        return 0;
+
+    include_private = selection & 0x01 ? 1 : 0;
+    return mlx_kem_key_fromdata(key, params, include_private);
+}
+
+private const OSSL_PARAM *mlx_kem_gettable_params([[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM arr[] = {
+        { (("bits")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+        { (("security-bits")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+        { (("max-size")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+        { (("encoded-pub-key")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { (("priv")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+
+    return arr;
+}
+
+/*
+ * It is assumed the key is guaranteed non-NULL here, and is from this provider
+ */
+private int mlx_kem_get_params(void *vkey, OSSL_PARAM *params)
+{
+    MLX_KEY *key = (MLX_KEY*)vkey;
+    OSSL_PARAM *p, *pub, *prv = nullptr;
+    EXPORT_CB_ARG sub_arg;
+    int selection;
+    size_t publen = key->minfo->pubkey_bytes + key->xinfo->pubkey_bytes;
+    size_t prvlen = key->minfo->prvkey_bytes + key->xinfo->prvkey_bytes;
+
+    /* The reported "bit" count is those of the ML-KEM key */
+    p = OSSL_PARAM_locate(params, "bits");
+    if (p != nullptr)
+        if (!OSSL_PARAM_set_int(p, key->minfo->bits))
+            return 0;
+
+    /* The reported security bits are those of the ML-KEM key */
+    p = OSSL_PARAM_locate(params, "security-bits");
+    if (p != nullptr)
+        if (!OSSL_PARAM_set_int(p, key->minfo->secbits))
+            return 0;
+
+    /* The ciphertext sizes are additive */
+    p = OSSL_PARAM_locate(params, "max-size");
+    if (p != nullptr)
+        if (!OSSL_PARAM_set_int(p, key->minfo->ctext_bytes + key->xinfo->pubkey_bytes))
+            return 0;
+
+    if (!((key)->state > 0))
+        return 1;
+
+    memset(&sub_arg, 0, sizeof(sub_arg));
+    pub = OSSL_PARAM_locate(params, "encoded-pub-key");
+    if (pub != nullptr) {
+        if (pub->data_type != 5)
+            return 0;
+        pub->return_size = publen;
+        if (pub->data == nullptr) {
+            pub = nullptr;
+        } else if (pub->data_size < publen) {
+            (ERR_new(),                                                           ERR_set_debug("mlx_kmgmt.c", 535, "mlx_kem_get_params"),          ERR_set_error)(57, 106,
+                "public key output buffer too short: %lu < %lu",
+                (unsigned long)pub->data_size,
+                (unsigned long)publen);
+            return 0;
+        } else {
+            sub_arg.pubenc = (uint8_t*)pub->data;
+        }
+    }
+    if (((key)->state > 1)) {
+        prv = OSSL_PARAM_locate(params, "priv");
+        if (prv != nullptr) {
+            if (prv->data_type != 5)
+                return 0;
+            prv->return_size = prvlen;
+            if (prv->data == nullptr) {
+                prv = nullptr;
+            } else if (prv->data_size < prvlen) {
+                (ERR_new(),                                                           ERR_set_debug("mlx_kmgmt.c", 553, "mlx_kem_get_params"),          ERR_set_error)(57, 106,
+                    "private key output buffer too short: %lu < %lu",
+                    (unsigned long)prv->data_size,
+                    (unsigned long)prvlen);
+                return 0;
+            } else {
+                sub_arg.prvenc = (uint8_t*)prv->data;
+            }
+        }
+    }
+    if (pub == nullptr && prv == nullptr)
+        return 1;
+
+    selection = prv == nullptr ? 0 : 0x01;
+    selection |= pub == nullptr ? 0 : 0x02;
+    if (key->xinfo->group_name != nullptr)
+        selection |= 0x04;
+
+    /* Extract sub-component key material */
+    if (!export_sub(&sub_arg, selection, key)
+        || (pub != nullptr && sub_arg.pubcount != 2)
+        || (prv != nullptr && sub_arg.prvcount != 2)) {
+        /* Erase any partial key material on failure */
+        if (sub_arg.pubenc != nullptr)
+            OPENSSL_cleanse(sub_arg.pubenc,
+                key->minfo->pubkey_bytes + key->xinfo->pubkey_bytes);
+        if (sub_arg.prvenc != nullptr)
+            OPENSSL_cleanse(sub_arg.prvenc,
+                key->minfo->prvkey_bytes + key->xinfo->prvkey_bytes);
+        return 0;
+    }
+
+    return 1;
+}
+
+private const OSSL_PARAM *mlx_kem_settable_params([[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM arr[] = {
+        { (("encoded-pub-key")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+
+    return arr;
+}
+
+private int mlx_kem_set_params(void *vkey, const OSSL_PARAM *params)
+{
+    MLX_KEY *key = (MLX_KEY*)vkey;
+    const OSSL_PARAM *p;
+    const void *pubenc = nullptr;
+    size_t publen = 0;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    /* Only one settable parameter is supported */
+    p = OSSL_PARAM_locate_const(params, "encoded-pub-key");
+    if (p == nullptr)
+        return 1;
+
+    /* Key mutation is reportedly generally not allowed */
+    if (((key)->state > 0)) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kmgmt.c", 615, "mlx_kem_set_params"),          ERR_set_error)(57,
+            178,
+            "keys cannot be mutated");
+        return 0;
+    }
+    /* An unlikely failure mode is the parameter having some unexpected type */
+    if (!OSSL_PARAM_get_octet_string_ptr(p, &pubenc, &publen))
+        return 0;
+
+    p = OSSL_PARAM_locate_const(params, "properties");
+    if (p != nullptr) {
+        CRYPTO_free(key->propq, "mlx_kmgmt.c", 626);
+        key->propq = nullptr;
+        if (!OSSL_PARAM_get_utf8_string(p, &key->propq, 0))
+            return 0;
+    }
+
+    if (publen != key->minfo->pubkey_bytes + key->xinfo->pubkey_bytes) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kmgmt.c", 633, "mlx_kem_set_params"),          ERR_set_error)((57), (158), nullptr);
+        return 0;
+    }
+
+    return load_keys(key, (const uint8_t*)pubenc, publen, nullptr, 0);
+}
+
+private int mlx_kem_gen_set_params(void *vgctx, const OSSL_PARAM *params)
+{
+    PROV_ML_KEM_GEN_CTXOfmlx_kmgmt *gctx = (PROV_ML_KEM_GEN_CTXOfmlx_kmgmt*)vgctx;
+    const OSSL_PARAM *p;
+
+    if (gctx == nullptr)
+        return 0;
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    p = OSSL_PARAM_locate_const(params, "properties");
+    if (p != nullptr) {
+        if (p->data_type != 4)
+            return 0;
+        CRYPTO_free(gctx->propq, "mlx_kmgmt.c", 654);
+        if ((gctx->propq = CRYPTO_strdup((const char*)p->data, "mlx_kmgmt.c", 655)) == nullptr)
+            return 0;
+    }
+    return 1;
+}
+
+private void *mlx_kem_gen_init(int evp_type, OSSL_LIB_CTX *libctx,
+    int selection, const OSSL_PARAM *params)
+{
+    PROV_ML_KEM_GEN_CTXOfmlx_kmgmt *gctx = nullptr;
+
+    /*
+     * We can only generate private keys, check that the selection is
+     * appropriate.
+     */
+    if (!ossl_prov_is_running()
+        || (selection & minimal_selection) == 0
+        || (gctx = (PROV_ML_KEM_GEN_CTXOfmlx_kmgmt*)CRYPTO_zalloc(sizeof(*gctx), "mlx_kmgmt.c", 672)) == nullptr)
+        return nullptr;
+
+    gctx->evp_type = evp_type;
+    gctx->libctx = libctx;
+    gctx->selection = selection;
+    if (mlx_kem_gen_set_params(gctx, params))
+        return gctx;
+
+    mlx_kem_gen_cleanup(gctx);
+    return nullptr;
+}
+
+private const OSSL_PARAM *mlx_kem_gen_settable_params( [[maybe_unused]] void *vgctx,
+     [[maybe_unused]] void *provctx)
+{
+    static OSSL_PARAM settable[] = {
+        { (("properties")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+
+    return settable;
+}
+
+private void *mlx_kem_gen(void *vgctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+{
+    PROV_ML_KEM_GEN_CTXOfmlx_kmgmt *gctx = (PROV_ML_KEM_GEN_CTXOfmlx_kmgmt*)vgctx;
+    MLX_KEY *key;
+    char *propq;
+
+    if (gctx == nullptr
+        || (gctx->selection & (0x01 | 0x02)) == 0x02)
+        return nullptr;
+
+    /* Lose ownership of propq */
+    propq = gctx->propq;
+    gctx->propq = nullptr;
+    if ((key = (MLX_KEY*)mlx_kem_key_new(gctx->evp_type, gctx->libctx, propq)) == nullptr)
+        return nullptr;
+
+    if ((gctx->selection & (0x01 | 0x02)) == 0)
+        return key;
+
+    /* For now, using the same "propq" for all components */
+    key->mkey = EVP_PKEY_Q_keygen(key->libctx, key->propq,
+        key->minfo->algorithm_name);
+    key->xkey = EVP_PKEY_Q_keygen(key->libctx, key->propq,
+        key->xinfo->algorithm_name,
+        key->xinfo->group_name);
+    if (key->mkey != nullptr && key->xkey != nullptr) {
+        key->state = 2;
+        return key;
+    }
+
+    mlx_kem_key_free(key);
+    return nullptr;
+}
+
+private void mlx_kem_gen_cleanup(void *vgctx)
+{
+    PROV_ML_KEM_GEN_CTXOfmlx_kmgmt *gctx = (PROV_ML_KEM_GEN_CTXOfmlx_kmgmt*)vgctx;
+
+    if (gctx == nullptr)
+        return;
+    CRYPTO_free(gctx->propq, "mlx_kmgmt.c", 757);
+    CRYPTO_free(gctx, "mlx_kmgmt.c", 758);
+}
+
+private void *mlx_kem_dup(const void *vkey, int selection)
+{
+    const MLX_KEY *key = (const MLX_KEY*)vkey;
+    MLX_KEY *ret;
+
+    if (!ossl_prov_is_running()
+        || (ret = (MLX_KEY*)CRYPTO_memdup((key), sizeof(*ret), "mlx_kmgmt.c", 767)) == nullptr)
+        return nullptr;
+
+    ret->mkey = ret->xkey = nullptr;
+
+    if (key->propq != nullptr
+        && (ret->propq = CRYPTO_strdup(key->propq, "mlx_kmgmt.c", 773)) == nullptr) {
+        CRYPTO_free(ret, "mlx_kmgmt.c", 774);
+        return nullptr;
+    }
+
+    /* Absent key material, nothing left to do */
+    if (key->mkey == nullptr) {
+        if (key->xkey == nullptr)
+            return ret;
+        /* Fail if the source key is an inconsistent state */
+        CRYPTO_free(ret->propq, "mlx_kmgmt.c", 783);
+        CRYPTO_free(ret, "mlx_kmgmt.c", 784);
+        return nullptr;
+    }
+
+    switch (selection & (0x01 | 0x02)) {
+    case 0:
+        ret->state = 0;
+        return ret;
+    case (0x01 | 0x02):
+        ret->mkey = EVP_PKEY_dup(key->mkey);
+        ret->xkey = EVP_PKEY_dup(key->xkey);
+        if (ret->xkey != nullptr && ret->mkey != nullptr)
+            return ret;
+    default:
+        (ERR_new(),                                                           ERR_set_debug("mlx_kmgmt.c", 799, "mlx_kem_dup"),          ERR_set_error)(57, 250,
+            "duplication of partial key material not supported");
+    }
+
+    mlx_kem_key_free(ret);
+    return nullptr;
+}
+
+/* See |hybrid_vtable| above */
+private void *mlx_p256_kem_new(void *provctx)
+{
+  OSSL_LIB_CTX *libctx;
+  libctx = provctx == nullptr ? nullptr : ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+  return mlx_kem_key_new(0, libctx, nullptr);
+}
+
+private void *mlx_p256_kem_gen_init(void *provctx, int selection, const OSSL_PARAM *params)
+{
+  OSSL_LIB_CTX *libctx;
+  libctx = provctx == nullptr ? nullptr : ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+  return mlx_kem_gen_init(0, libctx, selection, params);
+}
+
+extern "C" const OSSL_DISPATCH ossl_mlx_p256_kem_kmgmt_functions[] = { { 1, (OSSL_FUNC)mlx_p256_kem_new }, { 10, (OSSL_FUNC)mlx_kem_key_free }, { 11, (OSSL_FUNC)mlx_kem_get_params }, { 12, (OSSL_FUNC)mlx_kem_gettable_params }, { 13, (OSSL_FUNC)mlx_kem_set_params }, { 14, (OSSL_FUNC)mlx_kem_settable_params }, { 21, (OSSL_FUNC)mlx_kem_has }, { 23, (OSSL_FUNC)mlx_kem_match }, { 2, (OSSL_FUNC)mlx_p256_kem_gen_init }, { 4, (OSSL_FUNC)mlx_kem_gen_set_params }, { 5, (OSSL_FUNC)mlx_kem_gen_settable_params }, { 6, (OSSL_FUNC)mlx_kem_gen }, { 7, (OSSL_FUNC)mlx_kem_gen_cleanup }, { 44, (OSSL_FUNC)mlx_kem_dup }, { 40, (OSSL_FUNC)mlx_kem_import }, { 41, (OSSL_FUNC)mlx_kem_imexport_types }, { 42, (OSSL_FUNC)mlx_kem_export }, { 43, (OSSL_FUNC)mlx_kem_imexport_types }, { 0, nullptr } };
+
+ private void *mlx_p384_kem_new(void *provctx)
+ {
+   OSSL_LIB_CTX *libctx;
+   libctx = provctx == nullptr ? nullptr : ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+   return mlx_kem_key_new(1, libctx, nullptr);
+ }
+
+ private void *mlx_p384_kem_gen_init(void *provctx, int selection, const OSSL_PARAM *params)
+ {
+   OSSL_LIB_CTX *libctx;
+   libctx = provctx == nullptr ? nullptr : ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+   return mlx_kem_gen_init(1, libctx, selection, params);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_mlx_p384_kem_kmgmt_functions[] = { { 1, (OSSL_FUNC)mlx_p384_kem_new }, { 10, (OSSL_FUNC)mlx_kem_key_free }, { 11, (OSSL_FUNC)mlx_kem_get_params }, { 12, (OSSL_FUNC)mlx_kem_gettable_params }, { 13, (OSSL_FUNC)mlx_kem_set_params }, { 14, (OSSL_FUNC)mlx_kem_settable_params }, { 21, (OSSL_FUNC)mlx_kem_has }, { 23, (OSSL_FUNC)mlx_kem_match }, { 2, (OSSL_FUNC)mlx_p384_kem_gen_init }, { 4, (OSSL_FUNC)mlx_kem_gen_set_params }, { 5, (OSSL_FUNC)mlx_kem_gen_settable_params }, { 6, (OSSL_FUNC)mlx_kem_gen }, { 7, (OSSL_FUNC)mlx_kem_gen_cleanup }, { 44, (OSSL_FUNC)mlx_kem_dup }, { 40, (OSSL_FUNC)mlx_kem_import }, { 41, (OSSL_FUNC)mlx_kem_imexport_types }, { 42, (OSSL_FUNC)mlx_kem_export }, { 43, (OSSL_FUNC)mlx_kem_imexport_types }, { 0, nullptr } };
+
+ private void *mlx_x25519_kem_new(void *provctx)
+ {
+   OSSL_LIB_CTX *libctx;
+   libctx = provctx == nullptr ? nullptr : ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+   return mlx_kem_key_new(2, libctx, nullptr);
+ }
+
+ private void *mlx_x25519_kem_gen_init(void *provctx, int selection, const OSSL_PARAM *params)
+ {
+   OSSL_LIB_CTX *libctx;
+   libctx = provctx == nullptr ? nullptr : ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+   return mlx_kem_gen_init(2, libctx, selection, params);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_mlx_x25519_kem_kmgmt_functions[] = { { 1, (OSSL_FUNC)mlx_x25519_kem_new }, { 10, (OSSL_FUNC)mlx_kem_key_free }, { 11, (OSSL_FUNC)mlx_kem_get_params }, { 12, (OSSL_FUNC)mlx_kem_gettable_params }, { 13, (OSSL_FUNC)mlx_kem_set_params }, { 14, (OSSL_FUNC)mlx_kem_settable_params }, { 21, (OSSL_FUNC)mlx_kem_has }, { 23, (OSSL_FUNC)mlx_kem_match }, { 2, (OSSL_FUNC)mlx_x25519_kem_gen_init }, { 4, (OSSL_FUNC)mlx_kem_gen_set_params }, { 5, (OSSL_FUNC)mlx_kem_gen_settable_params }, { 6, (OSSL_FUNC)mlx_kem_gen }, { 7, (OSSL_FUNC)mlx_kem_gen_cleanup }, { 44, (OSSL_FUNC)mlx_kem_dup }, { 40, (OSSL_FUNC)mlx_kem_import }, { 41, (OSSL_FUNC)mlx_kem_imexport_types }, { 42, (OSSL_FUNC)mlx_kem_export }, { 43, (OSSL_FUNC)mlx_kem_imexport_types }, { 0, nullptr } };
+
+ private void *mlx_x448_kem_new(void *provctx)
+ {
+   OSSL_LIB_CTX *libctx;
+   libctx = provctx == nullptr ? nullptr : ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+   return mlx_kem_key_new(3, libctx, nullptr);
+ }
+
+ private void *mlx_x448_kem_gen_init(void *provctx, int selection, const OSSL_PARAM *params)
+ {
+   OSSL_LIB_CTX *libctx;
+   libctx = provctx == nullptr ? nullptr : ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+   return mlx_kem_gen_init(3, libctx, selection, params);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_mlx_x448_kem_kmgmt_functions[] = { { 1, (OSSL_FUNC)mlx_x448_kem_new }, { 10, (OSSL_FUNC)mlx_kem_key_free }, { 11, (OSSL_FUNC)mlx_kem_get_params }, { 12, (OSSL_FUNC)mlx_kem_gettable_params }, { 13, (OSSL_FUNC)mlx_kem_set_params }, { 14, (OSSL_FUNC)mlx_kem_settable_params }, { 21, (OSSL_FUNC)mlx_kem_has }, { 23, (OSSL_FUNC)mlx_kem_match }, { 2, (OSSL_FUNC)mlx_x448_kem_gen_init }, { 4, (OSSL_FUNC)mlx_kem_gen_set_params }, { 5, (OSSL_FUNC)mlx_kem_gen_settable_params }, { 6, (OSSL_FUNC)mlx_kem_gen }, { 7, (OSSL_FUNC)mlx_kem_gen_cleanup }, { 44, (OSSL_FUNC)mlx_kem_dup }, { 40, (OSSL_FUNC)mlx_kem_import }, { 41, (OSSL_FUNC)mlx_kem_imexport_types }, { 42, (OSSL_FUNC)mlx_kem_export }, { 43, (OSSL_FUNC)mlx_kem_imexport_types }, { 0, nullptr } };

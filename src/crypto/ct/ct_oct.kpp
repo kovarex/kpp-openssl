@@ -1,0 +1,387 @@
+/*
+ * Copyright 2016-2020 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" int o2i_SCT_signature(SCT *sct, const unsigned char **in, size_t len)
+{
+    size_t siglen;
+    size_t len_remaining = len;
+    const unsigned char *p;
+
+    if (sct->version != SCT_VERSION_V1) {
+        (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 31, "o2i_SCT_signature"),          ERR_set_error)((50), (103), nullptr);
+        return -1;
+    }
+    /*
+     * digitally-signed struct header: (1 byte) Hash algorithm (1 byte)
+     * Signature algorithm (2 bytes + ?) Signature
+     *
+     * This explicitly rejects empty signatures: they're invalid for
+     * all supported algorithms.
+     */
+    if (len <= 4) {
+        (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 42, "o2i_SCT_signature"),          ERR_set_error)((50), (107), nullptr);
+        return -1;
+    }
+
+    p = *in;
+    /* Get hash and signature algorithm */
+    sct->hash_alg = *p++;
+    sct->sig_alg = *p++;
+    if (SCT_get_signature_nid(sct) == 0) {
+        (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 51, "o2i_SCT_signature"),          ERR_set_error)((50), (107), nullptr);
+        return -1;
+    }
+    /* Retrieve signature and check it is consistent with the buffer length */
+    ((siglen = (((unsigned int)((p)[0])) << 8) | (((unsigned int)((p)[1])))), p += 2);
+    len_remaining -= (p - *in);
+    if (siglen > len_remaining) {
+        (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 58, "o2i_SCT_signature"),          ERR_set_error)((50), (107), nullptr);
+        return -1;
+    }
+
+    if (SCT_set1_signature(sct, p, siglen) != 1)
+        return -1;
+    len_remaining -= siglen;
+    *in = p + siglen;
+
+    return len - len_remaining;
+}
+
+extern "C" SCT *o2i_SCT(SCT **psct, const unsigned char **in, size_t len)
+{
+    SCT *sct = nullptr;
+    const unsigned char *p;
+
+    if (len == 0 || len > 65535) {
+        (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 76, "o2i_SCT"),          ERR_set_error)((50), (104), nullptr);
+        goto err;
+    }
+
+    if ((sct = SCT_new()) == nullptr)
+        goto err;
+
+    p = *in;
+
+    sct->version = (sct_version_t)(*p);
+    if (sct->version == SCT_VERSION_V1) {
+        int sig_len;
+        size_t len2;
+        /*-
+         * Fixed-length header:
+         *   struct {
+         *     Version sct_version;     (1 byte)
+         *     log_id id;               (32 bytes)
+         *     uint64 timestamp;        (8 bytes)
+         *     CtExtensions extensions; (2 bytes + ?)
+         *   }
+         */
+        if (len < 43) {
+            (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 99, "o2i_SCT"),          ERR_set_error)((50), (104), nullptr);
+            goto err;
+        }
+        len -= 43;
+        p++;
+        sct->log_id = (unsigned char*)CRYPTO_memdup((p), 32, "ct_oct.c", 104);
+        if (sct->log_id == nullptr)
+            goto err;
+        sct->log_id_len = 32;
+        p += 32;
+
+        (sct->timestamp = ((uint64_t)(*((p)++))) << 56, sct->timestamp |= ((uint64_t)(*((p)++))) << 48, sct->timestamp |= ((uint64_t)(*((p)++))) << 40, sct->timestamp |= ((uint64_t)(*((p)++))) << 32, sct->timestamp |= ((uint64_t)(*((p)++))) << 24, sct->timestamp |= ((uint64_t)(*((p)++))) << 16, sct->timestamp |= ((uint64_t)(*((p)++))) << 8, sct->timestamp |= ((uint64_t)(*((p)++))));
+
+        ((len2 = (((unsigned int)((p)[0])) << 8) | (((unsigned int)((p)[1])))), p += 2);
+        if (len < len2) {
+            (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 114, "o2i_SCT"),          ERR_set_error)((50), (104), nullptr);
+            goto err;
+        }
+        if (len2 > 0) {
+            sct->ext = (unsigned char*)CRYPTO_memdup((p), len2, "ct_oct.c", 118);
+            if (sct->ext == nullptr)
+                goto err;
+        }
+        sct->ext_len = len2;
+        p += len2;
+        len -= len2;
+
+        sig_len = o2i_SCT_signature(sct, &p, len);
+        if (sig_len <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 128, "o2i_SCT"),          ERR_set_error)((50), (104), nullptr);
+            goto err;
+        }
+        len -= sig_len;
+        *in = p + len;
+    } else {
+        /* If not V1 just cache encoding */
+        sct->sct = (unsigned char*)CRYPTO_memdup((p), len, "ct_oct.c", 135);
+        if (sct->sct == nullptr)
+            goto err;
+        sct->sct_len = len;
+        *in = p + len;
+    }
+
+    if (psct != nullptr) {
+        SCT_free(*psct);
+        *psct = sct;
+    }
+
+    return sct;
+err:
+    SCT_free(sct);
+    return nullptr;
+}
+
+extern "C" int i2o_SCT_signature(const SCT *sct, unsigned char **out)
+{
+    size_t len;
+    unsigned char *p = nullptr, *pstart = nullptr;
+
+    if (!SCT_signature_is_complete(sct)) {
+        (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 159, "i2o_SCT_signature"),          ERR_set_error)((50), (107), nullptr);
+        goto err;
+    }
+
+    if (sct->version != SCT_VERSION_V1) {
+        (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 164, "i2o_SCT_signature"),          ERR_set_error)((50), (103), nullptr);
+        goto err;
+    }
+
+    /*
+     * (1 byte) Hash algorithm
+     * (1 byte) Signature algorithm
+     * (2 bytes + ?) Signature
+     */
+    len = 4 + sct->sig_len;
+
+    if (out != nullptr) {
+        if (*out != nullptr) {
+            p = *out;
+            *out += len;
+        } else {
+            pstart = p = (unsigned char*)CRYPTO_malloc(len, "ct_oct.c", 180);
+            if (p == nullptr)
+                goto err;
+            *out = p;
+        }
+
+        *p++ = sct->hash_alg;
+        *p++ = sct->sig_alg;
+        ((p[0] = (unsigned char)(((sct->sig_len) >> 8) & 0xff), p[1] = (unsigned char)(((sct->sig_len)) & 0xff)), p += 2);
+        memcpy(p, sct->sig, sct->sig_len);
+    }
+
+    return len;
+err:
+    CRYPTO_free(pstart, "ct_oct.c", 194);
+    return -1;
+}
+
+extern "C" int i2o_SCT(const SCT *sct, unsigned char **out)
+{
+    size_t len;
+    unsigned char *p = nullptr, *pstart = nullptr;
+
+    if (!SCT_is_complete(sct)) {
+        (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 204, "i2o_SCT"),          ERR_set_error)((50), (106), nullptr);
+        goto err;
+    }
+    /*
+     * Fixed-length header: struct { (1 byte) Version sct_version; (32 bytes)
+     * log_id id; (8 bytes) uint64 timestamp; (2 bytes + ?) CtExtensions
+     * extensions; (1 byte) Hash algorithm (1 byte) Signature algorithm (2
+     * bytes + ?) Signature
+     */
+    if (sct->version == SCT_VERSION_V1)
+        len = 43 + sct->ext_len + 4 + sct->sig_len;
+    else
+        len = sct->sct_len;
+
+    if (out == nullptr)
+        return len;
+
+    if (*out != nullptr) {
+        p = *out;
+        *out += len;
+    } else {
+        pstart = p = (unsigned char*)CRYPTO_malloc(len, "ct_oct.c", 225);
+        if (p == nullptr)
+            goto err;
+        *out = p;
+    }
+
+    if (sct->version == SCT_VERSION_V1) {
+        *p++ = sct->version;
+        memcpy(p, sct->log_id, 32);
+        p += 32;
+        (*((p)++) = (unsigned char)(((sct->timestamp) >> 56) & 0xff), *((p)++) = (unsigned char)(((sct->timestamp) >> 48) & 0xff), *((p)++) = (unsigned char)(((sct->timestamp) >> 40) & 0xff), *((p)++) = (unsigned char)(((sct->timestamp) >> 32) & 0xff), *((p)++) = (unsigned char)(((sct->timestamp) >> 24) & 0xff), *((p)++) = (unsigned char)(((sct->timestamp) >> 16) & 0xff), *((p)++) = (unsigned char)(((sct->timestamp) >> 8) & 0xff), *((p)++) = (unsigned char)(((sct->timestamp)) & 0xff));
+        ((p[0] = (unsigned char)(((sct->ext_len) >> 8) & 0xff), p[1] = (unsigned char)(((sct->ext_len)) & 0xff)), p += 2);
+        if (sct->ext_len > 0) {
+            memcpy(p, sct->ext, sct->ext_len);
+            p += sct->ext_len;
+        }
+        if (i2o_SCT_signature(sct, &p) <= 0)
+            goto err;
+    } else {
+        memcpy(p, sct->sct, len);
+    }
+
+    return len;
+err:
+    CRYPTO_free(pstart, "ct_oct.c", 249);
+    return -1;
+}
+
+extern "C" struct stack_st_SCT *o2i_SCT_LIST(struct stack_st_SCT **a, const unsigned char **pp,
+    size_t len)
+{
+    struct stack_st_SCT *sk = nullptr;
+    size_t list_len, sct_len;
+
+    if (len < 2 || len > 65535) {
+        (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 260, "o2i_SCT_LIST"),          ERR_set_error)((50), (105), nullptr);
+        return nullptr;
+    }
+
+    ((list_len = (((unsigned int)((*pp)[0])) << 8) | (((unsigned int)((*pp)[1])))), *pp += 2);
+    if (list_len != len - 2) {
+        (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 266, "o2i_SCT_LIST"),          ERR_set_error)((50), (105), nullptr);
+        return nullptr;
+    }
+
+    if (a == nullptr || *a == nullptr) {
+        sk = ((struct stack_st_SCT *)OPENSSL_sk_new_null());
+        if (sk == nullptr)
+            return nullptr;
+    } else {
+        SCT *sct;
+
+        /* Use the given stack, but empty it first. */
+        sk = *a;
+        while ((sct = ((SCT *)OPENSSL_sk_pop(ossl_check_SCT_sk_type(sk)))) != nullptr)
+            SCT_free(sct);
+    }
+
+    while (list_len > 0) {
+        SCT *sct;
+
+        if (list_len < 2) {
+            (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 287, "o2i_SCT_LIST"),          ERR_set_error)((50), (105), nullptr);
+            goto err;
+        }
+        ((sct_len = (((unsigned int)((*pp)[0])) << 8) | (((unsigned int)((*pp)[1])))), *pp += 2);
+        list_len -= 2;
+
+        if (sct_len == 0 || sct_len > list_len) {
+            (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 294, "o2i_SCT_LIST"),          ERR_set_error)((50), (105), nullptr);
+            goto err;
+        }
+        list_len -= sct_len;
+
+        if ((sct = o2i_SCT(nullptr, pp, sct_len)) == nullptr)
+            goto err;
+        if (!OPENSSL_sk_push(ossl_check_SCT_sk_type(sk), ossl_check_SCT_type(sct))) {
+            SCT_free(sct);
+            goto err;
+        }
+    }
+
+    if (a != nullptr && *a == nullptr)
+        *a = sk;
+    return sk;
+
+err:
+    if (a == nullptr || *a == nullptr)
+        SCT_LIST_free(sk);
+    return nullptr;
+}
+
+extern "C" int i2o_SCT_LIST(const struct stack_st_SCT *a, unsigned char **pp)
+{
+    int len, sct_len, i, is_pp_new = 0;
+    size_t len2;
+    unsigned char *p = nullptr, *p2;
+
+    if (pp != nullptr) {
+        if (*pp == nullptr) {
+            if ((len = i2o_SCT_LIST(a, nullptr)) == -1) {
+                (ERR_new(),                                                           ERR_set_debug("ct_oct.c", 326, "i2o_SCT_LIST"),          ERR_set_error)((50), (105), nullptr);
+                return -1;
+            }
+            if ((*pp = (unsigned char*)CRYPTO_malloc(len, "ct_oct.c", 329)) == nullptr)
+                return -1;
+            is_pp_new = 1;
+        }
+        p = *pp + 2;
+    }
+
+    len2 = 2;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_SCT_sk_type(a)); i++) {
+        if (pp != nullptr) {
+            p2 = p;
+            p += 2;
+            if ((sct_len = i2o_SCT(((SCT *)OPENSSL_sk_value(ossl_check_const_SCT_sk_type(a), (i))), &p)) == -1)
+                goto err;
+            ((p2[0] = (unsigned char)(((sct_len) >> 8) & 0xff), p2[1] = (unsigned char)(((sct_len)) & 0xff)), p2 += 2);
+        } else {
+            if ((sct_len = i2o_SCT(((SCT *)OPENSSL_sk_value(ossl_check_const_SCT_sk_type(a), (i))), nullptr)) == -1)
+                goto err;
+        }
+        len2 += 2 + sct_len;
+    }
+
+    if (len2 > 65535)
+        goto err;
+
+    if (pp != nullptr) {
+        p = *pp;
+        ((p[0] = (unsigned char)(((len2 - 2) >> 8) & 0xff), p[1] = (unsigned char)(((len2 - 2)) & 0xff)), p += 2);
+        if (!is_pp_new)
+            *pp += len2;
+    }
+    return len2;
+
+err:
+    if (is_pp_new) {
+        CRYPTO_free(*pp, "ct_oct.c", 364);
+        *pp = nullptr;
+    }
+    return -1;
+}
+
+extern "C" struct stack_st_SCT *d2i_SCT_LIST(struct stack_st_SCT **a, const unsigned char **pp,
+    long len)
+{
+    ASN1_OCTET_STRING *oct = nullptr;
+    struct stack_st_SCT *sk = nullptr;
+    const unsigned char *p;
+
+    p = *pp;
+    if (d2i_ASN1_OCTET_STRING(&oct, &p, len) == nullptr)
+        return nullptr;
+
+    p = oct->data;
+    if ((sk = o2i_SCT_LIST(a, &p, oct->length)) != nullptr)
+        *pp += len;
+
+    ASN1_OCTET_STRING_free(oct);
+    return sk;
+}
+
+extern "C" int i2d_SCT_LIST(const struct stack_st_SCT *a, unsigned char **out)
+{
+    ASN1_OCTET_STRING oct;
+    int len;
+
+    oct.data = nullptr;
+    if ((oct.length = i2o_SCT_LIST(a, &oct.data)) == -1)
+        return -1;
+
+    len = i2d_ASN1_OCTET_STRING(&oct, out);
+    CRYPTO_free(oct.data, "ct_oct.c", 399);
+    return len;
+}

@@ -1,0 +1,192 @@
+/*
+ * Copyright 2019-2024 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright (c) 2019, Oracle and/or its affiliates.  All rights reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * How many bits are used to index each level in the tree structure?
+ * This setting determines the number of pointers stored in each node of the
+ * tree used to represent the sparse array.  Having more pointers reduces the
+ * depth of the tree but potentially wastes more memory.  That is, this is a
+ * direct space versus time tradeoff.
+ *
+ * The default is to use four bits which means that there are 16
+ * pointers in each tree node.
+ *
+ * The library builder is also permitted to define other sizes in the closed
+ * interval [2, sizeof(ossl_uintmax_t) * 8].  Space use generally scales
+ * exponentially with the block size, although the implementation only
+ * creates enough blocks to support the largest used index.  The depth is:
+ *      ceil(log_2(largest index) / 2^{block size})
+ * E.g. with a block size of 4, and a largest index of 1000, the depth
+ * will be three.
+ */
+private const auto OPENSSL_SA_BLOCK_BITS = 4;
+
+/*
+ * From the number of bits, work out:
+ *    the number of pointers in a tree node;
+ *    a bit mask to quickly extract an index and
+ *    the maximum depth of the tree structure.
+ */
+private const auto SA_BLOCK_MAX = (1 << OPENSSL_SA_BLOCK_BITS);
+private const auto SA_BLOCK_MASK = (SA_BLOCK_MAX - 1);
+
+struct sparse_array_st {
+    int levels;
+    ossl_uintmax_t top;
+    size_t nelem;
+    void **nodes;
+};
+
+extern "C" OPENSSL_SA *ossl_sa_new(void)
+{
+    OPENSSL_SA *res = (OPENSSL_SA*)CRYPTO_zalloc(sizeof(*res), "sparse_array.c", 60);
+
+    return res;
+}
+
+private void sa_doall(const OPENSSL_SA *sa, void (*node)(void **),
+    void (*leaf)(ossl_uintmax_t, void *, void *), void *arg)
+{
+    int i[(((int)sizeof(ossl_uintmax_t) * 8                                   + OPENSSL_SA_BLOCK_BITS - 1)      / OPENSSL_SA_BLOCK_BITS)];
+    void *nodes[(((int)sizeof(ossl_uintmax_t) * 8                                   + OPENSSL_SA_BLOCK_BITS - 1)      / OPENSSL_SA_BLOCK_BITS)];
+    ossl_uintmax_t idx = 0;
+    int l = 0;
+
+    i[0] = 0;
+    nodes[0] = sa->nodes;
+    while (l >= 0) {
+        const int n = i[l];
+        void **const p = (void**)nodes[l];
+
+        if (n >= SA_BLOCK_MAX) {
+            if (p != nullptr && node != nullptr)
+                (*node)(p);
+            l--;
+            idx >>= OPENSSL_SA_BLOCK_BITS;
+        } else {
+            i[l] = n + 1;
+            if (p != nullptr && p[n] != nullptr) {
+                idx = (idx & ~SA_BLOCK_MASK) | n;
+                if (l < sa->levels - 1) {
+                    i[++l] = 0;
+                    nodes[l] = p[n];
+                    idx <<= OPENSSL_SA_BLOCK_BITS;
+                } else if (leaf != nullptr) {
+                    (*leaf)(idx, p[n], arg);
+                }
+            }
+        }
+    }
+}
+
+private void sa_free_node(void **p) { CRYPTO_free(p, "sparse_array.c", 102); }
+private void sa_free_leaf([[maybe_unused]] ossl_uintmax_t n, void *p, [[maybe_unused]] void *arg) { CRYPTO_free(p, "sparse_array.c", 107); }
+
+extern "C" void ossl_sa_free(OPENSSL_SA *sa)
+{
+    if (sa != nullptr) {
+        sa_doall(sa, &sa_free_node, nullptr, nullptr);
+        CRYPTO_free(sa, "sparse_array.c", 114);
+    }
+}
+
+extern "C" void ossl_sa_free_leaves(OPENSSL_SA *sa)
+{
+    sa_doall(sa, &sa_free_node, &sa_free_leaf, nullptr);
+    CRYPTO_free(sa, "sparse_array.c", 121);
+}
+
+/* Wrap this in a structure to avoid compiler warnings */
+private struct trampoline_st {
+    void (*func)(ossl_uintmax_t, void *);
+};
+
+private void trampoline(ossl_uintmax_t n, void *l, void *arg) { ((const struct trampoline_st *)arg)->func(n, l); }
+
+extern "C" void ossl_sa_doall(const OPENSSL_SA *sa, void (*leaf)(ossl_uintmax_t, void *))
+{
+    struct trampoline_st tramp;
+
+    tramp.func = leaf;
+    if (sa != nullptr)
+        sa_doall(sa, nullptr, &trampoline, &tramp);
+}
+
+extern "C" void ossl_sa_doall_arg(const OPENSSL_SA *sa,
+    void (*leaf)(ossl_uintmax_t, void *, void *),
+    void *arg)
+{
+    if (sa != nullptr)
+        sa_doall(sa, nullptr, leaf, arg);
+}
+
+extern "C" size_t ossl_sa_num(const OPENSSL_SA *sa)
+{
+    return sa == nullptr ? 0 : sa->nelem;
+}
+
+extern "C" void *ossl_sa_get(const OPENSSL_SA *sa, ossl_uintmax_t n)
+{
+    int level;
+    void **p, *r = nullptr;
+
+    if (sa == nullptr || sa->nelem == 0)
+        return nullptr;
+
+    if (n <= sa->top) {
+        p = sa->nodes;
+        for (level = sa->levels - 1; p != nullptr && level > 0; level--)
+            p = (void **)p[(n >> (OPENSSL_SA_BLOCK_BITS * level))
+                & SA_BLOCK_MASK];
+        r = p == nullptr ? nullptr : p[n & SA_BLOCK_MASK];
+    }
+    return r;
+}
+
+private inline void **alloc_node(void) { return (void**)CRYPTO_zalloc(SA_BLOCK_MAX * sizeof(void *), "sparse_array.c", 176); }
+
+extern "C" int ossl_sa_set(OPENSSL_SA *sa, ossl_uintmax_t posn, void *val)
+{
+    int i, level = 1;
+    ossl_uintmax_t n = posn;
+    void **p;
+
+    if (sa == nullptr)
+        return 0;
+
+    for (level = 1; level < (((int)sizeof(ossl_uintmax_t) * 8                                   + OPENSSL_SA_BLOCK_BITS - 1)      / OPENSSL_SA_BLOCK_BITS); level++)
+        if ((n >>= OPENSSL_SA_BLOCK_BITS) == 0)
+            break;
+
+    for (; sa->levels < level; sa->levels++) {
+        p = alloc_node();
+        if (p == nullptr)
+            return 0;
+        p[0] = sa->nodes;
+        sa->nodes = p;
+    }
+    if (sa->top < posn)
+        sa->top = posn;
+
+    p = sa->nodes;
+    for (level = sa->levels - 1; level > 0; level--) {
+        i = (posn >> (OPENSSL_SA_BLOCK_BITS * level)) & SA_BLOCK_MASK;
+        if (p[i] == nullptr && (p[i] = alloc_node()) == nullptr)
+            return 0;
+        p = (void**)p[i];
+    }
+    p += posn & SA_BLOCK_MASK;
+    if (val == nullptr && *p != nullptr)
+        sa->nelem--;
+    else if (val != nullptr && *p == nullptr)
+        sa->nelem++;
+    *p = val;
+    return 1;
+}

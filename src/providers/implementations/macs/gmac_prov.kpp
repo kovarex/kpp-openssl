@@ -1,0 +1,228 @@
+/*
+ * Copyright 2018-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Forward declaration of everything implemented here.  This is not strictly
+ * necessary for the compiler, but provides an assurance that the signatures
+ * of the functions in the dispatch table are correct.
+ */
+
+/* local GMAC pkey structure */
+
+private struct gmac_data_st {
+    void *provctx;
+    EVP_CIPHER_CTX *ctx; /* Cipher context */
+    PROV_CIPHER cipher;
+};
+
+private void gmac_free(void *vmacctx)
+{
+    struct gmac_data_st *macctx = (gmac_data_st*)vmacctx;
+
+    if (macctx != nullptr) {
+        EVP_CIPHER_CTX_free(macctx->ctx);
+        ossl_prov_cipher_reset(&macctx->cipher);
+        CRYPTO_free(macctx, "gmac_prov.c", 55);
+    }
+}
+
+private void *gmac_new(void *provctx)
+{
+    struct gmac_data_st *macctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    if ((macctx = (gmac_data_st*)CRYPTO_zalloc(sizeof(*macctx), "gmac_prov.c", 66)) == nullptr
+        || (macctx->ctx = EVP_CIPHER_CTX_new()) == nullptr) {
+        gmac_free(macctx);
+        return nullptr;
+    }
+    macctx->provctx = provctx;
+
+    return macctx;
+}
+
+private void *gmac_dup(void *vsrc)
+{
+    struct gmac_data_st *src = (gmac_data_st*)vsrc;
+    struct gmac_data_st *dst;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    dst = (gmac_data_st*)gmac_new(src->provctx);
+    if (dst == nullptr)
+        return nullptr;
+
+    if (!EVP_CIPHER_CTX_copy(dst->ctx, src->ctx)
+        || !ossl_prov_cipher_copy(&dst->cipher, &src->cipher)) {
+        gmac_free(dst);
+        return nullptr;
+    }
+    return dst;
+}
+
+private size_t gmac_size(void) { return 16; }
+
+private int gmac_setkey(struct gmac_data_st *macctx,
+    const unsigned char *key, size_t keylen)
+{
+    EVP_CIPHER_CTX *ctx = macctx->ctx;
+
+    if (keylen != (size_t)EVP_CIPHER_CTX_get_key_length(ctx)) {
+        (ERR_new(),                                                           ERR_set_debug("gmac_prov.c", 107, "gmac_setkey"),          ERR_set_error)((57), (105), nullptr);
+        return 0;
+    }
+    if (!EVP_EncryptInit_ex(ctx, nullptr, nullptr, key, nullptr))
+        return 0;
+    return 1;
+}
+
+private int gmac_init(void *vmacctx, const unsigned char *key,
+    size_t keylen, const OSSL_PARAM *params)
+{
+    struct gmac_data_st *macctx = (gmac_data_st*)vmacctx;
+
+    if (!ossl_prov_is_running() || !gmac_set_ctx_params(macctx, params))
+        return 0;
+    if (key != nullptr)
+        return gmac_setkey(macctx, key, keylen);
+    return EVP_EncryptInit_ex(macctx->ctx, nullptr, nullptr, nullptr, nullptr);
+}
+
+private int gmac_update(void *vmacctx, const unsigned char *data,
+    size_t datalen)
+{
+    struct gmac_data_st *macctx = (gmac_data_st*)vmacctx;
+    EVP_CIPHER_CTX *ctx = macctx->ctx;
+    int outlen;
+
+    if (datalen == 0)
+        return 1;
+
+    while (datalen > INT_MAX) {
+        if (!EVP_EncryptUpdate(ctx, nullptr, &outlen, data, INT_MAX))
+            return 0;
+        data += INT_MAX;
+        datalen -= INT_MAX;
+    }
+    return EVP_EncryptUpdate(ctx, nullptr, &outlen, data, datalen);
+}
+
+private int gmac_final(void *vmacctx, unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize)
+{
+    OSSL_PARAM params[2] = { { nullptr, 0, nullptr, 0, 0 }, { nullptr, 0, nullptr, 0, 0 } };
+    struct gmac_data_st *macctx = (gmac_data_st*)vmacctx;
+    int hlen = 0;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (!EVP_EncryptFinal_ex(macctx->ctx, out, &hlen))
+        return 0;
+
+    hlen = gmac_size();
+    params[0] = OSSL_PARAM_construct_octet_string("tag",
+        out, (size_t)hlen);
+    if (!EVP_CIPHER_CTX_get_params(macctx->ctx, params))
+        return 0;
+
+    *outl = hlen;
+    return 1;
+}
+
+private const OSSL_PARAM known_gettable_params[] = {
+    { (("size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *gmac_gettable_params([[maybe_unused]] void *provctx) { return known_gettable_params; }
+
+private int gmac_get_params(OSSL_PARAM *params)
+{
+    OSSL_PARAM *p;
+
+    if ((p = OSSL_PARAM_locate(params, "size")) != nullptr)
+        return OSSL_PARAM_set_size_t(p, gmac_size());
+
+    return 1;
+}
+
+private const OSSL_PARAM known_settable_ctx_params[] = {
+    { (("cipher")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("properties")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("key")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { (("iv")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *gmac_settable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx) { return known_settable_ctx_params; }
+
+/*
+ * ALL parameters should be set before init().
+ */
+private int gmac_set_ctx_params(void *vmacctx, const OSSL_PARAM *params)
+{
+    struct gmac_data_st *macctx = (gmac_data_st*)vmacctx;
+    EVP_CIPHER_CTX *ctx = macctx->ctx;
+    OSSL_LIB_CTX *provctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(macctx->provctx));
+    const OSSL_PARAM *p;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+    if (ctx == nullptr)
+        return 0;
+
+    if ((p = OSSL_PARAM_locate_const(params, "cipher")) != nullptr) {
+        if (!ossl_prov_cipher_load_from_params(&macctx->cipher, params, provctx))
+            return 0;
+        if (EVP_CIPHER_get_mode(ossl_prov_cipher_cipher(&macctx->cipher))
+            != 0x6) {
+            (ERR_new(),                                                           ERR_set_debug("gmac_prov.c", 245, "gmac_set_ctx_params"),          ERR_set_error)((57), (125), nullptr);
+            return 0;
+        }
+        if (!EVP_EncryptInit_ex(ctx, ossl_prov_cipher_cipher(&macctx->cipher),
+                ossl_prov_cipher_engine(&macctx->cipher), nullptr,
+                nullptr))
+            return 0;
+    }
+
+    if ((p = OSSL_PARAM_locate_const(params, "key")) != nullptr)
+        if (p->data_type != 5
+            || !gmac_setkey(macctx, (const unsigned char*)p->data, p->data_size))
+            return 0;
+
+    if ((p = OSSL_PARAM_locate_const(params, "iv")) != nullptr) {
+        if (p->data_type != 5)
+            return 0;
+
+        if (EVP_CIPHER_CTX_ctrl(ctx, 0x9,
+                p->data_size, nullptr)
+                <= 0
+            || !EVP_EncryptInit_ex(ctx, nullptr, nullptr, nullptr, (const unsigned char*)p->data))
+            return 0;
+    }
+    return 1;
+}
+
+extern "C" const OSSL_DISPATCH ossl_gmac_functions[] = {
+    { 1, (void (*)(void))gmac_new },
+    { 2, (void (*)(void))gmac_dup },
+    { 3, (void (*)(void))gmac_free },
+    { 4, (void (*)(void))gmac_init },
+    { 5, (void (*)(void))gmac_update },
+    { 6, (void (*)(void))gmac_final },
+    { 10, (void (*)(void))gmac_gettable_params },
+    { 7, (void (*)(void))gmac_get_params },
+    { 12,
+        (void (*)(void))gmac_settable_ctx_params },
+    { 9, (void (*)(void))gmac_set_ctx_params },
+    { 0, nullptr }
+           };

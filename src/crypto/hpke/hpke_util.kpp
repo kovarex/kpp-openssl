@@ -1,0 +1,503 @@
+/*
+ * Copyright 2022-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Delimiter used in OSSL_HPKE_str2suite
+ */
+
+/*
+ * table with identifier and synonym strings
+ * right now, there are 4 synonyms for each - a name, a hex string
+ * a hex string with a leading zero and a decimal string - more
+ * could be added but that seems like enough
+ */
+private typedef struct {
+    uint16_t id;
+    char *synonyms[4];
+} synonymttab_t;
+
+/* max length of string we'll try map to a suite */
+private const auto OSSL_HPKE_MAX_SUITESTR = 38;
+
+/* Define HPKE labels from RFC9180 in hex for EBCDIC compatibility */
+/* ASCII: "HPKE-v1", in hex for EBCDIC compatibility */
+private const char LABEL_HPKEV1[] = "\x48\x50\x4B\x45\x2D\x76\x31";
+
+/*
+ * Note that if additions are made to the set of IANA codepoints
+ * and the tables below, corresponding additions should also be
+ * made to the synonymtab tables a little further down so that
+ * OSSL_HPKE_str2suite() continues to function correctly.
+ *
+ * The canonical place to check for IANA registered codepoints
+ * is: https://www.iana.org/assignments/hpke/hpke.xhtml
+ */
+
+/*
+ * @brief table of KEMs
+ * See RFC9180 Section 7.1 "Table 2 KEM IDs"
+ */
+private const OSSL_HPKE_KEM_INFO hpke_kem_tab[] = {
+    { 0x0010, "EC", "P-256",
+        "sha256", 32, 65, 65, 32, 0xFF },
+    { 0x0011, "EC", "P-384",
+        "sha384", 48, 97, 97, 48, 0xFF },
+    { 0x0012, "EC", "P-521",
+        "sha512", 64, 133, 133, 66, 0x01 },
+    { 0x0020, "X25519", nullptr,
+        "sha256", 32,
+        32, 32, 32, 0x00 },
+    { 0x0021, "X448", nullptr,
+        "sha512", 64,
+        56, 56, 56, 0x00 }
+};
+
+/*
+ * @brief table of AEADs
+ * See RFC9180 Section 7.2 "Table 3 KDF IDs"
+ */
+private const OSSL_HPKE_AEAD_INFO hpke_aead_tab[] = {
+    { 0x0001, "aes-128-gcm", 16, 16,
+        12 },
+    { 0x0002, "aes-256-gcm", 16, 32,
+        12 },
+    { 0x0003, "chacha20-poly1305", 16, 32,
+        12 },
+    { 0xFFFF, nullptr, 0, 0, 0 }
+};
+
+/*
+ * @brief table of KDFs
+ * See RFC9180 Section 7.3 "Table 5 AEAD IDs"
+ */
+private const OSSL_HPKE_KDF_INFO hpke_kdf_tab[] = {
+    { 0x0001, "sha256", 32 },
+    { 0x0002, "sha384", 48 },
+    { 0x0003, "sha512", 64 }
+};
+
+/**
+ * Synonym tables for KEMs, KDFs and AEADs: idea is to allow
+ * mapping strings to suites with a little flexibility in terms
+ * of allowing a name or a couple of forms of number (for
+ * the IANA codepoint). If new IANA codepoints are allocated
+ * then these tables should be updated at the same time as the
+ * others above.
+ *
+ * The function to use these is ossl_hpke_str2suite() further down
+ * this file and shouldn't need modification so long as the table
+ * sizes (i.e. allow exactly 4 synonyms) don't change.
+ */
+private const synonymttab_t kemstrtab[] = {
+    { 0x0010,
+        { (char*)"P-256", (char*)"0x10", (char*)"0x10", (char*)"16" } },
+    { 0x0011,
+        { (char*)"P-384", (char*)"0x11", (char*)"0x11", (char*)"17" } },
+    { 0x0012,
+        { (char*)"P-521", (char*)"0x12", (char*)"0x12", (char*)"18" } },
+    { 0x0020,
+        { (char*)"X25519", (char*)"0x20", (char*)"0x20", (char*)"32" } },
+    { 0x0021,
+        { (char*)"X448", (char*)"0x21", (char*)"0x21", (char*)"33" } }
+};
+private const synonymttab_t kdfstrtab[] = {
+    { 0x0001,
+        { (char*)"hkdf-sha256", (char*)"0x1", (char*)"0x01", (char*)"1" } },
+    { 0x0002,
+        { (char*)"hkdf-sha384", (char*)"0x2", (char*)"0x02", (char*)"2" } },
+    { 0x0003,
+        { (char*)"hkdf-sha512", (char*)"0x3", (char*)"0x03", (char*)"3" } }
+};
+private const synonymttab_t aeadstrtab[] = {
+    { 0x0001,
+        { (char*)"aes-128-gcm", (char*)"0x1", (char*)"0x01", (char*)"1" } },
+    { 0x0002,
+        { (char*)"aes-256-gcm", (char*)"0x2", (char*)"0x02", (char*)"2" } },
+    { 0x0003,
+        { (char*)"chacha20-poly1305", (char*)"0x3", (char*)"0x03", (char*)"3" } },
+    { 0xFFFF,
+        { (char*)"exporter", (char*)"ff", (char*)"0xff", (char*)"255" } }
+};
+
+/* Return an object containing KEM constants associated with a EC curve name */
+extern "C" const OSSL_HPKE_KEM_INFO *ossl_HPKE_KEM_INFO_find_curve(const char *curve)
+{
+    int i, sz = (sizeof(hpke_kem_tab) / sizeof((hpke_kem_tab)[0]));
+
+    for (i = 0; i < sz; ++i) {
+        const char *group = hpke_kem_tab[i].groupname;
+
+        if (group == nullptr)
+            group = hpke_kem_tab[i].keytype;
+        if (OPENSSL_strcasecmp(curve, group) == 0)
+            return &hpke_kem_tab[i];
+    }
+    (ERR_new(),                                                           ERR_set_debug("hpke_util.c", 168, "ossl_HPKE_KEM_INFO_find_curve"),          ERR_set_error)((57), (176), nullptr);
+    return nullptr;
+}
+
+extern "C" const OSSL_HPKE_KEM_INFO *ossl_HPKE_KEM_INFO_find_id(uint16_t kemid)
+{
+    int i, sz = (sizeof(hpke_kem_tab) / sizeof((hpke_kem_tab)[0]));
+
+    /*
+     * this check can happen if we're in a no-ec build and there are no
+     * KEMS available
+     */
+    if (kemid == 0x0000) {
+        (ERR_new(),                                                           ERR_set_debug("hpke_util.c", 181, "ossl_HPKE_KEM_INFO_find_id"),          ERR_set_error)((57), (176), nullptr);
+        return nullptr;
+    }
+    for (i = 0; i != sz; ++i) {
+        if (hpke_kem_tab[i].kem_id == kemid)
+            return &hpke_kem_tab[i];
+    }
+    (ERR_new(),                                                           ERR_set_debug("hpke_util.c", 188, "ossl_HPKE_KEM_INFO_find_id"),          ERR_set_error)((57), (176), nullptr);
+    return nullptr;
+}
+
+extern "C" const OSSL_HPKE_KEM_INFO *ossl_HPKE_KEM_INFO_find_random(OSSL_LIB_CTX *ctx)
+{
+    uint32_t rval = 0;
+    int err = 0;
+    size_t sz = (sizeof(hpke_kem_tab) / sizeof((hpke_kem_tab)[0]));
+
+    rval = ossl_rand_uniform_uint32(ctx, sz, &err);
+    return (err == 1 ? nullptr : &hpke_kem_tab[rval]);
+}
+
+extern "C" const OSSL_HPKE_KDF_INFO *ossl_HPKE_KDF_INFO_find_id(uint16_t kdfid)
+{
+    int i, sz = (sizeof(hpke_kdf_tab) / sizeof((hpke_kdf_tab)[0]));
+
+    for (i = 0; i != sz; ++i) {
+        if (hpke_kdf_tab[i].kdf_id == kdfid)
+            return &hpke_kdf_tab[i];
+    }
+    (ERR_new(),                                                           ERR_set_debug("hpke_util.c", 210, "ossl_HPKE_KDF_INFO_find_id"),          ERR_set_error)((57), (232), nullptr);
+    return nullptr;
+}
+
+extern "C" const OSSL_HPKE_KDF_INFO *ossl_HPKE_KDF_INFO_find_random(OSSL_LIB_CTX *ctx)
+{
+    uint32_t rval = 0;
+    int err = 0;
+    size_t sz = (sizeof(hpke_kdf_tab) / sizeof((hpke_kdf_tab)[0]));
+
+    rval = ossl_rand_uniform_uint32(ctx, sz, &err);
+    return (err == 1 ? nullptr : &hpke_kdf_tab[rval]);
+}
+
+extern "C" const OSSL_HPKE_AEAD_INFO *ossl_HPKE_AEAD_INFO_find_id(uint16_t aeadid)
+{
+    int i, sz = (sizeof(hpke_aead_tab) / sizeof((hpke_aead_tab)[0]));
+
+    for (i = 0; i != sz; ++i) {
+        if (hpke_aead_tab[i].aead_id == aeadid)
+            return &hpke_aead_tab[i];
+    }
+    (ERR_new(),                                                           ERR_set_debug("hpke_util.c", 232, "ossl_HPKE_AEAD_INFO_find_id"),          ERR_set_error)((57), (231), nullptr);
+    return nullptr;
+}
+
+extern "C" const OSSL_HPKE_AEAD_INFO *ossl_HPKE_AEAD_INFO_find_random(OSSL_LIB_CTX *ctx)
+{
+    uint32_t rval = 0;
+    int err = 0;
+    /* the minus 1 below is so we don't pick the EXPORTONLY codepoint */
+    size_t sz = (sizeof(hpke_aead_tab) / sizeof((hpke_aead_tab)[0])) - 1;
+
+    rval = ossl_rand_uniform_uint32(ctx, sz, &err);
+    return (err == 1 ? nullptr : &hpke_aead_tab[rval]);
+}
+
+private int kdf_derive(EVP_KDF_CTX *kctx,
+    unsigned char *out, size_t outlen, int mode,
+    const unsigned char *salt, size_t saltlen,
+    const unsigned char *ikm, size_t ikmlen,
+    const unsigned char *info, size_t infolen)
+{
+    int ret;
+    OSSL_PARAM params[5], *p = params;
+
+    *p++ = OSSL_PARAM_construct_int("mode", &mode);
+    if (salt != nullptr)
+        *p++ = OSSL_PARAM_construct_octet_string("salt",
+            (char *)salt, saltlen);
+    if (ikm != nullptr)
+        *p++ = OSSL_PARAM_construct_octet_string("key",
+            (char *)ikm, ikmlen);
+    if (info != nullptr)
+        *p++ = OSSL_PARAM_construct_octet_string("info",
+            (char *)info, infolen);
+    *p = OSSL_PARAM_construct_end();
+    ret = EVP_KDF_derive(kctx, out, outlen, params) > 0;
+    if (!ret)
+        (ERR_new(),                                                           ERR_set_debug("hpke_util.c", 269, "kdf_derive"),          ERR_set_error)((57), (164), nullptr);
+    return ret;
+}
+
+extern "C" int ossl_hpke_kdf_extract(EVP_KDF_CTX *kctx,
+               unsigned char *prk, size_t prklen,
+               const unsigned char *salt, size_t saltlen,
+               const unsigned char *ikm, size_t ikmlen)
+{
+    return kdf_derive(kctx, prk, prklen, 1,
+        salt, saltlen, ikm, ikmlen, nullptr, 0);
+}
+
+/* Common code to perform a HKDF expand */
+extern "C" int ossl_hpke_kdf_expand(EVP_KDF_CTX *kctx,
+               unsigned char *okm, size_t okmlen,
+               const unsigned char *prk, size_t prklen,
+               const unsigned char *info, size_t infolen)
+{
+    return kdf_derive(kctx, okm, okmlen, 2,
+        nullptr, 0, prk, prklen, info, infolen);
+}
+
+/*
+ * See RFC 9180 Section 4 LabelExtract()
+ */
+extern "C" int ossl_hpke_labeled_extract(EVP_KDF_CTX *kctx,
+               unsigned char *prk, size_t prklen,
+               const unsigned char *salt, size_t saltlen,
+               const char *protocol_label,
+               const unsigned char *suiteid, size_t suiteidlen,
+               const char *label,
+               const unsigned char *ikm, size_t ikmlen)
+{
+    int ret = 0;
+    size_t label_hpkev1len = 0;
+    size_t protocol_labellen = 0;
+    size_t labellen = 0;
+    size_t labeled_ikmlen = 0;
+    unsigned char *labeled_ikm = nullptr;
+    WPACKET pkt;
+
+    label_hpkev1len = strlen(LABEL_HPKEV1);
+    protocol_labellen = strlen(protocol_label);
+    labellen = strlen(label);
+    labeled_ikmlen = label_hpkev1len + protocol_labellen
+        + suiteidlen + labellen + ikmlen;
+    labeled_ikm = (unsigned char*)CRYPTO_malloc(labeled_ikmlen, "hpke_util.c", 316);
+    if (labeled_ikm == nullptr)
+        return 0;
+
+    /* labeled_ikm = concat("HPKE-v1", suiteid, label, ikm) */
+    if (!WPACKET_init_static_len(&pkt, labeled_ikm, labeled_ikmlen, 0)
+        || !WPACKET_memcpy(&pkt, LABEL_HPKEV1, label_hpkev1len)
+        || !WPACKET_memcpy(&pkt, protocol_label, protocol_labellen)
+        || !WPACKET_memcpy(&pkt, suiteid, suiteidlen)
+        || !WPACKET_memcpy(&pkt, label, labellen)
+        || !WPACKET_memcpy(&pkt, ikm, ikmlen)
+        || !WPACKET_get_total_written(&pkt, &labeled_ikmlen)
+        || !WPACKET_finish(&pkt)) {
+        (ERR_new(),                                                           ERR_set_debug("hpke_util.c", 329, "ossl_hpke_labeled_extract"),          ERR_set_error)((57), (106), nullptr);
+        goto end;
+    }
+
+    ret = ossl_hpke_kdf_extract(kctx, prk, prklen, salt, saltlen,
+        labeled_ikm, labeled_ikmlen);
+end:
+    WPACKET_cleanup(&pkt);
+    OPENSSL_cleanse(labeled_ikm, labeled_ikmlen);
+    CRYPTO_free(labeled_ikm, "hpke_util.c", 338);
+    return ret;
+}
+
+/*
+ * See RFC 9180 Section 4 LabelExpand()
+ */
+extern "C" int ossl_hpke_labeled_expand(EVP_KDF_CTX *kctx,
+               unsigned char *okm, size_t okmlen,
+               const unsigned char *prk, size_t prklen,
+               const char *protocol_label,
+               const unsigned char *suiteid, size_t suiteidlen,
+               const char *label,
+               const unsigned char *info, size_t infolen)
+{
+    int ret = 0;
+    size_t label_hpkev1len = 0;
+    size_t protocol_labellen = 0;
+    size_t labellen = 0;
+    size_t labeled_infolen = 0;
+    unsigned char *labeled_info = nullptr;
+    WPACKET pkt;
+
+    label_hpkev1len = strlen(LABEL_HPKEV1);
+    protocol_labellen = strlen(protocol_label);
+    labellen = strlen(label);
+    labeled_infolen = 2 + okmlen + prklen + label_hpkev1len
+        + protocol_labellen + suiteidlen + labellen + infolen;
+    labeled_info = (unsigned char*)CRYPTO_malloc(labeled_infolen, "hpke_util.c", 366);
+    if (labeled_info == nullptr)
+        return 0;
+
+    /* labeled_info = concat(okmlen, "HPKE-v1", suiteid, label, info) */
+    if (!WPACKET_init_static_len(&pkt, labeled_info, labeled_infolen, 0)
+        || !WPACKET_put_bytes__((&pkt), (okmlen), 2)
+        || !WPACKET_memcpy(&pkt, LABEL_HPKEV1, label_hpkev1len)
+        || !WPACKET_memcpy(&pkt, protocol_label, protocol_labellen)
+        || !WPACKET_memcpy(&pkt, suiteid, suiteidlen)
+        || !WPACKET_memcpy(&pkt, label, labellen)
+        || !WPACKET_memcpy(&pkt, info, infolen)
+        || !WPACKET_get_total_written(&pkt, &labeled_infolen)
+        || !WPACKET_finish(&pkt)) {
+        (ERR_new(),                                                           ERR_set_debug("hpke_util.c", 380, "ossl_hpke_labeled_expand"),          ERR_set_error)((57), (106), nullptr);
+        goto end;
+    }
+
+    ret = ossl_hpke_kdf_expand(kctx, okm, okmlen,
+        prk, prklen, labeled_info, labeled_infolen);
+end:
+    WPACKET_cleanup(&pkt);
+    CRYPTO_free(labeled_info, "hpke_util.c", 388);
+    return ret;
+}
+
+/* Common code to create a HKDF ctx */
+extern "C" EVP_KDF_CTX *ossl_kdf_ctx_create(const char *kdfname, const char *mdname,
+    OSSL_LIB_CTX *libctx, const char *propq)
+{
+    EVP_KDF *kdf;
+    EVP_KDF_CTX *kctx = nullptr;
+
+    kdf = EVP_KDF_fetch(libctx, kdfname, propq);
+    if (kdf == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("hpke_util.c", 401, "ossl_kdf_ctx_create"),          ERR_set_error)((15), ((269 | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+    kctx = EVP_KDF_CTX_new(kdf);
+    EVP_KDF_free(kdf);
+    if (kctx != nullptr && mdname != nullptr) {
+        OSSL_PARAM params[3], *p = params;
+
+        *p++ = OSSL_PARAM_construct_utf8_string("digest",
+            (char *)mdname, 0);
+        if (propq != nullptr)
+            *p++ = OSSL_PARAM_construct_utf8_string("properties",
+                (char *)propq, 0);
+        *p = OSSL_PARAM_construct_end();
+        if (EVP_KDF_CTX_set_params(kctx, params) <= 0) {
+            EVP_KDF_CTX_free(kctx);
+            return nullptr;
+        }
+    }
+    return kctx;
+}
+
+/*
+ * @brief look for a label into the synonym tables, and return its id
+ * @param st is the string value
+ * @param synp is the synonyms labels array
+ * @param arrsize is the previous array size
+ * @return 0 when not found, else the matching item id.
+ */
+private uint16_t synonyms_name2id(const char *st, const synonymttab_t *synp,
+    size_t arrsize)
+{
+    size_t i, j;
+
+    for (i = 0; i < arrsize; ++i) {
+        for (j = 0; j < (sizeof(synp[i].synonyms) / sizeof((synp[i].synonyms)[0])); ++j) {
+            if (OPENSSL_strcasecmp(st, synp[i].synonyms[j]) == 0)
+                return synp[i].id;
+        }
+    }
+    return 0;
+}
+
+/*
+ * @brief map a string to a HPKE suite based on synonym tables
+ * @param str is the string value
+ * @param suite is the resulting suite
+ * @return 1 for success, otherwise failure
+ */
+extern "C" int ossl_hpke_str2suite(const char *suitestr, OSSL_HPKE_SUITE *suite)
+{
+    uint16_t kem = 0, kdf = 0, aead = 0;
+    char *st = nullptr, *instrcp = nullptr;
+    size_t inplen;
+    int labels = 0, result = 0;
+    int delim_count = 0;
+
+    if (suitestr == nullptr || suitestr[0] == 0x00 || suite == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("hpke_util.c", 459, "ossl_hpke_str2suite"),          ERR_set_error)((15), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    inplen = OPENSSL_strnlen(suitestr, OSSL_HPKE_MAX_SUITESTR);
+    if (inplen >= OSSL_HPKE_MAX_SUITESTR) {
+        (ERR_new(),                                                           ERR_set_debug("hpke_util.c", 464, "ossl_hpke_str2suite"),          ERR_set_error)((15), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    /*
+     * we don't want a delimiter at the end of the string;
+     * strtok_r/s() doesn't care about that, so we should
+     */
+    if (suitestr[inplen - 1] == ',')
+        return 0;
+    /* We want exactly two delimiters in the input string */
+    for (st = (char *)suitestr; *st != '\0'; st++) {
+        if (*st == ',')
+            delim_count++;
+    }
+    if (delim_count != 2)
+        return 0;
+
+    /* Duplicate `suitestr` to allow its parsing  */
+    instrcp = (char*)CRYPTO_memdup((suitestr), inplen + 1, "hpke_util.c", 483);
+    if (instrcp == nullptr)
+        goto fail;
+
+    /* See if it contains a mix of our strings and numbers */
+    st = instrcp;
+
+    while (st != nullptr && labels < 3) {
+        char *cp = strchr(st, ',');
+
+        /* add a NUL like strtok would if we're not at the end */
+        if (cp != nullptr)
+            *cp = '\0';
+
+        /* check if string is known or number and if so handle appropriately */
+        if (labels == 0
+            && (kem = synonyms_name2id(st, kemstrtab,
+                    (sizeof(kemstrtab) / sizeof((kemstrtab)[0]))))
+                == 0)
+            goto fail;
+        else if (labels == 1
+            && (kdf = synonyms_name2id(st, kdfstrtab,
+                    (sizeof(kdfstrtab) / sizeof((kdfstrtab)[0]))))
+                == 0)
+            goto fail;
+        else if (labels == 2
+            && (aead = synonyms_name2id(st, aeadstrtab,
+                    (sizeof(aeadstrtab) / sizeof((aeadstrtab)[0]))))
+                == 0)
+            goto fail;
+
+        if (cp == nullptr)
+            st = nullptr;
+        else
+            st = cp + 1;
+        ++labels;
+    }
+    if (st != nullptr || labels != 3)
+        goto fail;
+    suite->kem_id = kem;
+    suite->kdf_id = kdf;
+    suite->aead_id = aead;
+    result = 1;
+
+fail:
+    CRYPTO_free(instrcp, "hpke_util.c", 528);
+    return result;
+}

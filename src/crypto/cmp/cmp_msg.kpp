@@ -1,0 +1,1279 @@
+/*
+ * Copyright 2007-2025 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright Nokia 2007-2019
+ * Copyright Siemens AG 2015-2019
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* CMP functions for PKIMessage construction */
+
+/* explicit #includes not strictly needed since implied by the above: */
+
+extern "C" OSSL_CMP_MSG *OSSL_CMP_MSG_new(OSSL_LIB_CTX *libctx, const char *propq)
+{
+    OSSL_CMP_MSG *msg = nullptr;
+
+    msg = (OSSL_CMP_MSG *)ASN1_item_new_ex((OSSL_CMP_MSG_it()),
+        libctx, propq);
+    if (!ossl_cmp_msg_set0_libctx(msg, libctx, propq)) {
+        OSSL_CMP_MSG_free(msg);
+        msg = nullptr;
+    }
+    return msg;
+}
+
+extern "C" void OSSL_CMP_MSG_free(OSSL_CMP_MSG *msg)
+{
+    ASN1_item_free((ASN1_VALUE *)msg, (OSSL_CMP_MSG_it()));
+}
+
+/*
+ * This should only be used if the X509 object was embedded inside another
+ * asn1 object and it needs a libctx to operate.
+ * Use OSSL_CMP_MSG_new() instead if possible.
+ */
+extern "C" int ossl_cmp_msg_set0_libctx(OSSL_CMP_MSG *msg, OSSL_LIB_CTX *libctx,
+               const char *propq)
+{
+    if (msg != nullptr) {
+        msg->libctx = libctx;
+        CRYPTO_free(msg->propq, "cmp_msg.c", 54);
+        msg->propq = nullptr;
+        if (propq != nullptr) {
+            msg->propq = CRYPTO_strdup(propq, "cmp_msg.c", 57);
+            if (msg->propq == nullptr)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+extern "C" OSSL_CMP_PKIHEADER *OSSL_CMP_MSG_get0_header(const OSSL_CMP_MSG *msg)
+{
+    if (msg == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 68, "OSSL_CMP_MSG_get0_header"),          ERR_set_error)((58), (103), nullptr);
+        return nullptr;
+    }
+    return msg->header;
+}
+
+extern "C" const char *ossl_cmp_bodytype_to_string(int type)
+{
+    static const char *type_names[] = {
+        "IR",
+        "IP",
+        "CR",
+        "CP",
+        "P10CR",
+        "POPDECC",
+        "POPDECR",
+        "KUR",
+        "KUP",
+        "KRR",
+        "KRP",
+        "RR",
+        "RP",
+        "CCR",
+        "CCP",
+        "CKUANN",
+        "CANN",
+        "RANN",
+        "CRLANN",
+        "PKICONF",
+        "NESTED",
+        "GENM",
+        "GENP",
+        "ERROR",
+        "CERTCONF",
+        "POLLREQ",
+        "POLLREP",
+    };
+
+    if (type < 0 || type > 26)
+        return "illegal body type";
+    return type_names[type];
+}
+
+extern "C" int ossl_cmp_msg_set_bodytype(OSSL_CMP_MSG *msg, int type)
+{
+    if (!__builtin_expect(!!((msg != nullptr && msg->body != nullptr) != 0), 1))
+        return 0;
+
+    msg->body->type = type;
+    return 1;
+}
+
+extern "C" int OSSL_CMP_MSG_get_bodytype(const OSSL_CMP_MSG *msg)
+{
+    if (!__builtin_expect(!!((msg != nullptr && msg->body != nullptr) != 0), 1))
+        return -1;
+
+    return msg->body->type;
+}
+
+extern "C" X509_PUBKEY *OSSL_CMP_MSG_get0_certreq_publickey(const OSSL_CMP_MSG *msg)
+{
+    const OSSL_CRMF_MSGS *reqs;
+    const OSSL_CRMF_MSG *crm;
+    const OSSL_CRMF_CERTTEMPLATE *tmpl;
+    X509_PUBKEY *pubkey;
+
+    switch (OSSL_CMP_MSG_get_bodytype(msg)) {
+    case 0, 2, 7:
+        reqs = msg->body->value.ir; /* value.ir is same for cr and kur */
+        if ((crm = ((OSSL_CRMF_MSG *)OPENSSL_sk_value(ossl_check_const_OSSL_CRMF_MSG_sk_type(reqs), (0)))) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 141, "OSSL_CMP_MSG_get0_certreq_publickey"),          ERR_set_error)((58), (157), nullptr);
+            return nullptr;
+        }
+        if ((tmpl = OSSL_CRMF_MSG_get0_tmpl(crm)) == nullptr
+            || (pubkey = OSSL_CRMF_CERTTEMPLATE_get0_publicKey(tmpl)) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 146, "OSSL_CMP_MSG_get0_certreq_publickey"),          ERR_set_error)((58), (118), nullptr);
+            return nullptr;
+        }
+        return pubkey;
+    default:
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 151, "OSSL_CMP_MSG_get0_certreq_publickey"),          ERR_set_error)((58), (133), nullptr);
+        return nullptr;
+    }
+}
+
+/* Add an extension to the referenced extension stack, which may be NULL */
+private int add1_extension(X509_EXTENSIONS **pexts, int nid, int crit, void *ex)
+{
+    X509_EXTENSION *ext;
+    int res;
+
+    if (!__builtin_expect(!!((pexts != nullptr) != 0), 1)) /* pointer to var must not be NULL */
+        return 0;
+
+    if ((ext = X509V3_EXT_i2d(nid, crit, ex)) == nullptr)
+        return 0;
+
+    res = X509v3_add_ext(pexts, ext, 0) != nullptr;
+    X509_EXTENSION_free(ext);
+    return res;
+}
+
+/* Add a CRL revocation reason code to extension stack, which may be NULL */
+private int add_crl_reason_extension(X509_EXTENSIONS **pexts, int reason_code)
+{
+    ASN1_ENUMERATED *val = ASN1_ENUMERATED_new();
+    int res = 0;
+
+    if (val != nullptr && ASN1_ENUMERATED_set(val, reason_code))
+        res = add1_extension(pexts, 141, 0 /* non-critical */, val);
+    ASN1_ENUMERATED_free(val);
+    return res;
+}
+
+extern "C" OSSL_CMP_MSG *ossl_cmp_msg_create(OSSL_CMP_CTX *ctx, int bodytype)
+{
+    OSSL_CMP_MSG *msg = nullptr;
+
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1))
+        return nullptr;
+
+    if ((msg = OSSL_CMP_MSG_new(ctx->libctx, ctx->propq)) == nullptr)
+        return nullptr;
+    if (!ossl_cmp_hdr_init(ctx, msg->header)
+        || !ossl_cmp_msg_set_bodytype(msg, bodytype))
+        goto err;
+    if (ctx->geninfo_ITAVs != nullptr
+        && !ossl_cmp_hdr_generalInfo_push1_items(msg->header,
+            ctx->geninfo_ITAVs))
+        goto err;
+
+    switch (bodytype) {
+    case 0, 2, 7:
+        if ((msg->body->value.ir = OSSL_CRMF_MSGS_new()) == nullptr)
+            goto err;
+        return msg;
+
+    case 4:
+        if (ctx->p10CSR == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 212, "ossl_cmp_msg_create"),          ERR_set_error)((58), (121), nullptr);
+            goto err;
+        }
+        if ((msg->body->value.p10cr = X509_REQ_dup(ctx->p10CSR)) == nullptr)
+            goto err;
+        return msg;
+
+    case 1, 3, 8:
+        if ((msg->body->value.ip = OSSL_CMP_CERTREPMESSAGE_new()) == nullptr)
+            goto err;
+        return msg;
+
+    case 11:
+        if ((msg->body->value.rr = sk_OSSL_CMP_REVDETAILS_new_null()) == nullptr)
+            goto err;
+        return msg;
+    case 12:
+        if ((msg->body->value.rp = OSSL_CMP_REVREPCONTENT_new()) == nullptr)
+            goto err;
+        return msg;
+
+    case 24:
+        if ((msg->body->value.certConf = ((struct stack_st_OSSL_CMP_CERTSTATUS *)OPENSSL_sk_new_null())) == nullptr)
+            goto err;
+        return msg;
+    case 19:
+        if ((msg->body->value.pkiconf = ASN1_TYPE_new()) == nullptr)
+            goto err;
+        ASN1_TYPE_set(msg->body->value.pkiconf, 5, nullptr);
+        return msg;
+
+    case 25:
+        if ((msg->body->value.pollReq = sk_OSSL_CMP_POLLREQ_new_null()) == nullptr)
+            goto err;
+        return msg;
+    case 26:
+        if ((msg->body->value.pollRep = sk_OSSL_CMP_POLLREP_new_null()) == nullptr)
+            goto err;
+        return msg;
+
+    case 21, 22:
+        if ((msg->body->value.genm = ((struct stack_st_OSSL_CMP_ITAV *)OPENSSL_sk_new_null())) == nullptr)
+            goto err;
+        return msg;
+
+    case 23:
+        if ((msg->body->value.error = OSSL_CMP_ERRORMSGCONTENT_new()) == nullptr)
+            goto err;
+        return msg;
+
+    default:
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 266, "ossl_cmp_msg_create"),          ERR_set_error)((58), (133), nullptr);
+        goto err;
+    }
+
+err:
+    OSSL_CMP_MSG_free(msg);
+    return nullptr;
+}
+
+private const X509_NAME *determine_subj(OSSL_CMP_CTX *ctx, int for_KUR,
+    const X509_NAME *ref_subj)
+{
+    if (ctx->subjectName != nullptr)
+        return (X509_NAME_get_entry(ctx->subjectName, 0) == nullptr) ? nullptr : ctx->subjectName;
+    if (ctx->p10CSR != nullptr) /* first default is from any given CSR */
+        return X509_REQ_get_subject_name(ctx->p10CSR);
+    if (for_KUR || !(OPENSSL_sk_num(ossl_check_const_GENERAL_NAME_sk_type((ctx)->subjectAltNames)) > 0 || OSSL_CMP_CTX_reqExtensions_have_SAN(ctx) == 1))
+        /*
+         * For KUR, copy subject from any reference cert as fallback.
+         * For IR or CR, do the same only if there is no subjectAltName.
+         */
+        return ref_subj;
+    return nullptr;
+}
+
+extern "C" OSSL_CRMF_MSG *OSSL_CMP_CTX_setup_CRM(OSSL_CMP_CTX *ctx, int for_KUR, int rid)
+{
+    OSSL_CRMF_MSG *crm = nullptr;
+    int central_keygen = OSSL_CMP_CTX_get_option(ctx, 24)
+        == -1;
+    X509 *refcert = ctx->oldCert != nullptr ? ctx->oldCert : ctx->cert;
+    /* refcert defaults to current client cert */
+    EVP_PKEY *rkey = ossl_cmp_ctx_get0_newPubkey(ctx);
+    struct stack_st_GENERAL_NAME *default_sans = nullptr;
+    const X509_NAME *ref_subj = refcert != nullptr ? X509_get_subject_name(refcert) : nullptr;
+    const X509_NAME *subject = determine_subj(ctx, for_KUR, ref_subj);
+    const X509_NAME *issuer = ctx->issuer != nullptr || refcert == nullptr
+        ? ((X509_NAME_get_entry(ctx->issuer, 0) == nullptr) ? nullptr : ctx->issuer)
+        : X509_get_issuer_name(refcert);
+    int crit = ctx->setSubjectAltNameCritical || subject == nullptr;
+    /* RFC5280: subjectAltName MUST be critical if subject is null */
+    OSSL_CRMF_CERTTEMPLATE *tmpl;
+    X509_EXTENSIONS *exts = nullptr;
+
+    if (rkey == nullptr && !central_keygen) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 316, "OSSL_CMP_CTX_setup_CRM"),          ERR_set_error)((58), (183), nullptr);
+        return nullptr;
+    }
+    if (for_KUR && refcert == nullptr && ctx->p10CSR == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 321, "OSSL_CMP_CTX_setup_CRM"),          ERR_set_error)((58), (168), nullptr);
+        return nullptr;
+    }
+    if ((crm = OSSL_CRMF_MSG_new()) == nullptr)
+        return nullptr;
+    tmpl = OSSL_CRMF_MSG_get0_tmpl(crm);
+    if (!OSSL_CRMF_MSG_set_certReqId(crm, rid)
+        /*
+         * fill certTemplate, corresponding to CertificationRequestInfo
+         * of PKCS#10. The rkey param cannot be NULL so far -
+         * it could be NULL if centralized key creation was supported
+         */
+        || !OSSL_CRMF_CERTTEMPLATE_fill(OSSL_CRMF_MSG_get0_tmpl(crm), rkey,
+            subject, issuer, nullptr /* serial */))
+        goto err;
+    if (rkey != nullptr && central_keygen)
+        X509_PUBKEY_set0_public_key(OSSL_CRMF_CERTTEMPLATE_get0_publicKey(tmpl),
+            nullptr, 0);
+
+    if (ctx->days != 0) {
+        time_t now = time(nullptr);
+        ASN1_TIME *notBefore = ASN1_TIME_adj(nullptr, now, 0, 0);
+        ASN1_TIME *notAfter = ASN1_TIME_adj(nullptr, now, ctx->days, 0);
+
+        if (notBefore == nullptr
+            || notAfter == nullptr
+            || !OSSL_CRMF_MSG_set0_validity(crm, notBefore, notAfter)) {
+            ASN1_TIME_free(notBefore);
+            ASN1_TIME_free(notAfter);
+            goto err;
+        }
+    }
+
+    /* extensions */
+    if (ctx->p10CSR != nullptr
+        && (exts = X509_REQ_get_extensions(ctx->p10CSR)) == nullptr)
+        goto err;
+    if (!ctx->SubjectAltName_nodefault && !(OPENSSL_sk_num(ossl_check_const_GENERAL_NAME_sk_type((ctx)->subjectAltNames)) > 0 || OSSL_CMP_CTX_reqExtensions_have_SAN(ctx) == 1) && refcert != nullptr
+        && (default_sans = (stack_st_GENERAL_NAME*)X509V3_get_d2i(X509_get0_extensions(refcert),
+                85, nullptr, nullptr))
+            != nullptr
+        && !add1_extension(&exts, 85, crit, default_sans))
+        goto err;
+    if (OPENSSL_sk_num(ossl_check_const_X509_EXTENSION_sk_type(ctx->reqExtensions)) > 0 /* augment/override existing ones */
+        && X509v3_add_extensions(&exts, ctx->reqExtensions) == nullptr)
+        goto err;
+    if (OPENSSL_sk_num(ossl_check_const_GENERAL_NAME_sk_type(ctx->subjectAltNames)) > 0
+        && !add1_extension(&exts, 85,
+            crit, ctx->subjectAltNames))
+        goto err;
+    if (ctx->policies != nullptr
+        && !add1_extension(&exts, 89,
+            ctx->setPoliciesCritical, ctx->policies))
+        goto err;
+    if (!OSSL_CRMF_MSG_set0_extensions(crm, exts))
+        goto err;
+    exts = nullptr;
+    /* end fill certTemplate, now set any controls */
+
+    /* for KUR, set OldCertId according to D.6 */
+    if (for_KUR && refcert != nullptr) {
+        OSSL_CRMF_CERTID *cid = OSSL_CRMF_CERTID_gen(X509_get_issuer_name(refcert),
+            X509_get0_serialNumber(refcert));
+        int ret;
+
+        if (cid == nullptr)
+            goto err;
+        ret = OSSL_CRMF_MSG_set1_regCtrl_oldCertID(crm, cid);
+        OSSL_CRMF_CERTID_free(cid);
+        if (ret == 0)
+            goto err;
+    }
+
+    goto end;
+
+err:
+    OSSL_CRMF_MSG_free(crm);
+    crm = nullptr;
+
+end:
+    OPENSSL_sk_pop_free(ossl_check_X509_EXTENSION_sk_type(exts),ossl_check_X509_EXTENSION_freefunc_type(X509_EXTENSION_free));
+    OPENSSL_sk_pop_free(ossl_check_GENERAL_NAME_sk_type(default_sans),ossl_check_GENERAL_NAME_freefunc_type(GENERAL_NAME_free));
+    return crm;
+}
+
+extern "C" OSSL_CMP_MSG *ossl_cmp_certreq_new(OSSL_CMP_CTX *ctx, int type,
+    const OSSL_CRMF_MSG *crm)
+{
+    OSSL_CMP_MSG *msg;
+    OSSL_CRMF_MSG *local_crm = nullptr;
+
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1))
+        return nullptr;
+
+    if (type != 0 && type != 2
+        && type != 7 && type != 4) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 417, "ossl_cmp_certreq_new"),          ERR_set_error)((58), (100), nullptr);
+        return nullptr;
+    }
+    if (type == 4 && crm != nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 421, "ossl_cmp_certreq_new"),          ERR_set_error)((58), (100), nullptr);
+        return nullptr;
+    }
+
+    if ((msg = ossl_cmp_msg_create(ctx, type)) == nullptr)
+        goto err;
+
+    /* header */
+    if (ctx->implicitConfirm && !ossl_cmp_hdr_set_implicitConfirm(msg->header))
+        goto err;
+
+    /* body */
+    /* For P10CR the content has already been set in OSSL_CMP_MSG_create */
+    if (type != 4) {
+        EVP_PKEY *privkey = OSSL_CMP_CTX_get0_newPkey(ctx, 1);
+
+        /* privkey is ctx->newPkey (if private, else NULL) or ctx->pkey */
+        if (ctx->popoMethod >= 1 && privkey == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 439, "ossl_cmp_certreq_new"),          ERR_set_error)((58), (190), nullptr);
+            goto err;
+        }
+        if (crm == nullptr) {
+            local_crm = OSSL_CMP_CTX_setup_CRM(ctx,
+                type == 7,
+                0);
+            if (local_crm == nullptr
+                || !OSSL_CRMF_MSG_create_popo(ctx->popoMethod, local_crm,
+                    privkey, ctx->digest,
+                    ctx->libctx, ctx->propq))
+                goto err;
+        } else {
+            if ((local_crm = OSSL_CRMF_MSG_dup(crm)) == nullptr)
+                goto err;
+        }
+
+        /* value.ir is same for cr and kur */
+        if (!OPENSSL_sk_push(ossl_check_OSSL_CRMF_MSG_sk_type(msg->body->value.ir), ossl_check_OSSL_CRMF_MSG_type(local_crm)))
+            goto err;
+        local_crm = nullptr;
+    }
+
+    if (!ossl_cmp_msg_protect(ctx, msg))
+        goto err;
+
+    return msg;
+
+err:
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 468, "ossl_cmp_certreq_new"),          ERR_set_error)((58), (163), nullptr);
+    OSSL_CRMF_MSG_free(local_crm);
+    OSSL_CMP_MSG_free(msg);
+    return nullptr;
+}
+
+private OSSL_CRMF_ENCRYPTEDKEY *enc_privkey(OSSL_CMP_CTX *ctx, const EVP_PKEY *pkey)
+{
+    OSSL_CRMF_ENCRYPTEDKEY *ek = nullptr;
+    CMS_EnvelopedData *envData = nullptr;
+    BIO *privbio = nullptr;
+    EVP_CIPHER *cipher = nullptr;
+    X509 *recip = ctx->validatedSrvCert; /* this is the client cert */
+    struct stack_st_X509 *encryption_recips = ((struct stack_st_X509 *)OPENSSL_sk_new_reserve(ossl_check_X509_compfunc_type(nullptr), (1)));
+
+    if (encryption_recips == nullptr
+        || !X509_add_cert(encryption_recips, recip, 0x1))
+        goto err;
+
+    privbio = BIO_new(BIO_s_mem());
+    if (privbio == nullptr || i2d_PrivateKey_bio(privbio, pkey) <= 0)
+        goto err;
+    ossl_cmp_set_own_chain(ctx);
+    cipher = EVP_CIPHER_fetch(ctx->libctx, "AES-256-CBC", ctx->propq);
+    envData = ossl_cms_sign_encrypt(privbio, ctx->cert, ctx->chain, ctx->pkey, 0x80,
+        encryption_recips, cipher, 0x80,
+        ctx->libctx, ctx->propq);
+    EVP_CIPHER_free(cipher);
+    if (envData == nullptr)
+        goto err;
+    ek = OSSL_CRMF_ENCRYPTEDKEY_init_envdata(envData);
+
+err:
+    OPENSSL_sk_pop_free(ossl_check_X509_sk_type(encryption_recips),ossl_check_X509_freefunc_type(X509_free));
+    BIO_free(privbio);
+    if (ek == nullptr)
+        ASN1_item_free((ASN1_VALUE*)((void *)(1 ? envData : (CMS_EnvelopedData *)0)), (CMS_EnvelopedData_it()));
+
+    return ek;
+}
+
+extern "C" OSSL_CMP_MSG *ossl_cmp_certrep_new(OSSL_CMP_CTX *ctx, int bodytype,
+    int certReqId, const OSSL_CMP_PKISI *si,
+    X509 *cert, const EVP_PKEY *pkey,
+    const X509 *encryption_recip,
+    struct stack_st_X509 *chain, struct stack_st_X509 *caPubs,
+    int unprotectedErrors)
+{
+    OSSL_CMP_MSG *msg = nullptr;
+    OSSL_CMP_CERTREPMESSAGE *repMsg = nullptr;
+    OSSL_CMP_CERTRESPONSE *resp = nullptr;
+    int status = -1;
+
+    if (!__builtin_expect(!!((ctx != nullptr && si != nullptr) != 0), 1))
+        return nullptr;
+
+    if ((msg = ossl_cmp_msg_create(ctx, bodytype)) == nullptr)
+        goto err;
+    repMsg = msg->body->value.ip; /* value.ip is same for cp and kup */
+
+    /* header */
+    if (ctx->implicitConfirm && !ossl_cmp_hdr_set_implicitConfirm(msg->header))
+        goto err;
+
+    /* body */
+    if ((resp = OSSL_CMP_CERTRESPONSE_new()) == nullptr)
+        goto err;
+    OSSL_CMP_PKISI_free(resp->status);
+    if ((resp->status = OSSL_CMP_PKISI_dup(si)) == nullptr
+        || !ASN1_INTEGER_set(resp->certReqId, certReqId))
+        goto err;
+
+    status = ossl_cmp_pkisi_get_status(resp->status);
+    if (status != 2
+        && status != 3 && cert != nullptr) {
+        if (encryption_recip != nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 546, "ossl_cmp_certrep_new"),          ERR_set_error)((58), ((268 | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+
+        if ((resp->certifiedKeyPair = OSSL_CMP_CERTIFIEDKEYPAIR_new())
+            == nullptr)
+            goto err;
+        resp->certifiedKeyPair->certOrEncCert->type = 0;
+        if (!X509_up_ref(cert))
+            goto err;
+        resp->certifiedKeyPair->certOrEncCert->value.certificate = cert;
+
+        if (pkey != nullptr) {
+            if ((resp->certifiedKeyPair->privateKey = enc_privkey(ctx, pkey)) == nullptr)
+                goto err;
+        }
+    }
+
+    if (!OPENSSL_sk_push(ossl_check_OSSL_CMP_CERTRESPONSE_sk_type(repMsg->response), ossl_check_OSSL_CMP_CERTRESPONSE_type(resp)))
+        goto err;
+    resp = nullptr;
+
+    if (bodytype == 1 && caPubs != nullptr
+        && (repMsg->caPubs = X509_chain_up_ref(caPubs)) == nullptr)
+        goto err;
+    if (OPENSSL_sk_num(ossl_check_const_X509_sk_type(chain)) > 0
+        && !ossl_x509_add_certs_new(&msg->extraCerts, chain,
+            0x1 | 0x4))
+        goto err;
+
+    if (!unprotectedErrors
+        || ossl_cmp_pkisi_get_status(si) != 2)
+        if (!ossl_cmp_msg_protect(ctx, msg))
+            goto err;
+
+    return msg;
+
+err:
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 589, "ossl_cmp_certrep_new"),          ERR_set_error)((58), (117), nullptr);
+    OSSL_CMP_CERTRESPONSE_free(resp);
+    OSSL_CMP_MSG_free(msg);
+    return nullptr;
+}
+
+extern "C" OSSL_CMP_MSG *ossl_cmp_rr_new(OSSL_CMP_CTX *ctx)
+{
+    OSSL_CMP_MSG *msg = nullptr;
+    const X509_NAME *issuer = nullptr;
+    const X509_NAME *subject = nullptr;
+    const ASN1_INTEGER *serialNumber = nullptr;
+    EVP_PKEY *pubkey = nullptr;
+    OSSL_CMP_REVDETAILS *rd;
+    int ret;
+
+    if (!__builtin_expect(!!((ctx != nullptr
+            && (ctx->oldCert != nullptr || ctx->p10CSR != nullptr
+                || (ctx->serialNumber != nullptr && ctx->issuer != nullptr))) != 0), 1))
+        return nullptr;
+
+    if ((rd = OSSL_CMP_REVDETAILS_new()) == nullptr)
+        goto err;
+
+    if (ctx->serialNumber != nullptr && ctx->issuer != nullptr) {
+        issuer = ctx->issuer;
+        serialNumber = ctx->serialNumber;
+    } else if (ctx->oldCert != nullptr) {
+        issuer = X509_get_issuer_name(ctx->oldCert);
+        serialNumber = X509_get0_serialNumber(ctx->oldCert);
+    } else if (ctx->p10CSR != nullptr) {
+        pubkey = X509_REQ_get0_pubkey(ctx->p10CSR);
+        subject = X509_REQ_get_subject_name(ctx->p10CSR);
+    } else {
+        goto err;
+    }
+
+    /* Fill the template from the contents of the certificate to be revoked */
+    ret = OSSL_CRMF_CERTTEMPLATE_fill(rd->certDetails, pubkey, subject,
+        issuer, serialNumber);
+    if (!ret)
+        goto err;
+
+    /* revocation reason code is optional */
+    if (ctx->revocationReason != -1
+        && !add_crl_reason_extension(&rd->crlEntryDetails,
+            ctx->revocationReason))
+        goto err;
+
+    if ((msg = ossl_cmp_msg_create(ctx, 11)) == nullptr)
+        goto err;
+
+    if (!sk_OSSL_CMP_REVDETAILS_push(msg->body->value.rr, rd))
+        goto err;
+    rd = nullptr;
+    /* Revocation Passphrase according to section 5.3.19.9 could be set here */
+
+    if (!ossl_cmp_msg_protect(ctx, msg))
+        goto err;
+
+    return msg;
+
+err:
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 652, "ossl_cmp_rr_new"),          ERR_set_error)((58), (126), nullptr);
+    OSSL_CMP_MSG_free(msg);
+    OSSL_CMP_REVDETAILS_free(rd);
+    return nullptr;
+}
+
+extern "C" OSSL_CMP_MSG *ossl_cmp_rp_new(OSSL_CMP_CTX *ctx, const OSSL_CMP_PKISI *si,
+    const OSSL_CRMF_CERTID *cid, int unprotectedErrors)
+{
+    OSSL_CMP_REVREPCONTENT *rep = nullptr;
+    OSSL_CMP_PKISI *si1 = nullptr;
+    OSSL_CRMF_CERTID *cid_copy = nullptr;
+    OSSL_CMP_MSG *msg = nullptr;
+
+    if (!__builtin_expect(!!((ctx != nullptr && si != nullptr) != 0), 1))
+        return nullptr;
+
+    if ((msg = ossl_cmp_msg_create(ctx, 12)) == nullptr)
+        goto err;
+    rep = msg->body->value.rp;
+
+    if ((si1 = OSSL_CMP_PKISI_dup(si)) == nullptr
+        || !OPENSSL_sk_push(ossl_check_OSSL_CMP_PKISI_sk_type(rep->status), ossl_check_OSSL_CMP_PKISI_type(si1)))
+        goto err;
+
+    si1 = nullptr; /* ownership transferred to rep->status */
+
+    if ((rep->revCerts = ((struct stack_st_OSSL_CRMF_CERTID *)OPENSSL_sk_new_null())) == nullptr)
+        goto err;
+    if (cid != nullptr) {
+        if ((cid_copy = OSSL_CRMF_CERTID_dup(cid)) == nullptr
+            || !OPENSSL_sk_push(ossl_check_OSSL_CRMF_CERTID_sk_type(rep->revCerts), ossl_check_OSSL_CRMF_CERTID_type(cid_copy)))
+            goto err;
+
+        cid_copy = nullptr; /* ownership transferred to rep->revCerts */
+    }
+
+    if (!unprotectedErrors
+        || ossl_cmp_pkisi_get_status(si) != 2)
+        if (!ossl_cmp_msg_protect(ctx, msg))
+            goto err;
+
+    return msg;
+
+err:
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 697, "ossl_cmp_rp_new"),          ERR_set_error)((58), (125), nullptr);
+    OSSL_CMP_PKISI_free(si1);
+    OSSL_CRMF_CERTID_free(cid_copy);
+    OSSL_CMP_MSG_free(msg);
+    return nullptr;
+}
+
+extern "C" OSSL_CMP_MSG *ossl_cmp_pkiconf_new(OSSL_CMP_CTX *ctx)
+{
+    OSSL_CMP_MSG *msg;
+
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1))
+        return nullptr;
+
+    if ((msg = ossl_cmp_msg_create(ctx, 19)) == nullptr)
+        goto err;
+    if (ossl_cmp_msg_protect(ctx, msg))
+        return msg;
+
+err:
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 717, "ossl_cmp_pkiconf_new"),          ERR_set_error)((58), (122), nullptr);
+    OSSL_CMP_MSG_free(msg);
+    return nullptr;
+}
+
+extern "C" int ossl_cmp_msg_gen_push0_ITAV(OSSL_CMP_MSG *msg, OSSL_CMP_ITAV *itav)
+{
+    int bodytype;
+
+    if (!__builtin_expect(!!((msg != nullptr && itav != nullptr) != 0), 1))
+        return 0;
+
+    bodytype = OSSL_CMP_MSG_get_bodytype(msg);
+    if (bodytype != 21
+        && bodytype != 22) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 732, "ossl_cmp_msg_gen_push0_ITAV"),          ERR_set_error)((58), (100), nullptr);
+        return 0;
+    }
+
+    /* value.genp has the same structure, so this works for genp as well */
+    return OSSL_CMP_ITAV_push0_stack_item(&msg->body->value.genm, itav);
+}
+
+extern "C" int ossl_cmp_msg_gen_push1_ITAVs(OSSL_CMP_MSG *msg,
+               const struct stack_st_OSSL_CMP_ITAV *itavs)
+{
+    int i;
+    OSSL_CMP_ITAV *itav = nullptr;
+
+    if (!__builtin_expect(!!((msg != nullptr) != 0), 1))
+        return 0;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_OSSL_CMP_ITAV_sk_type(itavs)); i++) {
+        itav = OSSL_CMP_ITAV_dup(((OSSL_CMP_ITAV *)OPENSSL_sk_value(ossl_check_const_OSSL_CMP_ITAV_sk_type(itavs), (i))));
+        if (itav == nullptr
+            || !ossl_cmp_msg_gen_push0_ITAV(msg, itav)) {
+            OSSL_CMP_ITAV_free(itav);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * Creates a new General Message/Response with a copy of the given itav stack
+ * returns a pointer to the PKIMessage on success, NULL on error
+ */
+private OSSL_CMP_MSG *gen_new(OSSL_CMP_CTX *ctx,
+    const struct stack_st_OSSL_CMP_ITAV *itavs,
+    int body_type, int err_code)
+{
+    OSSL_CMP_MSG *msg = nullptr;
+
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1))
+        return nullptr;
+
+    if ((msg = ossl_cmp_msg_create(ctx, body_type)) == nullptr)
+        return nullptr;
+
+    if (itavs != nullptr && !ossl_cmp_msg_gen_push1_ITAVs(msg, itavs))
+        goto err;
+
+    if (!ossl_cmp_msg_protect(ctx, msg))
+        goto err;
+
+    return msg;
+
+err:
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 785, "gen_new"),          ERR_set_error)((58), (err_code), nullptr);
+    OSSL_CMP_MSG_free(msg);
+    return nullptr;
+}
+
+extern "C" OSSL_CMP_MSG *ossl_cmp_genm_new(OSSL_CMP_CTX *ctx)
+{
+    return gen_new(ctx, ctx->genm_ITAVs,
+        21, 119);
+}
+
+extern "C" OSSL_CMP_MSG *ossl_cmp_genp_new(OSSL_CMP_CTX *ctx,
+    const struct stack_st_OSSL_CMP_ITAV *itavs)
+{
+    return gen_new(ctx, itavs,
+        22, 120);
+}
+
+extern "C" OSSL_CMP_MSG *ossl_cmp_error_new(OSSL_CMP_CTX *ctx, const OSSL_CMP_PKISI *si,
+    int64_t errorCode, const char *details,
+    int unprotected)
+{
+    OSSL_CMP_MSG *msg = nullptr;
+    const char *lib = nullptr, *reason = nullptr;
+    OSSL_CMP_PKIFREETEXT *ft;
+
+    if (!__builtin_expect(!!((ctx != nullptr && si != nullptr) != 0), 1))
+        return nullptr;
+
+    if ((msg = ossl_cmp_msg_create(ctx, 23)) == nullptr)
+        goto err;
+
+    OSSL_CMP_PKISI_free(msg->body->value.error->pKIStatusInfo);
+    if ((msg->body->value.error->pKIStatusInfo = OSSL_CMP_PKISI_dup(si))
+        == nullptr)
+        goto err;
+    if ((msg->body->value.error->errorCode = ASN1_INTEGER_new()) == nullptr)
+        goto err;
+    if (!ASN1_INTEGER_set_int64(msg->body->value.error->errorCode, errorCode))
+        goto err;
+    if (errorCode > 0
+        && (uint64_t)errorCode < ((uint64_t)((unsigned int)INT_MAX + 1) << 1)) {
+        lib = ERR_lib_error_string((unsigned long)errorCode);
+        reason = ERR_reason_error_string((unsigned long)errorCode);
+    }
+    if (lib != nullptr || reason != nullptr || details != nullptr) {
+        if ((ft = ((struct stack_st_ASN1_UTF8STRING *)OPENSSL_sk_new_null())) == nullptr)
+            goto err;
+        msg->body->value.error->errorDetails = ft;
+        if (lib != nullptr && *lib != '\0'
+            && !ossl_cmp_sk_ASN1_UTF8STRING_push_str(ft, lib, -1))
+            goto err;
+        if (reason != nullptr && *reason != '\0'
+            && !ossl_cmp_sk_ASN1_UTF8STRING_push_str(ft, reason, -1))
+            goto err;
+        if (details != nullptr
+            && !ossl_cmp_sk_ASN1_UTF8STRING_push_str(ft, details, -1))
+            goto err;
+    }
+
+    if (!unprotected && !ossl_cmp_msg_protect(ctx, msg))
+        goto err;
+    return msg;
+
+err:
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 850, "ossl_cmp_error_new"),          ERR_set_error)((58), (118), nullptr);
+    OSSL_CMP_MSG_free(msg);
+    return nullptr;
+}
+
+/*
+ * Set the certHash field of a OSSL_CMP_CERTSTATUS structure.
+ * This is used in the certConf message, for example,
+ * to confirm that the certificate was received successfully.
+ */
+extern "C" int ossl_cmp_certstatus_set0_certHash(OSSL_CMP_CERTSTATUS *certStatus,
+               ASN1_OCTET_STRING *hash)
+{
+    if (!__builtin_expect(!!((certStatus != nullptr) != 0), 1))
+        return 0;
+    ASN1_OCTET_STRING_free(certStatus->certHash);
+    certStatus->certHash = hash;
+    return 1;
+}
+
+extern "C" OSSL_CMP_MSG *ossl_cmp_certConf_new(OSSL_CMP_CTX *ctx, int certReqId,
+    int fail_info, const char *text)
+{
+    OSSL_CMP_MSG *msg = nullptr;
+    OSSL_CMP_CERTSTATUS *certStatus = nullptr;
+    EVP_MD *md;
+    int is_fallback;
+    ASN1_OCTET_STRING *certHash = nullptr;
+    OSSL_CMP_PKISI *sinfo;
+
+    if (!__builtin_expect(!!((ctx != nullptr && ctx->newCert != nullptr
+            && (certReqId == 0
+                || certReqId == -1)) != 0), 1))
+        return nullptr;
+
+    if ((unsigned)fail_info > ((1 << (26 + 1)) - 1)) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 886, "ossl_cmp_certConf_new"),          ERR_set_error)((58), (129), nullptr);
+        return nullptr;
+    }
+
+    if ((msg = ossl_cmp_msg_create(ctx, 24)) == nullptr)
+        goto err;
+
+    if ((certStatus = OSSL_CMP_CERTSTATUS_new()) == nullptr)
+        goto err;
+    /* consume certStatus into msg right away so it gets deallocated with msg */
+    if (OPENSSL_sk_push(ossl_check_OSSL_CMP_CERTSTATUS_sk_type(msg->body->value.certConf), ossl_check_OSSL_CMP_CERTSTATUS_type(certStatus)) < 1) {
+        OSSL_CMP_CERTSTATUS_free(certStatus);
+        goto err;
+    }
+
+    /* set the ID of the certReq */
+    if (!ASN1_INTEGER_set(certStatus->certReqId, certReqId))
+        goto err;
+
+    certStatus->hashAlg = nullptr;
+    /*
+     * The hash of the certificate, using the same hash algorithm
+     * as is used to create and verify the certificate signature.
+     * If not available, a fallback hash algorithm is used.
+     */
+    if ((certHash = X509_digest_sig(ctx->newCert, &md, &is_fallback)) == nullptr)
+        goto err;
+    if (is_fallback) {
+        if (!ossl_cmp_hdr_set_pvno(msg->header, 3))
+            goto err;
+        if ((certStatus->hashAlg = X509_ALGOR_new()) == nullptr)
+            goto err;
+        X509_ALGOR_set_md(certStatus->hashAlg, md);
+    }
+    EVP_MD_free(md);
+
+    if (!ossl_cmp_certstatus_set0_certHash(certStatus, certHash))
+        goto err;
+    certHash = nullptr;
+    /*
+     * For any particular CertStatus, omission of the statusInfo field
+     * indicates ACCEPTANCE of the specified certificate.  Alternatively,
+     * explicit status details (with respect to acceptance or rejection) MAY
+     * be provided in the statusInfo field, perhaps for auditing purposes at
+     * the CA/RA.
+     */
+    sinfo = fail_info != 0 ? OSSL_CMP_STATUSINFO_new(2, fail_info, text) : OSSL_CMP_STATUSINFO_new(0, 0, text);
+    if (sinfo == nullptr)
+        goto err;
+    certStatus->statusInfo = sinfo;
+
+    if (!ossl_cmp_msg_protect(ctx, msg))
+        goto err;
+
+    return msg;
+
+err:
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 943, "ossl_cmp_certConf_new"),          ERR_set_error)((58), (116), nullptr);
+    OSSL_CMP_MSG_free(msg);
+    ASN1_OCTET_STRING_free(certHash);
+    return nullptr;
+}
+
+extern "C" OSSL_CMP_MSG *ossl_cmp_pollReq_new(OSSL_CMP_CTX *ctx, int crid)
+{
+    OSSL_CMP_MSG *msg = nullptr;
+    OSSL_CMP_POLLREQ *preq = nullptr;
+
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1))
+        return nullptr;
+
+    if ((msg = ossl_cmp_msg_create(ctx, 25)) == nullptr)
+        goto err;
+
+    if ((preq = OSSL_CMP_POLLREQ_new()) == nullptr
+        || !ASN1_INTEGER_set(preq->certReqId, crid)
+        || !sk_OSSL_CMP_POLLREQ_push(msg->body->value.pollReq, preq))
+        goto err;
+
+    preq = nullptr;
+    if (!ossl_cmp_msg_protect(ctx, msg))
+        goto err;
+
+    return msg;
+
+err:
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 972, "ossl_cmp_pollReq_new"),          ERR_set_error)((58), (124), nullptr);
+    OSSL_CMP_POLLREQ_free(preq);
+    OSSL_CMP_MSG_free(msg);
+    return nullptr;
+}
+
+extern "C" OSSL_CMP_MSG *ossl_cmp_pollRep_new(OSSL_CMP_CTX *ctx, int crid,
+    int64_t poll_after)
+{
+    OSSL_CMP_MSG *msg;
+    OSSL_CMP_POLLREP *prep;
+
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1))
+        return nullptr;
+
+    if ((msg = ossl_cmp_msg_create(ctx, 26)) == nullptr)
+        goto err;
+    if ((prep = OSSL_CMP_POLLREP_new()) == nullptr)
+        goto err;
+    if (!sk_OSSL_CMP_POLLREP_push(msg->body->value.pollRep, prep))
+        goto err;
+    if (!ASN1_INTEGER_set(prep->certReqId, crid))
+        goto err;
+    if (!ASN1_INTEGER_set_int64(prep->checkAfter, poll_after))
+        goto err;
+
+    if (!ossl_cmp_msg_protect(ctx, msg))
+        goto err;
+    return msg;
+
+err:
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1003, "ossl_cmp_pollRep_new"),          ERR_set_error)((58), (123), nullptr);
+    OSSL_CMP_MSG_free(msg);
+    return nullptr;
+}
+
+/*-
+ * returns the status field of the RevRepContent with the given
+ * request/sequence id inside a revocation response.
+ * RevRepContent has the revocation statuses in same order as they were sent in
+ * RevReqContent.
+ * returns NULL on error
+ */
+extern "C" OSSL_CMP_PKISI *
+ossl_cmp_revrepcontent_get_pkisi(OSSL_CMP_REVREPCONTENT *rrep, int rsid)
+{
+    OSSL_CMP_PKISI *status;
+
+    if (!__builtin_expect(!!((rrep != nullptr) != 0), 1))
+        return nullptr;
+
+    if ((status = ((OSSL_CMP_PKISI *)OPENSSL_sk_value(ossl_check_const_OSSL_CMP_PKISI_sk_type(rrep->status), (rsid)))) != nullptr)
+        return status;
+
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1026, "ossl_cmp_revrepcontent_get_pkisi"),          ERR_set_error)((58), (132), nullptr);
+    return nullptr;
+}
+
+/*
+ * returns the CertId field in the revCerts part of the RevRepContent
+ * with the given request/sequence id inside a revocation response.
+ * RevRepContent has the CertIds in same order as they were sent in
+ * RevReqContent.
+ * returns NULL on error
+ */
+extern "C" OSSL_CRMF_CERTID *
+ossl_cmp_revrepcontent_get_CertId(OSSL_CMP_REVREPCONTENT *rrep, int rsid)
+{
+    OSSL_CRMF_CERTID *cid = nullptr;
+
+    if (!__builtin_expect(!!((rrep != nullptr) != 0), 1))
+        return nullptr;
+
+    if ((cid = ((OSSL_CRMF_CERTID *)OPENSSL_sk_value(ossl_check_const_OSSL_CRMF_CERTID_sk_type(rrep->revCerts), (rsid)))) != nullptr)
+        return cid;
+
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1048, "ossl_cmp_revrepcontent_get_CertId"),          ERR_set_error)((58), (109), nullptr);
+    return nullptr;
+}
+
+private int suitable_rid(const ASN1_INTEGER *certReqId, int rid)
+{
+    int trid;
+
+    if (rid == -1)
+        return 1;
+
+    trid = ossl_cmp_asn1_get_int(certReqId);
+    if (trid <= -2) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1061, "suitable_rid"),          ERR_set_error)((58), (108), nullptr);
+        return 0;
+    }
+    return rid == trid;
+}
+
+/*
+ * returns a pointer to the PollResponse with the given CertReqId
+ * (or the first one in case -1) inside a PollRepContent
+ * returns NULL on error or if no suitable PollResponse available
+ */
+extern "C" OSSL_CMP_POLLREP *
+ossl_cmp_pollrepcontent_get0_pollrep(const OSSL_CMP_POLLREPCONTENT *prc,
+    int rid)
+{
+    OSSL_CMP_POLLREP *pollRep = nullptr;
+    int i;
+
+    if (!__builtin_expect(!!((prc != nullptr) != 0), 1))
+        return nullptr;
+
+    for (i = 0; i < sk_OSSL_CMP_POLLREP_num(prc); i++) {
+        pollRep = sk_OSSL_CMP_POLLREP_value(prc, i);
+        if (suitable_rid(pollRep->certReqId, rid))
+            return pollRep;
+    }
+
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1088, "ossl_cmp_pollrepcontent_get0_pollrep"),          ERR_set_error)(58, 113,
+        "expected certReqId = %d", rid);
+    return nullptr;
+}
+
+/*
+ * returns a pointer to the CertResponse with the given CertReqId
+ * (or the first one in case -1) inside a CertRepMessage
+ * returns NULL on error or if no suitable CertResponse available
+ */
+extern "C" OSSL_CMP_CERTRESPONSE *
+ossl_cmp_certrepmessage_get0_certresponse(const OSSL_CMP_CERTREPMESSAGE *crm,
+    int rid)
+{
+    OSSL_CMP_CERTRESPONSE *crep = nullptr;
+    int i;
+
+    if (!__builtin_expect(!!((crm != nullptr && crm->response != nullptr) != 0), 1))
+        return nullptr;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_OSSL_CMP_CERTRESPONSE_sk_type(crm->response)); i++) {
+        crep = ((OSSL_CMP_CERTRESPONSE *)OPENSSL_sk_value(ossl_check_const_OSSL_CMP_CERTRESPONSE_sk_type(crm->response), (i)));
+        if (suitable_rid(crep->certReqId, rid))
+            return crep;
+    }
+
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1114, "ossl_cmp_certrepmessage_get0_certresponse"),          ERR_set_error)(58, 113,
+        "expected certReqId = %d", rid);
+    return nullptr;
+}
+
+/*-
+ * Retrieve newly enrolled certificate and key from the given certResponse crep.
+ * Stores any centrally generated key in ctx->newPkey.
+ * In case of indirect POPO uses ctx->newPkey to decrypt the new certificate.
+ * Returns a pointer to a copy of the found certificate, or NULL if not found.
+ */
+extern "C" X509 *ossl_cmp_certresponse_get1_cert(const OSSL_CMP_CTX *ctx, const OSSL_CMP_CERTRESPONSE *crep)
+{
+    OSSL_CMP_CERTORENCCERT *coec;
+    X509 *crt = nullptr;
+    OSSL_CRMF_ENCRYPTEDKEY *encr_key;
+    EVP_PKEY *pkey = nullptr;
+    int central_keygen = OSSL_CMP_CTX_get_option(ctx, 24)
+        == -1;
+
+    if (crep->certifiedKeyPair == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1135, "ossl_cmp_certresponse_get1_cert"),          ERR_set_error)((58), (112), nullptr);
+        return nullptr;
+    }
+    encr_key = crep->certifiedKeyPair->privateKey;
+    if (encr_key == nullptr && central_keygen) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1140, "ossl_cmp_certresponse_get1_cert"),          ERR_set_error)((58), (204), nullptr);
+        return nullptr;
+    }
+    if (encr_key != nullptr) {
+        if (!central_keygen) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1145, "ossl_cmp_certresponse_get1_cert"),          ERR_set_error)((58), (205), nullptr);
+            return nullptr;
+        }
+        /* found encrypted private key, try to extract */
+        pkey = OSSL_CRMF_ENCRYPTEDKEY_get1_pkey(encr_key, ctx->trusted,
+            ctx->untrusted,
+            ctx->pkey, ctx->cert,
+            ctx->secretValue,
+            ctx->libctx, ctx->propq);
+        if (pkey == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1155, "ossl_cmp_certresponse_get1_cert"),          ERR_set_error)((58), (203), nullptr);
+            return nullptr;
+        }
+        OSSL_CMP_CTX_set0_newPkey((OSSL_CMP_CTX *)ctx, 1, pkey);
+    }
+
+    if (!__builtin_expect(!!((crep != nullptr && ctx != nullptr) != 0), 1))
+        return nullptr;
+
+    if ((coec = crep->certifiedKeyPair->certOrEncCert) != nullptr) {
+        switch (coec->type) {
+        case 0:
+            crt = X509_dup(coec->value.certificate);
+        case 1:
+            /* cert encrypted for indirect PoP; RFC 9810, 5.2.8.3.2 */
+            pkey = OSSL_CMP_CTX_get0_newPkey(ctx, 1);
+            /* pkey is ctx->newPkey (if private, else NULL) or ctx->pkey */
+            if (pkey == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1174, "ossl_cmp_certresponse_get1_cert"),          ERR_set_error)((58), (131), nullptr);
+                return nullptr;
+            }
+            crt = OSSL_CRMF_ENCRYPTEDKEY_get1_encCert(coec->value.encryptedCert,
+                ctx->libctx, ctx->propq, pkey, 0);
+        default:
+            (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1181, "ossl_cmp_certresponse_get1_cert"),          ERR_set_error)((58), (135), nullptr);
+            return nullptr;
+        }
+    }
+    if (crt == nullptr)
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1186, "ossl_cmp_certresponse_get1_cert"),          ERR_set_error)((58), (112), nullptr);
+    else
+        (void)ossl_x509_set0_libctx(crt, ctx->libctx, ctx->propq);
+    return crt;
+}
+
+extern "C" int OSSL_CMP_MSG_update_transactionID(OSSL_CMP_CTX *ctx, OSSL_CMP_MSG *msg)
+{
+    if (ctx == nullptr || msg == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1195, "OSSL_CMP_MSG_update_transactionID"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+    if (!ossl_cmp_hdr_set_transactionID(ctx, msg->header))
+        return 0;
+    return msg->header->protectionAlg == nullptr
+        || ossl_cmp_msg_protect(ctx, msg);
+}
+
+extern "C" int OSSL_CMP_MSG_update_recipNonce(OSSL_CMP_CTX *ctx, OSSL_CMP_MSG *msg)
+{
+    if (ctx == nullptr || msg == nullptr || msg->header == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1207, "OSSL_CMP_MSG_update_recipNonce"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+    if (ctx->recipNonce == nullptr) /* nothing to do for 1st msg in transaction */
+        return 1;
+    if (!ossl_cmp_asn1_octet_string_set1(&msg->header->recipNonce,
+            ctx->recipNonce))
+        return 0;
+    return msg->header->protectionAlg == nullptr || ossl_cmp_msg_protect(ctx, msg);
+}
+
+extern "C" OSSL_CMP_MSG *OSSL_CMP_MSG_read(const char *file, OSSL_LIB_CTX *libctx,
+    const char *propq)
+{
+    OSSL_CMP_MSG *msg;
+    BIO *bio = nullptr;
+
+    if (file == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1225, "OSSL_CMP_MSG_read"),          ERR_set_error)((58), (103), nullptr);
+        return nullptr;
+    }
+
+    msg = OSSL_CMP_MSG_new(libctx, propq);
+    if (msg == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1231, "OSSL_CMP_MSG_read"),          ERR_set_error)((58), ((58          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    if ((bio = BIO_new_file(file, "rb")) == nullptr
+        || d2i_OSSL_CMP_MSG_bio(bio, &msg) == nullptr) {
+        OSSL_CMP_MSG_free(msg);
+        msg = nullptr;
+    }
+    BIO_free(bio);
+    return msg;
+}
+
+extern "C" int OSSL_CMP_MSG_write(const char *file, const OSSL_CMP_MSG *msg)
+{
+    BIO *bio;
+    int res;
+
+    if (file == nullptr || msg == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1250, "OSSL_CMP_MSG_write"),          ERR_set_error)((58), (103), nullptr);
+        return -1;
+    }
+
+    bio = BIO_new_file(file, "wb");
+    if (bio == nullptr)
+        return -2;
+    res = i2d_OSSL_CMP_MSG_bio(bio, msg);
+    BIO_free(bio);
+    return res;
+}
+
+extern "C" OSSL_CMP_MSG *d2i_OSSL_CMP_MSG(OSSL_CMP_MSG **msg, const unsigned char **in,
+    long len)
+{
+    OSSL_LIB_CTX *libctx = nullptr;
+    const char *propq = nullptr;
+
+    if (msg != nullptr && *msg != nullptr) {
+        libctx = (*msg)->libctx;
+        propq = (*msg)->propq;
+    }
+
+    return (OSSL_CMP_MSG *)ASN1_item_d2i_ex((ASN1_VALUE **)msg, in, len,
+        (OSSL_CMP_MSG_it()),
+        libctx, propq);
+}
+
+extern "C" int i2d_OSSL_CMP_MSG(const OSSL_CMP_MSG *msg, unsigned char **out)
+{
+    return ASN1_item_i2d((const ASN1_VALUE *)msg, out,
+        (OSSL_CMP_MSG_it()));
+}
+
+extern "C" OSSL_CMP_MSG *d2i_OSSL_CMP_MSG_bio(BIO *bio, OSSL_CMP_MSG **msg)
+{
+    OSSL_LIB_CTX *libctx = nullptr;
+    const char *propq = nullptr;
+
+    if (msg != nullptr && *msg != nullptr) {
+        libctx = (*msg)->libctx;
+        propq = (*msg)->propq;
+    }
+
+    return (OSSL_CMP_MSG*)ASN1_item_d2i_bio_ex((OSSL_CMP_MSG_it()), bio, msg, libctx,
+        propq);
+}
+
+extern "C" int i2d_OSSL_CMP_MSG_bio(BIO *bio, const OSSL_CMP_MSG *msg)
+{
+    return (ASN1_i2d_bio(((i2d_of_void *)(1 ? i2d_OSSL_CMP_MSG : ((int (*)(const OSSL_CMP_MSG *, unsigned char **))0))), bio, ((void *)(1 ? msg : (const OSSL_CMP_MSG *)0))));
+}
+
+extern "C" int ossl_cmp_is_error_with_waiting(const OSSL_CMP_MSG *msg)
+{
+    if (!__builtin_expect(!!((msg != nullptr) != 0), 1))
+        return 0;
+
+    return (OSSL_CMP_MSG_get_bodytype(msg) == 23
+        && ossl_cmp_pkisi_get_status(msg->body->value.error->pKIStatusInfo)
+            == 3);
+}

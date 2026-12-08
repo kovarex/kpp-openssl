@@ -1,0 +1,172 @@
+/*
+ * Copyright 2018-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const BIO_METHOD prefix_meth = {
+    (9 | 0x0200),
+    (char*)"prefix",
+    prefix_write,
+    nullptr,
+    prefix_read,
+    nullptr,
+    prefix_puts,
+    prefix_gets,
+    prefix_ctrl,
+    prefix_create,
+    prefix_destroy,
+    prefix_callback_ctrl,
+};
+
+extern "C" const BIO_METHOD *BIO_f_prefix(void)
+{
+    return &prefix_meth;
+}
+
+private typedef struct prefix_ctx_st {
+    char *prefix; /* Text prefix, given by user */
+    unsigned int indent; /* Indentation amount, given by user */
+
+    int linestart; /* flag to indicate we're at the line start */
+} PREFIX_CTX;
+
+private int prefix_create(BIO *b)
+{
+    PREFIX_CTX *ctx = (PREFIX_CTX*)CRYPTO_zalloc(sizeof(*ctx), "bf_prefix.c", 54);
+
+    if (ctx == nullptr)
+        return 0;
+
+    ctx->prefix = nullptr;
+    ctx->indent = 0;
+    ctx->linestart = 1;
+    BIO_set_data(b, ctx);
+    BIO_set_init(b, 1);
+    return 1;
+}
+
+private int prefix_destroy(BIO *b)
+{
+    PREFIX_CTX *ctx = (PREFIX_CTX*)BIO_get_data(b);
+
+    CRYPTO_free(ctx->prefix, "bf_prefix.c", 71);
+    CRYPTO_free(ctx, "bf_prefix.c", 72);
+    return 1;
+}
+
+private int prefix_read(BIO *b, char *in, size_t size, size_t *numread) { return BIO_read_ex(BIO_next(b), in, size, numread); }
+
+private int prefix_write(BIO *b, const char *out, size_t outl,
+    size_t *numwritten)
+{
+    PREFIX_CTX *ctx = (PREFIX_CTX*)BIO_get_data(b);
+
+    if (ctx == nullptr)
+        return 0;
+
+    /*
+     * If no prefix is set or if it's empty, and no indentation amount is set,
+     * we've got nothing to do here
+     */
+    if ((ctx->prefix == nullptr || *ctx->prefix == '\0')
+        && ctx->indent == 0) {
+        /*
+         * We do note if what comes next will be a new line, though, so we're
+         * prepared to handle prefix and indentation the next time around.
+         */
+        if (outl > 0)
+            ctx->linestart = (out[outl - 1] == '\n');
+        return BIO_write_ex(BIO_next(b), out, outl, numwritten);
+    }
+
+    *numwritten = 0;
+
+    while (outl > 0) {
+        size_t i;
+        char c;
+
+        /*
+         * If we know that we're at the start of the line, output prefix and
+         * indentation.
+         */
+        if (ctx->linestart) {
+            size_t dontcare;
+
+            if (ctx->prefix != nullptr
+                && !BIO_write_ex(BIO_next(b), ctx->prefix, strlen(ctx->prefix),
+                    &dontcare))
+                return 0;
+            BIO_printf(BIO_next(b), "%*s", ctx->indent, "");
+            ctx->linestart = 0;
+        }
+
+        /* Now, go look for the next LF, or the end of the string */
+        for (i = 0, c = '\0'; i < outl && (c = out[i]) != '\n'; i++)
+            continue;
+        if (c == '\n')
+            i++;
+
+        /* Output what we found so far */
+        while (i > 0) {
+            size_t num = 0;
+
+            if (!BIO_write_ex(BIO_next(b), out, i, &num))
+                return 0;
+            out += num;
+            outl -= num;
+            *numwritten += num;
+            i -= num;
+        }
+
+        /* If we found a LF, what follows is a new line, so take note */
+        if (c == '\n')
+            ctx->linestart = 1;
+    }
+
+    return 1;
+}
+
+private long prefix_ctrl(BIO *b, int cmd, long num, void *ptr)
+{
+    long ret = 0;
+    PREFIX_CTX *ctx;
+
+    if (b == nullptr || (ctx = (PREFIX_CTX*)BIO_get_data(b)) == nullptr)
+        return -1;
+
+    switch (cmd) {
+    case 79:
+        CRYPTO_free(ctx->prefix, "bf_prefix.c", 161);
+        if (ptr == nullptr) {
+            ctx->prefix = nullptr;
+            ret = 1;
+        } else {
+            ctx->prefix = CRYPTO_strdup((const char *)ptr, "bf_prefix.c", 166);
+            ret = ctx->prefix != nullptr;
+        }
+    case 80:
+        if (num >= 0) {
+            ctx->indent = (unsigned int)num;
+            ret = 1;
+        }
+    case 81:
+        ret = (long)ctx->indent;
+    default:
+        /* Commands that we intercept before passing them along */
+        switch (cmd) {
+        case 128, 1:
+            ctx->linestart = 1;
+        }
+        if (BIO_next(b) != nullptr)
+            ret = BIO_ctrl(BIO_next(b), cmd, num, ptr);
+    }
+    return ret;
+}
+
+private long prefix_callback_ctrl(BIO *b, int cmd, BIO_info_cb *fp) { return BIO_callback_ctrl(BIO_next(b), cmd, fp); }
+private int prefix_gets(BIO *b, char *buf, int size) { return BIO_gets(BIO_next(b), buf, size); }
+private int prefix_puts(BIO *b, const char *str) { return BIO_write(b, str, strlen(str)); }

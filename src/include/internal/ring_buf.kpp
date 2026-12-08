@@ -1,0 +1,374 @@
+/*
+ * Copyright 2022-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+// macro written out at its uses: OSSL_INTERNAL_RING_BUF_H
+
+/*
+ * ==================================================================
+ * Byte-wise ring buffer which supports pushing and popping blocks of multiple
+ * bytes at a time. The logical offset of each byte for the purposes of a QUIC
+ * stream is tracked. Bytes can be popped from the ring buffer in two stages;
+ * first they are popped, and then they are culled. Bytes which have been popped
+ * but not yet culled will not be overwritten, and can be restored.
+ */
+struct internal_ring_buf {
+    void *start;
+    size_t alloc; /* size of buffer allocation in bytes */
+
+    /*
+     * Logical offset of the head (where we append to). This is the current size
+     * of the QUIC stream. This increases monotonically.
+     */
+    uint64_t head_offset;
+
+    /*
+     * Logical offset of the cull tail. Data is no longer needed and is
+     * deallocated as the cull tail advances, which occurs as data is
+     * acknowledged. This increases monotonically.
+     */
+    uint64_t ctail_offset;
+};
+
+inline __attribute__((unused)) uint64_t safe_add_u64(uint64_t a, uint64_t b, int *err)
+{
+  uint64_t r;
+  if (!__builtin_add_overflow(a, b, &r))
+    return r;
+  *err |= 1;
+  return a + b;
+}
+
+inline __attribute__((unused)) uint64_t safe_sub_u64(uint64_t a, uint64_t b, int *err) { if (b > a) *err |= 1; return a - b; }
+
+inline __attribute__((unused)) uint64_t safe_mul_u64(uint64_t a, uint64_t b, int *err)
+{
+  uint64_t r;
+  if (!__builtin_mul_overflow(a, b, &r))
+    return r;
+  *err |= 1;
+  return r;
+}
+
+inline __attribute__((unused)) uint64_t safe_div_u64(uint64_t a, uint64_t b, int *err)
+{
+  if (b != 0)
+    return a / b;
+  *err |= 1;
+  return ((uint64_t) ~(uint64_t)0);
+}
+
+inline __attribute__((unused)) uint64_t safe_mod_u64(uint64_t a, uint64_t b, int *err)
+{
+  if (b != 0)
+    return a % b;
+  *err |= 1;
+  return 0;
+}
+
+inline __attribute__((unused)) uint64_t safe_div_round_up_u64(uint64_t a, uint64_t b, int *errp)
+{
+  uint64_t x;
+  int *err, err_local = 0;
+  err = errp != nullptr ? errp : &err_local;
+  if (b > 0 && a > 0)
+  {
+    if (a < ((uint64_t) ~(uint64_t)0) - b)
+      return (a + b - 1) / b;
+    return a / b + (a % b != 0);
+  }
+  if (b == 0)
+  {
+    *err |= 1;
+    return a == 0 ? 0 : ((uint64_t) ~(uint64_t)0);
+  }
+  if (a == 0)
+    return 0;
+  x = safe_mod_u64(a, b, err);
+  return safe_add_u64(safe_div_u64(a, b, err), x != 0, err);
+}
+
+inline __attribute__((unused)) uint64_t safe_muldiv_u64(uint64_t a, uint64_t b, uint64_t c, int *err)
+{
+  int e2 = 0;
+  uint64_t q, r, x, y;
+  if (c == 0)
+  {
+    *err |= 1;
+    return a == 0 || b == 0 ? 0 : ((uint64_t) ~(uint64_t)0);
+  }
+  x = safe_mul_u64(a, b, &e2);
+  if (!e2)
+    return x / c;
+  x = a / c;
+  y = a % c;
+  q = r = 0;
+  e2 = 0;
+  while (b != 0)
+  {
+    if (b % 2 != 0)
+    {
+      q = safe_add_u64(q, x, &e2);
+      if (r >= c - y)
+      {
+        r -= c - y;
+        q = safe_add_u64(q, 1, &e2);
+      }
+      else
+      {
+        r += y;
+      }
+      if (e2)
+        goto overflow;
+    }
+    b /= 2;
+    if (b == 0)
+      break;
+    x = safe_add_u64(x, x, &e2);
+    if (y >= c - y)
+    {
+      y -= c - y;
+      x = safe_add_u64(x, 1, &e2);
+    }
+    else
+    {
+      y += y;
+    }
+    if (e2)
+      goto overflow;
+  }
+  return q;
+  overflow: *err |= 1;
+  return ((uint64_t) ~(uint64_t)0);
+}
+
+inline __attribute__((unused)) uint64_t safe_neg_u64(uint64_t a, int *err) { if (a == 0) return a; *err |= 1; return 1 + ~a; }
+inline __attribute__((unused)) uint64_t safe_abs_u64(uint64_t a, [[maybe_unused]] int *err) { return a; }
+
+inline int ring_buf_init(struct internal_ring_buf *r)
+{
+    r->start = nullptr;
+    r->alloc = 0;
+    r->head_offset = r->ctail_offset = 0;
+    return 1;
+}
+
+inline void ring_buf_destroy(struct internal_ring_buf *r, int cleanse)
+{
+    if (cleanse)
+        CRYPTO_clear_free(r->start, r->alloc, "ring_buf.h", 58);
+    else
+        CRYPTO_free(r->start, "ring_buf.h", 60);
+    r->start = nullptr;
+    r->alloc = 0;
+}
+
+inline size_t ring_buf_used(struct internal_ring_buf *r) { return (size_t)(r->head_offset - r->ctail_offset); }
+inline size_t ring_buf_avail(struct internal_ring_buf *r) { return r->alloc - ring_buf_used(r); }
+
+inline int ring_buf_write_at(struct internal_ring_buf *r,
+    uint64_t logical_offset,
+    const unsigned char *buf,
+    size_t buf_len)
+{
+    size_t avail, idx, l;
+    unsigned char *start = (unsigned char*)r->start;
+    int i, err = 0;
+
+    avail = ring_buf_avail(r);
+    if (logical_offset < r->ctail_offset
+        || safe_add_u64(logical_offset, buf_len, &err)
+            > safe_add_u64(r->head_offset, avail, &err)
+        || safe_add_u64(r->head_offset, buf_len, &err)
+            > (((uint64_t)1) << 62)
+        || err)
+        return 0;
+
+    for (i = 0; buf_len > 0 && i < 2; ++i) {
+        idx = logical_offset % r->alloc;
+        l = r->alloc - idx;
+        if (buf_len < l)
+            l = buf_len;
+
+        memcpy(start + idx, buf, l);
+        if (r->head_offset < logical_offset + l)
+            r->head_offset = logical_offset + l;
+
+        logical_offset += l;
+        buf += l;
+        buf_len -= l;
+    }
+
+    assert(buf_len == 0);
+
+    return 1;
+}
+
+inline size_t ring_buf_push(struct internal_ring_buf *r,
+    const unsigned char *buf,
+    size_t buf_len)
+{
+    size_t pushed = 0, avail, idx, l;
+    unsigned char *start = (unsigned char*)r->start;
+
+    for (;;) {
+        avail = ring_buf_avail(r);
+        if (buf_len > avail)
+            buf_len = avail;
+
+        if (buf_len > (((uint64_t)1) << 62) - r->head_offset)
+            buf_len = (size_t)((((uint64_t)1) << 62) - r->head_offset);
+
+        if (buf_len == 0)
+            break;
+
+        idx = r->head_offset % r->alloc;
+        l = r->alloc - idx;
+        if (buf_len < l)
+            l = buf_len;
+
+        memcpy(start + idx, buf, l);
+        r->head_offset += l;
+        buf += l;
+        buf_len -= l;
+        pushed += l;
+    }
+
+    return pushed;
+}
+
+inline const unsigned char *ring_buf_get_ptr(const struct internal_ring_buf *r,
+    uint64_t logical_offset,
+    size_t *max_len)
+{
+    unsigned char *start = (unsigned char*)r->start;
+    size_t idx;
+
+    if (logical_offset >= r->head_offset || logical_offset < r->ctail_offset)
+        return nullptr;
+    idx = logical_offset % r->alloc;
+    *max_len = r->alloc - idx;
+    return start + idx;
+}
+
+/*
+ * Retrieves data out of the read side of the ring buffer starting at the given
+ * logical offset. *buf is set to point to a contiguous span of bytes and
+ * *buf_len is set to the number of contiguous bytes. After this function
+ * returns, there may or may not be more bytes available at the logical offset
+ * of (logical_offset + *buf_len) by calling this function again. If the logical
+ * offset is out of the range retained by the ring buffer, returns 0, else
+ * returns 1. A logical offset at the end of the range retained by the ring
+ * buffer is not considered an error and is returned with a *buf_len of 0.
+ *
+ * The ring buffer state is not changed.
+ */
+inline int ring_buf_get_buf_at(const struct internal_ring_buf *r,
+    uint64_t logical_offset,
+    const unsigned char **buf,
+    size_t *buf_len)
+{
+    const unsigned char *start = (const unsigned char*)r->start;
+    size_t idx, l;
+
+    if (logical_offset > r->head_offset || logical_offset < r->ctail_offset)
+        return 0;
+
+    if (r->alloc == 0) {
+        *buf = nullptr;
+        *buf_len = 0;
+        return 1;
+    }
+
+    idx = logical_offset % r->alloc;
+    l = (size_t)(r->head_offset - logical_offset);
+    if (l > r->alloc - idx)
+        l = r->alloc - idx;
+
+    *buf = start + idx;
+    *buf_len = l;
+    return 1;
+}
+
+inline void ring_buf_cpop_range(struct internal_ring_buf *r,
+    uint64_t start, uint64_t end,
+    int cleanse)
+{
+    assert(end >= start);
+
+    if (start > r->ctail_offset || end >= (((uint64_t)1) << 62))
+        return;
+
+    if (cleanse && r->alloc > 0 && end > r->ctail_offset) {
+        size_t idx = r->ctail_offset % r->alloc;
+        uint64_t cleanse_end = end + 1;
+        size_t l;
+
+        if (cleanse_end > r->head_offset)
+            cleanse_end = r->head_offset;
+        l = (size_t)(cleanse_end - r->ctail_offset);
+        if (l > r->alloc - idx) {
+            OPENSSL_cleanse((unsigned char *)r->start + idx, r->alloc - idx);
+            l -= r->alloc - idx;
+            idx = 0;
+        }
+        if (l > 0)
+            OPENSSL_cleanse((unsigned char *)r->start + idx, l);
+    }
+
+    r->ctail_offset = end + 1;
+    /* Allow culling unpushed data */
+    if (r->head_offset < r->ctail_offset)
+        r->head_offset = r->ctail_offset;
+}
+
+inline int ring_buf_resize(struct internal_ring_buf *r, size_t num_bytes,
+    int cleanse)
+{
+    struct internal_ring_buf rnew = { nullptr };
+    const unsigned char *src = nullptr;
+    size_t src_len = 0, copied = 0;
+
+    if (num_bytes == r->alloc)
+        return 1;
+
+    if (num_bytes < ring_buf_used(r))
+        return 0;
+
+    rnew.start = CRYPTO_malloc(num_bytes, "ring_buf.h", 244);
+    if (rnew.start == nullptr)
+        return 0;
+
+    rnew.alloc = num_bytes;
+    rnew.head_offset = r->head_offset - ring_buf_used(r);
+    rnew.ctail_offset = rnew.head_offset;
+
+    for (;;) {
+        if (!ring_buf_get_buf_at(r, r->ctail_offset + copied, &src, &src_len)) {
+            CRYPTO_free(rnew.start, "ring_buf.h", 254);
+            return 0;
+        }
+
+        if (src_len == 0)
+            break;
+
+        if (ring_buf_push(&rnew, src, src_len) != src_len) {
+            CRYPTO_free(rnew.start, "ring_buf.h", 262);
+            return 0;
+        }
+
+        copied += src_len;
+    }
+
+    assert(rnew.head_offset == r->head_offset);
+    rnew.ctail_offset = r->ctail_offset;
+
+    ring_buf_destroy(r, cleanse);
+    memcpy(r, &rnew, sizeof(*r));
+    return 1;
+}

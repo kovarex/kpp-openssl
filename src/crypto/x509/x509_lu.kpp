@@ -1,0 +1,901 @@
+/*
+ * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" X509_LOOKUP *X509_LOOKUP_new(X509_LOOKUP_METHOD *method)
+{
+    X509_LOOKUP *ret = (X509_LOOKUP*)CRYPTO_zalloc(sizeof(*ret), "x509_lu.c", 20);
+
+    if (ret == nullptr)
+        return nullptr;
+
+    ret->method = method;
+    if (method->new_item != nullptr && method->new_item(ret) == 0) {
+        CRYPTO_free(ret, "x509_lu.c", 27);
+        return nullptr;
+    }
+    return ret;
+}
+
+extern "C" void X509_LOOKUP_free(X509_LOOKUP *ctx)
+{
+    if (ctx == nullptr)
+        return;
+    if ((ctx->method != nullptr) && (ctx->method->free != nullptr))
+        (*ctx->method->free)(ctx);
+    CRYPTO_free(ctx, "x509_lu.c", 39);
+}
+
+extern "C" int X509_STORE_lock(X509_STORE *xs)
+{
+    return CRYPTO_THREAD_write_lock(xs->lock);
+}
+
+extern "C" int ossl_x509_store_read_lock(X509_STORE *xs)
+{
+    return CRYPTO_THREAD_read_lock(xs->lock);
+}
+
+extern "C" int X509_STORE_unlock(X509_STORE *xs)
+{
+    return CRYPTO_THREAD_unlock(xs->lock);
+}
+
+extern "C" int X509_LOOKUP_init(X509_LOOKUP *ctx)
+{
+    if (ctx->method == nullptr)
+        return 0;
+    if (ctx->method->init != nullptr)
+        return ctx->method->init(ctx);
+    else
+        return 1;
+}
+
+extern "C" int X509_LOOKUP_shutdown(X509_LOOKUP *ctx)
+{
+    if (ctx->method == nullptr)
+        return 0;
+    if (ctx->method->shutdown != nullptr)
+        return ctx->method->shutdown(ctx);
+    else
+        return 1;
+}
+
+extern "C" int X509_LOOKUP_ctrl_ex(X509_LOOKUP *ctx, int cmd, const char *argc, long argl,
+               char **ret, OSSL_LIB_CTX *libctx, const char *propq)
+{
+    if (ctx->method == nullptr)
+        return -1;
+    if (ctx->method->ctrl_ex != nullptr)
+        return ctx->method->ctrl_ex(ctx, cmd, argc, argl, ret, libctx, propq);
+    if (ctx->method->ctrl != nullptr)
+        return ctx->method->ctrl(ctx, cmd, argc, argl, ret);
+    return 1;
+}
+
+extern "C" int X509_LOOKUP_ctrl(X509_LOOKUP *ctx, int cmd, const char *argc, long argl,
+               char **ret) { return X509_LOOKUP_ctrl_ex(ctx, cmd, argc, argl, ret, nullptr, nullptr); }
+
+extern "C" int X509_LOOKUP_by_subject_ex(X509_LOOKUP *ctx, X509_LOOKUP_TYPE type,
+               const X509_NAME *name, X509_OBJECT *ret,
+               OSSL_LIB_CTX *libctx, const char *propq)
+{
+    if (ctx->skip
+        || ctx->method == nullptr
+        || (ctx->method->get_by_subject == nullptr
+            && ctx->method->get_by_subject_ex == nullptr))
+        return 0;
+    if (ctx->method->get_by_subject_ex != nullptr)
+        return ctx->method->get_by_subject_ex(ctx, type, name, ret, libctx,
+            propq);
+    else
+        return ctx->method->get_by_subject(ctx, type, name, ret);
+}
+
+extern "C" int X509_LOOKUP_by_subject(X509_LOOKUP *ctx, X509_LOOKUP_TYPE type,
+               const X509_NAME *name, X509_OBJECT *ret)
+{
+    return X509_LOOKUP_by_subject_ex(ctx, type, name, ret, nullptr, nullptr);
+}
+
+extern "C" int X509_LOOKUP_by_issuer_serial(X509_LOOKUP *ctx, X509_LOOKUP_TYPE type,
+               const X509_NAME *name,
+               const ASN1_INTEGER *serial,
+               X509_OBJECT *ret)
+{
+    if ((ctx->method == nullptr) || (ctx->method->get_by_issuer_serial == nullptr))
+        return 0;
+    return ctx->method->get_by_issuer_serial(ctx, type, name, serial, ret);
+}
+
+extern "C" int X509_LOOKUP_by_fingerprint(X509_LOOKUP *ctx, X509_LOOKUP_TYPE type,
+               const unsigned char *bytes, int len,
+               X509_OBJECT *ret)
+{
+    if ((ctx->method == nullptr) || (ctx->method->get_by_fingerprint == nullptr))
+        return 0;
+    return ctx->method->get_by_fingerprint(ctx, type, bytes, len, ret);
+}
+
+extern "C" int X509_LOOKUP_by_alias(X509_LOOKUP *ctx, X509_LOOKUP_TYPE type,
+               const char *str, int len, X509_OBJECT *ret)
+{
+    if ((ctx->method == nullptr) || (ctx->method->get_by_alias == nullptr))
+        return 0;
+    return ctx->method->get_by_alias(ctx, type, str, len, ret);
+}
+
+extern "C" int X509_LOOKUP_set_method_data(X509_LOOKUP *ctx, void *data)
+{
+    ctx->method_data = data;
+    return 1;
+}
+
+extern "C" void *X509_LOOKUP_get_method_data(const X509_LOOKUP *ctx)
+{
+    return ctx->method_data;
+}
+
+extern "C" X509_STORE *X509_LOOKUP_get_store(const X509_LOOKUP *ctx)
+{
+    return ctx->store_ctx;
+}
+
+private int x509_object_cmp(const X509_OBJECT *const *a,
+    const X509_OBJECT *const *b)
+{
+    int ret;
+
+    ret = ((*a)->type - (*b)->type);
+    if (ret)
+        return ret;
+    switch ((*a)->type) {
+    case X509_LU_X509:
+        ret = X509_subject_name_cmp((*a)->data.x509, (*b)->data.x509);
+    case X509_LU_CRL:
+        ret = X509_CRL_cmp((*a)->data.crl, (*b)->data.crl);
+    case X509_LU_NONE:
+        /* abort(); */
+        return 0;
+    }
+    return ret;
+}
+
+extern "C" X509_STORE *X509_STORE_new(void)
+{
+    X509_STORE *ret = (X509_STORE*)CRYPTO_zalloc(sizeof(*ret), "x509_lu.c", 184);
+
+    if (ret == nullptr)
+        return nullptr;
+
+    if ((ret->objs = ((struct stack_st_X509_OBJECT *)OPENSSL_sk_new(ossl_check_X509_OBJECT_compfunc_type(x509_object_cmp)))) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x509_lu.c", 189, "X509_STORE_new"),          ERR_set_error)((11), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    ret->cache = 1;
+
+    if ((ret->get_cert_methods = ((struct stack_st_X509_LOOKUP *)OPENSSL_sk_new_null())) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x509_lu.c", 194, "X509_STORE_new"),          ERR_set_error)((11), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if ((ret->param = X509_VERIFY_PARAM_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x509_lu.c", 199, "X509_STORE_new"),          ERR_set_error)((11), ((11          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    if (!CRYPTO_new_ex_data(4, ret, &ret->ex_data)) {
+        (ERR_new(),                                                           ERR_set_debug("x509_lu.c", 203, "X509_STORE_new"),          ERR_set_error)((11), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    ret->lock = CRYPTO_THREAD_lock_new();
+    if (ret->lock == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x509_lu.c", 209, "X509_STORE_new"),          ERR_set_error)((11), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (!CRYPTO_NEW_REF(&ret->references, 1))
+        goto err;
+    return ret;
+
+err:
+    X509_VERIFY_PARAM_free(ret->param);
+    OPENSSL_sk_free(ossl_check_X509_OBJECT_sk_type(ret->objs));
+    OPENSSL_sk_free(ossl_check_X509_LOOKUP_sk_type(ret->get_cert_methods));
+    CRYPTO_THREAD_lock_free(ret->lock);
+    CRYPTO_free(ret, "x509_lu.c", 222);
+    return nullptr;
+}
+
+extern "C" void X509_STORE_free(X509_STORE *xs)
+{
+    int i;
+    struct stack_st_X509_LOOKUP *sk;
+    X509_LOOKUP *lu;
+
+    if (xs == nullptr)
+        return;
+    CRYPTO_DOWN_REF(&xs->references, &i);
+    ((void)0);;
+    if (i > 0)
+        return;
+
+    sk = xs->get_cert_methods;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_LOOKUP_sk_type(sk)); i++) {
+        lu = ((X509_LOOKUP *)OPENSSL_sk_value(ossl_check_const_X509_LOOKUP_sk_type(sk), (i)));
+        X509_LOOKUP_shutdown(lu);
+        X509_LOOKUP_free(lu);
+    }
+    OPENSSL_sk_free(ossl_check_X509_LOOKUP_sk_type(sk));
+    OPENSSL_sk_pop_free(ossl_check_X509_OBJECT_sk_type(xs->objs),ossl_check_X509_OBJECT_freefunc_type(X509_OBJECT_free));
+
+    CRYPTO_free_ex_data(4, xs, &xs->ex_data);
+    X509_VERIFY_PARAM_free(xs->param);
+    CRYPTO_THREAD_lock_free(xs->lock);
+    CRYPTO_FREE_REF(&xs->references);
+    CRYPTO_free(xs, "x509_lu.c", 253);
+}
+
+extern "C" int X509_STORE_up_ref(X509_STORE *xs)
+{
+    int i;
+
+    if (CRYPTO_UP_REF(&xs->references, &i) <= 0)
+        return 0;
+
+    ((void)0);;
+    return i > 1 ? 1 : 0;
+}
+
+extern "C" X509_LOOKUP *X509_STORE_add_lookup(X509_STORE *xs, X509_LOOKUP_METHOD *m)
+{
+    int i;
+    struct stack_st_X509_LOOKUP *sk;
+    X509_LOOKUP *lu;
+
+    sk = xs->get_cert_methods;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_LOOKUP_sk_type(sk)); i++) {
+        lu = ((X509_LOOKUP *)OPENSSL_sk_value(ossl_check_const_X509_LOOKUP_sk_type(sk), (i)));
+        if (m == lu->method) {
+            return lu;
+        }
+    }
+    /* a new one */
+    lu = X509_LOOKUP_new(m);
+    if (lu == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x509_lu.c", 284, "X509_STORE_add_lookup"),          ERR_set_error)((11), ((11          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    lu->store_ctx = xs;
+    if (OPENSSL_sk_push(ossl_check_X509_LOOKUP_sk_type(xs->get_cert_methods), ossl_check_X509_LOOKUP_type(lu)))
+        return lu;
+    /* sk_X509_LOOKUP_push() failed */
+    (ERR_new(),                                                           ERR_set_debug("x509_lu.c", 292, "X509_STORE_add_lookup"),          ERR_set_error)((11), ((15          | (0x2 << 18L))), nullptr);
+    X509_LOOKUP_free(lu);
+    return nullptr;
+}
+
+/* Also fill the cache (ctx->store->objs) with all matching certificates. */
+extern "C" X509_OBJECT *X509_STORE_CTX_get_obj_by_subject(X509_STORE_CTX *ctx,
+    X509_LOOKUP_TYPE type,
+    const X509_NAME *name)
+{
+    X509_OBJECT *ret = X509_OBJECT_new();
+
+    if (ret == nullptr)
+        return nullptr;
+    if (!X509_STORE_CTX_get_by_subject(ctx, type, name, ret)) {
+        X509_OBJECT_free(ret);
+        return nullptr;
+    }
+    return ret;
+}
+
+/*
+ * May be called with |ret| == NULL just for the side effect of
+ * caching all certs matching the given subject DN in |ctx->store->objs|.
+ * Returns 1 if successful,
+ * 0 if not found or X509_LOOKUP_by_subject_ex() returns an error,
+ * -1 on failure
+ */
+extern "C" int ossl_x509_store_ctx_get_by_subject(const X509_STORE_CTX *ctx, X509_LOOKUP_TYPE type,
+               const X509_NAME *name, X509_OBJECT *ret)
+{
+    X509_STORE *store = ctx->store;
+    X509_LOOKUP *lu;
+    X509_OBJECT stmp, *tmp;
+    int i, j;
+
+    if (store == nullptr)
+        return 0;
+
+    stmp.type = X509_LU_NONE;
+    stmp.data.x509 = nullptr;
+
+    if (!ossl_x509_store_read_lock(store))
+        return 0;
+    /* Should already be sorted...but just in case */
+    if (!OPENSSL_sk_is_sorted(ossl_check_const_X509_OBJECT_sk_type(store->objs))) {
+        X509_STORE_unlock(store);
+        /* Take a write lock instead of a read lock */
+        if (!X509_STORE_lock(store))
+            return 0;
+        /*
+         * Another thread might have sorted it in the meantime. But if so,
+         * sk_X509_OBJECT_sort() exits early.
+         */
+        OPENSSL_sk_sort(ossl_check_X509_OBJECT_sk_type(store->objs));
+    }
+    tmp = X509_OBJECT_retrieve_by_subject(store->objs, type, name);
+    X509_STORE_unlock(store);
+
+    if (tmp == nullptr || type == X509_LU_CRL) {
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_LOOKUP_sk_type(store->get_cert_methods)); i++) {
+            lu = ((X509_LOOKUP *)OPENSSL_sk_value(ossl_check_const_X509_LOOKUP_sk_type(store->get_cert_methods), (i)));
+            if (lu->skip)
+                continue;
+            if (lu->method == nullptr)
+                return -1;
+            j = X509_LOOKUP_by_subject_ex(lu, type, name, &stmp,
+                ctx->libctx, ctx->propq);
+            if (j != 0) { /* non-zero value is considered success here */
+                tmp = &stmp;
+                break;
+            }
+        }
+        if (tmp == nullptr)
+            return 0;
+    }
+
+    if (ret != nullptr) {
+        if (!X509_OBJECT_up_ref_count(tmp))
+            return -1;
+        ret->type = tmp->type;
+        ret->data = tmp->data;
+    }
+    return 1;
+}
+
+/* Also fill the cache |ctx->store->objs| with all matching certificates. */
+extern "C" int X509_STORE_CTX_get_by_subject(const X509_STORE_CTX *ctx,
+               X509_LOOKUP_TYPE type,
+               const X509_NAME *name, X509_OBJECT *ret) { return ossl_x509_store_ctx_get_by_subject(ctx, type, name, ret) > 0; }
+
+private int x509_store_add(X509_STORE *store, void *x, int crl)
+{
+    X509_OBJECT *obj;
+    int ret = 0, added = 0;
+
+    if (x == nullptr)
+        return 0;
+    obj = X509_OBJECT_new();
+    if (obj == nullptr)
+        return 0;
+
+    if (crl) {
+        obj->type = X509_LU_CRL;
+        obj->data.crl = (X509_CRL *)x;
+    } else {
+        obj->type = X509_LU_X509;
+        obj->data.x509 = (X509 *)x;
+    }
+    if (!X509_OBJECT_up_ref_count(obj)) {
+        obj->type = X509_LU_NONE;
+        X509_OBJECT_free(obj);
+        return 0;
+    }
+
+    if (!X509_STORE_lock(store)) {
+        X509_OBJECT_free(obj);
+        return 0;
+    }
+
+    if (X509_OBJECT_retrieve_match(store->objs, obj)) {
+        ret = 1;
+    } else {
+        added = OPENSSL_sk_push(ossl_check_X509_OBJECT_sk_type(store->objs), ossl_check_X509_OBJECT_type(obj));
+        ret = added != 0;
+    }
+    X509_STORE_unlock(store);
+
+    if (added == 0) /* obj not pushed */
+        X509_OBJECT_free(obj);
+
+    return ret;
+}
+
+extern "C" int X509_STORE_add_cert(X509_STORE *xs, X509 *x)
+{
+    if (!x509_store_add(xs, x, 0)) {
+        (ERR_new(),                                                           ERR_set_debug("x509_lu.c", 432, "X509_STORE_add_cert"),          ERR_set_error)((11), ((11          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" int X509_STORE_add_crl(X509_STORE *xs, X509_CRL *x)
+{
+    if (!x509_store_add(xs, x, 1)) {
+        (ERR_new(),                                                           ERR_set_debug("x509_lu.c", 441, "X509_STORE_add_crl"),          ERR_set_error)((11), ((11          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" int X509_OBJECT_up_ref_count(X509_OBJECT *a)
+{
+    switch (a->type) {
+    case X509_LU_NONE:
+    case X509_LU_X509:
+        return X509_up_ref(a->data.x509);
+    case X509_LU_CRL:
+        return X509_CRL_up_ref(a->data.crl);
+    }
+    return 1;
+}
+
+extern "C" X509 *X509_OBJECT_get0_X509(const X509_OBJECT *a)
+{
+    if (a == nullptr || a->type != X509_LU_X509)
+        return nullptr;
+    return a->data.x509;
+}
+
+extern "C" X509_CRL *X509_OBJECT_get0_X509_CRL(const X509_OBJECT *a)
+{
+    if (a == nullptr || a->type != X509_LU_CRL)
+        return nullptr;
+    return a->data.crl;
+}
+
+extern "C" X509_LOOKUP_TYPE X509_OBJECT_get_type(const X509_OBJECT *a)
+{
+    return a->type;
+}
+
+extern "C" X509_OBJECT *X509_OBJECT_new(void)
+{
+    X509_OBJECT *ret = (X509_OBJECT*)CRYPTO_zalloc(sizeof(*ret), "x509_lu.c", 481);
+
+    if (ret == nullptr)
+        return nullptr;
+    ret->type = X509_LU_NONE;
+    return ret;
+}
+
+private void x509_object_free_internal(X509_OBJECT *a)
+{
+    if (a == nullptr)
+        return;
+    switch (a->type) {
+    case X509_LU_NONE:
+    case X509_LU_X509:
+        X509_free(a->data.x509);
+    case X509_LU_CRL:
+        X509_CRL_free(a->data.crl);
+    }
+}
+
+extern "C" int X509_OBJECT_set1_X509(X509_OBJECT *a, X509 *obj)
+{
+    if (a == nullptr || !X509_up_ref(obj))
+        return 0;
+
+    x509_object_free_internal(a);
+    a->type = X509_LU_X509;
+    a->data.x509 = obj;
+    return 1;
+}
+
+extern "C" int X509_OBJECT_set1_X509_CRL(X509_OBJECT *a, X509_CRL *obj)
+{
+    if (a == nullptr || !X509_CRL_up_ref(obj))
+        return 0;
+
+    x509_object_free_internal(a);
+    a->type = X509_LU_CRL;
+    a->data.crl = obj;
+    return 1;
+}
+
+extern "C" void X509_OBJECT_free(X509_OBJECT *a)
+{
+    x509_object_free_internal(a);
+    CRYPTO_free(a, "x509_lu.c", 530);
+}
+
+/* Returns -1 if not found, but also on error */
+private int x509_object_idx_cnt(struct stack_st_X509_OBJECT *h, X509_LOOKUP_TYPE type,
+    const X509_NAME *name, int *pnmatch)
+{
+    X509_OBJECT stmp;
+    X509 x509_s;
+    X509_CRL crl_s;
+
+    stmp.type = type;
+    switch (type) {
+    case X509_LU_X509:
+        stmp.data.x509 = &x509_s;
+        x509_s.cert_info.subject = (X509_NAME *)name; /* won't modify it */
+    case X509_LU_CRL:
+        stmp.data.crl = &crl_s;
+        crl_s.crl.issuer = (X509_NAME *)name; /* won't modify it */
+    case X509_LU_NONE:
+        fallthrough;
+    default:
+        /* abort(); */
+        return -1;
+    }
+
+    /* Assumes h is locked for read if applicable */
+    return OPENSSL_sk_find_all(ossl_check_X509_OBJECT_sk_type(h), ossl_check_X509_OBJECT_type(&stmp), pnmatch);
+}
+
+/* Assumes h is locked for read if applicable */
+extern "C" int X509_OBJECT_idx_by_subject(struct stack_st_X509_OBJECT *h, X509_LOOKUP_TYPE type,
+               const X509_NAME *name) { return x509_object_idx_cnt(h, type, name, nullptr); }
+
+/* Assumes h is locked for read if applicable */
+extern "C" X509_OBJECT *X509_OBJECT_retrieve_by_subject(struct stack_st_X509_OBJECT *h,
+    X509_LOOKUP_TYPE type,
+    const X509_NAME *name)
+{
+    int idx = X509_OBJECT_idx_by_subject(h, type, name);
+
+    if (idx == -1)
+        return nullptr;
+    return ((X509_OBJECT *)OPENSSL_sk_value(ossl_check_const_X509_OBJECT_sk_type(h), (idx)));
+}
+
+extern "C" struct stack_st_X509_OBJECT *X509_STORE_get0_objects(const X509_STORE *xs)
+{
+    return xs->objs;
+}
+
+private X509_OBJECT *x509_object_dup(const X509_OBJECT *obj)
+{
+    X509_OBJECT *ret = X509_OBJECT_new();
+    if (ret == nullptr)
+        return nullptr;
+
+    ret->type = obj->type;
+    ret->data = obj->data;
+
+    if (!X509_OBJECT_up_ref_count(ret)) {
+        CRYPTO_free(ret, "x509_lu.c", 595);
+        return nullptr;
+    }
+
+    return ret;
+}
+
+extern "C" struct stack_st_X509_OBJECT *X509_STORE_get1_objects(X509_STORE *store)
+{
+    struct stack_st_X509_OBJECT *objs;
+
+    if (store == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x509_lu.c", 607, "X509_STORE_get1_objects"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+
+    if (!ossl_x509_store_read_lock(store))
+        return nullptr;
+
+    objs = ((struct stack_st_X509_OBJECT *)OPENSSL_sk_deep_copy(ossl_check_const_X509_OBJECT_sk_type(store->objs), ossl_check_X509_OBJECT_copyfunc_type(x509_object_dup), ossl_check_X509_OBJECT_freefunc_type(X509_OBJECT_free)));
+    X509_STORE_unlock(store);
+    return objs;
+}
+
+extern "C" struct stack_st_X509 *X509_STORE_get1_all_certs(X509_STORE *store)
+{
+    struct stack_st_X509 *sk;
+    struct stack_st_X509_OBJECT *objs;
+    int i;
+
+    if (store == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x509_lu.c", 627, "X509_STORE_get1_all_certs"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+    if ((sk = ((struct stack_st_X509 *)OPENSSL_sk_new_null())) == nullptr)
+        return nullptr;
+    if (!X509_STORE_lock(store))
+        goto out_free;
+
+    OPENSSL_sk_sort(ossl_check_X509_OBJECT_sk_type(store->objs));
+    objs = X509_STORE_get0_objects(store);
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_OBJECT_sk_type(objs)); i++) {
+        X509 *cert = X509_OBJECT_get0_X509(((X509_OBJECT *)OPENSSL_sk_value(ossl_check_const_X509_OBJECT_sk_type(objs), (i))));
+
+        if (cert != nullptr
+            && !X509_add_cert(sk, cert, 0x1))
+            goto err;
+    }
+    X509_STORE_unlock(store);
+    return sk;
+
+err:
+    X509_STORE_unlock(store);
+out_free:
+    OSSL_STACK_OF_X509_free(sk);
+    return nullptr;
+}
+
+/*-
+ * Collect from |ctx->store| all certs with subject matching |nm|.
+ * Returns NULL on internal/fatal error, empty stack if not found.
+ */
+extern "C" struct stack_st_X509 *X509_STORE_CTX_get1_certs(X509_STORE_CTX *ctx,
+    const X509_NAME *nm)
+{
+    int i, idx, cnt;
+    struct stack_st_X509 *sk = nullptr;
+    X509 *x;
+    X509_OBJECT *obj;
+    X509_STORE *store = ctx->store;
+
+    if (store == nullptr)
+        return ((struct stack_st_X509 *)OPENSSL_sk_new_null());
+
+    if (!X509_STORE_lock(store))
+        return nullptr;
+
+    OPENSSL_sk_sort(ossl_check_X509_OBJECT_sk_type(store->objs));
+    idx = x509_object_idx_cnt(store->objs, X509_LU_X509, nm, &cnt);
+    if (idx < 0) {
+        /*
+         * Nothing found in cache: do lookup to possibly add new objects to
+         * cache
+         */
+        X509_STORE_unlock(store);
+        i = ossl_x509_store_ctx_get_by_subject(ctx, X509_LU_X509, nm, nullptr);
+        if (i <= 0)
+            return i < 0 ? nullptr : ((struct stack_st_X509 *)OPENSSL_sk_new_null());
+        if (!X509_STORE_lock(store))
+            return nullptr;
+        OPENSSL_sk_sort(ossl_check_X509_OBJECT_sk_type(store->objs));
+        idx = x509_object_idx_cnt(store->objs, X509_LU_X509, nm, &cnt);
+    }
+
+    sk = ((struct stack_st_X509 *)OPENSSL_sk_new_null());
+    if (idx < 0 || sk == nullptr)
+        goto end;
+    for (i = 0; i < cnt; i++, idx++) {
+        obj = ((X509_OBJECT *)OPENSSL_sk_value(ossl_check_const_X509_OBJECT_sk_type(store->objs), (idx)));
+        x = obj->data.x509;
+        if (!X509_add_cert(sk, x, 0x1)) {
+            X509_STORE_unlock(store);
+            OSSL_STACK_OF_X509_free(sk);
+            return nullptr;
+        }
+    }
+end:
+    X509_STORE_unlock(store);
+    return sk;
+}
+
+/* Returns NULL on internal/fatal error, empty stack if not found */
+extern "C" struct stack_st_X509_CRL *X509_STORE_CTX_get1_crls(const X509_STORE_CTX *ctx,
+    const X509_NAME *nm)
+{
+    int i = 1, idx, cnt;
+    struct stack_st_X509_CRL *sk;
+    X509_CRL *x;
+    X509_OBJECT *obj;
+    X509_STORE *store = ctx->store;
+
+    /* Always do lookup to possibly add new CRLs to cache */
+    i = ossl_x509_store_ctx_get_by_subject(ctx, X509_LU_CRL, nm, nullptr);
+    if (i < 0)
+        return nullptr;
+    sk = ((struct stack_st_X509_CRL *)OPENSSL_sk_new_null());
+    if (i == 0)
+        return sk;
+    if (!X509_STORE_lock(store)) {
+        OPENSSL_sk_free(ossl_check_X509_CRL_sk_type(sk));
+        return nullptr;
+    }
+    OPENSSL_sk_sort(ossl_check_X509_OBJECT_sk_type(store->objs));
+    idx = x509_object_idx_cnt(store->objs, X509_LU_CRL, nm, &cnt);
+    if (idx < 0) {
+        X509_STORE_unlock(store);
+        return sk;
+    }
+
+    for (i = 0; i < cnt; i++, idx++) {
+        obj = ((X509_OBJECT *)OPENSSL_sk_value(ossl_check_const_X509_OBJECT_sk_type(store->objs), (idx)));
+        x = obj->data.crl;
+        if (!X509_CRL_up_ref(x)) {
+            X509_STORE_unlock(store);
+            OPENSSL_sk_pop_free(ossl_check_X509_CRL_sk_type(sk),ossl_check_X509_CRL_freefunc_type(X509_CRL_free));
+            return nullptr;
+        }
+        if (!OPENSSL_sk_push(ossl_check_X509_CRL_sk_type(sk), ossl_check_X509_CRL_type(x))) {
+            X509_STORE_unlock(store);
+            X509_CRL_free(x);
+            OPENSSL_sk_pop_free(ossl_check_X509_CRL_sk_type(sk),ossl_check_X509_CRL_freefunc_type(X509_CRL_free));
+            return nullptr;
+        }
+    }
+    X509_STORE_unlock(store);
+    return sk;
+}
+
+extern "C" X509_OBJECT *X509_OBJECT_retrieve_match(struct stack_st_X509_OBJECT *h,
+    X509_OBJECT *x)
+{
+    int idx, i, num;
+    X509_OBJECT *obj;
+
+    idx = OPENSSL_sk_find(ossl_check_X509_OBJECT_sk_type(h), ossl_check_X509_OBJECT_type(x));
+    if (idx < 0)
+        return nullptr;
+    if ((x->type != X509_LU_X509) && (x->type != X509_LU_CRL))
+        return ((X509_OBJECT *)OPENSSL_sk_value(ossl_check_const_X509_OBJECT_sk_type(h), (idx)));
+    for (i = idx, num = OPENSSL_sk_num(ossl_check_const_X509_OBJECT_sk_type(h)); i < num; i++) {
+        obj = ((X509_OBJECT *)OPENSSL_sk_value(ossl_check_const_X509_OBJECT_sk_type(h), (i)));
+        if (x509_object_cmp((const X509_OBJECT **)&obj,
+                (const X509_OBJECT **)&x))
+            return nullptr;
+        if (x->type == X509_LU_X509) {
+            if (!X509_cmp(obj->data.x509, x->data.x509))
+                return obj;
+        } else if (x->type == X509_LU_CRL) {
+            if (X509_CRL_match(obj->data.crl, x->data.crl) == 0)
+                return obj;
+        } else {
+            return obj;
+        }
+    }
+    return nullptr;
+}
+
+extern "C" int X509_STORE_set_flags(X509_STORE *xs, unsigned long flags)
+{
+    return X509_VERIFY_PARAM_set_flags(xs->param, flags);
+}
+
+extern "C" int X509_STORE_set_depth(X509_STORE *xs, int depth)
+{
+    X509_VERIFY_PARAM_set_depth(xs->param, depth);
+    return 1;
+}
+
+extern "C" int X509_STORE_set_purpose(X509_STORE *xs, int purpose)
+{
+    return X509_VERIFY_PARAM_set_purpose(xs->param, purpose);
+}
+
+extern "C" int X509_STORE_set_trust(X509_STORE *xs, int trust)
+{
+    return X509_VERIFY_PARAM_set_trust(xs->param, trust);
+}
+
+extern "C" int X509_STORE_set1_param(X509_STORE *xs, const X509_VERIFY_PARAM *param)
+{
+    return X509_VERIFY_PARAM_set1(xs->param, param);
+}
+
+extern "C" X509_VERIFY_PARAM *X509_STORE_get0_param(const X509_STORE *xs)
+{
+    return xs->param;
+}
+
+extern "C" void X509_STORE_set_verify(X509_STORE *xs, X509_STORE_CTX_verify_fn verify)
+{
+    xs->verify = verify;
+}
+
+extern "C" X509_STORE_CTX_verify_fn X509_STORE_get_verify(const X509_STORE *xs)
+{
+    return xs->verify;
+}
+
+extern "C" void X509_STORE_set_verify_cb(X509_STORE *xs,
+    X509_STORE_CTX_verify_cb verify_cb) { xs->verify_cb = verify_cb; }
+
+extern "C" X509_STORE_CTX_verify_cb X509_STORE_get_verify_cb(const X509_STORE *xs)
+{
+    return xs->verify_cb;
+}
+
+extern "C" void X509_STORE_set_get_issuer(X509_STORE *xs,
+    X509_STORE_CTX_get_issuer_fn get_issuer) { xs->get_issuer = get_issuer; }
+
+extern "C" X509_STORE_CTX_get_issuer_fn X509_STORE_get_get_issuer(const X509_STORE *xs)
+{
+    return xs->get_issuer;
+}
+
+extern "C" void X509_STORE_set_check_issued(X509_STORE *xs,
+    X509_STORE_CTX_check_issued_fn check_issued) { xs->check_issued = check_issued; }
+
+extern "C" X509_STORE_CTX_check_issued_fn X509_STORE_get_check_issued(const X509_STORE *xs)
+{
+    return xs->check_issued;
+}
+
+extern "C" void X509_STORE_set_check_revocation(X509_STORE *xs,
+    X509_STORE_CTX_check_revocation_fn cb) { xs->check_revocation = cb; }
+
+extern "C" X509_STORE_CTX_check_revocation_fn X509_STORE_get_check_revocation(const X509_STORE *xs)
+{
+    return xs->check_revocation;
+}
+
+extern "C" void X509_STORE_set_get_crl(X509_STORE *xs,
+    X509_STORE_CTX_get_crl_fn get_crl) { xs->get_crl = get_crl; }
+
+extern "C" X509_STORE_CTX_get_crl_fn X509_STORE_get_get_crl(const X509_STORE *xs)
+{
+    return xs->get_crl;
+}
+
+extern "C" void X509_STORE_set_check_crl(X509_STORE *xs,
+    X509_STORE_CTX_check_crl_fn check_crl) { xs->check_crl = check_crl; }
+
+extern "C" X509_STORE_CTX_check_crl_fn X509_STORE_get_check_crl(const X509_STORE *xs)
+{
+    return xs->check_crl;
+}
+
+extern "C" void X509_STORE_set_cert_crl(X509_STORE *xs,
+    X509_STORE_CTX_cert_crl_fn cert_crl) { xs->cert_crl = cert_crl; }
+
+extern "C" X509_STORE_CTX_cert_crl_fn X509_STORE_get_cert_crl(const X509_STORE *xs)
+{
+    return xs->cert_crl;
+}
+
+extern "C" void X509_STORE_set_check_policy(X509_STORE *xs,
+    X509_STORE_CTX_check_policy_fn check_policy) { xs->check_policy = check_policy; }
+
+extern "C" X509_STORE_CTX_check_policy_fn X509_STORE_get_check_policy(const X509_STORE *xs)
+{
+    return xs->check_policy;
+}
+
+extern "C" void X509_STORE_set_lookup_certs(X509_STORE *xs,
+    X509_STORE_CTX_lookup_certs_fn lookup_certs) { xs->lookup_certs = lookup_certs; }
+
+extern "C" X509_STORE_CTX_lookup_certs_fn X509_STORE_get_lookup_certs(const X509_STORE *xs)
+{
+    return xs->lookup_certs;
+}
+
+extern "C" void X509_STORE_set_lookup_crls(X509_STORE *xs,
+    X509_STORE_CTX_lookup_crls_fn lookup_crls) { xs->lookup_crls = lookup_crls; }
+
+extern "C" X509_STORE_CTX_lookup_crls_fn X509_STORE_get_lookup_crls(const X509_STORE *xs)
+{
+    return xs->lookup_crls;
+}
+
+extern "C" void X509_STORE_set_cleanup(X509_STORE *xs,
+    X509_STORE_CTX_cleanup_fn cleanup) { xs->cleanup = cleanup; }
+
+extern "C" X509_STORE_CTX_cleanup_fn X509_STORE_get_cleanup(const X509_STORE *xs)
+{
+    return xs->cleanup;
+}
+
+extern "C" int X509_STORE_set_ex_data(X509_STORE *xs, int idx, void *data)
+{
+    return CRYPTO_set_ex_data(&xs->ex_data, idx, data);
+}
+
+extern "C" void *X509_STORE_get_ex_data(const X509_STORE *xs, int idx)
+{
+    return CRYPTO_get_ex_data(&xs->ex_data, idx);
+}
+
+extern "C" X509_STORE *X509_STORE_CTX_get0_store(const X509_STORE_CTX *ctx)
+{
+    return ctx->store;
+}

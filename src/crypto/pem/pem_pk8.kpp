@@ -1,0 +1,254 @@
+/*
+ * Copyright 1995-2022 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * These functions write a private key in PKCS#8 format: it is a "drop in"
+ * replacement for PEM_write_bio_PrivateKey() and friends. As usual if 'enc'
+ * is NULL then it uses the unencrypted private key form. The 'nid' versions
+ * uses PKCS#5 v1.5 PBE algorithms whereas the others use PKCS#5 v2.0.
+ */
+
+extern "C" int PEM_write_bio_PKCS8PrivateKey_nid(BIO *bp, const EVP_PKEY *x, int nid,
+               const char *kstr, int klen,
+               pem_password_cb *cb, void *u) { return do_pk8pkey(bp, x, 0, nid, nullptr, kstr, klen, cb, u, nullptr); }
+
+extern "C" int PEM_write_bio_PKCS8PrivateKey(BIO *bp, const EVP_PKEY *x, const EVP_CIPHER *enc,
+               const char *kstr, int klen,
+               pem_password_cb *cb, void *u) { return do_pk8pkey(bp, x, 0, -1, enc, kstr, klen, cb, u, nullptr); }
+
+extern "C" int i2d_PKCS8PrivateKey_bio(BIO *bp, const EVP_PKEY *x, const EVP_CIPHER *enc,
+               const char *kstr, int klen,
+               pem_password_cb *cb, void *u) { return do_pk8pkey(bp, x, 1, -1, enc, kstr, klen, cb, u, nullptr); }
+
+extern "C" int i2d_PKCS8PrivateKey_nid_bio(BIO *bp, const EVP_PKEY *x, int nid,
+               const char *kstr, int klen,
+               pem_password_cb *cb, void *u) { return do_pk8pkey(bp, x, 1, nid, nullptr, kstr, klen, cb, u, nullptr); }
+
+private int do_pk8pkey(BIO *bp, const EVP_PKEY *x, int isder, int nid,
+    const EVP_CIPHER *enc, const char *kstr, int klen,
+    pem_password_cb *cb, void *u, const char *propq)
+{
+    int ret = 0;
+    const char *outtype = isder ? "DER" : "PEM";
+    OSSL_ENCODER_CTX *ctx = OSSL_ENCODER_CTX_new_for_pkey(x, ((0x01 | 0x02) | (0x04          | 0x80)),
+        outtype, "PrivateKeyInfo", propq);
+
+    if (ctx == nullptr)
+        return 0;
+
+    /*
+     * If no keystring or callback is set, OpenSSL traditionally uses the
+     * user's cb argument as a password string, or if that's NULL, it falls
+     * back on PEM_def_callback().
+     */
+    if (kstr == nullptr && cb == nullptr) {
+        if (u != nullptr) {
+            kstr = (const char*)u;
+            klen = strlen((const char*)u);
+        } else {
+            cb = PEM_def_callback;
+        }
+    }
+
+    /*
+     * NOTE: There is no attempt to do a EVP_CIPHER_fetch() using the nid,
+     * since the nid is a PBE algorithm which can't be fetched currently.
+     * (e.g. NID_pbe_WithSHA1And2_Key_TripleDES_CBC). Just use the legacy
+     * path if the NID is passed.
+     */
+    if (nid == -1 && OSSL_ENCODER_CTX_get_num_encoders(ctx) != 0) {
+        ret = 1;
+        if (enc != nullptr) {
+            ret = 0;
+            if (OSSL_ENCODER_CTX_set_cipher(ctx, EVP_CIPHER_get0_name(enc),
+                    nullptr)) {
+                const unsigned char *ukstr = (const unsigned char *)kstr;
+
+                /*
+                 * Try to pass the passphrase if one was given, or the
+                 * passphrase callback if one was given.  If none of them
+                 * are given and that's wrong, we rely on the _to_bio()
+                 * call to generate errors.
+                 */
+                ret = 1;
+                if (kstr != nullptr
+                    && !OSSL_ENCODER_CTX_set_passphrase(ctx, ukstr, klen))
+                    ret = 0;
+                else if (cb != nullptr
+                    && !OSSL_ENCODER_CTX_set_pem_password_cb(ctx, cb, u))
+                    ret = 0;
+            }
+        }
+        ret = ret && OSSL_ENCODER_to_bio(ctx, bp);
+    } else {
+        X509_SIG *p8;
+        PKCS8_PRIV_KEY_INFO *p8inf;
+        char buf[1024];
+
+        ret = 0;
+        if ((p8inf = EVP_PKEY2PKCS8(x)) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pem_pk8.c", 132, "do_pk8pkey"),          ERR_set_error)((9), (115), nullptr);
+            goto legacy_end;
+        }
+        if (enc || (nid != -1)) {
+            if (kstr == nullptr) {
+                klen = cb(buf, 1024, 1, u);
+                if (klen < 0) {
+                    (ERR_new(),                                                           ERR_set_debug("pem_pk8.c", 139, "do_pk8pkey"),          ERR_set_error)((9), (111), nullptr);
+                    goto legacy_end;
+                }
+
+                kstr = buf;
+            }
+            p8 = PKCS8_encrypt(nid, enc, kstr, klen, nullptr, 0, 0, p8inf);
+            if (kstr == buf)
+                OPENSSL_cleanse(buf, klen);
+            if (p8 == nullptr)
+                goto legacy_end;
+            if (isder)
+                ret = i2d_PKCS8_bio(bp, p8);
+            else
+                ret = PEM_write_bio_PKCS8(bp, p8);
+            X509_SIG_free(p8);
+        } else {
+            if (isder)
+                ret = i2d_PKCS8_PRIV_KEY_INFO_bio(bp, p8inf);
+            else
+                ret = PEM_write_bio_PKCS8_PRIV_KEY_INFO(bp, p8inf);
+        }
+    legacy_end:
+        PKCS8_PRIV_KEY_INFO_free(p8inf);
+    }
+    OSSL_ENCODER_CTX_free(ctx);
+    return ret;
+}
+
+extern "C" EVP_PKEY *d2i_PKCS8PrivateKey_bio(BIO *bp, EVP_PKEY **x, pem_password_cb *cb,
+    void *u)
+{
+    PKCS8_PRIV_KEY_INFO *p8inf = nullptr;
+    X509_SIG *p8 = nullptr;
+    int klen;
+    EVP_PKEY *ret;
+    char psbuf[1024 + 1]; /* reserve one byte at the end */
+
+    p8 = d2i_PKCS8_bio(bp, nullptr);
+    if (p8 == nullptr)
+        return nullptr;
+    if (cb != nullptr)
+        klen = cb(psbuf, 1024, 0, u);
+    else
+        klen = PEM_def_callback(psbuf, 1024, 0, u);
+    if (klen < 0 || klen > 1024) {
+        (ERR_new(),                                                           ERR_set_debug("pem_pk8.c", 185, "d2i_PKCS8PrivateKey_bio"),          ERR_set_error)((9), (104), nullptr);
+        X509_SIG_free(p8);
+        return nullptr;
+    }
+    p8inf = PKCS8_decrypt(p8, psbuf, klen);
+    X509_SIG_free(p8);
+    OPENSSL_cleanse(psbuf, klen);
+    if (p8inf == nullptr)
+        return nullptr;
+    ret = EVP_PKCS82PKEY(p8inf);
+    PKCS8_PRIV_KEY_INFO_free(p8inf);
+    if (!ret)
+        return nullptr;
+    if (x != nullptr) {
+        EVP_PKEY_free(*x);
+        *x = ret;
+    }
+    return ret;
+}
+
+extern "C" int i2d_PKCS8PrivateKey_fp(FILE *fp, const EVP_PKEY *x, const EVP_CIPHER *enc,
+               const char *kstr, int klen,
+               pem_password_cb *cb, void *u) { return do_pk8pkey_fp(fp, x, 1, -1, enc, kstr, klen, cb, u, nullptr); }
+
+extern "C" int i2d_PKCS8PrivateKey_nid_fp(FILE *fp, const EVP_PKEY *x, int nid,
+               const char *kstr, int klen,
+               pem_password_cb *cb, void *u) { return do_pk8pkey_fp(fp, x, 1, nid, nullptr, kstr, klen, cb, u, nullptr); }
+
+extern "C" int PEM_write_PKCS8PrivateKey_nid(FILE *fp, const EVP_PKEY *x, int nid,
+               const char *kstr, int klen,
+               pem_password_cb *cb, void *u) { return do_pk8pkey_fp(fp, x, 0, nid, nullptr, kstr, klen, cb, u, nullptr); }
+
+extern "C" int PEM_write_PKCS8PrivateKey(FILE *fp, const EVP_PKEY *x, const EVP_CIPHER *enc,
+               const char *kstr, int klen,
+               pem_password_cb *cb, void *u) { return do_pk8pkey_fp(fp, x, 0, -1, enc, kstr, klen, cb, u, nullptr); }
+
+private int do_pk8pkey_fp(FILE *fp, const EVP_PKEY *x, int isder, int nid,
+    const EVP_CIPHER *enc, const char *kstr, int klen,
+    pem_password_cb *cb, void *u, const char *propq)
+{
+    BIO *bp;
+    int ret;
+
+    if ((bp = BIO_new_fp(fp, 0x00)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pem_pk8.c", 243, "do_pk8pkey_fp"),          ERR_set_error)((9), ((7         | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    ret = do_pk8pkey(bp, x, isder, nid, enc, kstr, klen, cb, u, propq);
+    BIO_free(bp);
+    return ret;
+}
+
+extern "C" EVP_PKEY *d2i_PKCS8PrivateKey_fp(FILE *fp, EVP_PKEY **x, pem_password_cb *cb,
+    void *u)
+{
+    BIO *bp;
+    EVP_PKEY *ret;
+
+    if ((bp = BIO_new_fp(fp, 0x00)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pem_pk8.c", 258, "d2i_PKCS8PrivateKey_fp"),          ERR_set_error)((9), ((7         | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+    ret = d2i_PKCS8PrivateKey_bio(bp, x, cb, u);
+    BIO_free(bp);
+    return ret;
+}
+
+extern "C" X509_SIG *PEM_read_bio_PKCS8(BIO *bp, X509_SIG **x, pem_password_cb *cb, void *u)
+{
+  return (X509_SIG*)PEM_ASN1_read_bio((d2i_of_void *)d2i_X509_SIG, "ENCRYPTED PRIVATE KEY", bp, (void **)x, cb, u);
+}
+
+extern "C" X509_SIG *PEM_read_PKCS8(FILE *fp, X509_SIG **x, pem_password_cb *cb, void *u)
+{
+  return (X509_SIG*)PEM_ASN1_read((d2i_of_void *)d2i_X509_SIG, "ENCRYPTED PRIVATE KEY", fp, (void **)x, cb, u);
+}
+
+extern "C" int PEM_write_bio_PKCS8(BIO *out, const X509_SIG *x)
+{
+  return PEM_ASN1_write_bio((i2d_of_void *)i2d_X509_SIG, "ENCRYPTED PRIVATE KEY", out, x, nullptr, nullptr, 0, nullptr, nullptr);
+}
+
+extern "C" int PEM_write_PKCS8(FILE *out, const X509_SIG *x)
+{
+  return PEM_ASN1_write((i2d_of_void *)i2d_X509_SIG, "ENCRYPTED PRIVATE KEY", out, x, nullptr, nullptr, 0, nullptr, nullptr);
+}
+
+extern "C" PKCS8_PRIV_KEY_INFO *PEM_read_bio_PKCS8_PRIV_KEY_INFO(BIO *bp, PKCS8_PRIV_KEY_INFO **x, pem_password_cb *cb, void *u)
+{
+  return (PKCS8_PRIV_KEY_INFO*)PEM_ASN1_read_bio((d2i_of_void *)d2i_PKCS8_PRIV_KEY_INFO, "PRIVATE KEY", bp, (void **)x, cb, u);
+}
+
+extern "C" PKCS8_PRIV_KEY_INFO *PEM_read_PKCS8_PRIV_KEY_INFO(FILE *fp, PKCS8_PRIV_KEY_INFO **x, pem_password_cb *cb, void *u)
+{
+  return (PKCS8_PRIV_KEY_INFO*)PEM_ASN1_read((d2i_of_void *)d2i_PKCS8_PRIV_KEY_INFO, "PRIVATE KEY", fp, (void **)x, cb, u);
+}
+
+extern "C" int PEM_write_bio_PKCS8_PRIV_KEY_INFO(BIO *out, const PKCS8_PRIV_KEY_INFO *x)
+{
+  return PEM_ASN1_write_bio((i2d_of_void *)i2d_PKCS8_PRIV_KEY_INFO, "PRIVATE KEY", out, x, nullptr, nullptr, 0, nullptr, nullptr);
+}
+
+extern "C" int PEM_write_PKCS8_PRIV_KEY_INFO(FILE *out, const PKCS8_PRIV_KEY_INFO *x)
+{
+  return PEM_ASN1_write((i2d_of_void *)i2d_PKCS8_PRIV_KEY_INFO, "PRIVATE KEY", out, x, nullptr, nullptr, 0, nullptr, nullptr);
+}

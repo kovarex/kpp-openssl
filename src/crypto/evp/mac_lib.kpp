@@ -1,0 +1,299 @@
+/*
+ * Copyright 2018-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" EVP_MAC_CTX *EVP_MAC_CTX_new(EVP_MAC *mac)
+{
+    EVP_MAC_CTX *ctx = (EVP_MAC_CTX*)CRYPTO_zalloc(sizeof(EVP_MAC_CTX), "mac_lib.c", 24);
+
+    if (ctx != nullptr) {
+        ctx->meth = mac;
+        if ((ctx->algctx = mac->newctx(ossl_provider_ctx(mac->prov))) == nullptr
+            || !EVP_MAC_up_ref(mac)) {
+            mac->freectx(ctx->algctx);
+            (ERR_new(),                                                           ERR_set_debug("mac_lib.c", 31, "EVP_MAC_CTX_new"),          ERR_set_error)((6), ((6         | (0x2 << 18L))), nullptr);
+            CRYPTO_free(ctx, "mac_lib.c", 32);
+            ctx = nullptr;
+        }
+    }
+    return ctx;
+}
+
+extern "C" void EVP_MAC_CTX_free(EVP_MAC_CTX *ctx)
+{
+    if (ctx == nullptr)
+        return;
+    ctx->meth->freectx(ctx->algctx);
+    ctx->algctx = nullptr;
+    /* refcnt-- */
+    EVP_MAC_free(ctx->meth);
+    CRYPTO_free(ctx, "mac_lib.c", 47);
+}
+
+extern "C" EVP_MAC_CTX *EVP_MAC_CTX_dup(const EVP_MAC_CTX *src)
+{
+    EVP_MAC_CTX *dst;
+
+    if (src->algctx == nullptr)
+        return nullptr;
+
+    dst = (EVP_MAC_CTX*)CRYPTO_malloc(sizeof(*dst), "mac_lib.c", 57);
+    if (dst == nullptr)
+        return nullptr;
+
+    *dst = *src;
+    if (!EVP_MAC_up_ref(dst->meth)) {
+        (ERR_new(),                                                           ERR_set_debug("mac_lib.c", 63, "EVP_MAC_CTX_dup"),          ERR_set_error)((6), ((6         | (0x2 << 18L))), nullptr);
+        CRYPTO_free(dst, "mac_lib.c", 64);
+        return nullptr;
+    }
+
+    dst->algctx = src->meth->dupctx(src->algctx);
+    if (dst->algctx == nullptr) {
+        EVP_MAC_CTX_free(dst);
+        return nullptr;
+    }
+
+    return dst;
+}
+
+extern "C" EVP_MAC *EVP_MAC_CTX_get0_mac(EVP_MAC_CTX *ctx)
+{
+    return ctx->meth;
+}
+
+private size_t get_size_t_ctx_param(EVP_MAC_CTX *ctx, const char *name)
+{
+    size_t sz = 0;
+
+    if (ctx->algctx != nullptr) {
+        OSSL_PARAM params[2] = { { nullptr, 0, nullptr, 0, 0 }, { nullptr, 0, nullptr, 0, 0 } };
+
+        params[0] = OSSL_PARAM_construct_size_t(name, &sz);
+        if (ctx->meth->get_ctx_params != nullptr) {
+            if (ctx->meth->get_ctx_params(ctx->algctx, params))
+                return sz;
+        } else if (ctx->meth->get_params != nullptr) {
+            if (ctx->meth->get_params(params))
+                return sz;
+        }
+    }
+    /*
+     * If the MAC hasn't been initialized yet, or there is no size to get,
+     * we return zero
+     */
+    return 0;
+}
+
+extern "C" size_t EVP_MAC_CTX_get_mac_size(EVP_MAC_CTX *ctx)
+{
+    return get_size_t_ctx_param(ctx, "size");
+}
+
+extern "C" size_t EVP_MAC_CTX_get_block_size(EVP_MAC_CTX *ctx)
+{
+    return get_size_t_ctx_param(ctx, "block-size");
+}
+
+extern "C" int EVP_MAC_init(EVP_MAC_CTX *ctx, const unsigned char *key, size_t keylen,
+               const OSSL_PARAM *params)
+{
+    if (ctx->meth->init == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("mac_lib.c", 119, "EVP_MAC_init"),          ERR_set_error)(((6         | (0x2 << 18L))), ((268 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    return ctx->meth->init(ctx->algctx, key, keylen, params);
+}
+
+extern "C" int EVP_MAC_init_SKEY(EVP_MAC_CTX *ctx, EVP_SKEY *skey, const OSSL_PARAM *params)
+{
+    if (ctx->meth->init_skey == nullptr
+        || skey->skeymgmt->prov != ctx->meth->prov
+        || ctx->meth->init_skey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("mac_lib.c", 130, "EVP_MAC_init_SKEY"),          ERR_set_error)(((6         | (0x2 << 18L))), ((268 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    return ctx->meth->init_skey(ctx->algctx, skey->keydata, params);
+}
+
+extern "C" int EVP_MAC_update(EVP_MAC_CTX *ctx, const unsigned char *data, size_t datalen)
+{
+    return ctx->meth->update(ctx->algctx, data, datalen);
+}
+
+private int evp_mac_final(EVP_MAC_CTX *ctx, int xof,
+    unsigned char *out, size_t *outl, size_t outsize)
+{
+    size_t l;
+    int res;
+    OSSL_PARAM params[2];
+    size_t macsize;
+
+    if (ctx == nullptr || ctx->meth == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("mac_lib.c", 150, "evp_mac_final"),          ERR_set_error)((6), (218), nullptr);
+        return 0;
+    }
+    if (ctx->meth->final == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("mac_lib.c", 154, "evp_mac_final"),          ERR_set_error)((6), (188), nullptr);
+        return 0;
+    }
+
+    macsize = EVP_MAC_CTX_get_mac_size(ctx);
+    if (out == nullptr) {
+        if (outl == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("mac_lib.c", 161, "evp_mac_final"),          ERR_set_error)((6), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return 0;
+        }
+        *outl = macsize;
+        return 1;
+    }
+    if (outsize < macsize) {
+        (ERR_new(),                                                           ERR_set_debug("mac_lib.c", 168, "evp_mac_final"),          ERR_set_error)((6), (155), nullptr);
+        return 0;
+    }
+    if (xof) {
+        params[0] = OSSL_PARAM_construct_int("xof", &xof);
+        params[1] = OSSL_PARAM_construct_end();
+
+        if (EVP_MAC_CTX_set_params(ctx, params) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("mac_lib.c", 176, "evp_mac_final"),          ERR_set_error)((6), (227), nullptr);
+            return 0;
+        }
+    }
+    res = ctx->meth->final(ctx->algctx, out, &l, outsize);
+    if (outl != nullptr)
+        *outl = l;
+    return res;
+}
+
+extern "C" int EVP_MAC_final(EVP_MAC_CTX *ctx,
+               unsigned char *out, size_t *outl, size_t outsize) { return evp_mac_final(ctx, 0, out, outl, outsize); }
+
+extern "C" int EVP_MAC_finalXOF(EVP_MAC_CTX *ctx, unsigned char *out, size_t outsize)
+{
+    return evp_mac_final(ctx, 1, out, nullptr, outsize);
+}
+
+/*
+ * The {get,set}_params functions return 1 if there is no corresponding
+ * function in the implementation.  This is the same as if there was one,
+ * but it didn't recognise any of the given params, i.e. nothing in the
+ * bag of parameters was useful.
+ */
+extern "C" int EVP_MAC_get_params(EVP_MAC *mac, OSSL_PARAM *params)
+{
+    if (mac->get_params != nullptr)
+        return mac->get_params(params);
+    return 1;
+}
+
+extern "C" int EVP_MAC_CTX_get_params(EVP_MAC_CTX *ctx, OSSL_PARAM *params)
+{
+    if (ctx->meth->get_ctx_params != nullptr)
+        return ctx->meth->get_ctx_params(ctx->algctx, params);
+    return 1;
+}
+
+extern "C" int EVP_MAC_CTX_set_params(EVP_MAC_CTX *ctx, const OSSL_PARAM *params)
+{
+    if (ctx->meth->set_ctx_params != nullptr)
+        return ctx->meth->set_ctx_params(ctx->algctx, params);
+    return 1;
+}
+
+extern "C" int evp_mac_get_number(const EVP_MAC *mac)
+{
+    return mac->name_id;
+}
+
+extern "C" const char *EVP_MAC_get0_name(const EVP_MAC *mac)
+{
+    return mac->type_name;
+}
+
+extern "C" const char *EVP_MAC_get0_description(const EVP_MAC *mac)
+{
+    return mac->description;
+}
+
+extern "C" int EVP_MAC_is_a(const EVP_MAC *mac, const char *name)
+{
+    return mac != nullptr && evp_is_a(mac->prov, mac->name_id, nullptr, name);
+}
+
+extern "C" int EVP_MAC_names_do_all(const EVP_MAC *mac,
+               void (*fn)(const char *name, void *data),
+               void *data)
+{
+    if (mac->prov != nullptr)
+        return evp_names_do_all(mac->prov, mac->name_id, fn, data);
+
+    return 1;
+}
+
+extern "C" unsigned char *EVP_Q_mac(OSSL_LIB_CTX *libctx,
+    const char *name, const char *propq,
+    const char *subalg, const OSSL_PARAM *params,
+    const void *key, size_t keylen,
+    const unsigned char *data, size_t datalen,
+    unsigned char *out, size_t outsize, size_t *outlen)
+{
+    EVP_MAC *mac = EVP_MAC_fetch(libctx, name, propq);
+    OSSL_PARAM subalg_param[] = { { nullptr, 0, nullptr, 0, 0 }, { nullptr, 0, nullptr, 0, 0 } };
+    EVP_MAC_CTX *ctx = nullptr;
+    size_t len = 0;
+    unsigned char *res = nullptr;
+
+    if (outlen != nullptr)
+        *outlen = 0;
+    if (mac == nullptr)
+        return nullptr;
+    if (subalg != nullptr) {
+        const OSSL_PARAM *defined_params = EVP_MAC_settable_ctx_params(mac);
+        const char *param_name = "digest";
+
+        /*
+         * The underlying algorithm may be a cipher or a digest.
+         * We don't know which it is, but we can ask the MAC what it
+         * should be and bet on that.
+         */
+        if (OSSL_PARAM_locate_const(defined_params, param_name) == nullptr) {
+            param_name = "cipher";
+            if (OSSL_PARAM_locate_const(defined_params, param_name) == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("mac_lib.c", 283, "EVP_Q_mac"),          ERR_set_error)((6), ((262 | (0x2 << 18L))), nullptr);
+                goto err;
+            }
+        }
+        subalg_param[0] = OSSL_PARAM_construct_utf8_string(param_name, (char *)subalg, 0);
+    }
+    /* Single-shot - on NULL key input, set dummy key value for EVP_MAC_Init. */
+    if (key == nullptr && keylen == 0)
+        key = data;
+    if ((ctx = EVP_MAC_CTX_new(mac)) != nullptr
+        && EVP_MAC_CTX_set_params(ctx, subalg_param)
+        && EVP_MAC_CTX_set_params(ctx, params)
+        && EVP_MAC_init(ctx, (const unsigned char*)key, keylen, params)
+        && EVP_MAC_update(ctx, data, datalen)
+        && EVP_MAC_final(ctx, out, &len, outsize)) {
+        if (out == nullptr) {
+            out = (unsigned char*)CRYPTO_malloc(len, "mac_lib.c", 299);
+            if (out != nullptr && !EVP_MAC_final(ctx, out, nullptr, len)) {
+                CRYPTO_free(out, "mac_lib.c", 301);
+                out = nullptr;
+            }
+        }
+        res = out;
+        if (res != nullptr && outlen != nullptr)
+            *outlen = len;
+    }
+
+err:
+    EVP_MAC_CTX_free(ctx);
+    EVP_MAC_free(mac);
+    return res;
+}

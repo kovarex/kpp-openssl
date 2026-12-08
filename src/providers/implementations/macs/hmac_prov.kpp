@@ -1,0 +1,295 @@
+/*
+ * Copyright 2018-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * HMAC low level APIs are deprecated for public use, but still ok for internal
+ * use.
+ */
+
+/*
+ * Forward declaration of everything implemented here.  This is not strictly
+ * necessary for the compiler, but provides an assurance that the signatures
+ * of the functions in the dispatch table are correct.
+ */
+
+/* local HMAC context structure */
+
+/* typedef EVP_MAC_IMPL */
+private struct hmac_data_st {
+    void *provctx;
+    HMAC_CTX *ctx; /* HMAC context */
+    PROV_DIGEST digest;
+    unsigned char *key;
+    size_t keylen;
+    /* Length of full TLS record including the MAC and any padding */
+    size_t tls_data_size;
+    unsigned char tls_header[13];
+    int tls_header_set;
+    unsigned char tls_mac_out[64];
+    size_t tls_mac_out_size;
+};
+
+private void *hmac_new(void *provctx)
+{
+    struct hmac_data_st *macctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    if ((macctx = (hmac_data_st*)CRYPTO_zalloc(sizeof(*macctx), "hmac_prov.c", 83)) == nullptr
+        || (macctx->ctx = HMAC_CTX_new()) == nullptr) {
+        CRYPTO_free(macctx, "hmac_prov.c", 85);
+        return nullptr;
+    }
+    macctx->provctx = provctx;
+
+    return macctx;
+}
+
+private void hmac_free(void *vmacctx)
+{
+    struct hmac_data_st *macctx = (hmac_data_st*)vmacctx;
+
+    if (macctx != nullptr) {
+        HMAC_CTX_free(macctx->ctx);
+        ossl_prov_digest_reset(&macctx->digest);
+        CRYPTO_clear_free(macctx->key, macctx->keylen, "hmac_prov.c", 101);
+        CRYPTO_free(macctx, "hmac_prov.c", 102);
+    }
+}
+
+private void *hmac_dup(void *vsrc)
+{
+    struct hmac_data_st *src = (hmac_data_st*)vsrc;
+    struct hmac_data_st *dst;
+    HMAC_CTX *ctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+    dst = (hmac_data_st*)hmac_new(src->provctx);
+    if (dst == nullptr)
+        return nullptr;
+
+    ctx = dst->ctx;
+    *dst = *src;
+    dst->ctx = ctx;
+    dst->key = nullptr;
+    memset(&dst->digest, 0, sizeof(dst->digest));
+
+    if (!HMAC_CTX_copy(dst->ctx, src->ctx)
+        || !ossl_prov_digest_copy(&dst->digest, &src->digest)) {
+        hmac_free(dst);
+        return nullptr;
+    }
+    if (src->key != nullptr) {
+        dst->key = (unsigned char*)CRYPTO_malloc(src->keylen > 0 ? src->keylen : 1, "hmac_prov.c", 130);
+        if (dst->key == nullptr) {
+            hmac_free(dst);
+            return nullptr;
+        }
+        if (src->keylen > 0)
+            memcpy(dst->key, src->key, src->keylen);
+    }
+    return dst;
+}
+
+private size_t hmac_size(struct hmac_data_st *macctx) { return HMAC_size(macctx->ctx); }
+
+private int hmac_block_size(struct hmac_data_st *macctx)
+{
+    const EVP_MD *md = ossl_prov_digest_md(&macctx->digest);
+
+    if (md == nullptr)
+        return 0;
+    return EVP_MD_get_block_size(md);
+}
+
+private int hmac_setkey(struct hmac_data_st *macctx,
+    const unsigned char *key, size_t keylen)
+{
+    const EVP_MD *digest;
+
+    if (macctx->key != nullptr)
+        CRYPTO_clear_free(macctx->key, macctx->keylen, "hmac_prov.c", 181);
+    /* Keep a copy of the key in case we need it for TLS HMAC */
+    macctx->key = (unsigned char*)CRYPTO_malloc(keylen > 0 ? keylen : 1, "hmac_prov.c", 183);
+    if (macctx->key == nullptr)
+        return 0;
+
+    if (keylen > 0)
+        memcpy(macctx->key, key, keylen);
+    macctx->keylen = keylen;
+
+    digest = ossl_prov_digest_md(&macctx->digest);
+    /* HMAC_Init_ex doesn't tolerate all zero params, so we must be careful */
+    if (key != nullptr || (macctx->tls_data_size == 0 && digest != nullptr))
+        return HMAC_Init_ex(macctx->ctx, key, keylen, digest,
+            ossl_prov_digest_engine(&macctx->digest));
+    return 1;
+}
+
+private int hmac_init(void *vmacctx, const unsigned char *key,
+    size_t keylen, const OSSL_PARAM *params)
+{
+    struct hmac_data_st *macctx = (hmac_data_st*)vmacctx;
+
+    if (!ossl_prov_is_running() || !hmac_set_ctx_params(macctx, params))
+        return 0;
+
+    if (key != nullptr)
+        return hmac_setkey(macctx, key, keylen);
+
+    /* Just reinit the HMAC context */
+    return HMAC_Init_ex(macctx->ctx, nullptr, 0, nullptr, nullptr);
+}
+
+private int hmac_update(void *vmacctx, const unsigned char *data,
+    size_t datalen)
+{
+    struct hmac_data_st *macctx = (hmac_data_st*)vmacctx;
+
+    if (macctx->tls_data_size > 0) {
+        /* We're doing a TLS HMAC */
+        if (!macctx->tls_header_set) {
+            /* We expect the first update call to contain the TLS header */
+            if (datalen != sizeof(macctx->tls_header))
+                return 0;
+            memcpy(macctx->tls_header, data, datalen);
+            macctx->tls_header_set = 1;
+            return 1;
+        }
+        /* macctx->tls_data_size is datalen plus the padding length */
+        if (macctx->tls_data_size < datalen)
+            return 0;
+
+        return ssl3_cbc_digest_record(ossl_prov_digest_md(&macctx->digest),
+            macctx->tls_mac_out,
+            &macctx->tls_mac_out_size,
+            macctx->tls_header,
+            data,
+            datalen,
+            macctx->tls_data_size,
+            macctx->key,
+            macctx->keylen,
+            0);
+    }
+
+    return HMAC_Update(macctx->ctx, data, datalen);
+}
+
+private int hmac_final(void *vmacctx, unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize)
+{
+    unsigned int hlen;
+    struct hmac_data_st *macctx = (hmac_data_st*)vmacctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+    if (macctx->tls_data_size > 0) {
+        if (macctx->tls_mac_out_size == 0)
+            return 0;
+        if (outl != nullptr)
+            *outl = macctx->tls_mac_out_size;
+        memcpy(out, macctx->tls_mac_out, macctx->tls_mac_out_size);
+        return 1;
+    }
+    if (!HMAC_Final(macctx->ctx, out, &hlen))
+        return 0;
+    *outl = hlen;
+    return 1;
+}
+
+private const OSSL_PARAM known_gettable_ctx_params[] = {
+    { (("size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("block-size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+
+        { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *hmac_gettable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx) { return known_gettable_ctx_params; }
+
+private int hmac_get_ctx_params(void *vmacctx, OSSL_PARAM *params)
+{
+    struct hmac_data_st *macctx = (hmac_data_st*)vmacctx;
+    OSSL_PARAM *p;
+
+    if ((p = OSSL_PARAM_locate(params, "size")) != nullptr
+        && !OSSL_PARAM_set_size_t(p, hmac_size(macctx)))
+        return 0;
+
+    if ((p = OSSL_PARAM_locate(params, "block-size")) != nullptr
+        && !OSSL_PARAM_set_int(p, hmac_block_size(macctx)))
+        return 0;
+
+    return 1;
+}
+
+private const OSSL_PARAM known_settable_ctx_params[] = {
+    { (("digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("properties")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("key")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { (("digest-noinit")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("digest-oneshot")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("tls-data-size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+
+        { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *hmac_settable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx) { return known_settable_ctx_params; }
+
+/*
+ * ALL parameters should be set before init().
+ */
+private int hmac_set_ctx_params(void *vmacctx, const OSSL_PARAM *params)
+{
+    struct hmac_data_st *macctx = (hmac_data_st*)vmacctx;
+    OSSL_LIB_CTX *ctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(macctx->provctx));
+    const OSSL_PARAM *p;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if (!1)
+        return 0;
+
+    if (!ossl_prov_digest_load_from_params(&macctx->digest, params, ctx))
+        return 0;
+
+    if ((p = OSSL_PARAM_locate_const(params, "key")) != nullptr) {
+        if (p->data_type != 5)
+            return 0;
+
+        if (!hmac_setkey(macctx, (const unsigned char*)p->data, p->data_size))
+            return 0;
+    }
+
+    if ((p = OSSL_PARAM_locate_const(params,
+             "tls-data-size"))
+        != nullptr) {
+        if (!OSSL_PARAM_get_size_t(p, &macctx->tls_data_size))
+            return 0;
+    }
+    return 1;
+}
+
+extern "C" const OSSL_DISPATCH ossl_hmac_functions[] = {
+    { 1, (void (*)(void))hmac_new },
+    { 2, (void (*)(void))hmac_dup },
+    { 3, (void (*)(void))hmac_free },
+    { 4, (void (*)(void))hmac_init },
+    { 5, (void (*)(void))hmac_update },
+    { 6, (void (*)(void))hmac_final },
+    { 11,
+        (void (*)(void))hmac_gettable_ctx_params },
+    { 8, (void (*)(void))hmac_get_ctx_params },
+    { 12,
+        (void (*)(void))hmac_settable_ctx_params },
+    { 9, (void (*)(void))hmac_set_ctx_params },
+    { 0, nullptr }
+           };

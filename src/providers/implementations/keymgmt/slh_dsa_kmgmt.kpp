@@ -1,0 +1,425 @@
+/*
+ * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const auto SLH_DSA_POSSIBLE_SELECTIONS = ((0x01 | 0x02));
+
+private struct slh_dsa_gen_ctx {
+    SLH_DSA_HASH_CTX *ctx;
+    OSSL_LIB_CTX *libctx;
+    char *propq;
+    uint8_t entropy[32 * 3];
+    size_t entropy_len;
+};
+
+private void *slh_dsa_new_key(void *provctx, const char *alg)
+{
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    return ossl_slh_dsa_key_new(ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx)), nullptr, alg);
+}
+
+private void slh_dsa_free_key(void *keydata) { ossl_slh_dsa_key_free((SLH_DSA_KEY *)keydata); }
+
+private void *slh_dsa_dup_key(const void *keydata_from, int selection)
+{
+    if (ossl_prov_is_running())
+        return ossl_slh_dsa_key_dup((const SLH_DSA_KEY*)keydata_from, selection);
+    return nullptr;
+}
+
+private int slh_dsa_has(const void *keydata, int selection)
+{
+    const SLH_DSA_KEY *key = (const SLH_DSA_KEY*)keydata;
+
+    if (!ossl_prov_is_running() || key == nullptr)
+        return 0;
+    if ((selection & SLH_DSA_POSSIBLE_SELECTIONS) == 0)
+        return 1; /* the selection is not missing */
+
+    return ossl_slh_dsa_key_has(key, selection);
+}
+
+private int slh_dsa_match(const void *keydata1, const void *keydata2, int selection)
+{
+    const SLH_DSA_KEY *key1 = (const SLH_DSA_KEY*)keydata1;
+    const SLH_DSA_KEY *key2 = (const SLH_DSA_KEY*)keydata2;
+
+    if (!ossl_prov_is_running())
+        return 0;
+    if (key1 == nullptr || key2 == nullptr)
+        return 0;
+    return ossl_slh_dsa_key_equal(key1, key2, selection);
+}
+
+private int slh_dsa_validate(const void *key_data, int selection, [[maybe_unused]] int check_type)
+{
+    const SLH_DSA_KEY *key = (const SLH_DSA_KEY*)key_data;
+
+    if (!slh_dsa_has(key, selection))
+        return 0;
+
+    if ((selection & (0x01 | 0x02)) == (0x01 | 0x02))
+        return ossl_slh_dsa_key_pairwise_check(key);
+    return 1;
+}
+
+private int slh_dsa_import(void *keydata, int selection, const OSSL_PARAM *params)
+{
+    SLH_DSA_KEY *key = (SLH_DSA_KEY*)keydata;
+    int include_priv;
+
+    if (!ossl_prov_is_running() || key == nullptr)
+        return 0;
+
+    if ((selection & SLH_DSA_POSSIBLE_SELECTIONS) == 0)
+        return 0;
+
+    include_priv = ((selection & 0x01) != 0);
+    return ossl_slh_dsa_key_fromdata(key, params, include_priv);
+}
+
+// macro written out at its uses: SLH_DSA_IMEXPORTABLE_PARAMETERS
+
+private const OSSL_PARAM slh_dsa_key_types[] = {
+    { (("pub")), (5), ((nullptr)), (0), ((size_t)-1) },          { (("priv")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *slh_dsa_imexport_types(int selection)
+{
+    if ((selection & SLH_DSA_POSSIBLE_SELECTIONS) == 0)
+        return nullptr;
+    return slh_dsa_key_types;
+}
+
+private const OSSL_PARAM slh_dsa_params[] = {
+    { (("bits")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("security-bits")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("max-size")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("mandatory-digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("pub")), (5), ((nullptr)), (0), ((size_t)-1) },          { (("priv")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *slh_dsa_gettable_params([[maybe_unused]] void *provctx) { return slh_dsa_params; }
+
+private int key_to_params(SLH_DSA_KEY *key, OSSL_PARAM_BLD *tmpl,
+    int selection)
+{
+    /* Error if there is no key or public key */
+    if (key == nullptr || ossl_slh_dsa_key_get_pub(key) == nullptr)
+        return 0;
+
+    if (((selection & 0x01) != 0)
+        && ossl_slh_dsa_key_get_priv(key) != nullptr)
+        if (ossl_param_build_set_octet_string(tmpl, nullptr,
+                "priv",
+                ossl_slh_dsa_key_get_priv(key),
+                ossl_slh_dsa_key_get_priv_len(key))
+            != 1)
+            return 0;
+
+    if ((selection & 0x02) == 0)
+        return 1;
+
+    return ossl_param_build_set_octet_string(tmpl, nullptr,
+        "pub",
+        ossl_slh_dsa_key_get_pub(key),
+        ossl_slh_dsa_key_get_pub_len(key));
+}
+
+private int slh_dsa_get_params(void *keydata, OSSL_PARAM *params)
+{
+    SLH_DSA_KEY *key = (SLH_DSA_KEY*)keydata;
+    OSSL_PARAM *p;
+    const uint8_t *pub, *priv;
+
+    if ((p = OSSL_PARAM_locate(params, "bits")) != nullptr
+        && !OSSL_PARAM_set_int(p, 8 * ossl_slh_dsa_key_get_pub_len(key)))
+        return 0;
+    if ((p = OSSL_PARAM_locate(params, "security-bits")) != nullptr
+        && !OSSL_PARAM_set_int(p, 8 * ossl_slh_dsa_key_get_n(key)))
+        return 0;
+    if ((p = OSSL_PARAM_locate(params, "max-size")) != nullptr
+        && !OSSL_PARAM_set_int(p, ossl_slh_dsa_key_get_sig_len(key)))
+        return 0;
+
+    priv = ossl_slh_dsa_key_get_priv(key);
+    if (priv != nullptr) {
+        p = OSSL_PARAM_locate(params, "priv");
+        /* Note: ossl_slh_dsa_key_get_priv_len() includes the public key */
+        if (p != nullptr
+            && !OSSL_PARAM_set_octet_string(p, priv,
+                ossl_slh_dsa_key_get_priv_len(key)))
+            return 0;
+    }
+    pub = ossl_slh_dsa_key_get_pub(key);
+    if (pub != nullptr) {
+        p = OSSL_PARAM_locate(params, "pub");
+        if (p != nullptr
+            && !OSSL_PARAM_set_octet_string(p, pub,
+                ossl_slh_dsa_key_get_pub_len(key)))
+            return 0;
+    }
+    /*
+     * This allows apps to use an empty digest, so that the old API
+     * for digest signing can be used.
+     */
+    p = OSSL_PARAM_locate(params, "mandatory-digest");
+    if (p != nullptr && !OSSL_PARAM_set_utf8_string(p, ""))
+        return 0;
+    return 1;
+}
+
+private int slh_dsa_export(void *keydata, int selection, OSSL_CALLBACK *param_cb,
+    void *cbarg)
+{
+    SLH_DSA_KEY *key = (SLH_DSA_KEY*)keydata;
+    OSSL_PARAM_BLD *tmpl;
+    OSSL_PARAM *params = nullptr, *p;
+    int ret = 0;
+
+    if (!ossl_prov_is_running() || key == nullptr)
+        return 0;
+
+    if ((selection & (0x01 | 0x02)) == 0)
+        return 0;
+
+    tmpl = OSSL_PARAM_BLD_new();
+    if (tmpl == nullptr)
+        return 0;
+
+    if (!key_to_params(key, tmpl, selection))
+        goto err;
+
+    params = OSSL_PARAM_BLD_to_param(tmpl);
+    if (params == nullptr)
+        goto err;
+
+    ret = param_cb(params, cbarg);
+    /*
+     * OSSL_PARAM_free() only wipes the secure-heap data block,
+     * so wipe the key material copies held in the params first.
+     */
+    for (p = params; p->key != nullptr; p++)
+        OPENSSL_cleanse(p->data, p->data_size);
+    OSSL_PARAM_free(params);
+err:
+    OSSL_PARAM_BLD_free(tmpl);
+    return ret;
+}
+
+private void *slh_dsa_load(const void *reference, size_t reference_sz)
+{
+    SLH_DSA_KEY *key = nullptr;
+
+    if (ossl_prov_is_running() && reference_sz == sizeof(key)) {
+        /* The contents of the reference is the address to our object */
+        key = *(SLH_DSA_KEY **)reference;
+        /* We grabbed, so we detach it */
+        *(SLH_DSA_KEY **)reference = nullptr;
+        return key;
+    }
+    return nullptr;
+}
+
+private void *slh_dsa_gen_init(void *provctx, [[maybe_unused]] int selection,
+    const OSSL_PARAM *params)
+{
+    OSSL_LIB_CTX *libctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+    struct slh_dsa_gen_ctx *gctx = nullptr;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    if ((gctx = (slh_dsa_gen_ctx*)CRYPTO_zalloc(sizeof(*gctx), "slh_dsa_kmgmt.c", 283)) != nullptr) {
+        gctx->libctx = libctx;
+        if (!slh_dsa_gen_set_params(gctx, params)) {
+            CRYPTO_free(gctx, "slh_dsa_kmgmt.c", 286);
+            gctx = nullptr;
+        }
+    }
+    return gctx;
+}
+
+private void *slh_dsa_gen(void *genctx, const char *alg)
+{
+    struct slh_dsa_gen_ctx *gctx = (slh_dsa_gen_ctx*)genctx;
+    SLH_DSA_KEY *key = nullptr;
+    SLH_DSA_HASH_CTX *ctx = nullptr;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+    key = ossl_slh_dsa_key_new(gctx->libctx, gctx->propq, alg);
+    if (key == nullptr)
+        return nullptr;
+    ctx = ossl_slh_dsa_hash_ctx_new(key);
+    if (ctx == nullptr)
+        goto err;
+    if (!ossl_slh_dsa_generate_key(ctx, key, gctx->libctx,
+            gctx->entropy, gctx->entropy_len))
+        goto err;
+    ossl_slh_dsa_hash_ctx_free(ctx);
+    return key;
+err:
+    ossl_slh_dsa_hash_ctx_free(ctx);
+    ossl_slh_dsa_key_free(key);
+    return nullptr;
+}
+
+private int slh_dsa_gen_set_params(void *genctx, const OSSL_PARAM *params)
+{
+    struct slh_dsa_gen_ctx *gctx = (slh_dsa_gen_ctx*)genctx;
+    const OSSL_PARAM *p;
+
+    if (gctx == nullptr)
+        return 0;
+
+    p = OSSL_PARAM_locate_const(params, "seed");
+    if (p != nullptr) {
+        void *vp = gctx->entropy;
+        size_t len = sizeof(gctx->entropy);
+
+        if (!OSSL_PARAM_get_octet_string(p, &vp, len, &(gctx->entropy_len))) {
+            gctx->entropy_len = 0;
+            return 0;
+        }
+    }
+
+    p = OSSL_PARAM_locate_const(params, "properties");
+    if (p != nullptr) {
+        if (p->data_type != 4)
+            return 0;
+        CRYPTO_free(gctx->propq, "slh_dsa_kmgmt.c", 410);
+        gctx->propq = CRYPTO_strdup((const char*)p->data, "slh_dsa_kmgmt.c", 411);
+        if (gctx->propq == nullptr)
+            return 0;
+    }
+    return 1;
+}
+
+private const OSSL_PARAM *slh_dsa_gen_settable_params( [[maybe_unused]] void *genctx,
+     [[maybe_unused]] void *provctx)
+{
+    static OSSL_PARAM settable[] = {
+        { (("properties")), (4), ((nullptr)), (0), ((size_t)-1) },
+        { (("seed")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+    return settable;
+}
+
+private void slh_dsa_gen_cleanup(void *genctx)
+{
+    struct slh_dsa_gen_ctx *gctx = (slh_dsa_gen_ctx*)genctx;
+
+    if (gctx == nullptr)
+        return;
+
+    OPENSSL_cleanse(gctx->entropy, sizeof(gctx->entropy));
+    CRYPTO_free(gctx->propq, "slh_dsa_kmgmt.c", 437);
+    CRYPTO_free(gctx, "slh_dsa_kmgmt.c", 438);
+}
+
+private void *slh_dsa_sha2_128s_new_key(void *provctx) { return slh_dsa_new_key(provctx, "SLH-DSA-SHA2-128s"); }
+
+private void *slh_dsa_sha2_128s_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+{
+  return slh_dsa_gen(genctx, "SLH-DSA-SHA2-128s");
+}
+
+extern "C" const OSSL_DISPATCH ossl_slh_dsa_sha2_128s_keymgmt_functions[] = { { 1, (void (*)(void))slh_dsa_sha2_128s_new_key }, { 10, (void (*)(void))slh_dsa_free_key }, { 44, (void (*)(void))slh_dsa_dup_key }, { 21, (void (*)(void))slh_dsa_has }, { 23, (void (*)(void))slh_dsa_match }, { 40, (void (*)(void))slh_dsa_import }, { 41, (void (*)(void))slh_dsa_imexport_types }, { 42, (void (*)(void))slh_dsa_export }, { 43, (void (*)(void))slh_dsa_imexport_types }, { 8, (void (*)(void))slh_dsa_load }, { 11, (void (*)(void))slh_dsa_get_params }, { 12, (void (*)(void))slh_dsa_gettable_params }, { 22, (void (*)(void))slh_dsa_validate }, { 2, (void (*)(void))slh_dsa_gen_init }, { 6, (void (*)(void))slh_dsa_sha2_128s_gen }, { 7, (void (*)(void))slh_dsa_gen_cleanup }, { 4, (void (*)(void))slh_dsa_gen_set_params }, { 5, (void (*)(void))slh_dsa_gen_settable_params }, { 0, nullptr } };
+ private void *slh_dsa_sha2_128f_new_key(void *provctx) { return slh_dsa_new_key(provctx, "SLH-DSA-SHA2-128f"); }
+
+ private void *slh_dsa_sha2_128f_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+ {
+   return slh_dsa_gen(genctx, "SLH-DSA-SHA2-128f");
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_slh_dsa_sha2_128f_keymgmt_functions[] = { { 1, (void (*)(void))slh_dsa_sha2_128f_new_key }, { 10, (void (*)(void))slh_dsa_free_key }, { 44, (void (*)(void))slh_dsa_dup_key }, { 21, (void (*)(void))slh_dsa_has }, { 23, (void (*)(void))slh_dsa_match }, { 40, (void (*)(void))slh_dsa_import }, { 41, (void (*)(void))slh_dsa_imexport_types }, { 42, (void (*)(void))slh_dsa_export }, { 43, (void (*)(void))slh_dsa_imexport_types }, { 8, (void (*)(void))slh_dsa_load }, { 11, (void (*)(void))slh_dsa_get_params }, { 12, (void (*)(void))slh_dsa_gettable_params }, { 22, (void (*)(void))slh_dsa_validate }, { 2, (void (*)(void))slh_dsa_gen_init }, { 6, (void (*)(void))slh_dsa_sha2_128f_gen }, { 7, (void (*)(void))slh_dsa_gen_cleanup }, { 4, (void (*)(void))slh_dsa_gen_set_params }, { 5, (void (*)(void))slh_dsa_gen_settable_params }, { 0, nullptr } };
+ private void *slh_dsa_sha2_192s_new_key(void *provctx) { return slh_dsa_new_key(provctx, "SLH-DSA-SHA2-192s"); }
+
+ private void *slh_dsa_sha2_192s_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+ {
+   return slh_dsa_gen(genctx, "SLH-DSA-SHA2-192s");
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_slh_dsa_sha2_192s_keymgmt_functions[] = { { 1, (void (*)(void))slh_dsa_sha2_192s_new_key }, { 10, (void (*)(void))slh_dsa_free_key }, { 44, (void (*)(void))slh_dsa_dup_key }, { 21, (void (*)(void))slh_dsa_has }, { 23, (void (*)(void))slh_dsa_match }, { 40, (void (*)(void))slh_dsa_import }, { 41, (void (*)(void))slh_dsa_imexport_types }, { 42, (void (*)(void))slh_dsa_export }, { 43, (void (*)(void))slh_dsa_imexport_types }, { 8, (void (*)(void))slh_dsa_load }, { 11, (void (*)(void))slh_dsa_get_params }, { 12, (void (*)(void))slh_dsa_gettable_params }, { 22, (void (*)(void))slh_dsa_validate }, { 2, (void (*)(void))slh_dsa_gen_init }, { 6, (void (*)(void))slh_dsa_sha2_192s_gen }, { 7, (void (*)(void))slh_dsa_gen_cleanup }, { 4, (void (*)(void))slh_dsa_gen_set_params }, { 5, (void (*)(void))slh_dsa_gen_settable_params }, { 0, nullptr } };
+ private void *slh_dsa_sha2_192f_new_key(void *provctx) { return slh_dsa_new_key(provctx, "SLH-DSA-SHA2-192f"); }
+
+ private void *slh_dsa_sha2_192f_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+ {
+   return slh_dsa_gen(genctx, "SLH-DSA-SHA2-192f");
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_slh_dsa_sha2_192f_keymgmt_functions[] = { { 1, (void (*)(void))slh_dsa_sha2_192f_new_key }, { 10, (void (*)(void))slh_dsa_free_key }, { 44, (void (*)(void))slh_dsa_dup_key }, { 21, (void (*)(void))slh_dsa_has }, { 23, (void (*)(void))slh_dsa_match }, { 40, (void (*)(void))slh_dsa_import }, { 41, (void (*)(void))slh_dsa_imexport_types }, { 42, (void (*)(void))slh_dsa_export }, { 43, (void (*)(void))slh_dsa_imexport_types }, { 8, (void (*)(void))slh_dsa_load }, { 11, (void (*)(void))slh_dsa_get_params }, { 12, (void (*)(void))slh_dsa_gettable_params }, { 22, (void (*)(void))slh_dsa_validate }, { 2, (void (*)(void))slh_dsa_gen_init }, { 6, (void (*)(void))slh_dsa_sha2_192f_gen }, { 7, (void (*)(void))slh_dsa_gen_cleanup }, { 4, (void (*)(void))slh_dsa_gen_set_params }, { 5, (void (*)(void))slh_dsa_gen_settable_params }, { 0, nullptr } };
+ private void *slh_dsa_sha2_256s_new_key(void *provctx) { return slh_dsa_new_key(provctx, "SLH-DSA-SHA2-256s"); }
+
+ private void *slh_dsa_sha2_256s_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+ {
+   return slh_dsa_gen(genctx, "SLH-DSA-SHA2-256s");
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_slh_dsa_sha2_256s_keymgmt_functions[] = { { 1, (void (*)(void))slh_dsa_sha2_256s_new_key }, { 10, (void (*)(void))slh_dsa_free_key }, { 44, (void (*)(void))slh_dsa_dup_key }, { 21, (void (*)(void))slh_dsa_has }, { 23, (void (*)(void))slh_dsa_match }, { 40, (void (*)(void))slh_dsa_import }, { 41, (void (*)(void))slh_dsa_imexport_types }, { 42, (void (*)(void))slh_dsa_export }, { 43, (void (*)(void))slh_dsa_imexport_types }, { 8, (void (*)(void))slh_dsa_load }, { 11, (void (*)(void))slh_dsa_get_params }, { 12, (void (*)(void))slh_dsa_gettable_params }, { 22, (void (*)(void))slh_dsa_validate }, { 2, (void (*)(void))slh_dsa_gen_init }, { 6, (void (*)(void))slh_dsa_sha2_256s_gen }, { 7, (void (*)(void))slh_dsa_gen_cleanup }, { 4, (void (*)(void))slh_dsa_gen_set_params }, { 5, (void (*)(void))slh_dsa_gen_settable_params }, { 0, nullptr } };
+ private void *slh_dsa_sha2_256f_new_key(void *provctx) { return slh_dsa_new_key(provctx, "SLH-DSA-SHA2-256f"); }
+
+ private void *slh_dsa_sha2_256f_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+ {
+   return slh_dsa_gen(genctx, "SLH-DSA-SHA2-256f");
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_slh_dsa_sha2_256f_keymgmt_functions[] = { { 1, (void (*)(void))slh_dsa_sha2_256f_new_key }, { 10, (void (*)(void))slh_dsa_free_key }, { 44, (void (*)(void))slh_dsa_dup_key }, { 21, (void (*)(void))slh_dsa_has }, { 23, (void (*)(void))slh_dsa_match }, { 40, (void (*)(void))slh_dsa_import }, { 41, (void (*)(void))slh_dsa_imexport_types }, { 42, (void (*)(void))slh_dsa_export }, { 43, (void (*)(void))slh_dsa_imexport_types }, { 8, (void (*)(void))slh_dsa_load }, { 11, (void (*)(void))slh_dsa_get_params }, { 12, (void (*)(void))slh_dsa_gettable_params }, { 22, (void (*)(void))slh_dsa_validate }, { 2, (void (*)(void))slh_dsa_gen_init }, { 6, (void (*)(void))slh_dsa_sha2_256f_gen }, { 7, (void (*)(void))slh_dsa_gen_cleanup }, { 4, (void (*)(void))slh_dsa_gen_set_params }, { 5, (void (*)(void))slh_dsa_gen_settable_params }, { 0, nullptr } };
+ private void *slh_dsa_shake_128s_new_key(void *provctx) { return slh_dsa_new_key(provctx, "SLH-DSA-SHAKE-128s"); }
+
+ private void *slh_dsa_shake_128s_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+ {
+   return slh_dsa_gen(genctx, "SLH-DSA-SHAKE-128s");
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_slh_dsa_shake_128s_keymgmt_functions[] = { { 1, (void (*)(void))slh_dsa_shake_128s_new_key }, { 10, (void (*)(void))slh_dsa_free_key }, { 44, (void (*)(void))slh_dsa_dup_key }, { 21, (void (*)(void))slh_dsa_has }, { 23, (void (*)(void))slh_dsa_match }, { 40, (void (*)(void))slh_dsa_import }, { 41, (void (*)(void))slh_dsa_imexport_types }, { 42, (void (*)(void))slh_dsa_export }, { 43, (void (*)(void))slh_dsa_imexport_types }, { 8, (void (*)(void))slh_dsa_load }, { 11, (void (*)(void))slh_dsa_get_params }, { 12, (void (*)(void))slh_dsa_gettable_params }, { 22, (void (*)(void))slh_dsa_validate }, { 2, (void (*)(void))slh_dsa_gen_init }, { 6, (void (*)(void))slh_dsa_shake_128s_gen }, { 7, (void (*)(void))slh_dsa_gen_cleanup }, { 4, (void (*)(void))slh_dsa_gen_set_params }, { 5, (void (*)(void))slh_dsa_gen_settable_params }, { 0, nullptr } };
+ private void *slh_dsa_shake_128f_new_key(void *provctx) { return slh_dsa_new_key(provctx, "SLH-DSA-SHAKE-128f"); }
+
+ private void *slh_dsa_shake_128f_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+ {
+   return slh_dsa_gen(genctx, "SLH-DSA-SHAKE-128f");
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_slh_dsa_shake_128f_keymgmt_functions[] = { { 1, (void (*)(void))slh_dsa_shake_128f_new_key }, { 10, (void (*)(void))slh_dsa_free_key }, { 44, (void (*)(void))slh_dsa_dup_key }, { 21, (void (*)(void))slh_dsa_has }, { 23, (void (*)(void))slh_dsa_match }, { 40, (void (*)(void))slh_dsa_import }, { 41, (void (*)(void))slh_dsa_imexport_types }, { 42, (void (*)(void))slh_dsa_export }, { 43, (void (*)(void))slh_dsa_imexport_types }, { 8, (void (*)(void))slh_dsa_load }, { 11, (void (*)(void))slh_dsa_get_params }, { 12, (void (*)(void))slh_dsa_gettable_params }, { 22, (void (*)(void))slh_dsa_validate }, { 2, (void (*)(void))slh_dsa_gen_init }, { 6, (void (*)(void))slh_dsa_shake_128f_gen }, { 7, (void (*)(void))slh_dsa_gen_cleanup }, { 4, (void (*)(void))slh_dsa_gen_set_params }, { 5, (void (*)(void))slh_dsa_gen_settable_params }, { 0, nullptr } };
+ private void *slh_dsa_shake_192s_new_key(void *provctx) { return slh_dsa_new_key(provctx, "SLH-DSA-SHAKE-192s"); }
+
+ private void *slh_dsa_shake_192s_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+ {
+   return slh_dsa_gen(genctx, "SLH-DSA-SHAKE-192s");
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_slh_dsa_shake_192s_keymgmt_functions[] = { { 1, (void (*)(void))slh_dsa_shake_192s_new_key }, { 10, (void (*)(void))slh_dsa_free_key }, { 44, (void (*)(void))slh_dsa_dup_key }, { 21, (void (*)(void))slh_dsa_has }, { 23, (void (*)(void))slh_dsa_match }, { 40, (void (*)(void))slh_dsa_import }, { 41, (void (*)(void))slh_dsa_imexport_types }, { 42, (void (*)(void))slh_dsa_export }, { 43, (void (*)(void))slh_dsa_imexport_types }, { 8, (void (*)(void))slh_dsa_load }, { 11, (void (*)(void))slh_dsa_get_params }, { 12, (void (*)(void))slh_dsa_gettable_params }, { 22, (void (*)(void))slh_dsa_validate }, { 2, (void (*)(void))slh_dsa_gen_init }, { 6, (void (*)(void))slh_dsa_shake_192s_gen }, { 7, (void (*)(void))slh_dsa_gen_cleanup }, { 4, (void (*)(void))slh_dsa_gen_set_params }, { 5, (void (*)(void))slh_dsa_gen_settable_params }, { 0, nullptr } };
+ private void *slh_dsa_shake_192f_new_key(void *provctx) { return slh_dsa_new_key(provctx, "SLH-DSA-SHAKE-192f"); }
+
+ private void *slh_dsa_shake_192f_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+ {
+   return slh_dsa_gen(genctx, "SLH-DSA-SHAKE-192f");
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_slh_dsa_shake_192f_keymgmt_functions[] = { { 1, (void (*)(void))slh_dsa_shake_192f_new_key }, { 10, (void (*)(void))slh_dsa_free_key }, { 44, (void (*)(void))slh_dsa_dup_key }, { 21, (void (*)(void))slh_dsa_has }, { 23, (void (*)(void))slh_dsa_match }, { 40, (void (*)(void))slh_dsa_import }, { 41, (void (*)(void))slh_dsa_imexport_types }, { 42, (void (*)(void))slh_dsa_export }, { 43, (void (*)(void))slh_dsa_imexport_types }, { 8, (void (*)(void))slh_dsa_load }, { 11, (void (*)(void))slh_dsa_get_params }, { 12, (void (*)(void))slh_dsa_gettable_params }, { 22, (void (*)(void))slh_dsa_validate }, { 2, (void (*)(void))slh_dsa_gen_init }, { 6, (void (*)(void))slh_dsa_shake_192f_gen }, { 7, (void (*)(void))slh_dsa_gen_cleanup }, { 4, (void (*)(void))slh_dsa_gen_set_params }, { 5, (void (*)(void))slh_dsa_gen_settable_params }, { 0, nullptr } };
+ private void *slh_dsa_shake_256s_new_key(void *provctx) { return slh_dsa_new_key(provctx, "SLH-DSA-SHAKE-256s"); }
+
+ private void *slh_dsa_shake_256s_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+ {
+   return slh_dsa_gen(genctx, "SLH-DSA-SHAKE-256s");
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_slh_dsa_shake_256s_keymgmt_functions[] = { { 1, (void (*)(void))slh_dsa_shake_256s_new_key }, { 10, (void (*)(void))slh_dsa_free_key }, { 44, (void (*)(void))slh_dsa_dup_key }, { 21, (void (*)(void))slh_dsa_has }, { 23, (void (*)(void))slh_dsa_match }, { 40, (void (*)(void))slh_dsa_import }, { 41, (void (*)(void))slh_dsa_imexport_types }, { 42, (void (*)(void))slh_dsa_export }, { 43, (void (*)(void))slh_dsa_imexport_types }, { 8, (void (*)(void))slh_dsa_load }, { 11, (void (*)(void))slh_dsa_get_params }, { 12, (void (*)(void))slh_dsa_gettable_params }, { 22, (void (*)(void))slh_dsa_validate }, { 2, (void (*)(void))slh_dsa_gen_init }, { 6, (void (*)(void))slh_dsa_shake_256s_gen }, { 7, (void (*)(void))slh_dsa_gen_cleanup }, { 4, (void (*)(void))slh_dsa_gen_set_params }, { 5, (void (*)(void))slh_dsa_gen_settable_params }, { 0, nullptr } };
+ private void *slh_dsa_shake_256f_new_key(void *provctx) { return slh_dsa_new_key(provctx, "SLH-DSA-SHAKE-256f"); }
+
+ private void *slh_dsa_shake_256f_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+ {
+   return slh_dsa_gen(genctx, "SLH-DSA-SHAKE-256f");
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_slh_dsa_shake_256f_keymgmt_functions[] = { { 1, (void (*)(void))slh_dsa_shake_256f_new_key }, { 10, (void (*)(void))slh_dsa_free_key }, { 44, (void (*)(void))slh_dsa_dup_key }, { 21, (void (*)(void))slh_dsa_has }, { 23, (void (*)(void))slh_dsa_match }, { 40, (void (*)(void))slh_dsa_import }, { 41, (void (*)(void))slh_dsa_imexport_types }, { 42, (void (*)(void))slh_dsa_export }, { 43, (void (*)(void))slh_dsa_imexport_types }, { 8, (void (*)(void))slh_dsa_load }, { 11, (void (*)(void))slh_dsa_get_params }, { 12, (void (*)(void))slh_dsa_gettable_params }, { 22, (void (*)(void))slh_dsa_validate }, { 2, (void (*)(void))slh_dsa_gen_init }, { 6, (void (*)(void))slh_dsa_shake_256f_gen }, { 7, (void (*)(void))slh_dsa_gen_cleanup }, { 4, (void (*)(void))slh_dsa_gen_set_params }, { 5, (void (*)(void))slh_dsa_gen_settable_params }, { 0, nullptr } };

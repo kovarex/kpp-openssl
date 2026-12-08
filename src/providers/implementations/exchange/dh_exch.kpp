@@ -1,0 +1,486 @@
+/*
+ * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * DH low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+/*
+ * This type is only really used to handle some legacy related functionality.
+ * If you need to use other KDF's (such as SSKDF) just use PROV_DH_KDF_NONE
+ * here and then create and run a KDF after the key is derived.
+ * Note that X942 has 2 variants of key derivation:
+ *   (1) DH_KDF_X9_42_ASN1 - which contains an ANS1 encoded object that has
+ *   the counter embedded in it.
+ *   (2) DH_KDF_X941_CONCAT - which is the same as ECDH_X963_KDF (which can be
+ *       done by creating a "X963KDF".
+ */
+private enum kdf_type {
+    PROV_DH_KDF_NONE = 0,
+    PROV_DH_KDF_X9_42_ASN1
+};
+
+/*
+ * What's passed as an actual key is defined by the KEYMGMT interface.
+ * We happen to know that our KEYMGMT simply passes DH structures, so
+ * we use that here too.
+ */
+
+private typedef struct {
+    OSSL_LIB_CTX *libctx;
+    DH *dh;
+    DH *dhpeer;
+    unsigned int pad : 1;
+
+    /* DH KDF */
+    /* KDF (if any) to use for DH */
+    enum kdf_type kdf_type;
+    /* Message digest to use for key derivation */
+    EVP_MD *kdf_md;
+    /* User key material */
+    unsigned char *kdf_ukm;
+    size_t kdf_ukmlen;
+    /* KDF output length */
+    size_t kdf_outlen;
+    char *kdf_cekalg;
+} PROV_DH_CTX;
+
+private void *dh_newctx(void *provctx)
+{
+    PROV_DH_CTX *pdhctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    pdhctx = (PROV_DH_CTX*)CRYPTO_zalloc(sizeof(PROV_DH_CTX), "dh_exch.c", 89);
+    if (pdhctx == nullptr)
+        return nullptr;
+
+    pdhctx->libctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+    pdhctx->kdf_type = PROV_DH_KDF_NONE;
+    return pdhctx;
+}
+
+private int dh_init(void *vpdhctx, void *vdh, const OSSL_PARAM *params)
+{
+    PROV_DH_CTX *pdhctx = (PROV_DH_CTX *)vpdhctx;
+
+    if (!ossl_prov_is_running()
+        || pdhctx == nullptr
+        || vdh == nullptr
+        || !DH_up_ref((DH*)vdh))
+        return 0;
+    DH_free(pdhctx->dh);
+    pdhctx->dh = (DH*)vdh;
+    pdhctx->kdf_type = PROV_DH_KDF_NONE;
+
+    if (!dh_set_ctx_params(pdhctx, params))
+        return 0;
+    return 1;
+}
+
+/* The 2 parties must share the same domain parameters */
+private int dh_match_params(DH *priv, DH *peer)
+{
+    int ret;
+    int ignore_q = 1;
+    FFC_PARAMS *dhparams_priv = ossl_dh_get0_params(priv);
+    FFC_PARAMS *dhparams_peer = ossl_dh_get0_params(peer);
+
+    if (dhparams_priv != nullptr && dhparams_priv->q != nullptr)
+        ignore_q = 0;
+    ret = dhparams_priv != nullptr
+        && dhparams_peer != nullptr
+        && ossl_ffc_params_cmp(dhparams_priv, dhparams_peer, ignore_q);
+    if (!ret)
+        (ERR_new(),                                                           ERR_set_debug("dh_exch.c", 159, "dh_match_params"),          ERR_set_error)((57), (203), nullptr);
+    return ret;
+}
+
+private int dh_set_peer(void *vpdhctx, void *vdh)
+{
+    PROV_DH_CTX *pdhctx = (PROV_DH_CTX *)vpdhctx;
+
+    if (!ossl_prov_is_running()
+        || pdhctx == nullptr
+        || vdh == nullptr
+        || !dh_match_params((DH*)vdh, pdhctx->dh)
+        || !DH_up_ref((DH*)vdh))
+        return 0;
+    DH_free(pdhctx->dhpeer);
+    pdhctx->dhpeer = (DH*)vdh;
+    return 1;
+}
+
+private int dh_plain_derive(void *vpdhctx,
+    unsigned char *secret, size_t *secretlen,
+    size_t outlen, unsigned int pad)
+{
+    PROV_DH_CTX *pdhctx = (PROV_DH_CTX *)vpdhctx;
+    int ret;
+    size_t dhsize;
+    const BIGNUM *pub_key = nullptr;
+
+    if (pdhctx->dh == nullptr || pdhctx->dhpeer == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dh_exch.c", 188, "dh_plain_derive"),          ERR_set_error)((57), (128), nullptr);
+        return 0;
+    }
+
+    dhsize = (size_t)DH_size(pdhctx->dh);
+    if (secret == nullptr) {
+        *secretlen = dhsize;
+        return 1;
+    }
+    if (outlen < dhsize) {
+        (ERR_new(),                                                           ERR_set_debug("dh_exch.c", 198, "dh_plain_derive"),          ERR_set_error)((57), (106), nullptr);
+        return 0;
+    }
+
+    DH_get0_key(pdhctx->dhpeer, &pub_key, nullptr);
+    if (pad)
+        ret = DH_compute_key_padded(secret, pub_key, pdhctx->dh);
+    else
+        ret = DH_compute_key(secret, pub_key, pdhctx->dh);
+    if (ret <= 0)
+        return 0;
+
+    *secretlen = ret;
+    return 1;
+}
+
+private int dh_X9_42_kdf_derive(void *vpdhctx, unsigned char *secret,
+    size_t *secretlen, size_t outlen)
+{
+    PROV_DH_CTX *pdhctx = (PROV_DH_CTX *)vpdhctx;
+    unsigned char *stmp = nullptr;
+    size_t stmplen;
+    int ret = 0;
+
+    if (secret == nullptr) {
+        *secretlen = pdhctx->kdf_outlen;
+        return 1;
+    }
+
+    if (pdhctx->kdf_outlen > outlen) {
+        (ERR_new(),                                                           ERR_set_debug("dh_exch.c", 228, "dh_X9_42_kdf_derive"),          ERR_set_error)((57), (106), nullptr);
+        return 0;
+    }
+    if (!dh_plain_derive(pdhctx, nullptr, &stmplen, 0, 1))
+        return 0;
+    if ((stmp = (unsigned char*)CRYPTO_secure_malloc(stmplen, "dh_exch.c", 233)) == nullptr)
+        return 0;
+    if (!dh_plain_derive(pdhctx, stmp, &stmplen, stmplen, 1))
+        goto err;
+
+    /* Do KDF stuff */
+    if (pdhctx->kdf_type == PROV_DH_KDF_X9_42_ASN1) {
+        if (!ossl_dh_kdf_X9_42_asn1(secret, pdhctx->kdf_outlen,
+                stmp, stmplen,
+                pdhctx->kdf_cekalg,
+                pdhctx->kdf_ukm,
+                pdhctx->kdf_ukmlen,
+                pdhctx->kdf_md,
+                pdhctx->libctx, nullptr))
+            goto err;
+    }
+    *secretlen = pdhctx->kdf_outlen;
+    ret = 1;
+err:
+    CRYPTO_secure_clear_free(stmp, stmplen, "dh_exch.c", 252);
+    return ret;
+}
+
+private int dh_derive(void *vpdhctx, unsigned char *secret,
+    size_t *psecretlen, size_t outlen)
+{
+    PROV_DH_CTX *pdhctx = (PROV_DH_CTX *)vpdhctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    switch (pdhctx->kdf_type) {
+    case PROV_DH_KDF_NONE:
+        return dh_plain_derive(pdhctx, secret, psecretlen, outlen,
+            pdhctx->pad);
+    case PROV_DH_KDF_X9_42_ASN1:
+        return dh_X9_42_kdf_derive(pdhctx, secret, psecretlen, outlen);
+    default:
+    }
+    return 0;
+}
+
+private void dh_freectx(void *vpdhctx)
+{
+    PROV_DH_CTX *pdhctx = (PROV_DH_CTX *)vpdhctx;
+
+    CRYPTO_free(pdhctx->kdf_cekalg, "dh_exch.c", 280);
+    DH_free(pdhctx->dh);
+    DH_free(pdhctx->dhpeer);
+    EVP_MD_free(pdhctx->kdf_md);
+    CRYPTO_clear_free(pdhctx->kdf_ukm, pdhctx->kdf_ukmlen, "dh_exch.c", 284);
+
+    CRYPTO_free(pdhctx, "dh_exch.c", 286);
+}
+
+private void *dh_dupctx(void *vpdhctx)
+{
+    PROV_DH_CTX *srcctx = (PROV_DH_CTX *)vpdhctx;
+    PROV_DH_CTX *dstctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    dstctx = (PROV_DH_CTX*)CRYPTO_zalloc(sizeof(*srcctx), "dh_exch.c", 297);
+    if (dstctx == nullptr)
+        return nullptr;
+
+    *dstctx = *srcctx;
+    dstctx->dh = nullptr;
+    dstctx->dhpeer = nullptr;
+    dstctx->kdf_md = nullptr;
+    dstctx->kdf_ukm = nullptr;
+    dstctx->kdf_cekalg = nullptr;
+
+    if (srcctx->dh != nullptr && !DH_up_ref(srcctx->dh))
+        goto err;
+    else
+        dstctx->dh = srcctx->dh;
+
+    if (srcctx->dhpeer != nullptr && !DH_up_ref(srcctx->dhpeer))
+        goto err;
+    else
+        dstctx->dhpeer = srcctx->dhpeer;
+
+    if (srcctx->kdf_md != nullptr && !EVP_MD_up_ref(srcctx->kdf_md))
+        goto err;
+    else
+        dstctx->kdf_md = srcctx->kdf_md;
+
+    /* Duplicate UKM data if present */
+    if (srcctx->kdf_ukm != nullptr && srcctx->kdf_ukmlen > 0) {
+        dstctx->kdf_ukm = (unsigned char*)CRYPTO_memdup((srcctx->kdf_ukm), srcctx->kdf_ukmlen, "dh_exch.c", 325)
+;
+        if (dstctx->kdf_ukm == nullptr)
+            goto err;
+    }
+
+    if (srcctx->kdf_cekalg != nullptr) {
+        dstctx->kdf_cekalg = CRYPTO_strdup(srcctx->kdf_cekalg, "dh_exch.c", 332);
+        if (dstctx->kdf_cekalg == nullptr)
+            goto err;
+    }
+
+    return dstctx;
+err:
+    dh_freectx(dstctx);
+    return nullptr;
+}
+
+private int dh_set_ctx_params(void *vpdhctx, const OSSL_PARAM *params)
+{
+    PROV_DH_CTX *pdhctx = (PROV_DH_CTX *)vpdhctx;
+    const OSSL_PARAM *p;
+    unsigned int pad;
+    char name[80] = { '\0' }; /* should be big enough */
+    char *str = nullptr;
+
+    if (pdhctx == nullptr)
+        return 0;
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if (!1)
+        return 0;
+    if (!1)
+        return 0;
+
+    p = OSSL_PARAM_locate_const(params, "kdf-type");
+    if (p != nullptr) {
+        str = name;
+        if (!OSSL_PARAM_get_utf8_string(p, &str, sizeof(name)))
+            return 0;
+
+        if (name[0] == '\0')
+            pdhctx->kdf_type = PROV_DH_KDF_NONE;
+        else if (strcmp(name, "X942KDF-ASN1") == 0)
+            pdhctx->kdf_type = PROV_DH_KDF_X9_42_ASN1;
+        else
+            return 0;
+    }
+    p = OSSL_PARAM_locate_const(params, "kdf-digest");
+    if (p != nullptr) {
+        char mdprops[80] = { '\0' }; /* should be big enough */
+
+        str = name;
+        if (!OSSL_PARAM_get_utf8_string(p, &str, sizeof(name)))
+            return 0;
+
+        str = mdprops;
+        p = OSSL_PARAM_locate_const(params,
+            "kdf-digest-props");
+
+        if (p != nullptr) {
+            if (!OSSL_PARAM_get_utf8_string(p, &str, sizeof(mdprops)))
+                return 0;
+        }
+
+        EVP_MD_free(pdhctx->kdf_md);
+        pdhctx->kdf_md = EVP_MD_fetch(pdhctx->libctx, name, mdprops);
+        if (pdhctx->kdf_md == nullptr)
+            return 0;
+        /* XOF digests are not allowed */
+        if (EVP_MD_xof(pdhctx->kdf_md)) {
+            (ERR_new(),                                                           ERR_set_debug("dh_exch.c", 399, "dh_set_ctx_params"),          ERR_set_error)((57), (183), nullptr);
+            return 0;
+        }
+    }
+
+    p = OSSL_PARAM_locate_const(params, "kdf-outlen");
+    if (p != nullptr) {
+        size_t outlen;
+
+        if (!OSSL_PARAM_get_size_t(p, &outlen))
+            return 0;
+        pdhctx->kdf_outlen = outlen;
+    }
+
+    p = OSSL_PARAM_locate_const(params, "kdf-ukm");
+    if (p != nullptr) {
+        void *tmp_ukm = nullptr;
+        size_t tmp_ukmlen;
+
+        CRYPTO_free(pdhctx->kdf_ukm, "dh_exch.c", 425);
+        pdhctx->kdf_ukm = nullptr;
+        pdhctx->kdf_ukmlen = 0;
+        /* ukm is an optional field so it can be NULL */
+        if (p->data != nullptr && p->data_size != 0) {
+            if (!OSSL_PARAM_get_octet_string(p, &tmp_ukm, 0, &tmp_ukmlen))
+                return 0;
+            pdhctx->kdf_ukm = (unsigned char*)tmp_ukm;
+            pdhctx->kdf_ukmlen = tmp_ukmlen;
+        }
+    }
+
+    p = OSSL_PARAM_locate_const(params, "pad");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_get_uint(p, &pad))
+            return 0;
+        pdhctx->pad = pad ? 1 : 0;
+    }
+
+    p = OSSL_PARAM_locate_const(params, "cekalg");
+    if (p != nullptr) {
+        str = name;
+
+        CRYPTO_free(pdhctx->kdf_cekalg, "dh_exch.c", 448);
+        pdhctx->kdf_cekalg = nullptr;
+        if (p->data != nullptr && p->data_size != 0) {
+            if (!OSSL_PARAM_get_utf8_string(p, &str, sizeof(name)))
+                return 0;
+            pdhctx->kdf_cekalg = CRYPTO_strdup(name, "dh_exch.c", 453);
+            if (pdhctx->kdf_cekalg == nullptr)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+private const OSSL_PARAM known_settable_ctx_params[] = {
+    { (("pad")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("kdf-type")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("kdf-digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("kdf-digest-props")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("kdf-outlen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("kdf-ukm")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { (("cekalg")), (4), ((nullptr)), (0), ((size_t)-1) },
+
+            { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *dh_settable_ctx_params( [[maybe_unused]] void *vpdhctx,
+     [[maybe_unused]] void *provctx) { return known_settable_ctx_params; }
+
+private const OSSL_PARAM known_gettable_ctx_params[] = {
+    { (("kdf-type")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("kdf-digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("kdf-outlen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { ("kdf-ukm"), (7), (nullptr), (0), ((size_t)-1) },
+    { (("cekalg")), (4), ((nullptr)), (0), ((size_t)-1) },
+
+        { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *dh_gettable_ctx_params( [[maybe_unused]] void *vpdhctx,
+     [[maybe_unused]] void *provctx) { return known_gettable_ctx_params; }
+
+private int dh_get_ctx_params(void *vpdhctx, OSSL_PARAM *params)
+{
+    PROV_DH_CTX *pdhctx = (PROV_DH_CTX *)vpdhctx;
+    OSSL_PARAM *p;
+
+    if (pdhctx == nullptr)
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "kdf-type");
+    if (p != nullptr) {
+        const char *kdf_type = nullptr;
+
+        switch (pdhctx->kdf_type) {
+        case PROV_DH_KDF_NONE:
+            kdf_type = "";
+        case PROV_DH_KDF_X9_42_ASN1:
+            kdf_type = "X942KDF-ASN1";
+        default:
+            return 0;
+        }
+
+        if (!OSSL_PARAM_set_utf8_string(p, kdf_type))
+            return 0;
+    }
+
+    p = OSSL_PARAM_locate(params, "kdf-digest");
+    if (p != nullptr
+        && !OSSL_PARAM_set_utf8_string(p, pdhctx->kdf_md == nullptr ? "" : EVP_MD_get0_name(pdhctx->kdf_md))) {
+        return 0;
+    }
+
+    p = OSSL_PARAM_locate(params, "kdf-outlen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, pdhctx->kdf_outlen))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "kdf-ukm");
+    if (p != nullptr
+        && !OSSL_PARAM_set_octet_ptr(p, pdhctx->kdf_ukm, pdhctx->kdf_ukmlen))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "cekalg");
+    if (p != nullptr
+        && !OSSL_PARAM_set_utf8_string(p, pdhctx->kdf_cekalg == nullptr ? "" : pdhctx->kdf_cekalg))
+        return 0;
+    if (!1)
+        return 0;
+    return 1;
+}
+
+extern "C" const OSSL_DISPATCH ossl_dh_keyexch_functions[] = {
+    { 1, (void (*)(void))dh_newctx },
+    { 2, (void (*)(void))dh_init },
+    { 3, (void (*)(void))dh_derive },
+    { 4, (void (*)(void))dh_set_peer },
+    { 5, (void (*)(void))dh_freectx },
+    { 6, (void (*)(void))dh_dupctx },
+    { 7, (void (*)(void))dh_set_ctx_params },
+    { 8,
+        (void (*)(void))dh_settable_ctx_params },
+    { 9, (void (*)(void))dh_get_ctx_params },
+    { 10,
+        (void (*)(void))dh_gettable_ctx_params },
+    { 0, nullptr }
+           };

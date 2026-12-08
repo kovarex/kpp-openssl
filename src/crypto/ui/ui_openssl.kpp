@@ -1,0 +1,321 @@
+/*
+ * Copyright 2001-2022 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * need for #define _POSIX_C_SOURCE arises whenever you pass -ansi to gcc
+ * [maybe others?], because it masks interfaces not discussed in standard,
+ * sigaction and fileno included. -pedantic would be more appropriate for the
+ * intended purposes, but we can't prevent users from adding -ansi.
+ */
+
+/*
+ * If unistd.h defines _POSIX_VERSION, we conclude that we are on a POSIX
+ * system and have sigaction and termios.
+ */
+
+// macro written out at its uses: SIGACTION
+// macro written out at its uses: TERMIOS
+
+/*
+ * There are 6 types of terminal interface supported, TERMIO, TERMIOS, VMS,
+ * MSDOS, WIN32 Console and SGTTY.
+ *
+ * If someone defines one of the macros TERMIO, TERMIOS or SGTTY, it will
+ * remain respected.  Otherwise, we default to TERMIOS except for a few
+ * systems that require something different.
+ *
+ * Note: we do not use SGTTY unless it's defined by the configuration.  We
+ * may eventually opt to remove its use entirely.
+ */
+
+// TODO(kpp) macro: #define TTY_STRUCT struct termios
+
+private const auto NX509_SIG = 32;
+
+/* Define globals.  They are protected by a lock */
+private struct sigaction savsig[NX509_SIG];
+
+private struct termios tty_orig, tty_new;
+private FILE *tty_in, *tty_out;
+private int is_a_tty;
+
+/* Declare static functions */
+
+/*
+ * The following function makes sure that info and error strings are printed
+ * before any prompt.
+ */
+private int write_string([[maybe_unused]] UI *ui, UI_STRING *uis)
+{
+    switch (UI_get_string_type(uis)) {
+    case UIT_ERROR, UIT_INFO:
+        fputs(UI_get0_output_string(uis), tty_out);
+        fflush(tty_out);
+    case UIT_NONE, UIT_PROMPT, UIT_VERIFY, UIT_BOOLEAN:
+    }
+    return 1;
+}
+
+private int read_string(UI *ui, UI_STRING *uis)
+{
+    int ok = 0;
+
+    switch (UI_get_string_type(uis)) {
+    case UIT_BOOLEAN:
+        fputs(UI_get0_output_string(uis), tty_out);
+        fputs(UI_get0_action_string(uis), tty_out);
+        fflush(tty_out);
+        return read_string_inner(ui, uis,
+            UI_get_input_flags(uis) & 0x01,
+            0);
+    case UIT_PROMPT:
+        fputs(UI_get0_output_string(uis), tty_out);
+        fflush(tty_out);
+        return read_string_inner(ui, uis,
+            UI_get_input_flags(uis) & 0x01,
+            1);
+    case UIT_VERIFY:
+        std::print(tty_out, "Verifying - ", UI_get0_output_string(uis));
+        fflush(tty_out);
+        if ((ok = read_string_inner(ui, uis,
+                 UI_get_input_flags(uis) & 0x01, 1))
+            <= 0)
+            return ok;
+        if (strcmp(UI_get0_result_string(uis), UI_get0_test_string(uis)) != 0) {
+            std::print(tty_out, "Verify failure\n");
+            fflush(tty_out);
+            return 0;
+        }
+    case UIT_NONE, UIT_INFO, UIT_ERROR:
+    }
+    return 1;
+}
+
+/* Internal functions to read a string without echoing */
+private int read_till_nl(FILE *in)
+{
+    char buf[4 + 1];
+
+    do {
+        if (!fgets(buf, 4, in))
+            return 0;
+    } while (strchr(buf, '\n') == nullptr);
+    return 1;
+}
+
+private volatile sig_atomic_t intr_signal;
+
+private int read_string_inner(UI *ui, UI_STRING *uis, int echo, int strip_nl)
+{
+    static int ps;
+    int ok;
+    char result[BUFSIZ];
+    int maxsize = BUFSIZ - 1;
+    char *p = nullptr;
+    int echo_eol = !echo;
+
+    intr_signal = 0;
+    ok = 0;
+    ps = 0;
+
+    pushsig();
+    ps = 1;
+
+    if (!echo && !noecho_console(ui))
+        goto error;
+    ps = 2;
+
+    result[0] = '\0';
+        p = fgets(result, maxsize, tty_in);
+    if (p == nullptr)
+        goto error;
+    if (feof(tty_in))
+        goto error;
+    if (ferror(tty_in))
+        goto error;
+    if ((p = (char *)strchr(result, '\n')) != nullptr) {
+        if (strip_nl)
+            *p = '\0';
+    } else if (!read_till_nl(tty_in))
+        goto error;
+    if (UI_set_result(ui, uis, result) >= 0)
+        ok = 1;
+
+error:
+    if (intr_signal == SIGINT)
+        ok = -1;
+    if (echo_eol)
+        std::print(tty_out, "\n");
+    if (ps >= 2 && !echo && !echo_console(ui))
+        ok = 0;
+
+    if (ps >= 1)
+        popsig();
+
+    OPENSSL_cleanse(result, BUFSIZ);
+    return ok;
+}
+
+/* Internal functions to open, handle and close a channel to the console.  */
+private int open_console(UI *ui)
+{
+    if (!CRYPTO_THREAD_write_lock(ui->lock))
+        return 0;
+    is_a_tty = 1;
+
+    if ((tty_in = fopen("/dev/tty", "r")) == nullptr)
+        tty_in = stdin;
+    if ((tty_out = fopen("/dev/tty", "w")) == nullptr)
+        tty_out = stderr;
+
+    if (tcgetattr(fileno(tty_in), &tty_orig) == -1) {
+        if ((*std::platform::errnoLocation()) == ENOTTY)
+            is_a_tty = 0;
+        else
+            /*
+             * Ariel Glenn reports that solaris can return EINVAL instead.
+             * This should be ok
+             */
+            if ((*std::platform::errnoLocation()) == EINVAL)
+                is_a_tty = 0;
+            else
+                /*
+                 * Solaris can return ENXIO.
+                 * This should be ok
+                 */
+                if ((*std::platform::errnoLocation()) == ENXIO)
+                    is_a_tty = 0;
+                else
+                    /*
+                     * Linux can return EIO.
+                     * This should be ok
+                     */
+                    if ((*std::platform::errnoLocation()) == EIO)
+                        is_a_tty = 0;
+                    else
+                        /*
+                         * Linux can return EPERM (Operation not permitted),
+                         * e.g. if a daemon executes openssl via fork()+execve()
+                         * This should be ok
+                         */
+                        if ((*std::platform::errnoLocation()) == EPERM)
+                            is_a_tty = 0;
+                        else
+                            /*
+                             * MacOS X returns ENODEV (Operation not supported by device),
+                             * which seems appropriate.
+                             */
+                            if ((*std::platform::errnoLocation()) == ENODEV)
+                                is_a_tty = 0;
+                            else
+                            {
+                                (ERR_new(),                                                           ERR_set_debug("ui_openssl.c", 457, "open_console"),          ERR_set_error)(40, 108,
+                                    "errno=%d", (*std::platform::errnoLocation()));
+                                return 0;
+                            }
+    }
+    return 1;
+}
+
+private int noecho_console([[maybe_unused]] UI *ui)
+{
+    memcpy(&(tty_new), &(tty_orig), sizeof(tty_orig));
+    tty_new.c_lflag &= ~ECHO;
+
+    if (is_a_tty && (tcsetattr(fileno(tty_in), TCSANOW, &tty_new) == -1))
+        return 0;
+    return 1;
+}
+
+private int echo_console([[maybe_unused]] UI *ui)
+{
+    memcpy(&(tty_new), &(tty_orig), sizeof(tty_orig));
+    if (is_a_tty && (tcsetattr(fileno(tty_in), TCSANOW, &tty_new) == -1))
+        return 0;
+    return 1;
+}
+
+private int close_console(UI *ui)
+{
+    int ret = 1;
+
+    if (tty_in != stdin)
+        fclose(tty_in);
+    if (tty_out != stderr)
+        fclose(tty_out);
+    CRYPTO_THREAD_unlock(ui->lock);
+
+    return ret;
+}
+
+/* Internal functions to handle signals and act on them */
+private void pushsig(void)
+{
+    int i;
+    struct sigaction sa;
+
+    memset(&sa, 0, sizeof(sa));
+    sa.__sigaction_handler.sa_handler = recsig;
+
+    for (i = 1; i < NX509_SIG; i++) {
+        if (i == SIGUSR1)
+            continue;
+        if (i == SIGUSR2)
+            continue;
+        if (i == SIGKILL) /* We can't make any action on that. */
+            continue;
+        sigaction(i, &sa, &savsig[i]);
+    }
+
+    signal(SIGWINCH, nullptr);
+}
+
+private void popsig(void)
+{
+    int i;
+    for (i = 1; i < NX509_SIG; i++) {
+        if (i == SIGUSR1)
+            continue;
+        if (i == SIGUSR2)
+            continue;
+        sigaction(i, &savsig[i], nullptr);
+    }
+}
+
+private void recsig(int i) { intr_signal = i; }
+
+/* Internal functions specific for Windows */
+
+private UI_METHOD ui_openssl = {
+    (char*)"OpenSSL default user interface",
+    open_console,
+    write_string,
+    nullptr, /* No flusher is needed for command lines */
+    read_string,
+    close_console,
+    nullptr
+};
+
+/* The method with all the built-in console thingies */
+extern "C" UI_METHOD *UI_OpenSSL(void)
+{
+    return &ui_openssl;
+}
+
+private const UI_METHOD *default_UI_meth = &ui_openssl;
+
+extern "C" void UI_set_default_method(const UI_METHOD *meth)
+{
+    default_UI_meth = meth;
+}
+
+extern "C" const UI_METHOD *UI_get_default_method(void)
+{
+    return default_UI_meth;
+}

@@ -1,0 +1,157 @@
+/*
+ * Copyright 1995-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" int ssl3_do_change_cipher_spec(SSL_CONNECTION *s)
+{
+    int i;
+    SSL *ssl = (&(s)->ssl);
+
+    if (s->server)
+        i = (0x020 | 0x001);
+    else
+        i = (0x010 | 0x001);
+
+    if (s->s3.tmp.key_block == nullptr) {
+        if (s->session == nullptr || s->session->master_key_length == 0) {
+            /* might happen if dtls1_read_bytes() calls this */
+            (ERR_new(),                                                           ERR_set_debug("s3_msg.c", 26, "ssl3_do_change_cipher_spec"),          ERR_set_error)((20), (133), nullptr);
+            return 0;
+        }
+
+        s->session->cipher = s->s3.tmp.new_cipher;
+        if (!ssl->method->ssl3_enc->setup_key_block(s)) {
+            /* SSLfatal() already called */
+            return 0;
+        }
+    }
+
+    if (!ssl->method->ssl3_enc->change_cipher_state(s, i)) {
+        /* SSLfatal() already called */
+        return 0;
+    }
+
+    return 1;
+}
+
+extern "C" int ssl3_send_alert(SSL_CONNECTION *s, int level, int desc)
+{
+    SSL *ssl = (&(s)->ssl);
+
+    /* Map tls/ssl alert value to correct one */
+    if (((!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000) || (s)->early_data_state == SSL_EARLY_DATA_CONNECTING || (s)->early_data_state == SSL_EARLY_DATA_CONNECT_RETRY || (s)->early_data_state == SSL_EARLY_DATA_WRITING || (s)->early_data_state == SSL_EARLY_DATA_WRITE_RETRY || (s)->hello_retry_request == ssl_connection_st::SSL_HRR_PENDING))
+        desc = tls13_alert_code(desc);
+    else
+        desc = ssl->method->ssl3_enc->alert_value(desc);
+    if (s->version == 0x0300 && desc == 70)
+        desc = 40; /* SSL 3.0 does not have
+                                          * protocol_version alerts */
+    if (desc < 0)
+        return -1;
+    if (s->shutdown & 1 && desc != 0)
+        return -1;
+    /* If a fatal one, remove from cache */
+    if ((level == 2) && (s->session != nullptr))
+        SSL_CTX_remove_session(s->session_ctx, s->session);
+
+    s->s3.alert_dispatch = 1;
+    s->s3.send_alert[0] = level;
+    s->s3.send_alert[1] = desc;
+    if (!RECORD_LAYER_write_pending(&s->rlayer)) {
+        /* data still being written out? */
+        return ssl->method->ssl_dispatch_alert(ssl);
+    }
+    /*
+     * else data is still being written out, we will get written some time in
+     * the future
+     */
+    return -1;
+}
+
+extern "C" int ssl3_dispatch_alert(SSL *s)
+{
+    int i, j;
+    void (*cb)(const SSL *ssl, int type, int val) = nullptr;
+    SSL_CONNECTION *sc = ((s) == nullptr ? nullptr : ((s)->type == 0 ? ( SSL_CONNECTION *)(s) : (((((s)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(s)) : nullptr)));
+    OSSL_RECORD_TEMPLATE templ;
+
+    if (sc == nullptr)
+        return -1;
+
+    if (sc->rlayer.wrlmethod == nullptr) {
+        /* No write record layer so we can't sent and alert. We just ignore it */
+        sc->s3.alert_dispatch = 0;
+        return 1;
+    }
+
+    templ.type = 21;
+    templ.version = (sc->version == 0x0304) ? 0x0303
+                                                    : sc->version;
+    if (SSL_get_state(s) == TLS_ST_CW_CLNT_HELLO
+        && !sc->renegotiate
+        && ((SSL_version(s) >> 8) == 0x03 ? SSL_version(s) : 0) > 0x0301
+        && sc->hello_retry_request == ssl_connection_st::SSL_HRR_NONE) {
+        templ.version = 0x0301;
+    }
+    templ.buf = &sc->s3.send_alert[0];
+    templ.buflen = 2;
+
+    if (RECORD_LAYER_write_pending(&sc->rlayer)) {
+        if (sc->s3.alert_dispatch != 2) {
+            /*
+             * We have a write pending but it wasn't from a previous call to
+             * this function! Can we ever get here? Maybe via API misuse??
+             * Give up.
+             */
+            sc->s3.alert_dispatch = 0;
+            return -1;
+        }
+        /* Retry what we've already got pending */
+        i = ossl_tls_handle_rlayer_return(sc, 1, sc->rlayer.wrlmethod->retry_write_records(sc->rlayer.wrl), (char*)"s3_msg.c", 118)
+;
+        if (i <= 0) {
+            /* Could be NBIO. Keep alert_dispatch as SSL_ALERT_DISPATCH_RETRY */
+            return -1;
+        }
+        sc->rlayer.wpend_tot = 0;
+        sc->s3.alert_dispatch = 0;
+        return 1;
+    }
+
+    i = ossl_tls_handle_rlayer_return(sc, 1, sc->rlayer.wrlmethod->write_records(sc->rlayer.wrl, &templ, 1), (char*)"s3_msg.c", 129)
+;
+
+    if (i <= 0) {
+        sc->s3.alert_dispatch = 2;
+        sc->rlayer.wpend_tot = templ.buflen;
+        sc->rlayer.wpend_type = templ.type;
+        sc->rlayer.wpend_buf = templ.buf;
+    } else {
+        /*
+         * Alert sent to BIO - now flush. If the message does not get sent due
+         * to non-blocking IO, we will not worry too much.
+         */
+        (void)(int)BIO_ctrl(sc->wbio, 11, 0, nullptr);
+        sc->s3.alert_dispatch = 0;
+
+        if (sc->msg_callback)
+            sc->msg_callback(1, sc->version, 21, sc->s3.send_alert,
+                2, s, sc->msg_callback_arg);
+
+        if (sc->info_callback != nullptr)
+            cb = sc->info_callback;
+        else if (s->ctx->info_callback != nullptr)
+            cb = s->ctx->info_callback;
+
+        if (cb != nullptr) {
+            j = (sc->s3.send_alert[0] << 8) | sc->s3.send_alert[1];
+            cb(s, (0x4000 | 0x08), j);
+        }
+    }
+    return i;
+}

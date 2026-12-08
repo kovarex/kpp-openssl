@@ -1,0 +1,955 @@
+/*
+ * Copyright 2015-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * This file implements the SSL/TLS/DTLS state machines.
+ *
+ * There are two primary state machines:
+ *
+ * 1) Message flow state machine
+ * 2) Handshake state machine
+ *
+ * The Message flow state machine controls the reading and sending of messages
+ * including handling of non-blocking IO events, flushing of the underlying
+ * write BIO, handling unexpected messages, etc. It is itself broken into two
+ * separate sub-state machines which control reading and writing respectively.
+ *
+ * The Handshake state machine keeps track of the current SSL/TLS handshake
+ * state. Transitions of the handshake state are the result of events that
+ * occur within the Message flow state machine.
+ *
+ * Overall it looks like this:
+ *
+ * ---------------------------------------------            -------------------
+ * |                                           |            |                 |
+ * | Message flow state machine                |            |                 |
+ * |                                           |            |                 |
+ * | -------------------- -------------------- | Transition | Handshake state |
+ * | | MSG_FLOW_READING | | MSG_FLOW_WRITING | | Event      | machine         |
+ * | | sub-state        | | sub-state        | |----------->|                 |
+ * | | machine for      | | machine for      | |            |                 |
+ * | | reading messages | | writing messages | |            |                 |
+ * | -------------------- -------------------- |            |                 |
+ * |                                           |            |                 |
+ * ---------------------------------------------            -------------------
+ *
+ */
+
+/* Sub state machine return values */
+private typedef enum {
+    /* Something bad happened or NBIO */
+    SUB_STATE_ERROR,
+    /* Sub state finished go to the next sub state */
+    SUB_STATE_FINISHED,
+    /* Sub state finished and handshake was completed */
+    SUB_STATE_END_HANDSHAKE
+} SUB_STATE_RETURN;
+
+extern "C" OSSL_HANDSHAKE_STATE SSL_get_state(const SSL *ssl)
+{
+    const SSL_CONNECTION *sc = ((ssl) == nullptr ? nullptr : ((ssl)->type == 0 ? (const SSL_CONNECTION *)(ssl) : (((((ssl)->type) & 0x80) != 0) ? (const SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(ssl)) : nullptr)));
+
+    if (sc == nullptr)
+        return TLS_ST_BEFORE;
+
+    return sc->statem.hand_state;
+}
+
+extern "C" int SSL_in_init(const SSL *s)
+{
+    const SSL_CONNECTION *sc = ((s) == nullptr ? nullptr : ((s)->type == 0 ? (const SSL_CONNECTION *)(s) : (((((s)->type) & 0x80) != 0) ? (const SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(s)) : nullptr)));
+
+    if (sc == nullptr)
+        return 0;
+
+    return sc->statem.in_init;
+}
+
+extern "C" int SSL_is_init_finished(const SSL *s)
+{
+    const SSL_CONNECTION *sc = ((s) == nullptr ? nullptr : ((s)->type == 0 ? (const SSL_CONNECTION *)(s) : (((((s)->type) & 0x80) != 0) ? (const SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(s)) : nullptr)));
+
+    if (sc == nullptr)
+        return 0;
+
+    return !(sc->statem.in_init) && (sc->statem.hand_state == TLS_ST_OK);
+}
+
+extern "C" int SSL_in_before(const SSL *s)
+{
+    const SSL_CONNECTION *sc = ((s) == nullptr ? nullptr : ((s)->type == 0 ? (const SSL_CONNECTION *)(s) : (((((s)->type) & 0x80) != 0) ? (const SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(s)) : nullptr)));
+
+    if (sc == nullptr)
+        return 0;
+
+    /*
+     * Historically being "in before" meant before anything had happened. In the
+     * current code though we remain in the "before" state for a while after we
+     * have started the handshake process (e.g. as a server waiting for the
+     * first message to arrive). There "in before" is taken to mean "in before"
+     * and not started any handshake process yet.
+     */
+    return (sc->statem.hand_state == TLS_ST_BEFORE)
+        && (sc->statem.state == MSG_FLOW_UNINITED);
+}
+
+extern "C" OSSL_HANDSHAKE_STATE ossl_statem_get_state(SSL_CONNECTION *s)
+{
+    return s != nullptr ? s->statem.hand_state : TLS_ST_BEFORE;
+}
+
+/*
+ * Clear the state machine state and reset back to MSG_FLOW_UNINITED
+ */
+extern "C" void ossl_statem_clear(SSL_CONNECTION *s)
+{
+    s->statem.state = MSG_FLOW_UNINITED;
+    s->statem.hand_state = TLS_ST_BEFORE;
+    ossl_statem_set_in_init(s, 1);
+    s->statem.no_cert_verify = 0;
+}
+
+/*
+ * Set the state machine up ready for a renegotiation handshake
+ */
+extern "C" void ossl_statem_set_renegotiate(SSL_CONNECTION *s)
+{
+    ossl_statem_set_in_init(s, 1);
+    s->statem.request_state = TLS_ST_SW_HELLO_REQ;
+}
+
+extern "C" void ossl_statem_send_fatal(SSL_CONNECTION *s, int al)
+{
+    /* We shouldn't call SSLfatal() twice. Once is enough */
+    if (s->statem.in_init && s->statem.state == MSG_FLOW_ERROR)
+        return;
+    ossl_statem_set_in_init(s, 1);
+    s->statem.state = MSG_FLOW_ERROR;
+    if (al != -1 && s->rlayer.wrlmethod != nullptr)
+        ssl3_send_alert(s, 2, al);
+}
+
+/*
+ * Error reporting building block that's used instead of ERR_set_error().
+ * In addition to what ERR_set_error() does, this puts the state machine
+ * into an error state and sends an alert if appropriate.
+ * This is a permanent error for the current connection.
+ */
+extern "C" void ossl_statem_fatal(SSL_CONNECTION *s, int al, int reason,
+    const char *fmt, ...)
+{
+    va_list args;
+
+    va_start(args, fmt);
+    ERR_vset_error(20, reason, fmt, args);
+    va_end(args);
+
+    ossl_statem_send_fatal(s, al);
+}
+
+/*
+ * This macro should only be called if we are already expecting to be in
+ * a fatal error state. We verify that we are, and set it if not (this would
+ * indicate a bug).
+ */
+
+/*
+ * Discover whether the current connection is in the error state.
+ *
+ * Valid return values are:
+ *   1: Yes
+ *   0: No
+ */
+extern "C" int ossl_statem_in_error(const SSL_CONNECTION *s)
+{
+    if (s->statem.state == MSG_FLOW_ERROR)
+        return 1;
+
+    return 0;
+}
+
+extern "C" void ossl_statem_set_in_init(SSL_CONNECTION *s, int init)
+{
+    s->statem.in_init = init;
+    if (s->rlayer.rrlmethod != nullptr && s->rlayer.rrlmethod->set_in_init != nullptr)
+        s->rlayer.rrlmethod->set_in_init(s->rlayer.rrl, init);
+}
+
+extern "C" int ossl_statem_get_in_handshake(SSL_CONNECTION *s)
+{
+    return s->statem.in_handshake;
+}
+
+extern "C" void ossl_statem_set_in_handshake(SSL_CONNECTION *s, int inhand)
+{
+    if (inhand)
+        s->statem.in_handshake++;
+    else
+        s->statem.in_handshake--;
+}
+
+/* Are we in a sensible state to skip over unreadable early data? */
+extern "C" int ossl_statem_skip_early_data(SSL_CONNECTION *s)
+{
+    if (s->ext.early_data != 1)
+        return 0;
+
+    if (!s->server
+        || s->statem.hand_state != TLS_ST_EARLY_DATA
+        || s->hello_retry_request == ssl_connection_st::SSL_HRR_COMPLETE)
+        return 0;
+
+    return 1;
+}
+
+/*
+ * Called when we are in SSL_read*(), SSL_write*(), or SSL_accept()
+ * /SSL_connect()/SSL_do_handshake(). Used to test whether we are in an early
+ * data state and whether we should attempt to move the handshake on if so.
+ * |sending| is 1 if we are attempting to send data (SSL_write*()), 0 if we are
+ * attempting to read data (SSL_read*()), or -1 if we are in SSL_do_handshake()
+ * or similar.
+ */
+extern "C" int ossl_statem_check_finish_init(SSL_CONNECTION *s, int sending)
+{
+    if (sending == -1) {
+        if (s->statem.hand_state == TLS_ST_PENDING_EARLY_DATA_END
+            || s->statem.hand_state == TLS_ST_EARLY_DATA) {
+            ossl_statem_set_in_init(s, 1);
+            if (s->early_data_state == SSL_EARLY_DATA_WRITE_RETRY) {
+                /*
+                 * SSL_connect() or SSL_do_handshake() has been called directly.
+                 * We don't allow any more writing of early data.
+                 */
+                s->early_data_state = SSL_EARLY_DATA_FINISHED_WRITING;
+            }
+        }
+    } else if (!s->server) {
+        if ((sending && (s->statem.hand_state == TLS_ST_PENDING_EARLY_DATA_END || s->statem.hand_state == TLS_ST_EARLY_DATA)
+                && s->early_data_state != SSL_EARLY_DATA_WRITING)
+            || (!sending && s->statem.hand_state == TLS_ST_EARLY_DATA)) {
+            ossl_statem_set_in_init(s, 1);
+            /*
+             * SSL_write() has been called directly. We don't allow any more
+             * writing of early data.
+             */
+            if (sending && s->early_data_state == SSL_EARLY_DATA_WRITE_RETRY)
+                s->early_data_state = SSL_EARLY_DATA_FINISHED_WRITING;
+        }
+    } else {
+        if (s->early_data_state == SSL_EARLY_DATA_FINISHED_READING
+            && s->statem.hand_state == TLS_ST_EARLY_DATA)
+            ossl_statem_set_in_init(s, 1);
+    }
+    return 1;
+}
+
+extern "C" void ossl_statem_set_hello_verify_done(SSL_CONNECTION *s)
+{
+    s->statem.state = MSG_FLOW_UNINITED;
+    ossl_statem_set_in_init(s, 1);
+    /*
+     * This will get reset (briefly) back to TLS_ST_BEFORE when we enter
+     * state_machine() because |state| is MSG_FLOW_UNINITED, but until then any
+     * calls to SSL_in_before() will return false. Also calls to
+     * SSL_state_string() and SSL_state_string_long() will return something
+     * sensible.
+     */
+    s->statem.hand_state = TLS_ST_SR_CLNT_HELLO;
+}
+
+extern "C" int ossl_statem_connect(SSL *s)
+{
+    SSL_CONNECTION *sc = ((s) == nullptr ? nullptr : ((s)->type == 0 ? ( SSL_CONNECTION *)(s) : (((((s)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(s)) : nullptr)));
+
+    if (sc == nullptr)
+        return -1;
+
+    return state_machine(sc, 0);
+}
+
+extern "C" int ossl_statem_accept(SSL *s)
+{
+    SSL_CONNECTION *sc = ((s) == nullptr ? nullptr : ((s)->type == 0 ? ( SSL_CONNECTION *)(s) : (((((s)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(s)) : nullptr)));
+
+    if (sc == nullptr)
+        return -1;
+
+    return state_machine(sc, 1);
+}
+
+private typedef void (*info_cb)(const SSL *, int, int);
+
+private info_cb get_callback(SSL_CONNECTION *s)
+{
+    SSL_CTX *sctx = ((s)->ssl.ctx);
+
+    if (s->info_callback != nullptr)
+        return s->info_callback;
+    else if (sctx->info_callback != nullptr)
+        return sctx->info_callback;
+
+    return nullptr;
+}
+
+/*
+ * The main message flow state machine. We start in the MSG_FLOW_UNINITED or
+ * MSG_FLOW_FINISHED state and finish in MSG_FLOW_FINISHED. Valid states and
+ * transitions are as follows:
+ *
+ * MSG_FLOW_UNINITED     MSG_FLOW_FINISHED
+ *        |                       |
+ *        +-----------------------+
+ *        v
+ * MSG_FLOW_WRITING <---> MSG_FLOW_READING
+ *        |
+ *        V
+ * MSG_FLOW_FINISHED
+ *        |
+ *        V
+ *    [SUCCESS]
+ *
+ * We may exit at any point due to an error or NBIO event. If an NBIO event
+ * occurs then we restart at the point we left off when we are recalled.
+ * MSG_FLOW_WRITING and MSG_FLOW_READING have sub-state machines associated with them.
+ *
+ * In addition to the above there is also the MSG_FLOW_ERROR state. We can move
+ * into that state at any point in the event that an irrecoverable error occurs.
+ *
+ * Valid return values are:
+ *   1: Success
+ * <=0: NBIO or error
+ */
+private int state_machine(SSL_CONNECTION *s, int server)
+{
+    BUF_MEM *buf = nullptr;
+    void (*cb)(const SSL *ssl, int type, int val) = nullptr;
+    OSSL_STATEM *st = &s->statem;
+    int ret = -1;
+    int ssret;
+    SSL *ssl = (&(s)->ssl);
+    SSL *ussl = ((s)->user_ssl);
+
+    if (st->state == MSG_FLOW_ERROR) {
+        /* Shouldn't have been called if we're already in the error state */
+        return -1;
+    }
+
+    ERR_clear_error();
+    (*std::platform::errnoLocation()) = 0;
+
+    cb = get_callback(s);
+
+    st->in_handshake++;
+    if (!SSL_in_init(ssl) || SSL_in_before(ssl)) {
+        /*
+         * If we are stateless then we already called SSL_clear() - don't do
+         * it again and clear the STATELESS flag itself.
+         */
+        if ((s->s3.flags & 0x0800) == 0 && !SSL_clear(ssl))
+            return -1;
+    }
+
+    /* Initialise state machine */
+    if (st->state == MSG_FLOW_UNINITED
+        || st->state == MSG_FLOW_FINISHED) {
+        if (st->state == MSG_FLOW_UNINITED) {
+            st->hand_state = TLS_ST_BEFORE;
+            st->request_state = TLS_ST_BEFORE;
+        }
+
+        s->server = server;
+        if (cb != nullptr) {
+            if (((s)->s3.tmp.finish_md_len == 0 || (s)->s3.tmp.peer_finish_md_len == 0) || !(!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000))
+                cb(ussl, 0x10, 1);
+        }
+
+        /*
+         * Fatal errors in this block don't send an alert because we have
+         * failed to even initialise properly. Sending an alert is probably
+         * doomed to failure.
+         */
+
+        if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
+            if ((s->version & 0xff00) != (0xFEFF & 0xff00) && (server || (s->version & 0xff00) != (0x0100 & 0xff00))) {
+                (ERR_new(),                                                           ERR_set_debug("statem.c", 417, "state_machine"),          ossl_statem_fatal)((s), (-1), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                goto end;
+            }
+        } else {
+            if ((s->version >> 8) != 0x03) {
+                (ERR_new(),                                                           ERR_set_debug("statem.c", 422, "state_machine"),          ossl_statem_fatal)((s), (-1), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                goto end;
+            }
+        }
+
+        if (!ssl_security(s, (9 | 0), 0, s->version, nullptr)) {
+            (ERR_new(),                                                           ERR_set_debug("statem.c", 428, "state_machine"),          ossl_statem_fatal)((s), (-1), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            goto end;
+        }
+
+        if (s->init_buf == nullptr) {
+            if ((buf = BUF_MEM_new()) == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("statem.c", 434, "state_machine"),          ossl_statem_fatal)((s), (-1), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                goto end;
+            }
+            if (!BUF_MEM_grow(buf, 16384)) {
+                (ERR_new(),                                                           ERR_set_debug("statem.c", 438, "state_machine"),          ossl_statem_fatal)((s), (-1), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                goto end;
+            }
+            s->init_buf = buf;
+            buf = nullptr;
+        }
+
+        s->init_num = 0;
+
+        /*
+         * Should have been reset by tls_process_finished, too.
+         */
+        s->s3.change_cipher_spec = 0;
+
+        /*
+         * Ok, we now need to push on a buffering BIO ...but not with
+         * SCTP
+         */
+            if (!ssl_init_wbio_buffer(s)) {
+                (ERR_new(),                                                           ERR_set_debug("statem.c", 460, "state_machine"),          ossl_statem_fatal)((s), (-1), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                goto end;
+            }
+
+        if ((SSL_in_before(ssl))
+            || s->renegotiate) {
+            if (!tls_setup_handshake(s)) {
+                /* SSLfatal() already called */
+                goto end;
+            }
+
+            if (((s)->s3.tmp.finish_md_len == 0 || (s)->s3.tmp.peer_finish_md_len == 0))
+                st->read_state_first_init = 1;
+        }
+
+        st->state = MSG_FLOW_WRITING;
+        init_write_state_machine(s);
+    }
+
+    while (st->state != MSG_FLOW_FINISHED) {
+        if (st->state == MSG_FLOW_READING) {
+            ssret = read_state_machine(s);
+            if (ssret == SUB_STATE_FINISHED) {
+                st->state = MSG_FLOW_WRITING;
+                init_write_state_machine(s);
+            } else {
+                /* NBIO or error */
+                goto end;
+            }
+        } else if (st->state == MSG_FLOW_WRITING) {
+            ssret = write_state_machine(s);
+            if (ssret == SUB_STATE_FINISHED) {
+                st->state = MSG_FLOW_READING;
+                init_read_state_machine(s);
+            } else if (ssret == SUB_STATE_END_HANDSHAKE) {
+                st->state = MSG_FLOW_FINISHED;
+            } else {
+                /* NBIO or error */
+                goto end;
+            }
+        } else {
+            /* Error */
+            if (!__builtin_expect(!!(((s)->statem.in_init && (s)->statem.state == MSG_FLOW_ERROR) != 0), 1)) (ERR_new(),                                                           ERR_set_debug("statem.c", 502, "state_machine"),          ossl_statem_fatal)((s), (80), (256), nullptr);
+            (ERR_new(),                                                           ERR_set_debug("statem.c", 503, "state_machine"),          ERR_set_error)((20), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            goto end;
+        }
+    }
+
+    ret = 1;
+
+end:
+    st->in_handshake--;
+
+    BUF_MEM_free(buf);
+    if (cb != nullptr) {
+        if (server)
+            cb(ussl, (0x2000 | 0x02), ret);
+        else
+            cb(ussl, (0x1000 | 0x02), ret);
+    }
+    return ret;
+}
+
+/*
+ * Initialise the MSG_FLOW_READING sub-state machine
+ */
+private void init_read_state_machine(SSL_CONNECTION *s)
+{
+    OSSL_STATEM *st = &s->statem;
+
+    st->read_state = READ_STATE_HEADER;
+}
+
+/*
+ * This function implements the sub-state machine when the message flow is in
+ * MSG_FLOW_READING. The valid sub-states and transitions are:
+ *
+ * READ_STATE_HEADER <--+<-------------+
+ *        |             |              |
+ *        v             |              |
+ * READ_STATE_BODY -----+-->READ_STATE_POST_PROCESS
+ *        |                            |
+ *        +----------------------------+
+ *        v
+ * [SUB_STATE_FINISHED]
+ *
+ * READ_STATE_HEADER has the responsibility for reading in the message header
+ * and transitioning the state of the handshake state machine.
+ *
+ * READ_STATE_BODY reads in the rest of the message and then subsequently
+ * processes it.
+ *
+ * READ_STATE_POST_PROCESS is an optional step that may occur if some post
+ * processing activity performed on the message may block.
+ *
+ * Any of the above states could result in an NBIO event occurring in which case
+ * control returns to the calling application. When this function is recalled we
+ * will resume in the same state where we left off.
+ */
+private SUB_STATE_RETURN read_state_machine(SSL_CONNECTION *s)
+{
+    OSSL_STATEM *st = &s->statem;
+    int ret, mt;
+    size_t len = 0;
+    int (*transition)(SSL_CONNECTION *s, int mt);
+    PACKET pkt;
+    MSG_PROCESS_RETURN (*process_message)(SSL_CONNECTION *s, PACKET *pkt);
+    WORK_STATE (*post_process_message)(SSL_CONNECTION *s, WORK_STATE wst);
+    size_t (*max_message_size)(SSL_CONNECTION *s);
+    void (*cb)(const SSL *ssl, int type, int val) = nullptr;
+    SSL *ssl = ((s)->user_ssl);
+
+    cb = get_callback(s);
+
+    if (s->server) {
+        transition = ossl_statem_server_read_transition;
+        process_message = ossl_statem_server_process_message;
+        max_message_size = ossl_statem_server_max_message_size;
+        post_process_message = ossl_statem_server_post_process_message;
+    } else {
+        transition = ossl_statem_client_read_transition;
+        process_message = ossl_statem_client_process_message;
+        max_message_size = ossl_statem_client_max_message_size;
+        post_process_message = ossl_statem_client_post_process_message;
+    }
+
+    if (st->read_state_first_init) {
+        s->first_packet = 1;
+        st->read_state_first_init = 0;
+    }
+
+    while (1) {
+        switch (st->read_state) {
+        case READ_STATE_HEADER:
+            /* Get the state the peer wants to move to */
+            if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
+                /*
+                 * In DTLS we get the whole message in one go - header and body
+                 */
+                ret = dtls_get_message(s, &mt);
+            } else {
+                ret = tls_get_message_header(s, &mt);
+            }
+
+            if (ret == 0) {
+                /* Could be non-blocking IO */
+                return SUB_STATE_ERROR;
+            }
+
+            if (cb != nullptr) {
+                /* Notify callback of an impending state change */
+                if (s->server)
+                    cb(ssl, (0x2000 | 0x01), 1);
+                else
+                    cb(ssl, (0x1000 | 0x01), 1);
+            }
+            /*
+             * Validate that we are allowed to move to the new state and move
+             * to that state if so
+             */
+            if (!transition(s, mt))
+                return SUB_STATE_ERROR;
+
+            if (s->s3.tmp.message_size > max_message_size(s)) {
+                (ERR_new(),                                                           ERR_set_debug("statem.c", 635, "read_state_machine"),          ossl_statem_fatal)((s), (47), (152), nullptr);
+                return SUB_STATE_ERROR;
+            }
+
+            st->read_state = READ_STATE_BODY;
+            /* Fall through */
+
+            fallthrough;
+        case READ_STATE_BODY:
+            if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
+                /*
+                 * Actually we already have the body, but we give DTLS the
+                 * opportunity to do any further processing.
+                 */
+                ret = dtls_get_message_body(s, &len);
+            } else {
+                ret = tls_get_message_body(s, &len);
+            }
+            if (ret == 0) {
+                /* Could be non-blocking IO */
+                return SUB_STATE_ERROR;
+            }
+
+            s->first_packet = 0;
+            if (!PACKET_buf_init(&pkt, (const unsigned char*)s->init_msg, len)) {
+                (ERR_new(),                                                           ERR_set_debug("statem.c", 660, "read_state_machine"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                return SUB_STATE_ERROR;
+            }
+            ret = process_message(s, &pkt);
+
+            /* Discard the packet data */
+            s->init_num = 0;
+
+            switch (ret) {
+            case MSG_PROCESS_ERROR:
+                if (!__builtin_expect(!!(((s)->statem.in_init && (s)->statem.state == MSG_FLOW_ERROR) != 0), 1)) (ERR_new(),                                                           ERR_set_debug("statem.c", 670, "read_state_machine"),          ossl_statem_fatal)((s), (80), (256), nullptr);
+                return SUB_STATE_ERROR;
+
+            case MSG_PROCESS_FINISHED_READING:
+                if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
+                    dtls1_stop_timer(s);
+                }
+                return SUB_STATE_FINISHED;
+
+            case MSG_PROCESS_CONTINUE_PROCESSING:
+                st->read_state = READ_STATE_POST_PROCESS;
+                st->read_state_work = WORK_MORE_A;
+
+            default:
+                st->read_state = READ_STATE_HEADER;
+            }
+
+        case READ_STATE_POST_PROCESS:
+            st->read_state_work = post_process_message(s, st->read_state_work);
+            switch (st->read_state_work) {
+            case WORK_ERROR:
+                if (!__builtin_expect(!!(((s)->statem.in_init && (s)->statem.state == MSG_FLOW_ERROR) != 0), 1)) (ERR_new(),                                                           ERR_set_debug("statem.c", 694, "read_state_machine"),          ossl_statem_fatal)((s), (80), (256), nullptr);
+                /* Fall through */
+                fallthrough;
+            case WORK_MORE_A, WORK_MORE_B, WORK_MORE_C:
+                return SUB_STATE_ERROR;
+
+            case WORK_FINISHED_CONTINUE:
+                st->read_state = READ_STATE_HEADER;
+
+            case WORK_FINISHED_SWAP, WORK_FINISHED_STOP:
+                if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
+                    dtls1_stop_timer(s);
+                }
+                return SUB_STATE_FINISHED;
+            }
+
+        default:
+            /* Shouldn't happen */
+            (ERR_new(),                                                           ERR_set_debug("statem.c", 716, "read_state_machine"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return SUB_STATE_ERROR;
+        }
+    }
+}
+
+/*
+ * Send a previously constructed message to the peer.
+ */
+private int statem_do_write(SSL_CONNECTION *s)
+{
+    OSSL_STATEM *st = &s->statem;
+
+    if (st->hand_state == TLS_ST_CW_CHANGE
+        || st->hand_state == TLS_ST_SW_CHANGE) {
+        if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8))
+            return dtls1_do_write(s, 20);
+        else
+            return ssl3_do_write(s, 20);
+    } else {
+        return (&(s)->ssl)->method->ssl3_enc->do_write(s);
+    }
+}
+
+/*
+ * Initialise the MSG_FLOW_WRITING sub-state machine
+ */
+private void init_write_state_machine(SSL_CONNECTION *s)
+{
+    OSSL_STATEM *st = &s->statem;
+
+    st->write_state = WRITE_STATE_TRANSITION;
+}
+
+/*
+ * This function implements the sub-state machine when the message flow is in
+ * MSG_FLOW_WRITING. The valid sub-states and transitions are:
+ *
+ * +-> WRITE_STATE_TRANSITION ------> [SUB_STATE_FINISHED]
+ * |             |
+ * |             v
+ * |      WRITE_STATE_PRE_WORK -----> [SUB_STATE_END_HANDSHAKE]
+ * |             |
+ * |             v
+ * |       WRITE_STATE_SEND
+ * |             |
+ * |             v
+ * |     WRITE_STATE_POST_WORK
+ * |             |
+ * +-------------+
+ *
+ * WRITE_STATE_TRANSITION transitions the state of the handshake state machine
+
+ * WRITE_STATE_PRE_WORK performs any work necessary to prepare the later
+ * sending of the message. This could result in an NBIO event occurring in
+ * which case control returns to the calling application. When this function
+ * is recalled we will resume in the same state where we left off.
+ *
+ * WRITE_STATE_SEND sends the message and performs any work to be done after
+ * sending.
+ *
+ * WRITE_STATE_POST_WORK performs any work necessary after the sending of the
+ * message has been completed. As for WRITE_STATE_PRE_WORK this could also
+ * result in an NBIO event.
+ */
+private SUB_STATE_RETURN write_state_machine(SSL_CONNECTION *s)
+{
+    OSSL_STATEM *st = &s->statem;
+    int ret;
+    WRITE_TRAN (*transition)(SSL_CONNECTION *s);
+    WORK_STATE (*pre_work)(SSL_CONNECTION *s, WORK_STATE wst);
+    WORK_STATE (*post_work)(SSL_CONNECTION *s, WORK_STATE wst);
+    int (*get_construct_message_f)(SSL_CONNECTION *s,
+        CON_FUNC_RETURN (**confunc)(SSL_CONNECTION *s,
+            WPACKET *pkt),
+        int *mt);
+    void (*cb)(const SSL *ssl, int type, int val) = nullptr;
+    CON_FUNC_RETURN (*confunc)(SSL_CONNECTION *s, WPACKET *pkt);
+    int mt;
+    WPACKET pkt;
+    SSL *ssl = ((s)->user_ssl);
+
+    cb = get_callback(s);
+
+    if (s->server) {
+        transition = ossl_statem_server_write_transition;
+        pre_work = ossl_statem_server_pre_work;
+        post_work = ossl_statem_server_post_work;
+        get_construct_message_f = ossl_statem_server_construct_message;
+    } else {
+        transition = ossl_statem_client_write_transition;
+        pre_work = ossl_statem_client_pre_work;
+        post_work = ossl_statem_client_post_work;
+        get_construct_message_f = ossl_statem_client_construct_message;
+    }
+
+    while (1) {
+        switch (st->write_state) {
+        case WRITE_STATE_TRANSITION:
+            if (cb != nullptr) {
+                /* Notify callback of an impending state change */
+                if (s->server)
+                    cb(ssl, (0x2000 | 0x01), 1);
+                else
+                    cb(ssl, (0x1000 | 0x01), 1);
+            }
+            switch (transition(s)) {
+            case WRITE_TRAN_CONTINUE:
+                st->write_state = WRITE_STATE_PRE_WORK;
+                st->write_state_work = WORK_MORE_A;
+
+            case WRITE_TRAN_FINISHED:
+                return SUB_STATE_FINISHED;
+
+            case WRITE_TRAN_ERROR:
+                if (!__builtin_expect(!!(((s)->statem.in_init && (s)->statem.state == MSG_FLOW_ERROR) != 0), 1)) (ERR_new(),                                                           ERR_set_debug("statem.c", 832, "write_state_machine"),          ossl_statem_fatal)((s), (80), (256), nullptr);
+                return SUB_STATE_ERROR;
+            }
+
+        case WRITE_STATE_PRE_WORK:
+            switch (st->write_state_work = pre_work(s, st->write_state_work)) {
+            case WORK_ERROR:
+                if (!__builtin_expect(!!(((s)->statem.in_init && (s)->statem.state == MSG_FLOW_ERROR) != 0), 1)) (ERR_new(),                                                           ERR_set_debug("statem.c", 840, "write_state_machine"),          ossl_statem_fatal)((s), (80), (256), nullptr);
+                /* Fall through */
+                fallthrough;
+            case WORK_MORE_A, WORK_MORE_B, WORK_MORE_C:
+                return SUB_STATE_ERROR;
+
+            case WORK_FINISHED_CONTINUE:
+                st->write_state = WRITE_STATE_SEND;
+
+            case WORK_FINISHED_SWAP:
+                return SUB_STATE_FINISHED;
+
+            case WORK_FINISHED_STOP:
+                return SUB_STATE_END_HANDSHAKE;
+            }
+            if (!get_construct_message_f(s, &confunc, &mt)) {
+                /* SSLfatal() already called */
+                return SUB_STATE_ERROR;
+            }
+            if (mt == -1) {
+                /* Skip construction and sending. This isn't a "real" state */
+                st->write_state = WRITE_STATE_POST_WORK;
+                st->write_state_work = WORK_MORE_A;
+                break;
+            }
+            if (!WPACKET_init(&pkt, s->init_buf)
+                || !(&(s)->ssl)->method->ssl3_enc->set_handshake_header((s), (&pkt), (mt))) {
+                WPACKET_cleanup(&pkt);
+                (ERR_new(),                                                           ERR_set_debug("statem.c", 870, "write_state_machine"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                return SUB_STATE_ERROR;
+            }
+            if (confunc != nullptr) {
+                CON_FUNC_RETURN tmpret;
+
+                tmpret = confunc(s, &pkt);
+                if (tmpret == CON_FUNC_ERROR) {
+                    WPACKET_cleanup(&pkt);
+                    if (!__builtin_expect(!!(((s)->statem.in_init && (s)->statem.state == MSG_FLOW_ERROR) != 0), 1)) (ERR_new(),                                                           ERR_set_debug("statem.c", 879, "write_state_machine"),          ossl_statem_fatal)((s), (80), (256), nullptr);
+                    return SUB_STATE_ERROR;
+                } else if (tmpret == CON_FUNC_DONT_SEND) {
+                    /*
+                     * The construction function decided not to construct the
+                     * message after all and continue. Skip sending.
+                     */
+                    WPACKET_cleanup(&pkt);
+                    st->write_state = WRITE_STATE_POST_WORK;
+                    st->write_state_work = WORK_MORE_A;
+                    break;
+                } /* else success */
+            }
+            if (!(&(s)->ssl)->method->ssl3_enc->close_construct_packet((s), (&pkt), (mt))
+                || !WPACKET_finish(&pkt)) {
+                WPACKET_cleanup(&pkt);
+                (ERR_new(),                                                           ERR_set_debug("statem.c", 895, "write_state_machine"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                return SUB_STATE_ERROR;
+            }
+
+            /* Fall through */
+
+            fallthrough;
+        case WRITE_STATE_SEND:
+            if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && st->use_timer) {
+                dtls1_start_timer(s);
+            }
+            ret = statem_do_write(s);
+            if (ret <= 0) {
+                return SUB_STATE_ERROR;
+            }
+            st->write_state = WRITE_STATE_POST_WORK;
+            st->write_state_work = WORK_MORE_A;
+            /* Fall through */
+
+            fallthrough;
+        case WRITE_STATE_POST_WORK:
+            switch (st->write_state_work = post_work(s, st->write_state_work)) {
+            case WORK_ERROR:
+                if (!__builtin_expect(!!(((s)->statem.in_init && (s)->statem.state == MSG_FLOW_ERROR) != 0), 1)) (ERR_new(),                                                           ERR_set_debug("statem.c", 916, "write_state_machine"),          ossl_statem_fatal)((s), (80), (256), nullptr);
+                /* Fall through */
+                fallthrough;
+            case WORK_MORE_A, WORK_MORE_B, WORK_MORE_C:
+                return SUB_STATE_ERROR;
+
+            case WORK_FINISHED_CONTINUE:
+                st->write_state = WRITE_STATE_TRANSITION;
+
+            case WORK_FINISHED_SWAP:
+                return SUB_STATE_FINISHED;
+
+            case WORK_FINISHED_STOP:
+                return SUB_STATE_END_HANDSHAKE;
+            }
+
+        default:
+            (ERR_new(),                                                           ERR_set_debug("statem.c", 936, "write_state_machine"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return SUB_STATE_ERROR;
+        }
+    }
+}
+
+/*
+ * Flush the write BIO
+ */
+extern "C" int statem_flush(SSL_CONNECTION *s)
+{
+    s->rwstate = 2;
+    if ((int)BIO_ctrl(s->wbio, 11, 0, nullptr) <= 0) {
+        return 0;
+    }
+    s->rwstate = 1;
+
+    return 1;
+}
+
+/*
+ * Called by the record layer to determine whether application data is
+ * allowed to be received in the current handshake state or not.
+ *
+ * Return values are:
+ *   1: Yes (application data allowed)
+ *   0: No (application data not allowed)
+ */
+extern "C" int ossl_statem_app_data_allowed(SSL_CONNECTION *s)
+{
+    OSSL_STATEM *st = &s->statem;
+
+    if (st->state == MSG_FLOW_UNINITED)
+        return 0;
+
+    if (!s->s3.in_read_app_data || (s->s3.total_renegotiations == 0))
+        return 0;
+
+    if (s->server) {
+        /*
+         * If we're a server and we haven't got as far as writing our
+         * ServerHello yet then we allow app data
+         */
+        if (st->hand_state == TLS_ST_BEFORE
+            || st->hand_state == TLS_ST_SR_CLNT_HELLO)
+            return 1;
+    } else {
+        /*
+         * If we're a client and we haven't read the ServerHello yet then we
+         * allow app data
+         */
+        if (st->hand_state == TLS_ST_CW_CLNT_HELLO)
+            return 1;
+    }
+
+    return 0;
+}
+
+/*
+ * This function returns 1 if TLS exporter is ready to export keying
+ * material, or 0 if otherwise.
+ */
+extern "C" int ossl_statem_export_allowed(SSL_CONNECTION *s)
+{
+    return s->s3.previous_server_finished_len != 0
+        && s->statem.hand_state != TLS_ST_SW_FINISHED;
+}
+
+/*
+ * Return 1 if early TLS exporter is ready to export keying material,
+ * or 0 if otherwise.
+ */
+extern "C" int ossl_statem_export_early_allowed(SSL_CONNECTION *s)
+{
+    /*
+     * The early exporter secret is only present on the server if we
+     * have accepted early_data. It is present on the client as long
+     * as we have sent early_data.
+     */
+    return s->ext.early_data == 2
+        || (!s->server && s->ext.early_data != 0);
+}

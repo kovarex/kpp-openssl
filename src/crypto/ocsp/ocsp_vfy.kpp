@@ -1,0 +1,416 @@
+/*
+ * Copyright 2001-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Returns 1 on success, 0 on failure, or -1 on fatal error */
+private int ocsp_verify_signer(X509 *signer, int response,
+    X509_STORE *st, unsigned long flags,
+    struct stack_st_X509 *untrusted, struct stack_st_X509 **chain)
+{
+    X509_STORE_CTX *ctx = X509_STORE_CTX_new();
+    X509_VERIFY_PARAM *vp;
+    int ret = -1;
+
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 39, "ocsp_verify_signer"),          ERR_set_error)((39), ((11          | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+    if (!X509_STORE_CTX_init(ctx, st, signer, untrusted)) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 43, "ocsp_verify_signer"),          ERR_set_error)((39), ((11          | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+    if ((vp = X509_STORE_CTX_get0_param(ctx)) == nullptr)
+        goto end;
+    if ((flags & 0x1000) != 0)
+        X509_VERIFY_PARAM_set_flags(vp, 0x80000);
+    if (response
+        && X509_get_ext_by_NID(signer, 369, -1) >= 0)
+        /*
+         * Locally disable revocation status checking for OCSP responder cert.
+         * Done here for CRLs; should be done also for OCSP-based checks.
+         */
+        X509_VERIFY_PARAM_clear_flags(vp, 0x4);
+    X509_STORE_CTX_set_purpose(ctx, 8);
+    X509_STORE_CTX_set_trust(ctx, 7);
+
+    ret = X509_verify_cert(ctx);
+    if (ret <= 0) {
+        int err = X509_STORE_CTX_get_error(ctx);
+
+        (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 64, "ocsp_verify_signer"),          ERR_set_error)(39, 101,
+            "Verify error: %s", X509_verify_cert_error_string(err));
+        goto end;
+    }
+    if (chain != nullptr)
+        *chain = X509_STORE_CTX_get1_chain(ctx);
+
+end:
+    X509_STORE_CTX_free(ctx);
+    return ret;
+}
+
+private int ocsp_verify(OCSP_REQUEST *req, OCSP_BASICRESP *bs,
+    X509 *signer, unsigned long flags)
+{
+    EVP_PKEY *skey;
+    int ret = 1;
+
+    if ((flags & 0x4) == 0) {
+        if ((skey = X509_get0_pubkey(signer)) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 84, "ocsp_verify"),          ERR_set_error)((39), (130), nullptr);
+            return -1;
+        }
+        if (req != nullptr)
+            ret = ASN1_item_verify_ex((OCSP_REQINFO_it()), &(req)->optionalSignature->signatureAlgorithm, (req)->optionalSignature->signature, &(req)->tbsRequest, nullptr, skey, signer->libctx, signer->propq);
+        else
+            ret = ASN1_item_verify_ex((OCSP_RESPDATA_it()), &(bs)->signatureAlgorithm, (bs)->signature, &(bs)->tbsResponseData, nullptr, skey, signer->libctx, signer->propq);
+        if (ret <= 0)
+            (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 92, "ocsp_verify"),          ERR_set_error)((39), (117), nullptr);
+    }
+    return ret;
+}
+
+/* Verify a basic response message */
+extern "C" int OCSP_basic_verify(OCSP_BASICRESP *bs, struct stack_st_X509 *certs,
+               X509_STORE *st, unsigned long flags)
+{
+    X509 *signer, *x;
+    struct stack_st_X509 *chain = nullptr;
+    struct stack_st_X509 *untrusted = nullptr;
+    int ret = ocsp_find_signer(&signer, bs, certs, flags);
+
+    if (ret == 0) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 107, "OCSP_basic_verify"),          ERR_set_error)((39), (118), nullptr);
+        goto end;
+    }
+    if ((ret == 2) && (flags & 0x200) != 0)
+        flags |= 0x10;
+
+    if ((ret = ocsp_verify(nullptr, bs, signer, flags)) <= 0)
+        goto end;
+    if ((flags & 0x10) == 0) {
+        ret = -1;
+        if ((flags & 0x8) == 0) {
+            if ((untrusted = ((struct stack_st_X509 *)OPENSSL_sk_dup(ossl_check_const_X509_sk_type(bs->certs)))) == nullptr)
+                goto end;
+            if (!X509_add_certs(untrusted, certs, 0))
+                goto end;
+        }
+        ret = ocsp_verify_signer(signer, 1, st, flags, untrusted, &chain);
+        if (ret <= 0)
+            goto end;
+        if ((flags & 0x100) != 0) {
+            ret = 1;
+            goto end;
+        }
+        /*
+         * At this point we have a valid certificate chain need to verify it
+         * against the OCSP issuer criteria.
+         */
+        ret = ocsp_check_issuer(bs, chain);
+
+        /* If fatal error or valid match then finish */
+        if (ret != 0)
+            goto end;
+
+        /*
+         * Easy case: explicitly trusted. Get root CA and check for explicit
+         * trust
+         */
+        if ((flags & 0x20) != 0)
+            goto end;
+
+        x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(chain), (OPENSSL_sk_num(ossl_check_const_X509_sk_type(chain)) - 1)));
+        if (X509_check_trust(x, 180, 0) != 1) {
+            (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 149, "OCSP_basic_verify"),          ERR_set_error)((39), (112), nullptr);
+            ret = 0;
+            goto end;
+        }
+        ret = 1;
+    }
+
+end:
+    OSSL_STACK_OF_X509_free(chain);
+    OPENSSL_sk_free(ossl_check_X509_sk_type(untrusted));
+    return ret;
+}
+
+extern "C" int OCSP_resp_get0_signer(OCSP_BASICRESP *bs, X509 **signer,
+               struct stack_st_X509 *extra_certs) { return ocsp_find_signer(signer, bs, extra_certs, 0) > 0; }
+
+private int ocsp_find_signer(X509 **psigner, OCSP_BASICRESP *bs,
+    struct stack_st_X509 *certs, unsigned long flags)
+{
+    X509 *signer;
+    OCSP_RESPID *rid = &bs->tbsResponseData.responderId;
+
+    if ((signer = ocsp_find_signer_sk(certs, rid)) != nullptr) {
+        *psigner = signer;
+        return 2;
+    }
+    if ((flags & 0x2) == 0 && (signer = ocsp_find_signer_sk(bs->certs, rid))) {
+        *psigner = signer;
+        return 1;
+    }
+    /* Maybe lookup from store if by subject name */
+
+    *psigner = nullptr;
+    return 0;
+}
+
+private X509 *ocsp_find_signer_sk(struct stack_st_X509 *certs, OCSP_RESPID *id)
+{
+    int i, r;
+    unsigned char tmphash[20], *keyhash;
+    EVP_MD *md;
+    X509 *x;
+
+    /* Easy if lookup by name */
+    if (id->type == 0)
+        return X509_find_by_subject(certs, id->value.byName);
+
+    /* Lookup by key hash */
+
+    /* If key hash isn't SHA1 length then forget it */
+    if (id->value.byKey->length != 20)
+        return nullptr;
+    keyhash = id->value.byKey->data;
+    /* Calculate hash of each key and compare */
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(certs)); i++) {
+        if ((x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(certs), (i)))) != nullptr) {
+            if ((md = EVP_MD_fetch(x->libctx, "SHA1", x->propq)) == nullptr)
+                break;
+            r = X509_pubkey_digest(x, md, tmphash, nullptr);
+            EVP_MD_free(md);
+            if (!r)
+                break;
+            if (memcmp(keyhash, tmphash, 20) == 0)
+                return x;
+        }
+    }
+    return nullptr;
+}
+
+private int ocsp_check_issuer(OCSP_BASICRESP *bs, struct stack_st_X509 *chain)
+{
+    struct stack_st_OCSP_SINGLERESP *sresp = bs->tbsResponseData.responses;
+    X509 *signer, *sca;
+    OCSP_CERTID *caid = nullptr;
+    int ret;
+
+    if (OPENSSL_sk_num(ossl_check_const_X509_sk_type(chain)) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 229, "ocsp_check_issuer"),          ERR_set_error)((39), (105), nullptr);
+        return -1;
+    }
+
+    /* See if the issuer IDs match. */
+    ret = ocsp_check_ids(sresp, &caid);
+
+    /* If ID mismatch or other error then return */
+    if (ret <= 0)
+        return ret;
+
+    signer = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(chain), (0)));
+    /* Check to see if OCSP responder CA matches request CA */
+    if (OPENSSL_sk_num(ossl_check_const_X509_sk_type(chain)) > 1) {
+        sca = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(chain), (1)));
+        ret = ocsp_match_issuerid(sca, caid, sresp);
+        if (ret < 0)
+            return ret;
+        if (ret != 0) {
+            /* We have a match, if extensions OK then success */
+            if (ocsp_check_delegated(signer))
+                return 1;
+            return 0;
+        }
+    }
+
+    /* Otherwise check if OCSP request signed directly by request CA */
+    return ocsp_match_issuerid(signer, caid, sresp);
+}
+
+/*
+ * Check the issuer certificate IDs for equality. If there is a mismatch with
+ * the same algorithm then there's no point trying to match any certificates
+ * against the issuer. If the issuer IDs all match then we just need to check
+ * equality against one of them.
+ */
+
+private int ocsp_check_ids(struct stack_st_OCSP_SINGLERESP *sresp, OCSP_CERTID **ret)
+{
+    OCSP_CERTID *tmpid, *cid;
+    int i, idcount;
+
+    idcount = OPENSSL_sk_num(ossl_check_const_OCSP_SINGLERESP_sk_type(sresp));
+    if (idcount <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 273, "ocsp_check_ids"),          ERR_set_error)((39), (111), nullptr);
+        return -1;
+    }
+
+    cid = ((OCSP_SINGLERESP *)OPENSSL_sk_value(ossl_check_const_OCSP_SINGLERESP_sk_type(sresp), (0)))->certId;
+
+    *ret = nullptr;
+    for (i = 1; i < idcount; i++) {
+        tmpid = ((OCSP_SINGLERESP *)OPENSSL_sk_value(ossl_check_const_OCSP_SINGLERESP_sk_type(sresp), (i)))->certId;
+        /* Check to see if IDs match */
+        if (OCSP_id_issuer_cmp(cid, tmpid)) {
+            /* If algorithm mismatch let caller deal with it */
+            if (OBJ_cmp(tmpid->hashAlgorithm.algorithm,
+                    cid->hashAlgorithm.algorithm))
+                return 2;
+            /* Else mismatch */
+            return 0;
+        }
+    }
+
+    /* All IDs match: only need to check one ID */
+    *ret = cid;
+    return 1;
+}
+
+/*
+ * Match the certificate issuer ID.
+ * Returns -1 on fatal error, 0 if there is no match and 1 if there is a match.
+ */
+private int ocsp_match_issuerid(X509 *cert, OCSP_CERTID *cid,
+    struct stack_st_OCSP_SINGLERESP *sresp)
+{
+    int ret = -1;
+    EVP_MD *dgst = nullptr;
+
+    /* If only one ID to match then do it */
+    if (cid != nullptr) {
+        char name[50];
+        const X509_NAME *iname;
+        int mdlen;
+        unsigned char md[64];
+
+        OBJ_obj2txt(name, sizeof(name), cid->hashAlgorithm.algorithm, 0);
+
+        (void)ERR_set_mark();
+        dgst = EVP_MD_fetch(nullptr, name, nullptr);
+        if (dgst == nullptr)
+            dgst = (EVP_MD *)EVP_get_digestbyname(name);
+
+        if (dgst == nullptr) {
+            (void)ERR_clear_last_mark();
+            (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 324, "ocsp_match_issuerid"),          ERR_set_error)((39), (119), nullptr);
+            goto end;
+        }
+        (void)ERR_pop_to_mark();
+
+        mdlen = EVP_MD_get_size(dgst);
+        if (mdlen <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 331, "ocsp_match_issuerid"),          ERR_set_error)((39), (107), nullptr);
+            goto end;
+        }
+        if (cid->issuerNameHash.length != mdlen || cid->issuerKeyHash.length != mdlen) {
+            ret = 0;
+            goto end;
+        }
+        iname = X509_get_subject_name(cert);
+        if (!X509_NAME_digest(iname, dgst, md, nullptr))
+            goto end;
+        if (memcmp(md, cid->issuerNameHash.data, mdlen) != 0) {
+            ret = 0;
+            goto end;
+        }
+        if (!X509_pubkey_digest(cert, dgst, md, nullptr)) {
+            (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 346, "ocsp_match_issuerid"),          ERR_set_error)((39), (102), nullptr);
+            goto end;
+        }
+        ret = memcmp(md, cid->issuerKeyHash.data, mdlen) == 0;
+        goto end;
+    } else {
+        /* We have to match the whole lot */
+        int i;
+        OCSP_CERTID *tmpid;
+
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_OCSP_SINGLERESP_sk_type(sresp)); i++) {
+            tmpid = ((OCSP_SINGLERESP *)OPENSSL_sk_value(ossl_check_const_OCSP_SINGLERESP_sk_type(sresp), (i)))->certId;
+            ret = ocsp_match_issuerid(cert, tmpid, nullptr);
+            if (ret <= 0)
+                return ret;
+        }
+    }
+    return 1;
+end:
+    EVP_MD_free(dgst);
+    return ret;
+}
+
+private int ocsp_check_delegated(X509 *x)
+{
+    if ((X509_get_extension_flags(x) & 0x4)
+        && (X509_get_extended_key_usage(x) & 0x20))
+        return 1;
+    (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 374, "ocsp_check_delegated"),          ERR_set_error)((39), (103), nullptr);
+    return 0;
+}
+
+/*
+ * Verify an OCSP request. This is much easier than OCSP response verify.
+ * Just find the signer's certificate and verify it against a given trust value.
+ * Returns 1 on success, 0 on failure and on fatal error.
+ */
+extern "C" int OCSP_request_verify(OCSP_REQUEST *req, struct stack_st_X509 *certs,
+               X509_STORE *store, unsigned long flags)
+{
+    X509 *signer;
+    const X509_NAME *nm;
+    GENERAL_NAME *gen;
+    int ret;
+
+    if (!req->optionalSignature) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 392, "OCSP_request_verify"),          ERR_set_error)((39), (128), nullptr);
+        return 0;
+    }
+    gen = req->tbsRequest.requestorName;
+    if (!gen || gen->type != 4) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 397, "OCSP_request_verify"),          ERR_set_error)((39), (129), nullptr);
+        return 0; /* not returning -1 here for backward compatibility*/
+    }
+    nm = gen->d.directoryName;
+    ret = ocsp_req_find_signer(&signer, req, nm, certs, flags);
+    if (ret <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 403, "OCSP_request_verify"),          ERR_set_error)((39), (118), nullptr);
+        return 0; /* not returning -1 here for backward compatibility*/
+    }
+    if ((ret == 2) && (flags & 0x200) != 0)
+        flags |= 0x10;
+
+    if ((ret = ocsp_verify(req, nullptr, signer, flags)) <= 0)
+        return 0; /* not returning 'ret' here for backward compatibility*/
+    if ((flags & 0x10) != 0)
+        return 1;
+    return ocsp_verify_signer(signer, 0, store, flags,
+               (flags & 0x8) != 0 ? nullptr : req->optionalSignature->certs, nullptr)
+        > 0;
+    /* using '> 0' here to avoid breaking backward compatibility returning -1 */
+}
+
+private int ocsp_req_find_signer(X509 **psigner, OCSP_REQUEST *req,
+    const X509_NAME *nm, struct stack_st_X509 *certs,
+    unsigned long flags)
+{
+    X509 *signer;
+
+    if ((flags & 0x2) == 0) {
+        signer = X509_find_by_subject(req->optionalSignature->certs, nm);
+        if (signer != nullptr) {
+            *psigner = signer;
+            return 1;
+        }
+    }
+
+    if ((signer = X509_find_by_subject(certs, nm)) != nullptr) {
+        *psigner = signer;
+        return 2;
+    }
+    return 0;
+}

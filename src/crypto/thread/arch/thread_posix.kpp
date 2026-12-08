@@ -1,0 +1,223 @@
+/*
+ * Copyright 2019-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private void *thread_start_thunk(void *vthread)
+{
+    CRYPTO_THREAD *thread;
+    CRYPTO_THREAD_RETVAL ret;
+
+    thread = (CRYPTO_THREAD *)vthread;
+
+    ret = thread->routine(thread->data);
+    ossl_crypto_mutex_lock(thread->statelock);
+    do { (thread)->state |= ((1UL << 0)); } while ((void)0, 0);
+    thread->retval = ret;
+    ossl_crypto_condvar_broadcast(thread->condvar);
+    ossl_crypto_mutex_unlock(thread->statelock);
+
+    return nullptr;
+}
+
+extern "C" int ossl_crypto_thread_native_spawn(CRYPTO_THREAD *thread)
+{
+    int ret;
+    pthread_attr_t attr;
+    pthread_t *handle;
+
+    handle = (pthread_t*)CRYPTO_zalloc(sizeof(*handle), "thread_posix.c", 41);
+    if (handle == nullptr)
+        goto fail;
+
+    pthread_attr_init(&attr);
+    if (!thread->joinable)
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    ret = pthread_create(handle, &attr, thread_start_thunk, thread);
+    pthread_attr_destroy(&attr);
+
+    if (ret != 0)
+        goto fail;
+
+    thread->handle = handle;
+    return 1;
+
+fail:
+    thread->handle = nullptr;
+    CRYPTO_free(handle, "thread_posix.c", 59);
+    return 0;
+}
+
+extern "C" int ossl_crypto_thread_native_perform_join(CRYPTO_THREAD *thread, [[maybe_unused]] CRYPTO_THREAD_RETVAL *retval)
+{
+    void *thread_retval;
+    pthread_t *handle;
+
+    if (thread == nullptr || thread->handle == nullptr)
+        return 0;
+
+    handle = (pthread_t *)thread->handle;
+    if (pthread_join(*handle, &thread_retval) != 0)
+        return 0;
+
+    /*
+     * Join return value may be non-NULL when the thread has been cancelled,
+     * as indicated by thread_retval set to PTHREAD_CANCELLED.
+     */
+    if (thread_retval != nullptr)
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_crypto_thread_native_exit(void)
+{
+    pthread_exit(nullptr);
+    return 1;
+}
+
+extern "C" int ossl_crypto_thread_native_is_self(CRYPTO_THREAD *thread)
+{
+    return pthread_equal(*(pthread_t *)thread->handle, pthread_self());
+}
+
+extern "C" CRYPTO_MUTEX *ossl_crypto_mutex_new(void)
+{
+    pthread_mutex_t *mutex;
+
+    if ((mutex = (pthread_mutex_t*)CRYPTO_zalloc(sizeof(*mutex), "thread_posix.c", 100)) == nullptr)
+        return nullptr;
+    if (pthread_mutex_init(mutex, nullptr) != 0) {
+        CRYPTO_free(mutex, "thread_posix.c", 103);
+        return nullptr;
+    }
+    return (CRYPTO_MUTEX *)mutex;
+}
+
+extern "C" int ossl_crypto_mutex_try_lock(CRYPTO_MUTEX *mutex)
+{
+    pthread_mutex_t *mutex_p;
+
+    mutex_p = (pthread_mutex_t *)mutex;
+
+    if (pthread_mutex_trylock(mutex_p) == EBUSY)
+        return 0;
+
+    return 1;
+}
+
+extern "C" void ossl_crypto_mutex_lock(CRYPTO_MUTEX *mutex)
+{
+    int rc;
+    pthread_mutex_t *mutex_p;
+
+    mutex_p = (pthread_mutex_t *)mutex;
+    rc = pthread_mutex_lock(mutex_p);
+    (void)((rc == 0) ? 0 : (OPENSSL_die("assertion failed: " "rc == 0", "thread_posix.c", 128), 1));
+}
+
+extern "C" void ossl_crypto_mutex_unlock(CRYPTO_MUTEX *mutex)
+{
+    int rc;
+    pthread_mutex_t *mutex_p;
+
+    mutex_p = (pthread_mutex_t *)mutex;
+    rc = pthread_mutex_unlock(mutex_p);
+    (void)((rc == 0) ? 0 : (OPENSSL_die("assertion failed: " "rc == 0", "thread_posix.c", 138), 1));
+}
+
+extern "C" void ossl_crypto_mutex_free(CRYPTO_MUTEX **mutex)
+{
+    pthread_mutex_t **mutex_p;
+
+    if (mutex == nullptr)
+        return;
+
+    mutex_p = (pthread_mutex_t **)mutex;
+    if (*mutex_p != nullptr)
+        pthread_mutex_destroy(*mutex_p);
+    CRYPTO_free(*mutex_p, "thread_posix.c", 151);
+    *mutex = nullptr;
+}
+
+extern "C" CRYPTO_CONDVAR *ossl_crypto_condvar_new(void)
+{
+    pthread_cond_t *cv_p;
+
+    if ((cv_p = (pthread_cond_t*)CRYPTO_zalloc(sizeof(*cv_p), "thread_posix.c", 159)) == nullptr)
+        return nullptr;
+    if (pthread_cond_init(cv_p, nullptr) != 0) {
+        CRYPTO_free(cv_p, "thread_posix.c", 162);
+        return nullptr;
+    }
+    return (CRYPTO_CONDVAR *)cv_p;
+}
+
+extern "C" void ossl_crypto_condvar_wait(CRYPTO_CONDVAR *cv, CRYPTO_MUTEX *mutex)
+{
+    pthread_cond_t *cv_p;
+    pthread_mutex_t *mutex_p;
+
+    cv_p = (pthread_cond_t *)cv;
+    mutex_p = (pthread_mutex_t *)mutex;
+    pthread_cond_wait(cv_p, mutex_p);
+}
+
+void ossl_crypto_condvar_wait_timeout(CRYPTO_CONDVAR *cv, CRYPTO_MUTEX *mutex,
+    OSSL_TIME deadline)
+{
+    pthread_cond_t *cv_p = (pthread_cond_t *)cv;
+    pthread_mutex_t *mutex_p = (pthread_mutex_t *)mutex;
+
+    if (ossl_time_is_infinite(deadline)) {
+        /*
+         * No deadline. Some pthread implementations allow
+         * pthread_cond_timedwait to work the same as pthread_cond_wait when
+         * abstime is NULL, but it is unclear whether this is POSIXly correct.
+         */
+        pthread_cond_wait(cv_p, mutex_p);
+    } else {
+        struct timespec deadline_ts;
+
+        deadline_ts.tv_sec
+            = (ossl_time2ticks(deadline) / ((uint64_t)1000000000));
+        deadline_ts.tv_nsec
+            = (ossl_time2ticks(deadline) % ((uint64_t)1000000000)) / (((((uint64_t)1000000000) / 1000) / 1000) / 1000);
+
+        pthread_cond_timedwait(cv_p, mutex_p, &deadline_ts);
+    }
+}
+
+extern "C" void ossl_crypto_condvar_broadcast(CRYPTO_CONDVAR *cv)
+{
+    pthread_cond_t *cv_p;
+
+    cv_p = (pthread_cond_t *)cv;
+    pthread_cond_broadcast(cv_p);
+}
+
+extern "C" void ossl_crypto_condvar_signal(CRYPTO_CONDVAR *cv)
+{
+    pthread_cond_t *cv_p;
+
+    cv_p = (pthread_cond_t *)cv;
+    pthread_cond_signal(cv_p);
+}
+
+extern "C" void ossl_crypto_condvar_free(CRYPTO_CONDVAR **cv)
+{
+    pthread_cond_t **cv_p;
+
+    if (cv == nullptr)
+        return;
+
+    cv_p = (pthread_cond_t **)cv;
+    if (*cv_p != nullptr)
+        pthread_cond_destroy(*cv_p);
+    CRYPTO_free(*cv_p, "thread_posix.c", 229);
+    *cv_p = nullptr;
+}

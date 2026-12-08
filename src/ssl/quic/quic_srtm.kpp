@@ -1,0 +1,535 @@
+/*
+ * Copyright 2023-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * QUIC Stateless Reset Token Manager
+ * ==================================
+ */
+private typedef struct srtm_item_st SRTM_ITEM;
+
+private const auto BLINDED_SRT_LEN = 16;
+
+private union lh_SRTM_ITEM_dummy { void *d1; unsigned long d2; int d3; };
+
+private struct lhash_st_SRTM_ITEM { union lh_SRTM_ITEM_dummy dummy; };
+
+private unsigned long lh_SRTM_ITEM_hfn_thunk(const void *data, OPENSSL_LH_HASHFUNC hfn)
+{
+  unsigned long (*hfn_conv)(const SRTM_ITEM *) = (unsigned long (*)(const SRTM_ITEM *))hfn;
+  return hfn_conv((const SRTM_ITEM *)data);
+}
+
+private int lh_SRTM_ITEM_cfn_thunk(const void *da, const void *db, OPENSSL_LH_COMPFUNC cfn)
+{
+  int (*cfn_conv)(const SRTM_ITEM *, const SRTM_ITEM *) = (int (*)(const SRTM_ITEM *, const SRTM_ITEM *))cfn;
+  return cfn_conv((const SRTM_ITEM *)da, (const SRTM_ITEM *)db);
+}
+
+private inline void lh_SRTM_ITEM_free(struct lhash_st_SRTM_ITEM *lh) { OPENSSL_LH_free((OPENSSL_LHASH *)lh); }
+private inline void lh_SRTM_ITEM_flush(struct lhash_st_SRTM_ITEM *lh) { OPENSSL_LH_flush((OPENSSL_LHASH *)lh); }
+
+private inline SRTM_ITEM * lh_SRTM_ITEM_insert(struct lhash_st_SRTM_ITEM *lh, SRTM_ITEM *d)
+{
+  return (SRTM_ITEM *)OPENSSL_LH_insert((OPENSSL_LHASH *)lh, d);
+}
+
+private inline SRTM_ITEM * lh_SRTM_ITEM_delete(struct lhash_st_SRTM_ITEM *lh, const SRTM_ITEM *d)
+{
+  return (SRTM_ITEM *)OPENSSL_LH_delete((OPENSSL_LHASH *)lh, d);
+}
+
+private inline SRTM_ITEM * lh_SRTM_ITEM_retrieve(struct lhash_st_SRTM_ITEM *lh, const SRTM_ITEM *d)
+{
+  return (SRTM_ITEM *)OPENSSL_LH_retrieve((OPENSSL_LHASH *)lh, d);
+}
+
+private inline int lh_SRTM_ITEM_error(struct lhash_st_SRTM_ITEM *lh) { return OPENSSL_LH_error((OPENSSL_LHASH *)lh); }
+
+private inline unsigned long lh_SRTM_ITEM_num_items(struct lhash_st_SRTM_ITEM *lh)
+{
+  return OPENSSL_LH_num_items((OPENSSL_LHASH *)lh);
+}
+
+private inline unsigned long lh_SRTM_ITEM_get_down_load(struct lhash_st_SRTM_ITEM *lh)
+{
+  return OPENSSL_LH_get_down_load((OPENSSL_LHASH *)lh);
+}
+
+private inline void lh_SRTM_ITEM_set_down_load(struct lhash_st_SRTM_ITEM *lh, unsigned long dl)
+{
+  OPENSSL_LH_set_down_load((OPENSSL_LHASH *)lh, dl);
+}
+
+private inline void lh_SRTM_ITEM_doall_thunk(void *node, OPENSSL_LH_DOALL_FUNC doall)
+{
+  void (*doall_conv)(SRTM_ITEM *) = (void (*)(SRTM_ITEM *))doall;
+  doall_conv((SRTM_ITEM *)node);
+}
+
+private inline void lh_SRTM_ITEM_doall_arg_thunk(void *node, void *arg, OPENSSL_LH_DOALL_FUNCARG doall)
+{
+  void (*doall_conv)(SRTM_ITEM *, void *) = (void (*)(SRTM_ITEM *, void *))doall;
+  doall_conv((SRTM_ITEM *)node, arg);
+}
+
+private inline void lh_SRTM_ITEM_doall(struct lhash_st_SRTM_ITEM *lh, void (*doall)(SRTM_ITEM *))
+{
+  OPENSSL_LH_doall((OPENSSL_LHASH *)lh, (OPENSSL_LH_DOALL_FUNC)doall);
+}
+
+private inline struct lhash_st_SRTM_ITEM * lh_SRTM_ITEM_new(unsigned long (*hfn)(const SRTM_ITEM *), int (*cfn)(const SRTM_ITEM *, const SRTM_ITEM *))
+{
+  return (struct lhash_st_SRTM_ITEM *)OPENSSL_LH_set_thunks(OPENSSL_LH_new((OPENSSL_LH_HASHFUNC)hfn, (OPENSSL_LH_COMPFUNC)cfn), lh_SRTM_ITEM_hfn_thunk, lh_SRTM_ITEM_cfn_thunk, lh_SRTM_ITEM_doall_thunk, lh_SRTM_ITEM_doall_arg_thunk);
+}
+
+private inline void lh_SRTM_ITEM_doall_arg(struct lhash_st_SRTM_ITEM *lh, void (*doallarg)(SRTM_ITEM *, void *), void *arg)
+{
+  OPENSSL_LH_doall_arg((OPENSSL_LHASH *)lh, (OPENSSL_LH_DOALL_FUNCARG)doallarg, arg);
+}
+
+/*
+ * The SRTM is implemented using two LHASH instances, one matching opaque pointers to
+ * an item structure, and another matching a SRT-derived value to an item
+ * structure. Multiple items with different seq_num values under a given opaque,
+ * and duplicate SRTs, are handled using sorted singly-linked lists.
+ *
+ * The O(n) insert and lookup performance is tolerated on the basis that the
+ * total number of entries for a given opaque (total number of extant CIDs for a
+ * connection) should be quite small, and the QUIC protocol allows us to place a
+ * hard limit on this via the active_connection_id_limit TPARAM. Thus there is
+ * no risk of a large number of SRTs needing to be registered under a given
+ * opaque.
+ *
+ * It is expected one SRTM will exist per QUIC_PORT and track all SRTs across
+ * all connections for that QUIC_PORT.
+ */
+private struct srtm_item_st {
+    SRTM_ITEM *next_by_srt_blinded; /* SORT BY opaque  DESC */
+    SRTM_ITEM *next_by_seq_num; /* SORT BY seq_num DESC */
+    void *opaque; /* \__ unique identity for item */
+    uint64_t seq_num; /* /                            */
+    QUIC_STATELESS_RESET_TOKEN srt;
+    unsigned char srt_blinded[BLINDED_SRT_LEN]; /* H(srt) */
+};
+
+struct quic_srtm_st {
+    /* Crypto context used to calculate blinded SRTs H(srt). */
+    EVP_CIPHER_CTX *blind_ctx; /* kept with key */
+
+    struct lhash_st_SRTM_ITEM *items_fwd; /* (opaque)  -> SRTM_ITEM */
+    struct lhash_st_SRTM_ITEM *items_rev; /* (H(srt))  -> SRTM_ITEM */
+
+    /*
+     * Monotonically transitions to 1 in event of allocation failure. The only
+     * valid operation on such an object is to free it.
+     */
+    unsigned int alloc_failed : 1;
+};
+
+private unsigned long items_fwd_hash(const SRTM_ITEM *item) { return (unsigned long)(uintptr_t)item->opaque; }
+private int items_fwd_cmp(const SRTM_ITEM *a, const SRTM_ITEM *b) { return a->opaque != b->opaque; }
+
+private unsigned long items_rev_hash(const SRTM_ITEM *item)
+{
+    /*
+     * srt_blinded has already been through a crypto-grade hash function, so we
+     * can just use bits from that.
+     */
+    unsigned long l;
+
+    memcpy(&l, item->srt_blinded, sizeof(l));
+    return l;
+}
+
+private int items_rev_cmp(const SRTM_ITEM *a, const SRTM_ITEM *b)
+{
+    /*
+     * We don't need to use CRYPTO_memcmp here as the relationship of
+     * srt_blinded to srt is already cryptographically obfuscated.
+     */
+    return memcmp(a->srt_blinded, b->srt_blinded, sizeof(a->srt_blinded));
+}
+
+private int srtm_check_lh(QUIC_SRTM *srtm, struct lhash_st_SRTM_ITEM *lh)
+{
+    if (lh_SRTM_ITEM_error(lh)) {
+        srtm->alloc_failed = 1;
+        return 0;
+    }
+
+    return 1;
+}
+
+extern "C" QUIC_SRTM *ossl_quic_srtm_new(OSSL_LIB_CTX *libctx, const char *propq)
+{
+    QUIC_SRTM *srtm = nullptr;
+    unsigned char key[16];
+    EVP_CIPHER *ecb = nullptr;
+
+    if (RAND_priv_bytes_ex(libctx, key, sizeof(key), sizeof(key) * 8) != 1)
+        goto err;
+
+    if ((srtm = (QUIC_SRTM*)CRYPTO_zalloc(sizeof(*srtm), "quic_srtm.c", 119)) == nullptr)
+        return nullptr;
+
+    /* Use AES-128-ECB as a permutation over 128-bit SRTs. */
+    if ((ecb = EVP_CIPHER_fetch(libctx, "AES-128-ECB", propq)) == nullptr)
+        goto err;
+
+    if ((srtm->blind_ctx = EVP_CIPHER_CTX_new()) == nullptr)
+        goto err;
+
+    if (!EVP_EncryptInit_ex2(srtm->blind_ctx, ecb, key, nullptr, nullptr))
+        goto err;
+
+    EVP_CIPHER_free(ecb);
+    ecb = nullptr;
+
+    /* Create mappings. */
+    if ((srtm->items_fwd = lh_SRTM_ITEM_new(items_fwd_hash, items_fwd_cmp)) == nullptr
+        || (srtm->items_rev = lh_SRTM_ITEM_new(items_rev_hash, items_rev_cmp)) == nullptr)
+        goto err;
+
+    return srtm;
+
+err:
+    /*
+     * No cleansing of key needed as blinding exists only for side channel
+     * mitigation.
+     */
+    ossl_quic_srtm_free(srtm);
+    EVP_CIPHER_free(ecb);
+    return nullptr;
+}
+
+private void srtm_free_each(SRTM_ITEM *ihead)
+{
+    SRTM_ITEM *inext, *item = ihead;
+
+    for (item = item->next_by_seq_num; item != nullptr; item = inext) {
+        inext = item->next_by_seq_num;
+        CRYPTO_free(item, "quic_srtm.c", 158);
+    }
+
+    CRYPTO_free(ihead, "quic_srtm.c", 161);
+}
+
+extern "C" void ossl_quic_srtm_free(QUIC_SRTM *srtm)
+{
+    if (srtm == nullptr)
+        return;
+
+    lh_SRTM_ITEM_free(srtm->items_rev);
+    if (srtm->items_fwd != nullptr) {
+        /*
+         * We don't need to call lh_SRTM_ITEM_set_down_load(..., 0)
+         * here because srtm_free_each() callback for _doall() does
+         * not call to lh_SRTIM_ITEM_delete().
+         */
+        lh_SRTM_ITEM_doall(srtm->items_fwd, srtm_free_each);
+        lh_SRTM_ITEM_free(srtm->items_fwd);
+    }
+
+    EVP_CIPHER_CTX_free(srtm->blind_ctx);
+    CRYPTO_free(srtm, "quic_srtm.c", 181);
+}
+
+/*
+ * Find a SRTM_ITEM by (opaque, seq_num). Returns NULL if no match.
+ * If head is non-NULL, writes the head of the relevant opaque list to *head if
+ * there is one.
+ * If prev is non-NULL, writes the previous node to *prev or NULL if it is
+ * the first item.
+ */
+private SRTM_ITEM *srtm_find(QUIC_SRTM *srtm, void *opaque, uint64_t seq_num,
+    SRTM_ITEM **head_p, SRTM_ITEM **prev_p)
+{
+    SRTM_ITEM key, *item = nullptr, *prev = nullptr;
+
+    key.opaque = opaque;
+
+    item = lh_SRTM_ITEM_retrieve(srtm->items_fwd, &key);
+    if (head_p != nullptr)
+        *head_p = item;
+
+    for (; item != nullptr; prev = item, item = item->next_by_seq_num)
+        if (item->seq_num == seq_num) {
+            break;
+        } else if (item->seq_num < seq_num) {
+            /*
+             * List is sorted in descending order so there can't be any match
+             * after this.
+             */
+            item = nullptr;
+            break;
+        }
+
+    if (prev_p != nullptr)
+        *prev_p = prev;
+
+    return item;
+}
+
+/*
+ * Inserts a SRTM_ITEM into the singly-linked by-sequence-number linked list.
+ * The new head pointer is written to *new_head (which may or may not be
+ * unchanged).
+ */
+private void sorted_insert_seq_num(SRTM_ITEM *head, SRTM_ITEM *item, SRTM_ITEM **new_head)
+{
+    uint64_t seq_num = item->seq_num;
+    SRTM_ITEM *cur = head, **fixup = new_head;
+
+    *new_head = head;
+
+    while (cur != nullptr && cur->seq_num > seq_num) {
+        fixup = &cur->next_by_seq_num;
+        cur = cur->next_by_seq_num;
+    }
+
+    item->next_by_seq_num = *fixup;
+    *fixup = item;
+}
+
+/*
+ * Inserts a SRTM_ITEM into the singly-linked by-SRT list.
+ * The new head pointer is written to *new_head (which may or may not be
+ * unchanged).
+ */
+private void sorted_insert_srt(SRTM_ITEM *head, SRTM_ITEM *item, SRTM_ITEM **new_head)
+{
+    uintptr_t opaque = (uintptr_t)item->opaque;
+    SRTM_ITEM *cur = head, **fixup = new_head;
+
+    *new_head = head;
+
+    while (cur != nullptr && (uintptr_t)cur->opaque > opaque) {
+        fixup = &cur->next_by_srt_blinded;
+        cur = cur->next_by_srt_blinded;
+    }
+
+    item->next_by_srt_blinded = *fixup;
+    *fixup = item;
+}
+
+/*
+ * Computes the blinded SRT value used for internal lookup for side channel
+ * mitigation purposes. We compute this once as a cached value when an SRTM_ITEM
+ * is formed.
+ */
+private int srtm_compute_blinded(QUIC_SRTM *srtm, SRTM_ITEM *item,
+    const QUIC_STATELESS_RESET_TOKEN *token)
+{
+    int outl = 0;
+
+    /*
+     * We use AES-128-ECB as a permutation using a random key to facilitate
+     * blinding for side-channel purposes. Encrypt the token as a single AES
+     * block.
+     */
+    if (!EVP_EncryptUpdate(srtm->blind_ctx, item->srt_blinded, &outl,
+            (const unsigned char *)token, sizeof(*token)))
+        return 0;
+
+    if (!__builtin_expect(!!((outl == sizeof(*token)) != 0), 1))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_srtm_add(QUIC_SRTM *srtm, void *opaque, uint64_t seq_num,
+               const QUIC_STATELESS_RESET_TOKEN *token)
+{
+    SRTM_ITEM *item = nullptr, *head = nullptr, *new_head, *r_item;
+
+    if (srtm->alloc_failed)
+        return 0;
+
+    /* (opaque, seq_num) duplicates not allowed */
+    if ((item = srtm_find(srtm, opaque, seq_num, &head, nullptr)) != nullptr)
+        return 0;
+
+    if ((item = (SRTM_ITEM*)CRYPTO_zalloc(sizeof(*item), "quic_srtm.c", 299)) == nullptr)
+        return 0;
+
+    item->opaque = opaque;
+    item->seq_num = seq_num;
+    item->srt = *token;
+    if (!srtm_compute_blinded(srtm, item, &item->srt)) {
+        CRYPTO_free(item, "quic_srtm.c", 306);
+        return 0;
+    }
+
+    /* Add to forward mapping. */
+    if (head == nullptr) {
+        /* First item under this opaque */
+        lh_SRTM_ITEM_insert(srtm->items_fwd, item);
+        if (!srtm_check_lh(srtm, srtm->items_fwd)) {
+            CRYPTO_free(item, "quic_srtm.c", 315);
+            return 0;
+        }
+    } else {
+        sorted_insert_seq_num(head, item, &new_head);
+        if (new_head != head) { /* head changed, update in lhash */
+            lh_SRTM_ITEM_insert(srtm->items_fwd, new_head);
+            if (!srtm_check_lh(srtm, srtm->items_fwd)) {
+                CRYPTO_free(item, "quic_srtm.c", 323);
+                return 0;
+            }
+        }
+    }
+
+    /* Add to reverse mapping. */
+    r_item = lh_SRTM_ITEM_retrieve(srtm->items_rev, item);
+    if (r_item == nullptr) {
+        /* First item under this blinded SRT */
+        lh_SRTM_ITEM_insert(srtm->items_rev, item);
+        if (!srtm_check_lh(srtm, srtm->items_rev))
+            /*
+             * Can't free the item now as we would have to undo the insertion
+             * into the forward mapping which would require an insert operation
+             * to restore the previous value. which might also fail. However,
+             * the item will be freed OK when we free the entire SRTM.
+             */
+            return 0;
+    } else {
+        sorted_insert_srt(r_item, item, &new_head);
+        if (new_head != r_item) { /* head changed, update in lhash */
+            lh_SRTM_ITEM_insert(srtm->items_rev, new_head);
+            if (!srtm_check_lh(srtm, srtm->items_rev))
+                /* As above. */
+                return 0;
+        }
+    }
+
+    return 1;
+}
+
+/* Remove item from reverse mapping. */
+private int srtm_remove_from_rev(QUIC_SRTM *srtm, SRTM_ITEM *item)
+{
+    SRTM_ITEM *rh_item;
+
+    rh_item = lh_SRTM_ITEM_retrieve(srtm->items_rev, item);
+    assert(rh_item != nullptr);
+    if (rh_item == item) {
+        /*
+         * Change lhash to point to item after this one, or remove the entry if
+         * this is the last one.
+         */
+        if (item->next_by_srt_blinded != nullptr) {
+            lh_SRTM_ITEM_insert(srtm->items_rev, item->next_by_srt_blinded);
+            if (!srtm_check_lh(srtm, srtm->items_rev))
+                return 0;
+        } else {
+            lh_SRTM_ITEM_delete(srtm->items_rev, item);
+        }
+    } else {
+        /* Find our entry in the SRT list */
+        for (; rh_item->next_by_srt_blinded != item;
+            rh_item = rh_item->next_by_srt_blinded)
+            ;
+        rh_item->next_by_srt_blinded = item->next_by_srt_blinded;
+    }
+
+    return 1;
+}
+
+extern "C" int ossl_quic_srtm_remove(QUIC_SRTM *srtm, void *opaque, uint64_t seq_num)
+{
+    SRTM_ITEM *item, *prev = nullptr;
+
+    if (srtm->alloc_failed)
+        return 0;
+
+    if ((item = srtm_find(srtm, opaque, seq_num, nullptr, &prev)) == nullptr)
+        /* No match */
+        return 0;
+
+    /* Remove from forward mapping. */
+    if (prev == nullptr) {
+        /*
+         * Change lhash to point to item after this one, or remove the entry if
+         * this is the last one.
+         */
+        if (item->next_by_seq_num != nullptr) {
+            lh_SRTM_ITEM_insert(srtm->items_fwd, item->next_by_seq_num);
+            if (!srtm_check_lh(srtm, srtm->items_fwd))
+                return 0;
+        } else {
+            lh_SRTM_ITEM_delete(srtm->items_fwd, item);
+        }
+    } else {
+        prev->next_by_seq_num = item->next_by_seq_num;
+    }
+
+    /* Remove from reverse mapping. */
+    if (!srtm_remove_from_rev(srtm, item))
+        return 0;
+
+    CRYPTO_free(item, "quic_srtm.c", 417);
+    return 1;
+}
+
+extern "C" int ossl_quic_srtm_cull(QUIC_SRTM *srtm, void *opaque)
+{
+    SRTM_ITEM key, *item = nullptr, *inext, *ihead;
+
+    key.opaque = opaque;
+
+    if (srtm->alloc_failed)
+        return 0;
+
+    if ((ihead = lh_SRTM_ITEM_retrieve(srtm->items_fwd, &key)) == nullptr)
+        return 1; /* nothing removed is a success condition */
+
+    for (item = ihead; item != nullptr; item = inext) {
+        inext = item->next_by_seq_num;
+        if (item != ihead) {
+            srtm_remove_from_rev(srtm, item);
+            CRYPTO_free(item, "quic_srtm.c", 437);
+        }
+    }
+
+    lh_SRTM_ITEM_delete(srtm->items_fwd, ihead);
+    srtm_remove_from_rev(srtm, ihead);
+    CRYPTO_free(ihead, "quic_srtm.c", 443);
+    return 1;
+}
+
+extern "C" int ossl_quic_srtm_lookup(QUIC_SRTM *srtm,
+               const QUIC_STATELESS_RESET_TOKEN *token,
+               size_t idx,
+               void **opaque, uint64_t *seq_num)
+{
+    SRTM_ITEM key, *item;
+
+    if (srtm->alloc_failed)
+        return 0;
+
+    if (!srtm_compute_blinded(srtm, &key, token))
+        return 0;
+
+    item = lh_SRTM_ITEM_retrieve(srtm->items_rev, &key);
+    for (; idx > 0 && item != nullptr; --idx, item = item->next_by_srt_blinded)
+        ;
+    if (item == nullptr)
+        return 0;
+
+    if (opaque != nullptr)
+        *opaque = item->opaque;
+    if (seq_num != nullptr)
+        *seq_num = item->seq_num;
+
+    return 1;
+}
+
+extern "C" void ossl_quic_srtm_check(const QUIC_SRTM *srtm)
+{
+}

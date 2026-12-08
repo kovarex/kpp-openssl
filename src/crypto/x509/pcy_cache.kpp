@@ -1,0 +1,211 @@
+/*
+ * Copyright 2004-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Set cache entry according to CertificatePolicies extension. Note: this
+ * destroys the passed CERTIFICATEPOLICIES structure.
+ */
+
+private int policy_cache_create(X509 *x,
+    CERTIFICATEPOLICIES *policies, int crit)
+{
+    int i, num, ret = 0;
+    X509_POLICY_CACHE *cache = x->policy_cache;
+    X509_POLICY_DATA *data = nullptr;
+    POLICYINFO *policy;
+
+    if ((num = OPENSSL_sk_num(ossl_check_const_POLICYINFO_sk_type(policies))) <= 0)
+        goto bad_policy;
+    cache->data = sk_X509_POLICY_DATA_new(policy_data_cmp);
+    if (cache->data == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pcy_cache.c", 38, "policy_cache_create"),          ERR_set_error)((34), ((15          | (0x2 << 18L))), nullptr);
+        goto just_cleanup;
+    }
+    for (i = 0; i < num; i++) {
+        policy = ((POLICYINFO *)OPENSSL_sk_value(ossl_check_const_POLICYINFO_sk_type(policies), (i)));
+        data = ossl_policy_data_new(policy, nullptr, crit);
+        if (data == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pcy_cache.c", 45, "policy_cache_create"),          ERR_set_error)((34), ((11          | (0x2 << 18L))), nullptr);
+            goto just_cleanup;
+        }
+        /*
+         * Duplicate policy OIDs are illegal: reject if matches found.
+         */
+        if (OBJ_obj2nid(data->valid_policy) == 746) {
+            if (cache->anyPolicy) {
+                ret = -1;
+                goto bad_policy;
+            }
+            cache->anyPolicy = data;
+        } else if (sk_X509_POLICY_DATA_find(cache->data, data) >= 0) {
+            ret = -1;
+            goto bad_policy;
+        } else if (!sk_X509_POLICY_DATA_push(cache->data, data)) {
+            (ERR_new(),                                                           ERR_set_debug("pcy_cache.c", 61, "policy_cache_create"),          ERR_set_error)((34), ((15          | (0x2 << 18L))), nullptr);
+            goto bad_policy;
+        }
+        data = nullptr;
+    }
+    /* Sort so we can find more quickly */
+    sk_X509_POLICY_DATA_sort(cache->data);
+    ret = 1;
+
+bad_policy:
+    if (ret == -1)
+        x->ex_flags |= 0x800;
+    ossl_policy_data_free(data);
+just_cleanup:
+    OPENSSL_sk_pop_free(ossl_check_POLICYINFO_sk_type(policies),ossl_check_POLICYINFO_freefunc_type(POLICYINFO_free));
+    if (ret <= 0) {
+        sk_X509_POLICY_DATA_pop_free(cache->data, ossl_policy_data_free);
+        cache->data = nullptr;
+    }
+    return ret;
+}
+
+private int policy_cache_new(X509 *x)
+{
+    X509_POLICY_CACHE *cache;
+    ASN1_INTEGER *ext_any = nullptr;
+    POLICY_CONSTRAINTS *ext_pcons = nullptr;
+    CERTIFICATEPOLICIES *ext_cpols = nullptr;
+    POLICY_MAPPINGS *ext_pmaps = nullptr;
+    int i;
+
+    if (x->policy_cache != nullptr)
+        return 1;
+    cache = (X509_POLICY_CACHE*)CRYPTO_malloc(sizeof(*cache), "pcy_cache.c", 94);
+    if (cache == nullptr)
+        return 0;
+    cache->anyPolicy = nullptr;
+    cache->data = nullptr;
+    cache->any_skip = -1;
+    cache->explicit_skip = -1;
+    cache->map_skip = -1;
+
+    x->policy_cache = cache;
+
+    /*
+     * Handle requireExplicitPolicy *first*. Need to process this even if we
+     * don't have any policies.
+     */
+    ext_pcons = (POLICY_CONSTRAINTS*)X509_get_ext_d2i(x, 401, &i, nullptr);
+
+    if (!ext_pcons) {
+        if (i != -1)
+            goto bad_cache;
+    } else {
+        if (!ext_pcons->requireExplicitPolicy
+            && !ext_pcons->inhibitPolicyMapping)
+            goto bad_cache;
+        if (!policy_cache_set_int(&cache->explicit_skip,
+                ext_pcons->requireExplicitPolicy))
+            goto bad_cache;
+        if (!policy_cache_set_int(&cache->map_skip,
+                ext_pcons->inhibitPolicyMapping))
+            goto bad_cache;
+    }
+
+    /* Process CertificatePolicies */
+
+    ext_cpols = (CERTIFICATEPOLICIES*)X509_get_ext_d2i(x, 89, &i, nullptr);
+    /*
+     * If no CertificatePolicies extension or problem decoding then there is
+     * no point continuing because the valid policies will be NULL.
+     */
+    if (!ext_cpols) {
+        /* If not absent some problem with extension */
+        if (i != -1)
+            goto bad_cache;
+        POLICY_CONSTRAINTS_free(ext_pcons);
+        return 1;
+    }
+
+    i = policy_cache_create(x, ext_cpols, i);
+
+    /* NB: ext_cpols freed by policy_cache_set_policies */
+
+    if (i <= 0) {
+        POLICY_CONSTRAINTS_free(ext_pcons);
+        return i;
+    }
+
+    ext_pmaps = (POLICY_MAPPINGS*)X509_get_ext_d2i(x, 747, &i, nullptr);
+
+    if (!ext_pmaps) {
+        /* If not absent some problem with extension */
+        if (i != -1)
+            goto bad_cache;
+    } else {
+        i = ossl_policy_cache_set_mapping(x, ext_pmaps);
+        if (i <= 0)
+            goto bad_cache;
+    }
+
+    ext_any = (ASN1_INTEGER*)X509_get_ext_d2i(x, 748, &i, nullptr);
+
+    if (!ext_any) {
+        if (i != -1)
+            goto bad_cache;
+    } else if (!policy_cache_set_int(&cache->any_skip, ext_any))
+        goto bad_cache;
+    goto just_cleanup;
+
+bad_cache:
+    x->ex_flags |= 0x800;
+
+just_cleanup:
+    POLICY_CONSTRAINTS_free(ext_pcons);
+    ASN1_INTEGER_free(ext_any);
+    return 1;
+}
+
+extern "C" void ossl_policy_cache_free(X509_POLICY_CACHE *cache)
+{
+    if (!cache)
+        return;
+    ossl_policy_data_free(cache->anyPolicy);
+    sk_X509_POLICY_DATA_pop_free(cache->data, ossl_policy_data_free);
+    CRYPTO_free(cache, "pcy_cache.c", 186);
+}
+
+extern "C" const X509_POLICY_CACHE *ossl_policy_cache_set(X509 *x)
+{
+    if (x->policy_cache == nullptr) {
+        if (!CRYPTO_THREAD_write_lock(x->lock))
+            return nullptr;
+        policy_cache_new(x);
+        CRYPTO_THREAD_unlock(x->lock);
+    }
+
+    return x->policy_cache;
+}
+
+extern "C" X509_POLICY_DATA *ossl_policy_cache_find_data(const X509_POLICY_CACHE *cache,
+    const ASN1_OBJECT *id)
+{
+    int idx;
+    X509_POLICY_DATA tmp;
+    tmp.valid_policy = (ASN1_OBJECT *)id;
+    idx = sk_X509_POLICY_DATA_find(cache->data, &tmp);
+    return sk_X509_POLICY_DATA_value(cache->data, idx);
+}
+
+private int policy_data_cmp(const X509_POLICY_DATA *const *a,
+    const X509_POLICY_DATA *const *b) { return OBJ_cmp((*a)->valid_policy, (*b)->valid_policy); }
+
+private int policy_cache_set_int(long *out, ASN1_INTEGER *value)
+{
+    if (value == nullptr)
+        return 1;
+    if (value->type == (2 | 0x100))
+        return 0;
+    *out = ASN1_INTEGER_get(value);
+    return 1;
+}

@@ -1,0 +1,293 @@
+/*
+ * Copyright 2023-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * QUIC Engine
+ * ===========
+ */
+
+private __attribute__((unused)) inline void ossl_list_port_init(OSSL_LIST_port *list) { memset(list, 0, sizeof(*list)); }
+
+private __attribute__((unused)) inline void ossl_list_port_init_elem(QUIC_PORT *elem)
+{
+  memset(&elem->ossl_list_port, 0, sizeof(elem->ossl_list_port));
+}
+
+private __attribute__((unused)) inline int ossl_list_port_is_empty(const OSSL_LIST_port *list) { return list->num_elems == 0; }
+private __attribute__((unused)) inline size_t ossl_list_port_num(const OSSL_LIST_port *list) { return list->num_elems; }
+private __attribute__((unused)) inline QUIC_PORT * ossl_list_port_head(const OSSL_LIST_port *list) { return list->alpha; }
+private __attribute__((unused)) inline QUIC_PORT * ossl_list_port_tail(const OSSL_LIST_port *list) { return list->omega; }
+
+private __attribute__((unused)) inline QUIC_PORT * ossl_list_port_next(const QUIC_PORT *elem)
+{
+  assert(elem->ossl_list_port.next == nullptr || elem->ossl_list_port.next ->ossl_list_port.prev == elem);
+  return elem->ossl_list_port.next;
+}
+
+private __attribute__((unused)) inline QUIC_PORT * ossl_list_port_prev(const QUIC_PORT *elem)
+{
+  assert(elem->ossl_list_port.prev == nullptr || elem->ossl_list_port.prev ->ossl_list_port.next == elem);
+  return elem->ossl_list_port.prev;
+}
+
+private __attribute__((unused)) inline void ossl_list_port_remove(OSSL_LIST_port *list, QUIC_PORT *elem)
+{
+  if (list->alpha == elem)
+    list->alpha = elem->ossl_list_port.next;
+  if (list->omega == elem)
+    list->omega = elem->ossl_list_port.prev;
+  if (elem->ossl_list_port.prev != nullptr)
+    elem->ossl_list_port.prev->ossl_list_port.next = elem->ossl_list_port.next;
+  if (elem->ossl_list_port.next != nullptr)
+    elem->ossl_list_port.next->ossl_list_port.prev = elem->ossl_list_port.prev;
+  list->num_elems--;
+  memset(&elem->ossl_list_port, 0, sizeof(elem->ossl_list_port));
+}
+
+private __attribute__((unused)) inline void ossl_list_port_insert_head(OSSL_LIST_port *list, QUIC_PORT *elem)
+{
+  if (list->alpha != nullptr)
+    list->alpha->ossl_list_port.prev = elem;
+  elem->ossl_list_port.next = list->alpha;
+  elem->ossl_list_port.prev = nullptr;
+  list->alpha = elem;
+  if (list->omega == nullptr)
+    list->omega = elem;
+  list->num_elems++;
+}
+
+private __attribute__((unused)) inline void ossl_list_port_insert_tail(OSSL_LIST_port *list, QUIC_PORT *elem)
+{
+  if (list->omega != nullptr)
+    list->omega->ossl_list_port.next = elem;
+  elem->ossl_list_port.prev = list->omega;
+  elem->ossl_list_port.next = nullptr;
+  list->omega = elem;
+  if (list->alpha == nullptr)
+    list->alpha = elem;
+  list->num_elems++;
+}
+
+private __attribute__((unused)) inline void ossl_list_port_insert_before(OSSL_LIST_port *list, QUIC_PORT *e, QUIC_PORT *elem)
+{
+  elem->ossl_list_port.next = e;
+  elem->ossl_list_port.prev = e->ossl_list_port.prev;
+  if (e->ossl_list_port.prev != nullptr)
+    e->ossl_list_port.prev->ossl_list_port.next = elem;
+  e->ossl_list_port.prev = elem;
+  if (list->alpha == e)
+    list->alpha = elem;
+  list->num_elems++;
+}
+
+private __attribute__((unused)) inline void ossl_list_port_insert_after(OSSL_LIST_port *list, QUIC_PORT *e, QUIC_PORT *elem)
+{
+  elem->ossl_list_port.prev = e;
+  elem->ossl_list_port.next = e->ossl_list_port.next;
+  if (e->ossl_list_port.next != nullptr)
+    e->ossl_list_port.next->ossl_list_port.prev = elem;
+  e->ossl_list_port.next = elem;
+  if (list->omega == e)
+    list->omega = elem;
+  list->num_elems++;
+}
+
+private __attribute__((unused)) inline void ossl_list_port_join(OSSL_LIST_port *lh, OSSL_LIST_port *lt)
+{
+  if (lt == nullptr || lh == nullptr || lt->num_elems == 0 || lh == lt)
+    return;
+  lh->num_elems += lt->num_elems;
+  if (lh->omega == nullptr)
+  {
+    assert(lh->alpha == nullptr);
+    lh->omega = lt->omega;
+    lh->alpha = lt->alpha;
+  }
+  else
+  {
+    if (lt->alpha != nullptr)
+      ((QUIC_PORT *)lt->alpha)->ossl_list_port.prev = lh->omega;
+    ((QUIC_PORT *)lh->omega)->ossl_list_port.next = lt->alpha;
+  };
+  lh->omega = lt->omega;
+  lt->alpha = nullptr;
+  lt->omega = nullptr;
+  lt->num_elems = 0;
+}
+
+struct ossl_list_st_port;
+
+extern "C" QUIC_ENGINE *ossl_quic_engine_new(const QUIC_ENGINE_ARGS *args)
+{
+    QUIC_ENGINE *qeng;
+
+    if ((qeng = (QUIC_ENGINE*)CRYPTO_zalloc(sizeof(QUIC_ENGINE), "quic_engine.c", 30)) == nullptr)
+        return nullptr;
+
+    qeng->libctx = args->libctx;
+    qeng->propq = args->propq;
+    qeng->mutex = args->mutex;
+
+    if (!qeng_init(qeng, args->reactor_flags)) {
+        CRYPTO_free(qeng, "quic_engine.c", 38);
+        return nullptr;
+    }
+
+    return qeng;
+}
+
+extern "C" void ossl_quic_engine_free(QUIC_ENGINE *qeng)
+{
+    if (qeng == nullptr)
+        return;
+
+    qeng_cleanup(qeng);
+    CRYPTO_free(qeng, "quic_engine.c", 51);
+}
+
+private int qeng_init(QUIC_ENGINE *qeng, uint64_t reactor_flags)
+{
+    return ossl_quic_reactor_init(&qeng->rtor, qeng_tick, qeng,
+        qeng->mutex,
+        ossl_time_zero(), reactor_flags);
+}
+
+private void qeng_cleanup(QUIC_ENGINE *qeng)
+{
+    assert(ossl_list_port_num(&qeng->port_list) == 0);
+    ossl_quic_reactor_cleanup(&qeng->rtor);
+}
+
+extern "C" QUIC_REACTOR *ossl_quic_engine_get0_reactor(QUIC_ENGINE *qeng)
+{
+    return &qeng->rtor;
+}
+
+extern "C" CRYPTO_MUTEX *ossl_quic_engine_get0_mutex(QUIC_ENGINE *qeng)
+{
+    return qeng->mutex;
+}
+
+OSSL_TIME ossl_quic_engine_get_time(QUIC_ENGINE *qeng)
+{
+    if (qeng->now_cb == nullptr)
+        return ossl_time_now();
+
+    return qeng->now_cb(qeng->now_cb_arg);
+}
+
+OSSL_TIME ossl_quic_engine_make_real_time(QUIC_ENGINE *qeng, OSSL_TIME tm)
+{
+    OSSL_TIME offset;
+
+    if (qeng->now_cb != nullptr
+        && !ossl_time_is_zero(tm)
+        && !ossl_time_is_infinite(tm)) {
+        offset = qeng->now_cb(qeng->now_cb_arg);
+
+        /* If tm is earlier than offset then tm will end up as "now" */
+        tm = ossl_time_add(ossl_time_subtract(tm, offset), ossl_time_now());
+    }
+
+    return tm;
+}
+
+extern "C" void ossl_quic_engine_set_time_cb(QUIC_ENGINE *qeng,
+    OSSL_TIME (*now_cb)(void *arg),
+    void *now_cb_arg)
+{
+    qeng->now_cb = now_cb;
+    qeng->now_cb_arg = now_cb_arg;
+}
+
+extern "C" void ossl_quic_engine_set_inhibit_tick(QUIC_ENGINE *qeng, int inhibit)
+{
+    qeng->inhibit_tick = (inhibit != 0);
+}
+
+extern "C" OSSL_LIB_CTX *ossl_quic_engine_get0_libctx(QUIC_ENGINE *qeng)
+{
+    return qeng->libctx;
+}
+
+extern "C" const char *ossl_quic_engine_get0_propq(QUIC_ENGINE *qeng)
+{
+    return qeng->propq;
+}
+
+extern "C" void ossl_quic_engine_update_poll_descriptors(QUIC_ENGINE *qeng, int force)
+{
+    QUIC_PORT *port;
+
+    /*
+     * TODO(QUIC MULTIPORT): The implementation of
+     * ossl_quic_port_update_poll_descriptors assumes an engine only ever has a
+     * single port for now due to reactor limitations. This limitation will be
+     * removed in future.
+     *
+     * TODO(QUIC MULTIPORT): Consider only iterating the port list when dirty at
+     * the engine level in future when we can have multiple ports. This is not
+     * important currently as the port list has a single entry.
+     */
+    for ((port) = (ossl_list_port_head(&qeng->port_list)); (port) != nullptr; (port) = ossl_list_port_next(port))
+        ossl_quic_port_update_poll_descriptors(port, force);
+}
+
+/*
+ * QUIC Engine: Child Object Lifecycle Management
+ * ==============================================
+ */
+
+extern "C" QUIC_PORT *ossl_quic_engine_create_port(QUIC_ENGINE *qeng,
+    const QUIC_PORT_ARGS *args)
+{
+    QUIC_PORT_ARGS largs = *args;
+
+    if (ossl_list_port_num(&qeng->port_list) > 0)
+        /* TODO(QUIC MULTIPORT): We currently support only one port. */
+        return nullptr;
+
+    if (largs.engine != nullptr)
+        return nullptr;
+
+    largs.engine = qeng;
+    return ossl_quic_port_new(&largs);
+}
+
+/*
+ * QUIC Engine: Ticker-Mutator
+ * ===========================
+ */
+
+/*
+ * The central ticker function called by the reactor. This does everything, or
+ * at least everything network I/O related. Best effort - not allowed to fail
+ * "loudly".
+ */
+private void qeng_tick(QUIC_TICK_RESULT *res, void *arg, uint32_t flags)
+{
+    QUIC_ENGINE *qeng = (QUIC_ENGINE*)arg;
+    QUIC_PORT *port;
+
+    res->net_read_desired = 0;
+    res->net_write_desired = 0;
+    res->notify_other_threads = 0;
+    res->tick_deadline = ossl_time_infinite();
+
+    if (qeng->inhibit_tick)
+        return;
+
+    /* Iterate through all ports and service them. */
+    for ((port) = (ossl_list_port_head(&qeng->port_list)); (port) != nullptr; (port) = ossl_list_port_next(port)) {
+        QUIC_TICK_RESULT subr = { 0 };
+
+        ossl_quic_port_subtick(port, &subr, flags);
+        ossl_quic_tick_result_merge_into(res, &subr);
+    }
+}

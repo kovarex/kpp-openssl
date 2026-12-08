@@ -1,0 +1,2355 @@
+/*
+ * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Handy function-like bit-extraction macros */
+
+/*
+ * 12 bits are sufficient to losslessly represent values in [0, q-1].
+ * INVERSE_DEGREE is (n/2)^-1 mod q; used in inverse NTT.
+ */
+private const auto DEGREE = 256;
+private const auto INVERSE_DEGREE = ((256 * 13 + 1) - 2 * 13);
+private const auto LOG2PRIME = 12;
+private const auto BARRETT_SHIFT = (2 * LOG2PRIME);
+
+/*
+ * Return whether a value that can only be 0 or 1 is non-zero, in constant time
+ * in practice!  The return value is a mask that is all ones if true, and all
+ * zeros otherwise (twos-complement arithmetic assumed for unsigned values).
+ *
+ * Although this is used in constant-time selects, we omit a value barrier
+ * here.  Value barriers impede auto-vectorization (likely because it forces
+ * the value to transit through a general-purpose register). On AArch64, this
+ * is a difference of 2x.
+ *
+ * We usually add value barriers to selects because Clang turns consecutive
+ * selects with the same condition into a branch instead of CMOV/CSEL. This
+ * condition does not occur in Kyber, so omitting it seems to be safe so far,
+ * but see |cbd_2|, |cbd_3|, where reduction needs to be specialised to the
+ * sign of the input, rather than adding |q| in advance, and using the generic
+ * |reduce_once|.  (David Benjamin, Chromium)
+ */
+
+/*
+ * The scalar rejection-sampling buffer size needs to be a multiple of 12, but
+ * is otherwise arbitrary, the preferred block size matches the internal buffer
+ * size of SHAKE128, avoiding internal buffering and copying in SHAKE128. That
+ * block size of (1600 - 256)/8 bytes, or 168, just happens to divide by 12!
+ *
+ * If the blocksize is unknown, or is not divisible by 12, 168 is used as a
+ * fallback.
+ */
+
+/*
+ * Structure of keys
+ */
+typedef struct ossl_ml_kem_scalar_st {
+    /* On every function entry and exit, 0 <= c[i] < ML_KEM_PRIME. */
+    uint16_t c[256];
+} scalar;
+
+/* Key material allocation layout */
+
+/* Declare variant-specific public and private storage */
+struct pubkey_512_alloc
+{
+  /* Public vector |t| */
+  scalar tbuf[(2)];
+  /* Pre-computed matrix |m| (FIPS 203 |A| transpose) */
+  scalar mbuf[(2) * (2)] /* optional private key data */ ;
+};
+
+struct prvkey_512_alloc
+{
+  /* Public vector |t| */
+  scalar tbuf[(2)];
+  /* Pre-computed matrix |m| (FIPS 203 |A| transpose) */
+  scalar mbuf[(2) * (2)] /* optional private key data */ ;
+  scalar sbuf[2];
+  uint8_t zbuf[2 * 32];
+};
+
+struct pubkey_768_alloc
+{
+  /* Public vector |t| */
+  scalar tbuf[(3)];
+  /* Pre-computed matrix |m| (FIPS 203 |A| transpose) */
+  scalar mbuf[(3) * (3)] /* optional private key data */ ;
+};
+
+struct prvkey_768_alloc
+{
+  /* Public vector |t| */
+  scalar tbuf[(3)];
+  /* Pre-computed matrix |m| (FIPS 203 |A| transpose) */
+  scalar mbuf[(3) * (3)] /* optional private key data */ ;
+  scalar sbuf[3];
+  uint8_t zbuf[2 * 32];
+};
+
+struct pubkey_1024_alloc
+{
+  /* Public vector |t| */
+  scalar tbuf[(4)];
+  /* Pre-computed matrix |m| (FIPS 203 |A| transpose) */
+  scalar mbuf[(4) * (4)] /* optional private key data */ ;
+};
+
+struct prvkey_1024_alloc
+{
+  /* Public vector |t| */
+  scalar tbuf[(4)];
+  /* Pre-computed matrix |m| (FIPS 203 |A| transpose) */
+  scalar mbuf[(4) * (4)] /* optional private key data */ ;
+  scalar sbuf[4];
+  uint8_t zbuf[2 * 32];
+};
+
+private typedef  int (*CBD_FUNC)(scalar *out, uint8_t *in,
+    EVP_MD_CTX *mdctx, const ML_KEM_KEY *key);
+
+/*
+ * The wire-form of a losslessly encoded vector uses 12-bits per element.
+ *
+ * The wire-form public key consists of the lossless encoding of the public
+ * vector |t|, followed by the public seed |rho|.
+ *
+ * Our serialised private key concatenates serialisations of the private vector
+ * |s|, the public key, the public key hash, and the failure secret |z|.
+ */
+
+/*
+ * Encapsulation produces a vector "u" and a scalar "v", whose coordinates
+ * (numbers modulo the ML-KEM prime "q") are lossily encoded using as "du" and
+ * "dv" bits, respectively.  This encoding is the ciphertext input for
+ * decapsulation.
+ */
+
+/*
+ * Indices of slots in the vinfo tables below
+ */
+private const auto ML_KEM_512_VINFO = 0;
+private const auto ML_KEM_768_VINFO = 1;
+private const auto ML_KEM_1024_VINFO = 2;
+
+/*
+ * Per-variant fixed parameters
+ */
+private const ML_KEM_VINFO vinfo_map[3] = {
+    { "ML-KEM-512",
+        (2 * (((3 * DEGREE / 2) * 2) + 32) + 32),
+        sizeof(struct prvkey_512_alloc),
+        (((3 * DEGREE / 2) * 2) + 32),
+        sizeof(struct pubkey_512_alloc),
+        (((DEGREE / 8) * 10 * 2) + ((DEGREE / 8) * 4)),
+        ((3 * DEGREE / 2) * 2),
+        ((DEGREE / 8) * 10 * 2),
+        1454,
+        512,
+        2,
+        10,
+        4,
+        128 },
+    { "ML-KEM-768",
+        (2 * (((3 * DEGREE / 2) * 3) + 32) + 32),
+        sizeof(struct prvkey_768_alloc),
+        (((3 * DEGREE / 2) * 3) + 32),
+        sizeof(struct pubkey_768_alloc),
+        (((DEGREE / 8) * 10 * 3) + ((DEGREE / 8) * 4)),
+        ((3 * DEGREE / 2) * 3),
+        ((DEGREE / 8) * 10 * 3),
+        1455,
+        768,
+        3,
+        10,
+        4,
+        192 },
+    { "ML-KEM-1024",
+        (2 * (((3 * DEGREE / 2) * 4) + 32) + 32),
+        sizeof(struct prvkey_1024_alloc),
+        (((3 * DEGREE / 2) * 4) + 32),
+        sizeof(struct pubkey_1024_alloc),
+        (((DEGREE / 8) * 11 * 4) + ((DEGREE / 8) * 5)),
+        ((3 * DEGREE / 2) * 4),
+        ((DEGREE / 8) * 11 * 4),
+        1456,
+        1024,
+        4,
+        11,
+        5,
+        256 }
+};
+
+/*
+ * Remainders modulo `kPrime`, for sufficiently small inputs, are computed in
+ * constant time via Barrett reduction, and a final call to reduce_once(),
+ * which reduces inputs that are at most 2*kPrime and is also constant-time.
+ */
+private const int kPrime = (256 * 13 + 1);
+private const unsigned int kBarrettShift = BARRETT_SHIFT;
+private const size_t kBarrettMultiplier = (1 << BARRETT_SHIFT) / (256 * 13 + 1);
+private const uint16_t kHalfPrime = ((256 * 13 + 1) - 1) / 2;
+private const uint16_t kInverseDegree = INVERSE_DEGREE;
+
+/*
+ * Python helper:
+ *
+ * p = 3329
+ * def bitreverse(i):
+ *     ret = 0
+ *     for n in range(7):
+ *         bit = i & 1
+ *         ret <<= 1
+ *         ret |= bit
+ *         i >>= 1
+ *     return ret
+ */
+
+/*-
+ * First precomputed array from Appendix A of FIPS 203, or else Python:
+ * kNTTRoots = [pow(17, bitreverse(i), p) for i in range(128)]
+ */
+private const uint16_t kNTTRoots[128] = {
+    1,
+    1729,
+    2580,
+    3289,
+    2642,
+    630,
+    1897,
+    848,
+    1062,
+    1919,
+    193,
+    797,
+    2786,
+    3260,
+    569,
+    1746,
+    296,
+    2447,
+    1339,
+    1476,
+    3046,
+    56,
+    2240,
+    1333,
+    1426,
+    2094,
+    535,
+    2882,
+    2393,
+    2879,
+    1974,
+    821,
+    289,
+    331,
+    3253,
+    1756,
+    1197,
+    2304,
+    2277,
+    2055,
+    650,
+    1977,
+    2513,
+    632,
+    2865,
+    33,
+    1320,
+    1915,
+    2319,
+    1435,
+    807,
+    452,
+    1438,
+    2868,
+    1534,
+    2402,
+    2647,
+    2617,
+    1481,
+    648,
+    2474,
+    3110,
+    1227,
+    910,
+    17,
+    2761,
+    583,
+    2649,
+    1637,
+    723,
+    2288,
+    1100,
+    1409,
+    2662,
+    3281,
+    233,
+    756,
+    2156,
+    3015,
+    3050,
+    1703,
+    1651,
+    2789,
+    1789,
+    1847,
+    952,
+    1461,
+    2687,
+    939,
+    2308,
+    2437,
+    2388,
+    733,
+    2337,
+    268,
+    641,
+    1584,
+    2298,
+    2037,
+    3220,
+    375,
+    2549,
+    2090,
+    1645,
+    1063,
+    319,
+    2773,
+    757,
+    2099,
+    561,
+    2466,
+    2594,
+    2804,
+    1092,
+    403,
+    1026,
+    1143,
+    2150,
+    2775,
+    886,
+    1722,
+    1212,
+    1874,
+    1029,
+    2110,
+    2935,
+    885,
+    2154,
+};
+
+/*
+ * InverseNTTRoots = [pow(17, -bitreverse(i), p) for i in range(128)]
+ * Listed in order of use in the inverse NTT loop (index 0 is skipped):
+ *
+ *  0, 64, 65, ..., 127, 32, 33, ..., 63, 16, 17, ..., 31, 8, 9, ...
+ */
+private const uint16_t kInverseNTTRoots[128] = {
+    1,
+    1175,
+    2444,
+    394,
+    1219,
+    2300,
+    1455,
+    2117,
+    1607,
+    2443,
+    554,
+    1179,
+    2186,
+    2303,
+    2926,
+    2237,
+    525,
+    735,
+    863,
+    2768,
+    1230,
+    2572,
+    556,
+    3010,
+    2266,
+    1684,
+    1239,
+    780,
+    2954,
+    109,
+    1292,
+    1031,
+    1745,
+    2688,
+    3061,
+    992,
+    2596,
+    941,
+    892,
+    1021,
+    2390,
+    642,
+    1868,
+    2377,
+    1482,
+    1540,
+    540,
+    1678,
+    1626,
+    279,
+    314,
+    1173,
+    2573,
+    3096,
+    48,
+    667,
+    1920,
+    2229,
+    1041,
+    2606,
+    1692,
+    680,
+    2746,
+    568,
+    3312,
+    2419,
+    2102,
+    219,
+    855,
+    2681,
+    1848,
+    712,
+    682,
+    927,
+    1795,
+    461,
+    1891,
+    2877,
+    2522,
+    1894,
+    1010,
+    1414,
+    2009,
+    3296,
+    464,
+    2697,
+    816,
+    1352,
+    2679,
+    1274,
+    1052,
+    1025,
+    2132,
+    1573,
+    76,
+    2998,
+    3040,
+    2508,
+    1355,
+    450,
+    936,
+    447,
+    2794,
+    1235,
+    1903,
+    1996,
+    1089,
+    3273,
+    283,
+    1853,
+    1990,
+    882,
+    3033,
+    1583,
+    2760,
+    69,
+    543,
+    2532,
+    3136,
+    1410,
+    2267,
+    2481,
+    1432,
+    2699,
+    687,
+    40,
+    749,
+    1600,
+};
+
+/*
+ * Second precomputed array from Appendix A of FIPS 203 (normalised positive),
+ * or else Python:
+ * ModRoots = [pow(17, 2*bitreverse(i) + 1, p) for i in range(128)]
+ */
+private const uint16_t kModRoots[128] = {
+    17,
+    3312,
+    2761,
+    568,
+    583,
+    2746,
+    2649,
+    680,
+    1637,
+    1692,
+    723,
+    2606,
+    2288,
+    1041,
+    1100,
+    2229,
+    1409,
+    1920,
+    2662,
+    667,
+    3281,
+    48,
+    233,
+    3096,
+    756,
+    2573,
+    2156,
+    1173,
+    3015,
+    314,
+    3050,
+    279,
+    1703,
+    1626,
+    1651,
+    1678,
+    2789,
+    540,
+    1789,
+    1540,
+    1847,
+    1482,
+    952,
+    2377,
+    1461,
+    1868,
+    2687,
+    642,
+    939,
+    2390,
+    2308,
+    1021,
+    2437,
+    892,
+    2388,
+    941,
+    733,
+    2596,
+    2337,
+    992,
+    268,
+    3061,
+    641,
+    2688,
+    1584,
+    1745,
+    2298,
+    1031,
+    2037,
+    1292,
+    3220,
+    109,
+    375,
+    2954,
+    2549,
+    780,
+    2090,
+    1239,
+    1645,
+    1684,
+    1063,
+    2266,
+    319,
+    3010,
+    2773,
+    556,
+    757,
+    2572,
+    2099,
+    1230,
+    561,
+    2768,
+    2466,
+    863,
+    2594,
+    735,
+    2804,
+    525,
+    1092,
+    2237,
+    403,
+    2926,
+    1026,
+    2303,
+    1143,
+    2186,
+    2150,
+    1179,
+    2775,
+    554,
+    886,
+    2443,
+    1722,
+    1607,
+    1212,
+    2117,
+    1874,
+    1455,
+    1029,
+    2300,
+    2110,
+    1219,
+    2935,
+    394,
+    885,
+    2444,
+    2154,
+    1175,
+};
+
+/*
+ * single_keccak hashes |inlen| bytes from |in| and writes |outlen| bytes of
+ * output to |out|. If the |md| specifies a fixed-output function, like
+ * SHA3-256, then |outlen| must be the correct length for that function.
+ */
+private  int single_keccak(uint8_t *out, size_t outlen, const uint8_t *in, size_t inlen,
+    EVP_MD_CTX *mdctx)
+{
+    unsigned int sz = (unsigned int)outlen;
+
+    if (!EVP_DigestUpdate(mdctx, in, inlen))
+        return 0;
+    if (EVP_MD_xof(EVP_MD_CTX_get0_md(mdctx)))
+        return EVP_DigestFinalXOF(mdctx, out, outlen);
+    return EVP_DigestFinal_ex(mdctx, out, &sz)
+        && __builtin_expect(!!(((size_t)sz == outlen) != 0), 1);
+}
+
+/*
+ * FIPS 203, Section 4.1, equation (4.3): PRF. Takes 32+1 input bytes, and uses
+ * SHAKE256 to produce the input to SamplePolyCBD_eta: FIPS 203, algorithm 8.
+ */
+private  int prf(uint8_t *out, size_t len, const uint8_t *in,
+    EVP_MD_CTX *mdctx, const ML_KEM_KEY *key)
+{
+    return EVP_DigestInit_ex(mdctx, key->shake256_md, nullptr)
+        && single_keccak(out, len, in, 32 + 1, mdctx);
+}
+
+/*
+ * FIPS 203, Section 4.1, equation (4.4): H.  SHA3-256 hash of a variable
+ * length input, producing 32 bytes of output.
+ */
+private  int hash_h(uint8_t *out, const uint8_t *in, size_t len,
+    EVP_MD_CTX *mdctx, const ML_KEM_KEY *key)
+{
+    return EVP_DigestInit_ex(mdctx, key->sha3_256_md, nullptr)
+        && single_keccak(out, 32, in, len, mdctx);
+}
+
+/* Incremental hash_h of expanded public key */
+private int
+hash_h_pubkey(uint8_t *pkhash,
+    EVP_MD_CTX *mdctx, ML_KEM_KEY *key)
+{
+    const ML_KEM_VINFO *vinfo = key->vinfo;
+    const scalar *t = key->t, *end = t + vinfo->rank;
+    unsigned int sz;
+
+    if (!EVP_DigestInit_ex(mdctx, key->sha3_256_md, nullptr))
+        return 0;
+
+    do {
+        uint8_t buf[3 * DEGREE / 2];
+
+        scalar_encode(buf, t++, 12);
+        if (!EVP_DigestUpdate(mdctx, buf, sizeof(buf)))
+            return 0;
+    } while (t < end);
+
+    if (!EVP_DigestUpdate(mdctx, key->rho, 32))
+        return 0;
+    return EVP_DigestFinal_ex(mdctx, pkhash, &sz)
+        && __builtin_expect(!!((sz == 32) != 0), 1);
+}
+
+/*
+ * FIPS 203, Section 4.1, equation (4.5): G.  SHA3-512 hash of a variable
+ * length input, producing 64 bytes of output, in particular the seeds
+ * (d,z) for key generation.
+ */
+private  int hash_g(uint8_t *out, const uint8_t *in, size_t len,
+    EVP_MD_CTX *mdctx, const ML_KEM_KEY *key)
+{
+    return EVP_DigestInit_ex(mdctx, key->sha3_512_md, nullptr)
+        && single_keccak(out, (32 * 2), in, len, mdctx);
+}
+
+/*
+ * FIPS 203, Section 4.1, equation (4.4): J. SHAKE256 taking a variable length
+ * input to compute a 32-byte implicit rejection shared secret, of the same
+ * length as the expected shared secret.  (Computed even on success to avoid
+ * side-channel leaks).
+ */
+private  int kdf(uint8_t *out,
+    const uint8_t *z,
+    const uint8_t *ctext, size_t len,
+    EVP_MD_CTX *mdctx, const ML_KEM_KEY *key)
+{
+    return EVP_DigestInit_ex(mdctx, key->shake256_md, nullptr)
+        && EVP_DigestUpdate(mdctx, z, 32)
+        && EVP_DigestUpdate(mdctx, ctext, len)
+        && EVP_DigestFinalXOF(mdctx, out, 32);
+}
+
+/*
+ * FIPS 203, Section 4.2.2, Algorithm 7: "SampleNTT" (steps 3-17, steps 1, 2
+ * are performed by the caller). Rejection-samples a Keccak stream to get
+ * uniformly distributed elements in the range [0,q). This is used for matrix
+ * expansion and only operates on public inputs.
+ */
+private  int sample_scalar(scalar *out, EVP_MD_CTX *mdctx)
+{
+    uint16_t *curr = out->c, *endout = curr + DEGREE;
+    uint8_t buf[((1600 - 128 * 2) / 8)], *in;
+    uint8_t *endin = buf + sizeof(buf);
+    uint16_t d;
+    uint8_t b1, b2, b3;
+
+    do {
+        if (!EVP_DigestSqueeze(mdctx, in = buf, sizeof(buf)))
+            return 0;
+        do {
+            b1 = *in++;
+            b2 = *in++;
+            b3 = *in++;
+
+            if (curr >= endout)
+                break;
+            if ((d = ((b2 & 0x0f) << 8) + b1) < kPrime)
+                *curr++ = d;
+            if (curr >= endout)
+                break;
+            if ((d = (b3 << 4) + (b2 >> 4)) < kPrime)
+                *curr++ = d;
+        } while (in < endin);
+    } while (curr < endout);
+    return 1;
+}
+
+/*-
+ * reduce_once reduces 0 <= x < 2*kPrime, mod kPrime.
+ *
+ * Subtract |q| if the input is larger, without exposing a side-channel,
+ * avoiding the "clangover" attack.  See |constish_time_non_zero| for a
+ * discussion on why the value barrier is by default omitted.
+ */
+private  uint16_t reduce_onceOfml_kem(uint16_t x)
+{
+    const uint16_t subtracted = x - kPrime;
+    uint16_t mask = (0u - (subtracted >> 15));
+
+    return (mask & x) | (~mask & subtracted);
+}
+
+/*
+ * Constant-time reduce x mod kPrime using Barrett reduction. x must be less
+ * than kPrime + 2 * kPrime^2.  This is sufficient to reduce a product of
+ * two already reduced u_int16 values, in fact it is sufficient for each
+ * to be less than 2^12, because (kPrime * (2 * kPrime + 1)) > 2^24.
+ */
+private  uint16_t reduceOfml_kem(uint32_t x)
+{
+    uint64_t product = (uint64_t)x * kBarrettMultiplier;
+    uint32_t quotient = (uint32_t)(product >> kBarrettShift);
+    uint32_t remainder = x - quotient * kPrime;
+
+    return reduce_onceOfml_kem(remainder);
+}
+
+/* Multiply a scalar by a constant. */
+private void scalar_mult_const(scalar *s, uint16_t a)
+{
+    uint16_t *curr = s->c, *end = curr + DEGREE, tmp;
+
+    do {
+        tmp = reduceOfml_kem(*curr * a);
+        *curr++ = tmp;
+    } while (curr < end);
+}
+
+/*-
+ * FIPS 203, Section 4.3, Algorithm 9: "NTT".
+ * In-place number theoretic transform of a given scalar.  Note that ML-KEM's
+ * kPrime 3329 does not have a 512th root of unity, so this transform leaves
+ * off the last iteration of the usual FFT code, with the 128 relevant roots of
+ * unity being stored in NTTRoots.  This means the output should be seen as 128
+ * elements in GF(3329^2), with the coefficients of the elements being
+ * consecutive entries in |s->c|.
+ */
+private void scalar_ntt(scalar *s)
+{
+    const uint16_t *roots = kNTTRoots;
+    uint16_t *end = s->c + DEGREE;
+    int offset = DEGREE / 2;
+
+    do {
+        uint16_t *curr = s->c, *peer;
+
+        do {
+            uint16_t *pause = curr + offset, even, odd;
+            uint32_t zeta = *++roots;
+
+            peer = pause;
+            do {
+                even = *curr;
+                odd = reduceOfml_kem(*peer * zeta);
+                *peer++ = reduce_onceOfml_kem(even - odd + kPrime);
+                *curr++ = reduce_onceOfml_kem(odd + even);
+            } while (curr < pause);
+        } while ((curr = peer) < end);
+    } while ((offset >>= 1) >= 2);
+}
+
+/*-
+ * FIPS 203, Section 4.3, Algorithm 10: "NTT^(-1)".
+ * In-place inverse number theoretic transform of a given scalar, with pairs of
+ * entries of s->v being interpreted as elements of GF(3329^2). Just as with
+ * the number theoretic transform, this leaves off the first step of the normal
+ * iFFT to account for the fact that 3329 does not have a 512th root of unity,
+ * using the precomputed 128 roots of unity stored in InverseNTTRoots.
+ */
+private void scalar_inverse_ntt(scalar *s)
+{
+    const uint16_t *roots = kInverseNTTRoots;
+    uint16_t *end = s->c + DEGREE;
+    int offset = 2;
+
+    do {
+        uint16_t *curr = s->c, *peer;
+
+        do {
+            uint16_t *pause = curr + offset, even, odd;
+            uint32_t zeta = *++roots;
+
+            peer = pause;
+            do {
+                even = *curr;
+                odd = *peer;
+                *peer++ = reduceOfml_kem(zeta * (even - odd + kPrime));
+                *curr++ = reduce_onceOfml_kem(odd + even);
+            } while (curr < pause);
+        } while ((curr = peer) < end);
+    } while ((offset <<= 1) < DEGREE);
+    scalar_mult_const(s, kInverseDegree);
+}
+
+/* Addition updating the LHS scalar in-place. */
+private void scalar_add(scalar *lhs, const scalar *rhs)
+{
+    int i;
+
+    for (i = 0; i < DEGREE; i++)
+        lhs->c[i] = reduce_onceOfml_kem(lhs->c[i] + rhs->c[i]);
+}
+
+/* Subtraction updating the LHS scalar in-place. */
+private void scalar_sub(scalar *lhs, const scalar *rhs)
+{
+    int i;
+
+    for (i = 0; i < DEGREE; i++)
+        lhs->c[i] = reduce_onceOfml_kem(lhs->c[i] - rhs->c[i] + kPrime);
+}
+
+/*
+ * Multiplying two scalars in the number theoretically transformed state. Since
+ * 3329 does not have a 512th root of unity, this means we have to interpret
+ * the 2*ith and (2*i+1)th entries of the scalar as elements of
+ * GF(3329)[X]/(X^2 - 17^(2*bitreverse(i)+1)).
+ *
+ * The value of 17^(2*bitreverse(i)+1) mod 3329 is stored in the precomputed
+ * ModRoots table. Note that our Barrett transform only allows us to multiply
+ * two reduced numbers together, so we need some intermediate reduction steps,
+ * even if an uint64_t could hold 3 multiplied numbers.
+ */
+private void scalar_mult(scalar *out, const scalar *lhs,
+    const scalar *rhs)
+{
+    uint16_t *curr = out->c, *end = curr + DEGREE;
+    const uint16_t *lc = lhs->c, *rc = rhs->c;
+    const uint16_t *roots = kModRoots;
+
+    do {
+        uint32_t l0 = *lc++, r0 = *rc++;
+        uint32_t l1 = *lc++, r1 = *rc++;
+        uint32_t zetapow = *roots++;
+
+        *curr++ = reduceOfml_kem(l0 * r0 + reduceOfml_kem(l1 * r1) * zetapow);
+        *curr++ = reduceOfml_kem(l0 * r1 + l1 * r0);
+    } while (curr < end);
+}
+
+/* Above, but add the result to an existing scalar */
+private inline void scalar_mult_add(scalar *out, const scalar *lhs,
+    const scalar *rhs)
+{
+    uint16_t *curr = out->c, *end = curr + DEGREE;
+    const uint16_t *lc = lhs->c, *rc = rhs->c;
+    const uint16_t *roots = kModRoots;
+
+    do {
+        uint32_t l0 = *lc++, r0 = *rc++;
+        uint32_t l1 = *lc++, r1 = *rc++;
+        uint16_t *c0 = curr++;
+        uint16_t *c1 = curr++;
+        uint32_t zetapow = *roots++;
+
+        *c0 = reduceOfml_kem(*c0 + l0 * r0 + reduceOfml_kem(l1 * r1) * zetapow);
+        *c1 = reduceOfml_kem(*c1 + l0 * r1 + l1 * r0);
+    } while (curr < end);
+}
+
+/*-
+ * FIPS 203, Section 4.2.1, Algorithm 5: "ByteEncode_d", for 2<=d<=12.
+ * Here |bits| is |d|.  For efficiency, we handle the d=1 case separately.
+ */
+private void scalar_encode(uint8_t *out, const scalar *s, int bits)
+{
+    const uint16_t *curr = s->c, *end = curr + DEGREE;
+    uint64_t accum = 0, element;
+    int used = 0;
+
+    do {
+        element = *curr++;
+        if (used + bits < 64) {
+            accum |= element << used;
+            used += bits;
+        } else if (used + bits > 64) {
+            out = OPENSSL_store_u64_le(out, accum | (element << used));
+            accum = element >> (64 - used);
+            used = (used + bits) - 64;
+        } else {
+            out = OPENSSL_store_u64_le(out, accum | (element << used));
+            accum = 0;
+            used = 0;
+        }
+    } while (curr < end);
+}
+
+/*
+ * scalar_encode_1 is |scalar_encode| specialised for |bits| == 1.
+ */
+private void scalar_encode_1(uint8_t *out, const scalar *s)
+{
+    int i, j;
+    uint8_t out_byte;
+
+    for (i = 0; i < DEGREE; i += 8) {
+        out_byte = 0;
+        for (j = 0; j < 8; j++)
+            out_byte |= ((s->c[i + j]) & 1) << j;
+        *out = out_byte;
+        out++;
+    }
+}
+
+/*-
+ * FIPS 203, Section 4.2.1, Algorithm 6: "ByteDecode_d", for 2<=d<12.
+ * Here |bits| is |d|.  For efficiency, we handle the d=1 and d=12 cases
+ * separately.
+ *
+ * scalar_decode parses |DEGREE * bits| bits from |in| into |DEGREE| values in
+ * |out|.
+ */
+private void scalar_decode(scalar *out, const uint8_t *in, int bits)
+{
+    uint16_t *curr = out->c, *end = curr + DEGREE;
+    uint64_t accum = 0;
+    int accum_bits = 0, todo = bits;
+    uint16_t bitmask = (((uint16_t)1) << bits) - 1, mask = bitmask;
+    uint16_t element = 0;
+
+    do {
+        if (accum_bits == 0) {
+            in = OPENSSL_load_u64_le(&accum, in);
+            accum_bits = 64;
+        }
+        if (todo == bits && accum_bits >= bits) {
+            /* No partial "element", and all the required bits available */
+            *curr++ = ((uint16_t)accum) & mask;
+            accum >>= bits;
+            accum_bits -= bits;
+        } else if (accum_bits >= todo) {
+            /* A partial "element", and all the required bits available */
+            *curr++ = element | ((((uint16_t)accum) & mask) << (bits - todo));
+            accum >>= todo;
+            accum_bits -= todo;
+            element = 0;
+            todo = bits;
+            mask = bitmask;
+        } else {
+            /*
+             * Only some of the requisite bits accumulated, store |accum_bits|
+             * of these in |element|.  The accumulated bitcount becomes 0, but
+             * as soon as we have more bits we'll want to merge accum_bits
+             * fewer of them into the final |element|.
+             *
+             * Note that with a 64-bit accumulator and |bits| always 12 or
+             * less, if we're here, the previous iteration had all the
+             * requisite bits, and so there are no kept bits in |element|.
+             */
+            element = ((uint16_t)accum) & mask;
+            todo -= accum_bits;
+            mask = bitmask >> accum_bits;
+            accum_bits = 0;
+        }
+    } while (curr < end);
+}
+
+private  int scalar_decode_12(scalar *out, const uint8_t *in)
+{
+    int i;
+    uint16_t *c = out->c;
+
+    for (i = 0; i < DEGREE / 2; ++i) {
+        uint8_t b1 = *in++;
+        uint8_t b2 = *in++;
+        uint8_t b3 = *in++;
+        int outOfRange1 = (*c++ = b1 | ((b2 & 0x0f) << 8)) >= kPrime;
+        int outOfRange2 = (*c++ = (b2 >> 4) | (b3 << 4)) >= kPrime;
+
+        if (outOfRange1 | outOfRange2)
+            return 0;
+    }
+    return 1;
+}
+
+/*-
+ * scalar_decode_decompress_add is a combination of decoding and decompression
+ * both specialised for |bits| == 1, with the result added (and sum reduced) to
+ * the output scalar.
+ *
+ * NOTE: this function MUST not leak an input-data-depedennt timing signal.
+ * A timing leak in a related function in the reference Kyber implementation
+ * made the "clangover" attack (CVE-2024-37880) possible, giving key recovery
+ * for ML-KEM-512 in minutes, provided the attacker has access to precise
+ * timing of a CPU performing chosen-ciphertext decap.  Admittedly this is only
+ * a risk when private keys are reused (perhaps KEMTLS servers).
+ */
+private void
+scalar_decode_decompress_add(scalar *out, const uint8_t *in)
+{
+    static const uint16_t half_q_plus_1 = ((256 * 13 + 1) >> 1) + 1;
+    uint16_t *curr = out->c, *end = curr + DEGREE;
+    uint16_t mask;
+    uint8_t b;
+
+    /*
+     * Add |half_q_plus_1| if the bit is set, without exposing a side-channel,
+     * avoiding the "clangover" attack.  See |constish_time_non_zero| for a
+     * discussion on why the value barrier is by default omitted.
+     */
+// macro written out at its uses: decode_decompress_add_bit
+
+    /* Unrolled to process each byte in one iteration */
+    do {
+        b = *in++;
+        mask = (0u - (((b) & 1)));
+        *curr = reduce_onceOfml_kem(*curr + (mask & half_q_plus_1));
+        curr++;
+        b >>= 1;
+        mask = (0u - (((b) & 1)));
+        *curr = reduce_onceOfml_kem(*curr + (mask & half_q_plus_1));
+        curr++;
+        b >>= 1;
+        mask = (0u - (((b) & 1)));
+        *curr = reduce_onceOfml_kem(*curr + (mask & half_q_plus_1));
+        curr++;
+        b >>= 1;
+        mask = (0u - (((b) & 1)));
+        *curr = reduce_onceOfml_kem(*curr + (mask & half_q_plus_1));
+        curr++;
+        b >>= 1;
+
+        mask = (0u - (((b) & 1)));
+        *curr = reduce_onceOfml_kem(*curr + (mask & half_q_plus_1));
+        curr++;
+        b >>= 1;
+        mask = (0u - (((b) & 1)));
+        *curr = reduce_onceOfml_kem(*curr + (mask & half_q_plus_1));
+        curr++;
+        b >>= 1;
+        mask = (0u - (((b) & 1)));
+        *curr = reduce_onceOfml_kem(*curr + (mask & half_q_plus_1));
+        curr++;
+        b >>= 1;
+        mask = (0u - (((b) & 1)));
+        *curr = reduce_onceOfml_kem(*curr + (mask & half_q_plus_1));
+        curr++;
+        b >>= 1;
+    } while (curr < end);
+}
+
+/*
+ * FIPS 203, Section 4.2.1, Equation (4.7): Compress_d.
+ *
+ * Compresses (lossily) an input |x| mod 3329 into |bits| many bits by grouping
+ * numbers close to each other together. The formula used is
+ * round(2^|bits|/kPrime*x) mod 2^|bits|.
+ * Uses Barrett reduction to achieve constant time. Since we need both the
+ * remainder (for rounding) and the quotient (as the result), we cannot use
+ * |reduce| here, but need to do the Barrett reduction directly.
+ */
+private  uint16_t compress(uint16_t x, int bits)
+{
+    uint32_t shifted = (uint32_t)x << bits;
+    uint64_t product = (uint64_t)shifted * kBarrettMultiplier;
+    uint32_t quotient = (uint32_t)(product >> kBarrettShift);
+    uint32_t remainder = shifted - quotient * kPrime;
+
+    /*
+     * Adjust the quotient to round correctly:
+     *   0 <= remainder <= kHalfPrime round to 0
+     *   kHalfPrime < remainder <= kPrime + kHalfPrime round to 1
+     *   kPrime + kHalfPrime < remainder < 2 * kPrime round to 2
+     */
+    quotient += 1 & constant_time_lt_32(kHalfPrime, remainder);
+    quotient += 1 & constant_time_lt_32(kPrime + kHalfPrime, remainder);
+    return quotient & ((1 << bits) - 1);
+}
+
+/*
+ * FIPS 203, Section 4.2.1, Equation (4.8): Decompress_d.
+
+ * Decompresses |x| by using a close equi-distant representative. The formula
+ * is round(kPrime/2^|bits|*x). Note that 2^|bits| being the divisor allows us
+ * to implement this logic using only bit operations.
+ */
+private  uint16_t decompress(uint16_t x, int bits)
+{
+    uint32_t product = (uint32_t)x * kPrime;
+    uint32_t power = 1 << bits;
+    /* This is |product| % power, since |power| is a power of 2. */
+    uint32_t remainder = product & (power - 1);
+    /* This is |product| / power, since |power| is a power of 2. */
+    uint32_t lower = product >> bits;
+
+    /*
+     * The rounding logic works since the first half of numbers mod |power|
+     * have a 0 as first bit, and the second half has a 1 as first bit, since
+     * |power| is a power of 2. As a 12 bit number, |remainder| is always
+     * positive, so we will shift in 0s for a right shift.
+     */
+    return lower + (remainder >> (bits - 1));
+}
+
+/*-
+ * FIPS 203, Section 4.2.1, Equation (4.7): "Compress_d".
+ * In-place lossy rounding of scalars to 2^d bits.
+ */
+private void scalar_compress(scalar *s, int bits)
+{
+    int i;
+
+    for (i = 0; i < DEGREE; i++)
+        s->c[i] = compress(s->c[i], bits);
+}
+
+/*
+ * FIPS 203, Section 4.2.1, Equation (4.8): "Decompress_d".
+ * In-place approximate recovery of scalars from 2^d bit compression.
+ */
+private void scalar_decompress(scalar *s, int bits)
+{
+    int i;
+
+    for (i = 0; i < DEGREE; i++)
+        s->c[i] = decompress(s->c[i], bits);
+}
+
+/* Addition updating the LHS vector in-place. */
+private void vector_addOfml_kem(scalar *lhs, const scalar *rhs, int rank)
+{
+    do {
+        scalar_add(lhs++, rhs++);
+    } while (--rank > 0);
+}
+
+/*
+ * Encodes an entire vector into 32*|rank|*|bits| bytes. Note that since 256
+ * (DEGREE) is divisible by 8, the individual vector entries will always fill a
+ * whole number of bytes, so we do not need to worry about bit packing here.
+ */
+private void vector_encode(uint8_t *out, const scalar *a, int bits, int rank)
+{
+    int stride = bits * DEGREE / 8;
+
+    for (; rank-- > 0; out += stride)
+        scalar_encode(out, a++, bits);
+}
+
+/*
+ * Decodes 32*|rank|*|bits| bytes from |in| into |out|. It returns early
+ * if any parsed value is >= |ML_KEM_PRIME|.  The resulting scalars are
+ * then decompressed and transformed via the NTT.
+ *
+ * Note: Used only in decrypt_cpa(), which returns void and so does not check
+ * the return value of this function.  Side-channels are fine when the input
+ * ciphertext to decap() is simply syntactically invalid.
+ */
+private void
+vector_decode_decompress_ntt(scalar *out, const uint8_t *in, int bits, int rank)
+{
+    int stride = bits * DEGREE / 8;
+
+    for (; rank-- > 0; in += stride, ++out) {
+        scalar_decode(out, in, bits);
+        scalar_decompress(out, bits);
+        scalar_ntt(out);
+    }
+}
+
+/* vector_decode(), specialised to bits == 12. */
+private  int vector_decode_12(scalar *out, const uint8_t *in, int rank)
+{
+    int stride = 3 * DEGREE / 2;
+
+    for (; rank-- > 0; in += stride)
+        if (!scalar_decode_12(out++, in))
+            return 0;
+    return 1;
+}
+
+/* In-place compression of each scalar component */
+private void vector_compress(scalar *a, int bits, int rank)
+{
+    do {
+        scalar_compress(a++, bits);
+    } while (--rank > 0);
+}
+
+/* The output scalar must not overlap with the inputs */
+private void inner_product(scalar *out, const scalar *lhs, const scalar *rhs,
+    int rank)
+{
+    scalar_mult(out, lhs, rhs);
+    while (--rank > 0)
+        scalar_mult_add(out, ++lhs, ++rhs);
+}
+
+/*
+ * Here, the output vector must not overlap with the inputs, the result is
+ * directly subjected to inverse NTT.
+ */
+private void
+matrix_mult_intt(scalar *out, const scalar *m, const scalar *a, int rank)
+{
+    const scalar *ar;
+    int i, j;
+
+    for (i = rank; i-- > 0; ++out) {
+        scalar_mult(out, m++, ar = a);
+        for (j = rank - 1; j > 0; --j)
+            scalar_mult_add(out, m++, ++ar);
+        scalar_inverse_ntt(out);
+    }
+}
+
+/* Here, the output vector must not overlap with the inputs */
+private void
+matrix_mult_transpose_add(scalar *out, const scalar *m, const scalar *a, int rank)
+{
+    const scalar *mc = m, *mr, *ar;
+    int i, j;
+
+    for (i = rank; i-- > 0; ++out) {
+        scalar_mult_add(out, mr = mc++, ar = a);
+        for (j = rank; --j > 0;)
+            scalar_mult_add(out, (mr += rank), ++ar);
+    }
+}
+
+/*-
+ * Expands the matrix from a seed for key generation and for encaps-CPA.
+ * NOTE: FIPS 203 matrix "A" is the transpose of this matrix, computed
+ * by appending the (i,j) indices to the seed in the opposite order!
+ *
+ * Where FIPS 203 computes t = A * s + e, we use the transpose of "m".
+ */
+private  int matrix_expand(EVP_MD_CTX *mdctx, ML_KEM_KEY *key)
+{
+    scalar *out = key->m;
+    uint8_t input[32 + 2];
+    int rank = key->vinfo->rank;
+    int i, j;
+
+    /*
+     * The seeds derived below and the sampling buffers in sample_scalar()
+     * are not cleansed: per FIPS 203 section 3.3 the matrix A is easily
+     * computed from the public encapsulation key and does not require any
+     * special protections.
+     */
+    memcpy(input, key->rho, 32);
+    for (i = 0; i < rank; i++) {
+        for (j = 0; j < rank; j++) {
+            input[32] = i;
+            input[32 + 1] = j;
+            if (!EVP_DigestInit_ex(mdctx, key->shake128_md, nullptr)
+                || !EVP_DigestUpdate(mdctx, input, sizeof(input))
+                || !sample_scalar(out++, mdctx))
+                return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * Algorithm 7 from the spec, with eta fixed to two and the PRF call
+ * included. Creates binominally distributed elements by sampling 2*|eta| bits,
+ * and setting the coefficient to the count of the first bits minus the count of
+ * the second bits, resulting in a centered binomial distribution. Since eta is
+ * two this gives -2/2 with a probability of 1/16, -1/1 with probability 1/4,
+ * and 0 with probability 3/8.
+ */
+private  int cbd_2(scalar *out, uint8_t *in,
+    EVP_MD_CTX *mdctx, const ML_KEM_KEY *key)
+{
+    uint16_t *curr = out->c, *end = curr + DEGREE;
+    uint8_t randbuf[4 * DEGREE / 8], *r = randbuf; /* 64 * eta slots */
+    uint16_t value, mask;
+    uint8_t b;
+
+    if (!prf(randbuf, sizeof(randbuf), in, mdctx, key)) {
+        OPENSSL_cleanse((void *)randbuf, sizeof(randbuf));
+        return 0;
+    }
+
+    do {
+        b = *r++;
+
+        /*
+         * Add |kPrime| if |value| underflowed.  See |constish_time_non_zero|
+         * for a discussion on why the value barrier is by default omitted.
+         * While this could have been written reduce_once(value + kPrime), this
+         * is one extra addition and small range of |value| tempts some
+         * versions of Clang to emit a branch.
+         */
+        value = ((b) & 1) + (((b) >> 1) & 1);
+        value -= (((b) >> 2) & 1) + (((b) >> 3) & 1);
+        mask = (0u - (value >> 15));
+        *curr++ = value + (kPrime & mask);
+
+        value = (((b) >> 4) & 1) + (((b) >> 5) & 1);
+        value -= (((b) >> 6) & 1) + (((b) >> 7) & 1);
+        mask = (0u - (value >> 15));
+        *curr++ = value + (kPrime & mask);
+    } while (curr < end);
+
+    OPENSSL_cleanse((void *)randbuf, sizeof(randbuf));
+    return 1;
+}
+
+/*
+ * Algorithm 7 from the spec, with eta fixed to three and the PRF call
+ * included. Creates binominally distributed elements by sampling 3*|eta| bits,
+ * and setting the coefficient to the count of the first bits minus the count of
+ * the second bits, resulting in a centered binomial distribution.
+ */
+private  int cbd_3(scalar *out, uint8_t *in,
+    EVP_MD_CTX *mdctx, const ML_KEM_KEY *key)
+{
+    uint16_t *curr = out->c, *end = curr + DEGREE;
+    uint8_t randbuf[6 * DEGREE / 8], *r = randbuf; /* 64 * eta slots */
+    uint8_t b1, b2, b3;
+    uint16_t value, mask;
+
+    if (!prf(randbuf, sizeof(randbuf), in, mdctx, key)) {
+        OPENSSL_cleanse((void *)randbuf, sizeof(randbuf));
+        return 0;
+    }
+
+    do {
+        b1 = *r++;
+        b2 = *r++;
+        b3 = *r++;
+
+        /*
+         * Add |kPrime| if |value| underflowed.  See |constish_time_non_zero|
+         * for a discussion on why the value barrier is by default omitted.
+         * While this could have been written reduce_once(value + kPrime), this
+         * is one extra addition and small range of |value| tempts some
+         * versions of Clang to emit a branch.
+         */
+        value = ((b1) & 1) + (((b1) >> 1) & 1) + (((b1) >> 2) & 1);
+        value -= (((b1) >> 3) & 1) + (((b1) >> 4) & 1) + (((b1) >> 5) & 1);
+        mask = (0u - (value >> 15));
+        *curr++ = value + (kPrime & mask);
+
+        value = (((b1) >> 6) & 1) + (((b1) >> 7) & 1) + ((b2) & 1);
+        value -= (((b2) >> 1) & 1) + (((b2) >> 2) & 1) + (((b2) >> 3) & 1);
+        mask = (0u - (value >> 15));
+        *curr++ = value + (kPrime & mask);
+
+        value = (((b2) >> 4) & 1) + (((b2) >> 5) & 1) + (((b2) >> 6) & 1);
+        value -= (((b2) >> 7) & 1) + ((b3) & 1) + (((b3) >> 1) & 1);
+        mask = (0u - (value >> 15));
+        *curr++ = value + (kPrime & mask);
+
+        value = (((b3) >> 2) & 1) + (((b3) >> 3) & 1) + (((b3) >> 4) & 1);
+        value -= (((b3) >> 5) & 1) + (((b3) >> 6) & 1) + (((b3) >> 7) & 1);
+        mask = (0u - (value >> 15));
+        *curr++ = value + (kPrime & mask);
+    } while (curr < end);
+
+    OPENSSL_cleanse((void *)randbuf, sizeof(randbuf));
+    return 1;
+}
+
+/*
+ * Generates a secret vector by using |cbd| with the given seed to generate
+ * scalar elements and incrementing |counter| for each slot of the vector.
+ */
+private  int gencbd_vector(scalar *out, CBD_FUNC cbd, uint8_t *counter,
+    const uint8_t *seed, int rank,
+    EVP_MD_CTX *mdctx, const ML_KEM_KEY *key)
+{
+    uint8_t input[32 + 1];
+    int ret = 0;
+
+    memcpy(input, seed, 32);
+    do {
+        input[32] = (*counter)++;
+        if (!cbd(out++, input, mdctx, key))
+            goto end;
+    } while (--rank > 0);
+    ret = 1;
+
+end:
+    OPENSSL_cleanse((void *)input, sizeof(input));
+    return ret;
+}
+
+/*
+ * As above plus NTT transform.
+ */
+private  int gencbd_vector_ntt(scalar *out, CBD_FUNC cbd, uint8_t *counter,
+    const uint8_t *seed, int rank,
+    EVP_MD_CTX *mdctx, const ML_KEM_KEY *key)
+{
+    uint8_t input[32 + 1];
+    int ret = 0;
+
+    memcpy(input, seed, 32);
+    do {
+        input[32] = (*counter)++;
+        if (!cbd(out, input, mdctx, key))
+            goto end;
+        scalar_ntt(out++);
+    } while (--rank > 0);
+    ret = 1;
+
+end:
+    OPENSSL_cleanse((void *)input, sizeof(input));
+    return ret;
+}
+
+/* The |ETA1| value for ML-KEM-512 is 3, the rest and all ETA2 values are 2. */
+
+/*
+ * FIPS 203, Section 5.2, Algorithm 14: K-PKE.Encrypt.
+ *
+ * Encrypts a message with given randomness to the ciphertext in |out|. Without
+ * applying the Fujisaki-Okamoto transform this would not result in a CCA
+ * secure scheme, since lattice schemes are vulnerable to decryption failure
+ * oracles.
+ *
+ * The steps are re-ordered to make more efficient/localised use of storage.
+ *
+ * Note also that the input public key is assumed to hold a precomputed matrix
+ * |A| (our key->m, with the public key holding an expanded (16-bit per scalar
+ * coefficient) key->t vector).
+ *
+ * Caller passes storage in |tmp| for for two temporary vectors.
+ */
+private  int encrypt_cpa(uint8_t *out,
+    const uint8_t *message,
+    const uint8_t *r, scalar *tmp,
+    EVP_MD_CTX *mdctx, const ML_KEM_KEY *key)
+{
+    const ML_KEM_VINFO *vinfo = key->vinfo;
+    CBD_FUNC cbd_1 = ((vinfo->evp_type) == 1454 ? cbd_3 : cbd_2);
+    int rank = vinfo->rank;
+    /* We can use tmp[0..rank-1] as storage for |y|, then |e1|, ... */
+    scalar *y = &tmp[0], *e1 = y, *e2 = y;
+    /* We can use tmp[rank]..tmp[2*rank - 1] for |u| */
+    scalar *u = &tmp[rank];
+    scalar v;
+    uint8_t input[32 + 1];
+    uint8_t counter = 0;
+    int du = vinfo->du;
+    int dv = vinfo->dv;
+    int ret = 0;
+
+    /* FIPS 203 "y" vector */
+    if (!gencbd_vector_ntt(y, cbd_1, &counter, r, rank, mdctx, key))
+        goto end;
+    /* FIPS 203 "v" scalar */
+    inner_product(&v, key->t, y, rank);
+    scalar_inverse_ntt(&v);
+    /* FIPS 203 "u" vector */
+    matrix_mult_intt(u, key->m, y, rank);
+
+    /* All done with |y|, now free to reuse tmp[0] for FIPS 203 |e1| */
+    if (!gencbd_vector(e1, cbd_2, &counter, r, rank, mdctx, key))
+        goto end;
+    vector_addOfml_kem(u, e1, rank);
+    vector_compress(u, du, rank);
+    vector_encode(out, u, du, rank);
+
+    /* All done with |e1|, now free to reuse tmp[0] for FIPS 203 |e2| */
+    memcpy(input, r, 32);
+    input[32] = counter;
+    if (!cbd_2(e2, input, mdctx, key))
+        goto end;
+    scalar_add(&v, e2);
+
+    /* Combine message with |v| */
+    scalar_decode_decompress_add(&v, message);
+    scalar_compress(&v, dv);
+    scalar_encode(out + vinfo->u_vector_bytes, &v, dv);
+    ret = 1;
+
+end:
+    OPENSSL_cleanse((void *)input, sizeof(input));
+    OPENSSL_cleanse((void *)&v, sizeof(v));
+    return ret;
+}
+
+/*
+ * FIPS 203, Section 5.3, Algorithm 15: K-PKE.Decrypt.
+ */
+private void
+decrypt_cpa(uint8_t *out,
+    const uint8_t *ctext, scalar *u, const ML_KEM_KEY *key)
+{
+    const ML_KEM_VINFO *vinfo = key->vinfo;
+    scalar v, mask;
+    int rank = vinfo->rank;
+    int du = vinfo->du;
+    int dv = vinfo->dv;
+
+    vector_decode_decompress_ntt(u, ctext, du, rank);
+    scalar_decode(&v, ctext + vinfo->u_vector_bytes, dv);
+    scalar_decompress(&v, dv);
+    inner_product(&mask, key->s, u, rank);
+    scalar_inverse_ntt(&mask);
+    scalar_sub(&v, &mask);
+    scalar_compress(&v, 1);
+    scalar_encode_1(out, &v);
+
+    OPENSSL_cleanse((void *)&v, sizeof(v));
+    OPENSSL_cleanse((void *)&mask, sizeof(mask));
+}
+
+/*-
+ * FIPS 203, Section 7.1, Algorithm 19: "ML-KEM.KeyGen".
+ * FIPS 203, Section 7.2, Algorithm 20: "ML-KEM.Encaps".
+ *
+ * Fills the |out| buffer with the |ek| output of "ML-KEM.KeyGen", or,
+ * equivalently, the |ek| input of "ML-KEM.Encaps", i.e. returns the
+ * wire-format of an ML-KEM public key.
+ */
+private void encode_pubkey(uint8_t *out, const ML_KEM_KEY *key)
+{
+    const uint8_t *rho = key->rho;
+    const ML_KEM_VINFO *vinfo = key->vinfo;
+
+    vector_encode(out, key->t, 12, vinfo->rank);
+    memcpy(out + vinfo->vector_bytes, rho, 32);
+}
+
+/*-
+ * FIPS 203, Section 7.1, Algorithm 19: "ML-KEM.KeyGen".
+ *
+ * Fills the |out| buffer with the |dk| output of "ML-KEM.KeyGen".
+ * This matches the input format of parse_prvkey() below.
+ */
+private void encode_prvkey(uint8_t *out, const ML_KEM_KEY *key)
+{
+    const ML_KEM_VINFO *vinfo = key->vinfo;
+
+    vector_encode(out, key->s, 12, vinfo->rank);
+    out += vinfo->vector_bytes;
+    encode_pubkey(out, key);
+    out += vinfo->pubkey_bytes;
+    memcpy(out, key->pkhash, 32);
+    out += 32;
+    memcpy(out, key->z, 32);
+}
+
+/*-
+ * FIPS 203, Section 7.1, Algorithm 19: "ML-KEM.KeyGen".
+ * FIPS 203, Section 7.2, Algorithm 20: "ML-KEM.Encaps".
+ *
+ * This function parses the |in| buffer as the |ek| output of "ML-KEM.KeyGen",
+ * or, equivalently, the |ek| input of "ML-KEM.Encaps", i.e. decodes the
+ * wire-format of the ML-KEM public key.
+ */
+private int parse_pubkey(const uint8_t *in, EVP_MD_CTX *mdctx, ML_KEM_KEY *key)
+{
+    const ML_KEM_VINFO *vinfo = key->vinfo;
+
+    /* Decode and check |t| */
+    if (!vector_decode_12(key->t, in, vinfo->rank)) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem.c", 1632, "parse_pubkey"),          ERR_set_error)(57, 158,
+            "%s invalid public 't' vector",
+            vinfo->algorithm_name);
+        return 0;
+    }
+    /* Save the matrix |m| recovery seed |rho| */
+    memcpy(key->rho, in + vinfo->vector_bytes, 32);
+    /*
+     * Pre-compute the public key hash, needed for both encap and decap.
+     * Also pre-compute the matrix expansion, stored with the public key.
+     */
+    if (!hash_h(key->pkhash, in, vinfo->pubkey_bytes, mdctx, key)
+        || !matrix_expand(mdctx, key)) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem.c", 1645, "parse_pubkey"),          ERR_set_error)(15, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+            "internal error while parsing %s public key",
+            vinfo->algorithm_name);
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * FIPS 203, Section 7.1, Algorithm 19: "ML-KEM.KeyGen".
+ *
+ * Parses the |in| buffer as a |dk| output of "ML-KEM.KeyGen".
+ * This matches the output format of encode_prvkey() above.
+ */
+private int parse_prvkey(const uint8_t *in, EVP_MD_CTX *mdctx, ML_KEM_KEY *key)
+{
+    const ML_KEM_VINFO *vinfo = key->vinfo;
+
+    /* Decode and check |s|. */
+    if (!vector_decode_12(key->s, in, vinfo->rank)) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem.c", 1665, "parse_prvkey"),          ERR_set_error)(57, 158,
+            "%s invalid private 's' vector",
+            vinfo->algorithm_name);
+        return 0;
+    }
+    in += vinfo->vector_bytes;
+
+    if (!parse_pubkey(in, mdctx, key))
+        return 0;
+    in += vinfo->pubkey_bytes;
+
+    /* Check public key hash. */
+    if (memcmp(key->pkhash, in, 32) != 0) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem.c", 1678, "parse_prvkey"),          ERR_set_error)(57, 158,
+            "%s public key hash mismatch",
+            vinfo->algorithm_name);
+        return 0;
+    }
+    in += 32;
+
+    memcpy(key->z, in, 32);
+    return 1;
+}
+
+/*
+ * FIPS 203, Section 6.1, Algorithm 16: "ML-KEM.KeyGen_internal".
+ *
+ * The implementation of Section 5.1, Algorithm 13, "K-PKE.KeyGen(d)" is
+ * inlined.
+ *
+ * The caller MUST pass a pre-allocated digest context that is not shared with
+ * any concurrent computation.
+ *
+ * This function optionally outputs the serialised wire-form |ek| public key
+ * into the provided |pubenc| buffer, and generates the content of the |rho|,
+ * |pkhash|, |t|, |m|, |s| and |z| components of the private |key| (which must
+ * have preallocated space for these).
+ *
+ * Keys are computed from a 32-byte random |d| plus the 1 byte rank for
+ * domain separation.  These are concatenated and hashed to produce a pair of
+ * 32-byte seeds public "rho", used to generate the matrix, and private "sigma",
+ * used to generate the secret vector |s|.
+ *
+ * The second random input |z| is copied verbatim into the Fujisaki-Okamoto
+ * (FO) transform "implicit-rejection" secret (the |z| component of the private
+ * key), which thwarts chosen-ciphertext attacks, provided decap() runs in
+ * constant time, with no side channel leaks, on all well-formed (valid length,
+ * and correctly encoded) ciphertext inputs.
+ */
+private  int genkey(const uint8_t *seed,
+    EVP_MD_CTX *mdctx, uint8_t *pubenc, ML_KEM_KEY *key)
+{
+    uint8_t hashed[2 * 32];
+    const uint8_t *const sigma = hashed + 32;
+    uint8_t augmented_seed[32 + 1];
+    const ML_KEM_VINFO *vinfo = key->vinfo;
+    CBD_FUNC cbd_1 = ((vinfo->evp_type) == 1454 ? cbd_3 : cbd_2);
+    int rank = vinfo->rank;
+    uint8_t counter = 0;
+    int ret = 0;
+
+    /*
+     * Use the "d" seed salted with the rank to derive the public and private
+     * seeds rho and sigma.
+     */
+    memcpy(augmented_seed, seed, 32);
+    augmented_seed[32] = (uint8_t)rank;
+    if (!hash_g(hashed, augmented_seed, sizeof(augmented_seed), mdctx, key))
+        goto end;
+    memcpy(key->rho, hashed, 32);
+    /* The |rho| matrix seed is public */
+
+    /* FIPS 203 |e| vector is initial value of key->t */
+    if (!matrix_expand(mdctx, key)
+        || !gencbd_vector_ntt(key->s, cbd_1, &counter, sigma, rank, mdctx, key)
+        || !gencbd_vector_ntt(key->t, cbd_1, &counter, sigma, rank, mdctx, key))
+        goto end;
+
+    /* To |e| we now add the product of transpose |m| and |s|, giving |t|. */
+    matrix_mult_transpose_add(key->t, key->m, key->s, rank);
+    /* The |t| vector is public */
+
+    if (pubenc == nullptr) {
+        /* Incremental digest of public key without in-full serialisation. */
+        if (!hash_h_pubkey(key->pkhash, mdctx, key))
+            goto end;
+    } else {
+        encode_pubkey(pubenc, key);
+        if (!hash_h(key->pkhash, pubenc, vinfo->pubkey_bytes, mdctx, key))
+            goto end;
+    }
+
+    /* Save |z| portion of seed for "implicit rejection" on failure. */
+    memcpy(key->z, seed + 32, 32);
+
+    /* Optionally save the |d| portion of the seed */
+    key->d = key->z + 32;
+    if (key->prov_flags & (1 << 3)) {
+        memcpy(key->d, seed, 32);
+    } else {
+        OPENSSL_cleanse(key->d, 32);
+        key->d = nullptr;
+    }
+
+    ret = 1;
+end:
+    OPENSSL_cleanse((void *)augmented_seed, sizeof(augmented_seed));
+    OPENSSL_cleanse((void *)hashed, sizeof(hashed));
+    if (ret == 0) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem.c", 1776, "genkey"),          ERR_set_error)(15, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+            "internal error while generating %s private key",
+            vinfo->algorithm_name);
+    }
+    return ret;
+}
+
+/*-
+ * FIPS 203, Section 6.2, Algorithm 17: "ML-KEM.Encaps_internal".
+ * This is the deterministic version with randomness supplied externally.
+ *
+ * The caller must pass space for two vectors in |tmp|.
+ * The |ctext| buffer have space for the ciphertext of the ML-KEM variant
+ * of the provided key.
+ */
+private int encap(uint8_t *ctext, uint8_t *secret,
+    const uint8_t *entropy,
+    scalar *tmp, EVP_MD_CTX *mdctx, const ML_KEM_KEY *key)
+{
+    uint8_t input[32 + 32];
+    uint8_t Kr[32 + 32];
+    uint8_t *r = Kr + 32;
+    int ret;
+
+    memcpy(input, entropy, 32);
+    memcpy(input + 32, key->pkhash, 32);
+    ret = hash_g(Kr, input, sizeof(input), mdctx, key)
+        && encrypt_cpa(ctext, entropy, r, tmp, mdctx, key);
+    OPENSSL_cleanse((void *)input, sizeof(input));
+
+    if (ret)
+        memcpy(secret, Kr, 32);
+    else
+        (ERR_new(),                                                           ERR_set_debug("ml_kem.c", 1809, "encap"),          ERR_set_error)(15, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+            "internal error while performing %s encapsulation",
+            key->vinfo->algorithm_name);
+    OPENSSL_cleanse((void *)Kr, sizeof(Kr));
+    return ret;
+}
+
+/*
+ * FIPS 203, Section 6.3, Algorithm 18: ML-KEM.Decaps_internal
+ *
+ * Barring failure of the supporting SHA3/SHAKE primitives, this is fully
+ * deterministic, the randomness for the FO transform is extracted during
+ * private key generation.
+ *
+ * The caller must pass space for two vectors in |tmp|.
+ * The |ctext| and |tmp_ctext| buffers must each have space for the ciphertext
+ * of the key's ML-KEM variant.
+ */
+private int decap(uint8_t *secret,
+    const uint8_t *ctext, uint8_t *tmp_ctext, scalar *tmp,
+    EVP_MD_CTX *mdctx, const ML_KEM_KEY *key)
+{
+    uint8_t decrypted[32 + 32];
+    uint8_t failure_key[32];
+    uint8_t Kr[32 + 32];
+    uint8_t *r = Kr + 32;
+    const uint8_t *pkhash = key->pkhash;
+    const ML_KEM_VINFO *vinfo = key->vinfo;
+    int i;
+    uint8_t mask;
+
+    /*
+     * If our KDF is unavailable, fail early! Otherwise, keep going ignoring
+     * any further errors, returning success, and whatever we got for a shared
+     * secret.  The decrypt_cpa() function is just arithmetic on secret data,
+     * so should not be subject to failure that makes its output predictable.
+     *
+     * We guard against "should never happen" catastrophic failure of the
+     * "pure" function |hash_g| by overwriting the shared secret with the
+     * content of the failure key and returning early, if nevertheless hash_g
+     * fails.  This is not constant-time, but a failure of |hash_g| already
+     * implies loss of side-channel resistance.
+     *
+     * The same action is taken, if also |encrypt_cpa| should catastrophically
+     * fail, due to failure of the |PRF| underlying the CBD functions.
+     */
+    if (!kdf(failure_key, key->z, ctext, vinfo->ctext_bytes, mdctx, key)) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem.c", 1856, "decap"),          ERR_set_error)(15, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+            "internal error while performing %s decapsulation",
+            vinfo->algorithm_name);
+        OPENSSL_cleanse(failure_key, sizeof(failure_key));
+        return 0;
+    }
+    decrypt_cpa(decrypted, ctext, tmp, key);
+    memcpy(decrypted + 32, pkhash, 32);
+    if (!hash_g(Kr, decrypted, sizeof(decrypted), mdctx, key)
+        || !encrypt_cpa(tmp_ctext, decrypted, r, tmp, mdctx, key)) {
+        memcpy(secret, failure_key, 32);
+        OPENSSL_cleanse(decrypted, 32);
+        OPENSSL_cleanse(Kr, sizeof(Kr));
+        OPENSSL_cleanse(failure_key, sizeof(failure_key));
+        return 1;
+    }
+    mask = constant_time_eq_int_8(0,
+        CRYPTO_memcmp(ctext, tmp_ctext, vinfo->ctext_bytes));
+    for (i = 0; i < 32; i++)
+        secret[i] = constant_time_select_8(mask, Kr[i], failure_key[i]);
+    OPENSSL_cleanse(decrypted, 32);
+    OPENSSL_cleanse(Kr, sizeof(Kr));
+    OPENSSL_cleanse(failure_key, sizeof(failure_key));
+    return 1;
+}
+
+/*
+ * After allocating storage for public or private key data, update the key
+ * component pointers to reference that storage.
+ */
+private  int add_storage(scalar *p, int private_, int dup, ML_KEM_KEY *key)
+{
+    int rank = key->vinfo->rank;
+
+    if (p == nullptr)
+        return 0;
+
+    /*
+     * We're adding key material, the seed buffer will now hold |rho| and
+     * |pkhash|.  Zero the key hash when creating fresh keys; when
+     * duplicating, |key| was memdup'd from the source so |seedbuf|
+     * already carries the correct |rho|/|pkhash| bytes — preserve them.
+     */
+    if (dup == 0)
+        memset(key->seedbuf, 0, sizeof(key->seedbuf));
+    key->rho = key->seedbuf;
+    key->pkhash = key->seedbuf + 32;
+    key->d = key->z = nullptr;
+
+    /* A public key needs space for |t| and |m| */
+    key->m = (key->t = p) + rank;
+
+    /*
+     * A private key also needs space for |s| and |z|.
+     * The |z| buffer always includes additional space for |d|, but a key's |d|
+     * pointer is left NULL when parsed from the NIST format, which omits that
+     * information.  Only keys generated from a (d, z) seed pair will have a
+     * non-NULL |d| pointer.
+     */
+    if (private_)
+        key->z = (uint8_t *)(rank + (key->s = key->m + rank * rank));
+    return 1;
+}
+
+/*
+ * After freeing the storage associated with a key that failed to be
+ * constructed, reset the internal pointers back to NULL.
+ */
+extern "C" void ossl_ml_kem_key_reset(ML_KEM_KEY *key)
+{
+    if (key->t == nullptr)
+        return;
+    /*-
+     * Cleanse any sensitive data:
+     * - The private vector |s| is immediately followed by the FO failure
+     *   secret |z|, and seed |d|, we can cleanse all three in one call.
+     *
+     * - Otherwise, when key->d is set, cleanse the stashed seed.
+     */
+    if (((key)->s != nullptr))
+        OPENSSL_cleanse(key->s,
+            key->vinfo->rank * sizeof(scalar) + 2 * 32);
+    CRYPTO_free(key->t, "ml_kem.c", 1938);
+    key->d = key->z = (uint8_t *)(key->s = key->m = key->t = nullptr);
+}
+
+/*
+ * ----- API exported to the provider
+ *
+ * Parameters with an implicit fixed length in the internal static API of each
+ * variant have an explicit checked length argument at this layer.
+ */
+
+/* Retrieve the parameters of one of the ML-KEM variants */
+extern "C" const ML_KEM_VINFO *ossl_ml_kem_get_vinfo(int evp_type)
+{
+    switch (evp_type) {
+    case 1454:
+        return &vinfo_map[ML_KEM_512_VINFO];
+    case 1455:
+        return &vinfo_map[ML_KEM_768_VINFO];
+    case 1456:
+        return &vinfo_map[ML_KEM_1024_VINFO];
+    }
+    return nullptr;
+}
+
+extern "C" ML_KEM_KEY *ossl_ml_kem_key_new(OSSL_LIB_CTX *libctx, const char *properties,
+    int evp_type)
+{
+    const ML_KEM_VINFO *vinfo = ossl_ml_kem_get_vinfo(evp_type);
+    ML_KEM_KEY *key;
+
+    if (vinfo == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem.c", 1970, "ossl_ml_kem_key_new"),          ERR_set_error)(15, (262 | (0x2 << 18L)),
+            "unsupported ML-KEM key type: %d", evp_type);
+        return nullptr;
+    }
+
+    if ((key = (ML_KEM_KEY*)CRYPTO_malloc(sizeof(*key), "ml_kem.c", 1975)) == nullptr)
+        return nullptr;
+
+    key->vinfo = vinfo;
+    key->libctx = libctx;
+    key->prov_flags = ((1 << 0) | (1 << 2) | (1 << 3));
+    key->shake128_md = EVP_MD_fetch(libctx, "SHAKE128", properties);
+    key->shake256_md = EVP_MD_fetch(libctx, "SHAKE256", properties);
+    key->sha3_256_md = EVP_MD_fetch(libctx, "SHA3-256", properties);
+    key->sha3_512_md = EVP_MD_fetch(libctx, "SHA3-512", properties);
+    key->d = key->z = key->rho = key->pkhash = key->encoded_dk = nullptr;
+    key->s = key->m = key->t = nullptr;
+
+    if (key->shake128_md != nullptr
+        && key->shake256_md != nullptr
+        && key->sha3_256_md != nullptr
+        && key->sha3_512_md != nullptr)
+        return key;
+
+    ossl_ml_kem_key_free(key);
+    (ERR_new(),                                                           ERR_set_debug("ml_kem.c", 1995, "ossl_ml_kem_key_new"),          ERR_set_error)(15, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+        "missing SHA3 digest algorithms while creating %s key",
+        vinfo->algorithm_name);
+    return nullptr;
+}
+
+extern "C" ML_KEM_KEY *ossl_ml_kem_key_dup(const ML_KEM_KEY *key, int selection)
+{
+    int ok = 0;
+    ML_KEM_KEY *ret;
+
+    /*
+     * Partially decoded keys, not yet imported or loaded, should never be
+     * duplicated.
+     */
+    if (((key)->encoded_dk != nullptr || ((key)->s == nullptr && (key)->d != nullptr)))
+        return nullptr;
+
+    if (key == nullptr
+        || (ret = (ML_KEM_KEY*)CRYPTO_memdup((key), sizeof(*key), "ml_kem.c", 2014)) == nullptr)
+        return nullptr;
+    ret->d = ret->z = ret->rho = ret->pkhash = nullptr;
+    ret->s = ret->m = ret->t = nullptr;
+
+    /* Clear selection bits we can't fulfill */
+    if (!((key)->t != nullptr))
+        selection = 0;
+    else if (!((key)->s != nullptr))
+        selection &= ~0x01;
+    else if ((selection & 0x01) != 0)
+        selection &= ~0x02;
+
+    switch (selection & (0x01 | 0x02)) {
+    case 0:
+        ok = 1;
+    case 0x02:
+        ok = add_storage((scalar*)CRYPTO_memdup((key->t), key->vinfo->puballoc, "ml_kem.c", 2032), 0, 1, ret);
+    case 0x01:
+        ok = add_storage((scalar*)CRYPTO_memdup((key->t), key->vinfo->prvalloc, "ml_kem.c", 2035), 1, 1, ret);
+        /* Duplicated keys retain |d|, if available */
+        if (key->d != nullptr)
+            ret->d = ret->z + 32;
+    }
+
+    if (!ok) {
+        CRYPTO_free(ret, "ml_kem.c", 2043);
+        return nullptr;
+    }
+
+    EVP_MD_up_ref(ret->shake128_md);
+    EVP_MD_up_ref(ret->shake256_md);
+    EVP_MD_up_ref(ret->sha3_256_md);
+    EVP_MD_up_ref(ret->sha3_512_md);
+
+    return ret;
+}
+
+extern "C" void ossl_ml_kem_key_free(ML_KEM_KEY *key)
+{
+    if (key == nullptr)
+        return;
+
+    EVP_MD_free(key->shake128_md);
+    EVP_MD_free(key->shake256_md);
+    EVP_MD_free(key->sha3_256_md);
+    EVP_MD_free(key->sha3_512_md);
+
+    if (((key)->encoded_dk != nullptr || ((key)->s == nullptr && (key)->d != nullptr))) {
+        OPENSSL_cleanse(key->seedbuf, sizeof(key->seedbuf));
+        if (((key)->encoded_dk != nullptr)) {
+            OPENSSL_cleanse(key->encoded_dk, key->vinfo->prvkey_bytes);
+            CRYPTO_free(key->encoded_dk, "ml_kem.c", 2069);
+        }
+    }
+    ossl_ml_kem_key_reset(key);
+    CRYPTO_free(key, "ml_kem.c", 2073);
+}
+
+/* Serialise the public component of an ML-KEM key */
+extern "C" int ossl_ml_kem_encode_public_key(uint8_t *out, size_t len,
+               const ML_KEM_KEY *key)
+{
+    if (!((key)->t != nullptr)
+        || len != key->vinfo->pubkey_bytes)
+        return 0;
+    encode_pubkey(out, key);
+    return 1;
+}
+
+/* Serialise an ML-KEM private key */
+extern "C" int ossl_ml_kem_encode_private_key(uint8_t *out, size_t len,
+               const ML_KEM_KEY *key)
+{
+    if (!((key)->s != nullptr)
+        || len != key->vinfo->prvkey_bytes)
+        return 0;
+    encode_prvkey(out, key);
+    return 1;
+}
+
+extern "C" int ossl_ml_kem_encode_seed(uint8_t *out, size_t len,
+               const ML_KEM_KEY *key)
+{
+    if (key == nullptr || key->d == nullptr || len != (32 * 2))
+        return 0;
+    /*
+     * Both in the seed buffer, and in the allocated storage, the |d| component
+     * of the seed is stored last, so we must copy each separately.
+     */
+    memcpy(out, key->d, 32);
+    out += 32;
+    memcpy(out, key->z, 32);
+    return 1;
+}
+
+/*
+ * Stash the seed without (yet) performing a keygen, used during decoding, to
+ * avoid an extra keygen if we're only going to export the key again to load
+ * into another provider.
+ */
+extern "C" ML_KEM_KEY *ossl_ml_kem_set_seed(const uint8_t *seed, size_t seedlen, ML_KEM_KEY *key)
+{
+    if (key == nullptr
+        || ((key)->t != nullptr)
+        || ((key)->d != nullptr)
+        || seedlen != (32 * 2))
+        return nullptr;
+    /*
+     * With no public or private key material on hand, we can use the seed
+     * buffer for |z| and |d|, in that order.
+     */
+    key->z = key->seedbuf;
+    key->d = key->z + 32;
+    memcpy(key->d, seed, 32);
+    seed += 32;
+    memcpy(key->z, seed, 32);
+    return key;
+}
+
+/* Parse input as a public key */
+extern "C" int ossl_ml_kem_parse_public_key(const uint8_t *in, size_t len, ML_KEM_KEY *key)
+{
+    EVP_MD_CTX *mdctx = nullptr;
+    const ML_KEM_VINFO *vinfo;
+    int ret = 0;
+
+    /* Keys with key material are immutable */
+    if (key == nullptr
+        || ((key)->t != nullptr)
+        || ((key)->encoded_dk != nullptr))
+        return 0;
+    vinfo = key->vinfo;
+
+    if (len != vinfo->pubkey_bytes
+        || (mdctx = EVP_MD_CTX_new()) == nullptr)
+        return 0;
+
+    if (add_storage((scalar*)CRYPTO_malloc(vinfo->puballoc, "ml_kem.c", 2155), 0, 0, key))
+        ret = parse_pubkey(in, mdctx, key);
+
+    if (!ret)
+        ossl_ml_kem_key_reset(key);
+    EVP_MD_CTX_free(mdctx);
+    return ret;
+}
+
+/* Parse input as a new private key */
+extern "C" int ossl_ml_kem_parse_private_key(const uint8_t *in, size_t len,
+               ML_KEM_KEY *key)
+{
+    EVP_MD_CTX *mdctx = nullptr;
+    const ML_KEM_VINFO *vinfo;
+    int ret = 0;
+
+    /* Keys with key material are immutable */
+    if (key == nullptr
+        || ((key)->t != nullptr)
+        || ((key)->encoded_dk != nullptr))
+        return 0;
+    vinfo = key->vinfo;
+
+    if (len != vinfo->prvkey_bytes
+        || (mdctx = EVP_MD_CTX_new()) == nullptr)
+        return 0;
+
+    if (add_storage((scalar*)CRYPTO_malloc(vinfo->prvalloc, "ml_kem.c", 2183), 1, 0, key))
+        ret = parse_prvkey(in, mdctx, key);
+
+    if (!ret)
+        ossl_ml_kem_key_reset(key);
+    EVP_MD_CTX_free(mdctx);
+    return ret;
+}
+
+/*
+ * Generate a new keypair, either from the saved seed (when non-null), or from
+ * the RNG.
+ */
+extern "C" int ossl_ml_kem_genkey(uint8_t *pubenc, size_t publen, ML_KEM_KEY *key)
+{
+    uint8_t seed[(32 * 2)];
+    EVP_MD_CTX *mdctx = nullptr;
+    const ML_KEM_VINFO *vinfo;
+    int ret = 0;
+
+    if (key == nullptr
+        || ((key)->t != nullptr)
+        || ((key)->encoded_dk != nullptr))
+        return 0;
+    vinfo = key->vinfo;
+
+    if (pubenc != nullptr && publen != vinfo->pubkey_bytes)
+        return 0;
+
+    if (((key)->d != nullptr)) {
+        if (!ossl_ml_kem_encode_seed(seed, sizeof(seed), key))
+            return 0;
+        key->d = key->z = nullptr;
+    } else if (RAND_priv_bytes_ex(key->libctx, seed, sizeof(seed),
+                   key->vinfo->secbits)
+        <= 0) {
+        return 0;
+    }
+
+    if ((mdctx = EVP_MD_CTX_new()) == nullptr)
+        return 0;
+
+    /*
+     * Data derived from (d, z) defaults secret, and to avoid side-channel
+     * leaks should not influence control flow.
+     */
+
+    if (add_storage((scalar*)CRYPTO_malloc(vinfo->prvalloc, "ml_kem.c", 2231), 1, 0, key))
+        ret = genkey(seed, mdctx, pubenc, key);
+    OPENSSL_cleanse(seed, sizeof(seed));
+
+    /* Declassify secret inputs and derived outputs before returning control */
+
+    EVP_MD_CTX_free(mdctx);
+    if (!ret) {
+        /* Erase any partial public key output */
+        if (pubenc != nullptr)
+            OPENSSL_cleanse(pubenc, vinfo->pubkey_bytes);
+        ossl_ml_kem_key_reset(key);
+        return 0;
+    }
+
+    /* The public components are already declassified */
+    return 1;
+}
+
+/*
+ * FIPS 203, Section 6.2, Algorithm 17: ML-KEM.Encaps_internal
+ * This is the deterministic version with randomness supplied externally.
+ */
+extern "C" int ossl_ml_kem_encap_seed(uint8_t *ctext, size_t clen,
+               uint8_t *shared_secret, size_t slen,
+               const uint8_t *entropy, size_t elen,
+               const ML_KEM_KEY *key)
+{
+    const ML_KEM_VINFO *vinfo;
+    EVP_MD_CTX *mdctx;
+    int ret = 0;
+
+    if (key == nullptr || !((key)->t != nullptr))
+        return 0;
+    vinfo = key->vinfo;
+
+    if (ctext == nullptr || clen != vinfo->ctext_bytes
+        || shared_secret == nullptr || slen != 32
+        || entropy == nullptr || elen != 32
+        || (mdctx = EVP_MD_CTX_new()) == nullptr)
+        return 0;
+    /*
+     * Data derived from the encap entropy defaults secret, and to avoid
+     * side-channel leaks should not influence control flow.
+     */
+
+    /*-
+     * This avoids the need to handle allocation failures for two (max 2KB
+     * each) vectors, that are never retained on return from this function.
+     * We stack-allocate these.
+     */
+    switch (vinfo->evp_type) {
+        case 1454: { scalar tmp[2 * 2]; ret = encap(ctext, shared_secret, entropy, tmp, mdctx, key); OPENSSL_cleanse((void *)tmp, sizeof(tmp)); };
+        case 1455: { scalar tmp[2 * 3]; ret = encap(ctext, shared_secret, entropy, tmp, mdctx, key); OPENSSL_cleanse((void *)tmp, sizeof(tmp)); };
+        case 1456: { scalar tmp[2 * 4]; ret = encap(ctext, shared_secret, entropy, tmp, mdctx, key); OPENSSL_cleanse((void *)tmp, sizeof(tmp)); };
+    }
+
+    /* Erase any partial ciphertext output on failure */
+    if (!ret)
+        OPENSSL_cleanse(ctext, clen);
+
+    /* Declassify secret inputs and derived outputs before returning control */
+
+    EVP_MD_CTX_free(mdctx);
+    return ret;
+}
+
+extern "C" int ossl_ml_kem_encap_rand(uint8_t *ctext, size_t clen,
+               uint8_t *shared_secret, size_t slen,
+               const ML_KEM_KEY *key)
+{
+    uint8_t r[32];
+    int ret;
+
+    if (key == nullptr)
+        return 0;
+
+    if (RAND_bytes_ex(key->libctx, r, 32,
+            key->vinfo->secbits)
+        < 1)
+        return 0;
+
+    ret = ossl_ml_kem_encap_seed(ctext, clen, shared_secret, slen,
+        r, sizeof(r), key);
+
+    OPENSSL_cleanse((void *)r, sizeof(r));
+    return ret;
+}
+
+extern "C" int ossl_ml_kem_decap(uint8_t *shared_secret, size_t slen,
+               const uint8_t *ctext, size_t clen,
+               const ML_KEM_KEY *key)
+{
+    const ML_KEM_VINFO *vinfo;
+    EVP_MD_CTX *mdctx;
+    int ret = 0;
+
+    /* Need a private key here */
+    if (!((key)->s != nullptr)
+        || shared_secret == nullptr
+        || slen < 32)
+        return 0;
+    vinfo = key->vinfo;
+
+    if (slen != 32
+        || ctext == nullptr || clen != vinfo->ctext_bytes
+        || (mdctx = EVP_MD_CTX_new()) == nullptr) {
+        (void)RAND_bytes_ex(key->libctx, shared_secret,
+            32, vinfo->secbits);
+        return 0;
+    }
+
+    /*-
+     * This avoids the need to handle allocation failures for two (max 2KB
+     * each) vectors and an encoded ciphertext (max 1568 bytes), that are never
+     * retained on return from this function.
+     * We stack-allocate these.
+     */
+    switch (vinfo->evp_type) {
+        case 1454: { uint8_t cbuf[(((DEGREE / 8) * 10 * 2) + ((DEGREE / 8) * 4))]; scalar tmp[2 * 2]; ret = decap(shared_secret, ctext, cbuf, tmp, mdctx, key); OPENSSL_cleanse((void *)tmp, sizeof(tmp)); OPENSSL_cleanse((void *)cbuf, sizeof(cbuf)); };
+        case 1455: { uint8_t cbuf[(((DEGREE / 8) * 10 * 3) + ((DEGREE / 8) * 4))]; scalar tmp[2 * 3]; ret = decap(shared_secret, ctext, cbuf, tmp, mdctx, key); OPENSSL_cleanse((void *)tmp, sizeof(tmp)); OPENSSL_cleanse((void *)cbuf, sizeof(cbuf)); };
+        case 1456: { uint8_t cbuf[(((DEGREE / 8) * 11 * 4) + ((DEGREE / 8) * 5))]; scalar tmp[2 * 4]; ret = decap(shared_secret, ctext, cbuf, tmp, mdctx, key); OPENSSL_cleanse((void *)tmp, sizeof(tmp)); OPENSSL_cleanse((void *)cbuf, sizeof(cbuf)); };
+    }
+
+    /* Declassify secret inputs and derived outputs before returning control */
+    EVP_MD_CTX_free(mdctx);
+
+    return ret;
+}
+
+extern "C" int ossl_ml_kem_pubkey_cmp(const ML_KEM_KEY *key1, const ML_KEM_KEY *key2)
+{
+    /*
+     * This handles any unexpected differences in the ML-KEM variant rank,
+     * giving different key component structures, barring SHA3-256 hash
+     * collisions, the keys are the same size.
+     */
+    if (((key1)->t != nullptr) && ((key2)->t != nullptr))
+        return memcmp(key1->pkhash, key2->pkhash, 32) == 0;
+
+    /*
+     * No match if just one of the public keys is not available, otherwise both
+     * are unavailable, and for now such keys are considered equal.
+     */
+    return (!(((key1)->t != nullptr) ^ ((key2)->t != nullptr)));
+}

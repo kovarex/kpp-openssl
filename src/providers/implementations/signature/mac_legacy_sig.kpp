@@ -1,0 +1,218 @@
+/*
+ * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* We need to use some engine deprecated APIs */
+// macro written out at its uses: OPENSSL_SUPPRESS_DEPRECATED
+
+private typedef struct {
+    OSSL_LIB_CTX *libctx;
+    char *propq;
+    MAC_KEY *key;
+    EVP_MAC_CTX *macctx;
+} PROV_MAC_CTX;
+
+private void *mac_newctx(void *provctx, const char *propq, const char *macname)
+{
+    PROV_MAC_CTX *pmacctx;
+    EVP_MAC *mac = nullptr;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    pmacctx = (PROV_MAC_CTX*)CRYPTO_zalloc(sizeof(PROV_MAC_CTX), "mac_legacy_sig.c", 66);
+    if (pmacctx == nullptr)
+        return nullptr;
+
+    pmacctx->libctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+    if (propq != nullptr && (pmacctx->propq = CRYPTO_strdup(propq, "mac_legacy_sig.c", 71)) == nullptr)
+        goto err;
+
+    mac = EVP_MAC_fetch(pmacctx->libctx, macname, propq);
+    if (mac == nullptr)
+        goto err;
+
+    pmacctx->macctx = EVP_MAC_CTX_new(mac);
+    if (pmacctx->macctx == nullptr)
+        goto err;
+
+    EVP_MAC_free(mac);
+    return pmacctx;
+
+err:
+    CRYPTO_free(pmacctx->propq, "mac_legacy_sig.c", 91);
+    CRYPTO_free(pmacctx, "mac_legacy_sig.c", 92);
+    EVP_MAC_free(mac);
+    return nullptr;
+}
+
+private void *mac_hmac_newctx(void *provctx, const char *propq) { return mac_newctx(provctx, propq, "HMAC"); }
+private void *mac_siphash_newctx(void *provctx, const char *propq) { return mac_newctx(provctx, propq, "SIPHASH"); }
+private void *mac_poly1305_newctx(void *provctx, const char *propq) { return mac_newctx(provctx, propq, "POLY1305"); }
+private void *mac_cmac_newctx(void *provctx, const char *propq) { return mac_newctx(provctx, propq, "CMAC"); }
+
+private int mac_digest_sign_init(void *vpmacctx, const char *mdname, void *vkey,
+    const OSSL_PARAM *params)
+{
+    PROV_MAC_CTX *pmacctx = (PROV_MAC_CTX *)vpmacctx;
+    const char *ciphername = nullptr, *engine = nullptr;
+
+    if (!ossl_prov_is_running()
+        || pmacctx == nullptr)
+        return 0;
+
+    if (pmacctx->key == nullptr && vkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("mac_legacy_sig.c", 141, "mac_digest_sign_init"),          ERR_set_error)((57), (114), nullptr);
+        return 0;
+    }
+
+    if (vkey != nullptr) {
+        if (!ossl_mac_key_up_ref((MAC_KEY*)vkey))
+            return 0;
+        ossl_mac_key_free(pmacctx->key);
+        pmacctx->key = (MAC_KEY*)vkey;
+    }
+
+    if (pmacctx->key->cipher.cipher != nullptr)
+        ciphername = (char *)EVP_CIPHER_get0_name(pmacctx->key->cipher.cipher);
+    if (pmacctx->key->cipher.engine != nullptr)
+        engine = (char *)ENGINE_get_id(pmacctx->key->cipher.engine);
+
+    if (!ossl_prov_set_macctx(pmacctx->macctx, nullptr,
+            (char *)ciphername,
+            (char *)mdname,
+            (char *)engine,
+            pmacctx->key->properties,
+            nullptr, 0))
+        return 0;
+
+    if (!EVP_MAC_init(pmacctx->macctx, pmacctx->key->priv_key,
+            pmacctx->key->priv_key_len, params))
+        return 0;
+
+    return 1;
+}
+
+private int mac_digest_sign_update(void *vpmacctx, const unsigned char *data,
+            size_t datalen)
+{
+    PROV_MAC_CTX *pmacctx = (PROV_MAC_CTX *)vpmacctx;
+
+    if (pmacctx == nullptr || pmacctx->macctx == nullptr)
+        return 0;
+
+    return EVP_MAC_update(pmacctx->macctx, data, datalen);
+}
+
+private int mac_digest_sign_final(void *vpmacctx, unsigned char *mac, size_t *maclen,
+            size_t macsize)
+{
+    PROV_MAC_CTX *pmacctx = (PROV_MAC_CTX *)vpmacctx;
+
+    if (!ossl_prov_is_running() || pmacctx == nullptr || pmacctx->macctx == nullptr)
+        return 0;
+
+    return EVP_MAC_final(pmacctx->macctx, mac, maclen, macsize);
+}
+
+private void mac_freectx(void *vpmacctx)
+{
+    PROV_MAC_CTX *ctx = (PROV_MAC_CTX *)vpmacctx;
+
+    CRYPTO_free(ctx->propq, "mac_legacy_sig.c", 206);
+    EVP_MAC_CTX_free(ctx->macctx);
+    ossl_mac_key_free(ctx->key);
+    CRYPTO_free(ctx, "mac_legacy_sig.c", 209);
+}
+
+private void *mac_dupctx(void *vpmacctx)
+{
+    PROV_MAC_CTX *srcctx = (PROV_MAC_CTX *)vpmacctx;
+    PROV_MAC_CTX *dstctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    dstctx = (PROV_MAC_CTX*)CRYPTO_zalloc(sizeof(*srcctx), "mac_legacy_sig.c", 220);
+    if (dstctx == nullptr)
+        return nullptr;
+
+    *dstctx = *srcctx;
+    dstctx->propq = nullptr;
+    dstctx->key = nullptr;
+    dstctx->macctx = nullptr;
+
+    if (srcctx->propq != nullptr && (dstctx->propq = CRYPTO_strdup(srcctx->propq, "mac_legacy_sig.c", 229)) == nullptr)
+        goto err;
+
+    if (srcctx->key != nullptr && !ossl_mac_key_up_ref(srcctx->key))
+        goto err;
+    dstctx->key = srcctx->key;
+
+    if (srcctx->macctx != nullptr) {
+        dstctx->macctx = EVP_MAC_CTX_dup(srcctx->macctx);
+        if (dstctx->macctx == nullptr)
+            goto err;
+    }
+
+    return dstctx;
+err:
+    mac_freectx(dstctx);
+    return nullptr;
+}
+
+private int mac_set_ctx_params(void *vpmacctx, const OSSL_PARAM *params)
+{
+    PROV_MAC_CTX *ctx = (PROV_MAC_CTX *)vpmacctx;
+
+    return EVP_MAC_CTX_set_params(ctx->macctx, params);
+}
+
+private const OSSL_PARAM *mac_settable_ctx_params( [[maybe_unused]] void *ctx,
+    void *provctx,
+    const char *macname)
+{
+    EVP_MAC *mac = EVP_MAC_fetch(ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx)), macname,
+        nullptr);
+    const OSSL_PARAM *params;
+
+    if (mac == nullptr)
+        return nullptr;
+
+    params = EVP_MAC_settable_ctx_params(mac);
+    EVP_MAC_free(mac);
+
+    return params;
+}
+
+private const OSSL_PARAM mac_known_gettable_ctx_params[] = {
+        { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *mac_gettable_ctx_params( [[maybe_unused]] void *vctx,
+     [[maybe_unused]] void *provctx) { return mac_known_gettable_ctx_params; }
+
+private int mac_get_ctx_params(void *vctx, [[maybe_unused]] OSSL_PARAM *params)
+{
+    PROV_MAC_CTX *ctx = (PROV_MAC_CTX*)vctx;
+
+    if (ctx == nullptr)
+        return 0;
+
+    return 1;
+}
+
+private const OSSL_PARAM *mac_hmac_settable_ctx_params(void *ctx, void *provctx) { return mac_settable_ctx_params(ctx, provctx, "HMAC"); }
+private const OSSL_PARAM *mac_siphash_settable_ctx_params(void *ctx, void *provctx) { return mac_settable_ctx_params(ctx, provctx, "SIPHASH"); }
+private const OSSL_PARAM *mac_poly1305_settable_ctx_params(void *ctx, void *provctx) { return mac_settable_ctx_params(ctx, provctx, "POLY1305"); }
+private const OSSL_PARAM *mac_cmac_settable_ctx_params(void *ctx, void *provctx) { return mac_settable_ctx_params(ctx, provctx, "CMAC"); }
+
+const OSSL_DISPATCH ossl_mac_legacy_hmac_signature_functions[] = { { 1, (void (*)(void))mac_hmac_newctx }, { 8, (void (*)(void))mac_digest_sign_init }, { 9, (void (*)(void))mac_digest_sign_update }, { 10, (void (*)(void))mac_digest_sign_final }, { 16, (void (*)(void))mac_freectx }, { 17, (void (*)(void))mac_dupctx }, { 20, (void (*)(void))mac_set_ctx_params }, { 21, (void (*)(void))mac_hmac_settable_ctx_params }, { 18, (void (*)(void))mac_get_ctx_params }, { 19, (void (*)(void))mac_gettable_ctx_params }, { 0, nullptr } };
+const OSSL_DISPATCH ossl_mac_legacy_siphash_signature_functions[] = { { 1, (void (*)(void))mac_siphash_newctx }, { 8, (void (*)(void))mac_digest_sign_init }, { 9, (void (*)(void))mac_digest_sign_update }, { 10, (void (*)(void))mac_digest_sign_final }, { 16, (void (*)(void))mac_freectx }, { 17, (void (*)(void))mac_dupctx }, { 20, (void (*)(void))mac_set_ctx_params }, { 21, (void (*)(void))mac_siphash_settable_ctx_params }, { 18, (void (*)(void))mac_get_ctx_params }, { 19, (void (*)(void))mac_gettable_ctx_params }, { 0, nullptr } };
+const OSSL_DISPATCH ossl_mac_legacy_poly1305_signature_functions[] = { { 1, (void (*)(void))mac_poly1305_newctx }, { 8, (void (*)(void))mac_digest_sign_init }, { 9, (void (*)(void))mac_digest_sign_update }, { 10, (void (*)(void))mac_digest_sign_final }, { 16, (void (*)(void))mac_freectx }, { 17, (void (*)(void))mac_dupctx }, { 20, (void (*)(void))mac_set_ctx_params }, { 21, (void (*)(void))mac_poly1305_settable_ctx_params }, { 18, (void (*)(void))mac_get_ctx_params }, { 19, (void (*)(void))mac_gettable_ctx_params }, { 0, nullptr } };
+const OSSL_DISPATCH ossl_mac_legacy_cmac_signature_functions[] = { { 1, (void (*)(void))mac_cmac_newctx }, { 8, (void (*)(void))mac_digest_sign_init }, { 9, (void (*)(void))mac_digest_sign_update }, { 10, (void (*)(void))mac_digest_sign_final }, { 16, (void (*)(void))mac_freectx }, { 17, (void (*)(void))mac_dupctx }, { 20, (void (*)(void))mac_set_ctx_params }, { 21, (void (*)(void))mac_cmac_settable_ctx_params }, { 18, (void (*)(void))mac_get_ctx_params }, { 19, (void (*)(void))mac_gettable_ctx_params }, { 0, nullptr } };

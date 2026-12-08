@@ -1,0 +1,310 @@
+/*
+ * Copyright 2015-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* PKCS#5 scrypt password based encryption structures */
+
+private const ASN1_TEMPLATE SCRYPT_PARAMS_seq_tt[] = {
+    { (0), (0), offsetof(SCRYPT_PARAMS, salt), "salt", (ASN1_OCTET_STRING_it) },
+    { (0), (0), offsetof(SCRYPT_PARAMS, costParameter), "costParameter", (ASN1_INTEGER_it) },
+    { (0), (0), offsetof(SCRYPT_PARAMS, blockSize), "blockSize", (ASN1_INTEGER_it) },
+    { (0), (0), offsetof(SCRYPT_PARAMS, parallelizationParameter), "parallelizationParameter", (ASN1_INTEGER_it) },
+    { ((0x1)), (0), offsetof(SCRYPT_PARAMS, keyLength), "keyLength", (ASN1_INTEGER_it) },
+} ; extern "C" const ASN1_ITEM *SCRYPT_PARAMS_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, SCRYPT_PARAMS_seq_tt, sizeof(SCRYPT_PARAMS_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(SCRYPT_PARAMS), "SCRYPT_PARAMS" } ; return &local_it; }
+
+extern "C" SCRYPT_PARAMS *d2i_SCRYPT_PARAMS(SCRYPT_PARAMS **a, const unsigned char **in, long len)
+{
+  return (SCRYPT_PARAMS *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (SCRYPT_PARAMS_it()));
+}
+
+extern "C" int i2d_SCRYPT_PARAMS(const SCRYPT_PARAMS *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (SCRYPT_PARAMS_it()));
+}
+
+extern "C" SCRYPT_PARAMS *SCRYPT_PARAMS_new(void) { return (SCRYPT_PARAMS *)ASN1_item_new((SCRYPT_PARAMS_it())); }
+extern "C" void SCRYPT_PARAMS_free(SCRYPT_PARAMS *a) { ASN1_item_free((ASN1_VALUE *)a, (SCRYPT_PARAMS_it())); }
+
+/*
+ * Return an algorithm identifier for a PKCS#5 v2.0 PBE algorithm using scrypt
+ */
+
+extern "C" X509_ALGOR *PKCS5_pbe2_set_scrypt(const EVP_CIPHER *cipher,
+    const unsigned char *salt, int saltlen,
+    unsigned char *aiv, uint64_t N, uint64_t r,
+    uint64_t p)
+{
+    X509_ALGOR *scheme = nullptr, *ret = nullptr;
+    int alg_nid, ivlen;
+    size_t keylen = 0;
+    EVP_CIPHER_CTX *ctx = nullptr;
+    unsigned char iv[16];
+    PBE2PARAM *pbe2 = nullptr;
+
+    if (!cipher) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 54, "PKCS5_pbe2_set_scrypt"),          ERR_set_error)((13), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    if (EVP_PBE_scrypt(nullptr, 0, nullptr, 0, N, r, p, 0, nullptr, 0) == 0) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 59, "PKCS5_pbe2_set_scrypt"),          ERR_set_error)((13), (227), nullptr);
+        goto err;
+    }
+
+    alg_nid = EVP_CIPHER_get_type(cipher);
+    if (alg_nid == 0) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 65, "PKCS5_pbe2_set_scrypt"),          ERR_set_error)((13), (108), nullptr);
+        goto err;
+    }
+
+    pbe2 = PBE2PARAM_new();
+    if (pbe2 == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 71, "PKCS5_pbe2_set_scrypt"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    /* Setup the AlgorithmIdentifier for the encryption scheme */
+    scheme = pbe2->encryption;
+
+    scheme->algorithm = OBJ_nid2obj(alg_nid);
+    scheme->parameter = ASN1_TYPE_new();
+    if (scheme->parameter == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 81, "PKCS5_pbe2_set_scrypt"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    /* Create random IV */
+    ivlen = EVP_CIPHER_get_iv_length(cipher);
+    if (ivlen > 0) {
+        if (aiv)
+            memcpy(iv, aiv, ivlen);
+        else if (RAND_bytes(iv, ivlen) <= 0)
+            goto err;
+    }
+
+    ctx = EVP_CIPHER_CTX_new();
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 96, "PKCS5_pbe2_set_scrypt"),          ERR_set_error)((13), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    /* Dummy cipherinit to just setup the IV */
+    if (EVP_CipherInit_ex(ctx, cipher, nullptr, nullptr, iv, 0) == 0)
+        goto err;
+    if (EVP_CIPHER_param_to_asn1(ctx, scheme->parameter) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 104, "PKCS5_pbe2_set_scrypt"),          ERR_set_error)((13), (114), nullptr);
+        goto err;
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    ctx = nullptr;
+
+    /* If its RC2 then we'd better setup the key length */
+
+    if (alg_nid == 37)
+        keylen = EVP_CIPHER_get_key_length(cipher);
+
+    /* Setup keyfunc */
+
+    X509_ALGOR_free(pbe2->keyfunc);
+
+    pbe2->keyfunc = pkcs5_scrypt_set(salt, saltlen, keylen, N, r, p);
+
+    if (pbe2->keyfunc == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 122, "PKCS5_pbe2_set_scrypt"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    /* Now set up top level AlgorithmIdentifier */
+
+    ret = X509_ALGOR_new();
+    if (ret == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 130, "PKCS5_pbe2_set_scrypt"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    ret->algorithm = OBJ_nid2obj(161);
+
+    /* Encode PBE2PARAM into parameter */
+
+    if (ASN1_TYPE_pack_sequence((PBE2PARAM_it()), pbe2,
+            &ret->parameter)
+        == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 141, "PKCS5_pbe2_set_scrypt"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    PBE2PARAM_free(pbe2);
+    pbe2 = nullptr;
+
+    return ret;
+
+err:
+    PBE2PARAM_free(pbe2);
+    X509_ALGOR_free(ret);
+    EVP_CIPHER_CTX_free(ctx);
+
+    return nullptr;
+}
+
+private X509_ALGOR *pkcs5_scrypt_set(const unsigned char *salt, size_t saltlen,
+    size_t keylen, uint64_t N, uint64_t r,
+    uint64_t p)
+{
+    X509_ALGOR *keyfunc = nullptr;
+    SCRYPT_PARAMS *sparam = SCRYPT_PARAMS_new();
+
+    if (sparam == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 166, "pkcs5_scrypt_set"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (!saltlen)
+        saltlen = 16;
+
+    /* This will either copy salt or grow the buffer */
+    if (ASN1_STRING_set(sparam->salt, salt, saltlen) == 0) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 175, "pkcs5_scrypt_set"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (salt == nullptr && RAND_bytes(sparam->salt->data, saltlen) <= 0)
+        goto err;
+
+    if (ASN1_INTEGER_set_uint64(sparam->costParameter, N) == 0) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 183, "pkcs5_scrypt_set"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (ASN1_INTEGER_set_uint64(sparam->blockSize, r) == 0) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 188, "pkcs5_scrypt_set"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (ASN1_INTEGER_set_uint64(sparam->parallelizationParameter, p) == 0) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 193, "pkcs5_scrypt_set"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    /* If have a key len set it up */
+
+    if (keylen > 0) {
+        sparam->keyLength = ASN1_INTEGER_new();
+        if (sparam->keyLength == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 202, "pkcs5_scrypt_set"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        if (ASN1_INTEGER_set_int64(sparam->keyLength, keylen) == 0) {
+            (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 206, "pkcs5_scrypt_set"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    }
+
+    /* Finally setup the keyfunc structure */
+
+    keyfunc = X509_ALGOR_new();
+    if (keyfunc == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 215, "pkcs5_scrypt_set"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    keyfunc->algorithm = OBJ_nid2obj(973);
+
+    /* Encode SCRYPT_PARAMS into parameter of pbe2 */
+
+    if (ASN1_TYPE_pack_sequence((SCRYPT_PARAMS_it()), sparam,
+            &keyfunc->parameter)
+        == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 226, "pkcs5_scrypt_set"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    SCRYPT_PARAMS_free(sparam);
+    return keyfunc;
+
+err:
+    SCRYPT_PARAMS_free(sparam);
+    X509_ALGOR_free(keyfunc);
+    return nullptr;
+}
+
+extern "C" int PKCS5_v2_scrypt_keyivgen_ex(EVP_CIPHER_CTX *ctx, const char *pass,
+               int passlen, ASN1_TYPE *param,
+               [[maybe_unused]] const EVP_CIPHER *c, [[maybe_unused]] const EVP_MD *md, int en_de,
+               OSSL_LIB_CTX *libctx, const char *propq)
+{
+    unsigned char *salt, key[64];
+    uint64_t p, r, N;
+    size_t saltlen;
+    size_t keylen = 0;
+    int t, rv = 0;
+    SCRYPT_PARAMS *sparam = nullptr;
+
+    if (EVP_CIPHER_CTX_get0_cipher(ctx) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 252, "PKCS5_v2_scrypt_keyivgen_ex"),          ERR_set_error)((6), (131), nullptr);
+        goto err;
+    }
+
+    /* Decode parameter */
+
+    sparam = (SCRYPT_PARAMS*)ASN1_TYPE_unpack_sequence((SCRYPT_PARAMS_it()), param);
+
+    if (sparam == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 261, "PKCS5_v2_scrypt_keyivgen_ex"),          ERR_set_error)((6), (114), nullptr);
+        goto err;
+    }
+
+    t = EVP_CIPHER_CTX_get_key_length(ctx);
+    if (t < 0) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 267, "PKCS5_v2_scrypt_keyivgen_ex"),          ERR_set_error)((6), (130), nullptr);
+        goto err;
+    }
+    keylen = t;
+
+    /* Now check the parameters of sparam */
+
+    if (sparam->keyLength) {
+        uint64_t spkeylen;
+        if ((ASN1_INTEGER_get_uint64(&spkeylen, sparam->keyLength) == 0)
+            || (spkeylen != keylen)) {
+            (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 278, "PKCS5_v2_scrypt_keyivgen_ex"),          ERR_set_error)((6), (123), nullptr);
+            goto err;
+        }
+    }
+    /* Check all parameters fit in uint64_t and are acceptable to scrypt */
+    if (ASN1_INTEGER_get_uint64(&N, sparam->costParameter) == 0
+        || ASN1_INTEGER_get_uint64(&r, sparam->blockSize) == 0
+        || ASN1_INTEGER_get_uint64(&p, sparam->parallelizationParameter) == 0
+        || EVP_PBE_scrypt_ex(nullptr, 0, nullptr, 0, N, r, p, 0, nullptr, 0,
+               libctx, propq)
+            == 0) {
+        (ERR_new(),                                                           ERR_set_debug("p5_scrypt.c", 289, "PKCS5_v2_scrypt_keyivgen_ex"),          ERR_set_error)((6), (171), nullptr);
+        goto err;
+    }
+
+    /* it seems that its all OK */
+
+    salt = sparam->salt->data;
+    saltlen = sparam->salt->length;
+    if (EVP_PBE_scrypt_ex(pass, passlen, salt, saltlen, N, r, p, 0, key,
+            keylen, libctx, propq)
+        == 0)
+        goto err;
+    rv = EVP_CipherInit_ex(ctx, nullptr, nullptr, key, nullptr, en_de);
+err:
+    if (keylen)
+        OPENSSL_cleanse(key, keylen);
+    SCRYPT_PARAMS_free(sparam);
+    return rv;
+}
+
+extern "C" int PKCS5_v2_scrypt_keyivgen(EVP_CIPHER_CTX *ctx, const char *pass,
+               int passlen, ASN1_TYPE *param,
+               const EVP_CIPHER *c, const EVP_MD *md, int en_de)
+{
+    return PKCS5_v2_scrypt_keyivgen_ex(ctx, pass, passlen, param, c, md, en_de, nullptr, nullptr);
+}

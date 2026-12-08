@@ -1,0 +1,820 @@
+/*
+ * Copyright 2007-2026 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright Nokia 2007-2019
+ * Copyright Siemens AG 2015-2019
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* explicit #includes not strictly needed since implied by the above: */
+
+/*
+ * Get current certificate store containing trusted root CA certs
+ */
+extern "C" X509_STORE *OSSL_CMP_CTX_get0_trustedStore(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 38, "OSSL_CMP_CTX_get0_trusted"),          ERR_set_error)((58), (103), nullptr); return nullptr; } return ctx->trusted; }
+
+    /*
+     * Set certificate store containing trusted (root) CA certs and possibly CRLs
+     * and a cert verification callback function used for CMP server authentication.
+     * Any already existing store entry is freed. Given NULL, the entry is reset.
+     */
+    extern "C" int OSSL_CMP_CTX_set0_trustedStore(OSSL_CMP_CTX *ctx, X509_STORE *val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 59, "OSSL_CMP_CTX_set0_trusted"),          ERR_set_error)((58), (103), nullptr); return 0; } X509_STORE_free(ctx->trusted); ctx->trusted = val; return 1; }
+
+        OSSL_LIB_CTX *OSSL_CMP_CTX_get0_libctx(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 61, __func__),          ERR_set_error)((58), (103), nullptr); return nullptr; } return ctx->libctx; }
+            const char *OSSL_CMP_CTX_get0_propq(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 62, __func__),          ERR_set_error)((58), (103), nullptr); return nullptr; } return ctx->propq; }
+
+    /* Get current list of non-trusted intermediate certs */
+    struct stack_st_X509 *OSSL_CMP_CTX_get0_untrusted(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 65, __func__),          ERR_set_error)((58), (103), nullptr); return nullptr; } return ctx->untrusted; }
+
+    /*
+     * Set untrusted certificates for path construction in authentication of
+     * the CMP server and potentially others (TLS server, newly enrolled cert).
+     */
+    extern "C" int OSSL_CMP_CTX_set1_untrusted(OSSL_CMP_CTX *ctx, struct stack_st_X509 *certs)
+{
+    struct stack_st_X509 *untrusted = nullptr;
+
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 76, "OSSL_CMP_CTX_set1_untrusted"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+    if (!ossl_x509_add_certs_new(&untrusted, certs,
+            0x1 | 0x4))
+        goto err;
+    OSSL_STACK_OF_X509_free(ctx->untrusted);
+    ctx->untrusted = untrusted;
+    return 1;
+err:
+    OSSL_STACK_OF_X509_free(untrusted);
+    return 0;
+}
+
+private int cmp_ctx_set_md(OSSL_CMP_CTX *ctx, EVP_MD **pmd, int nid)
+{
+    EVP_MD *md = EVP_MD_fetch(ctx->libctx, OBJ_nid2sn(nid), ctx->propq);
+    /* fetching in advance to be able to throw error early if unsupported */
+
+    if (md == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 96, "cmp_ctx_set_md"),          ERR_set_error)((58), (136), nullptr);
+        return 0;
+    }
+    EVP_MD_free(*pmd);
+    *pmd = md;
+    return 1;
+}
+
+/*
+ * Allocates and initializes OSSL_CMP_CTX context structure with default values.
+ * Returns new context on success, NULL on error
+ */
+extern "C" OSSL_CMP_CTX *OSSL_CMP_CTX_new(OSSL_LIB_CTX *libctx, const char *propq)
+{
+    OSSL_CMP_CTX *ctx = (OSSL_CMP_CTX*)CRYPTO_zalloc(sizeof(*ctx), "cmp_ctx.c", 110);
+
+    if (ctx == nullptr)
+        goto err;
+
+    ctx->libctx = libctx;
+    if (propq != nullptr && (ctx->propq = CRYPTO_strdup(propq, "cmp_ctx.c", 116)) == nullptr)
+        goto err;
+
+    ctx->log_verbosity = 6;
+
+    ctx->status = -1;
+    ctx->failInfoCode = -1;
+
+    ctx->keep_alive = 1;
+    ctx->msg_timeout = -1;
+    ctx->tls_used = -1; /* default for backward compatibility */
+
+    if ((ctx->untrusted = ((struct stack_st_X509 *)OPENSSL_sk_new_null())) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 129, "OSSL_CMP_CTX_new"),          ERR_set_error)((11), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    ctx->pbm_slen = 16;
+    if (!cmp_ctx_set_md(ctx, &ctx->pbm_owf, 672))
+        goto err;
+    ctx->pbm_itercnt = 500;
+    ctx->pbm_mac = 781;
+
+    if (!cmp_ctx_set_md(ctx, &ctx->digest, 672))
+        goto err;
+    ctx->popoMethod = 1;
+    ctx->revocationReason = -1;
+
+    /* all other elements are initialized to 0 or NULL, respectively */
+    return ctx;
+
+err:
+    OSSL_CMP_CTX_free(ctx);
+    return nullptr;
+}
+
+/* Prepare the OSSL_CMP_CTX for next use, partly re-initializing OSSL_CMP_CTX */
+extern "C" int OSSL_CMP_CTX_reinit(OSSL_CMP_CTX *ctx)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 163, "OSSL_CMP_CTX_reinit"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+
+    if (ctx->http_ctx != nullptr) {
+        (void)OSSL_HTTP_close(ctx->http_ctx, 1);
+        ossl_cmp_print_log(7, ctx, "OSSL_CMP_CTX_reinit", "cmp_ctx.c", 170, "DEBUG", "%s", "disconnected from CMP server");
+        ctx->http_ctx = nullptr;
+    }
+    ctx->status = -1;
+    ctx->failInfoCode = -1;
+
+    OPENSSL_sk_pop_free(ossl_check_OSSL_CMP_ITAV_sk_type(ctx->genm_ITAVs),ossl_check_OSSL_CMP_ITAV_freefunc_type(OSSL_CMP_ITAV_free));;
+    ctx->genm_ITAVs = nullptr;
+
+    return ossl_cmp_ctx_set0_statusString(ctx, nullptr)
+        && ossl_cmp_ctx_set0_newCert(ctx, nullptr)
+        && ossl_cmp_ctx_set1_newChain(ctx, nullptr)
+        && ossl_cmp_ctx_set1_caPubs(ctx, nullptr)
+        && ossl_cmp_ctx_set1_extraCertsIn(ctx, nullptr)
+        && ossl_cmp_ctx_set1_validatedSrvCert(ctx, nullptr)
+        && ossl_cmp_ctx_set1_first_senderNonce(ctx, nullptr)
+        && OSSL_CMP_CTX_set1_transactionID(ctx, nullptr)
+        && OSSL_CMP_CTX_set1_senderNonce(ctx, nullptr)
+        && ossl_cmp_ctx_set1_recipNonce(ctx, nullptr);
+}
+
+/* Frees OSSL_CMP_CTX variables allocated in OSSL_CMP_CTX_new() */
+extern "C" void OSSL_CMP_CTX_free(OSSL_CMP_CTX *ctx)
+{
+    if (ctx == nullptr)
+        return;
+
+    if (ctx->http_ctx != nullptr) {
+        (void)OSSL_HTTP_close(ctx->http_ctx, 1);
+        ossl_cmp_print_log(7, ctx, "OSSL_CMP_CTX_free", "cmp_ctx.c", 201, "DEBUG", "%s", "disconnected from CMP server");
+    }
+    CRYPTO_free(ctx->propq, "cmp_ctx.c", 204);
+    CRYPTO_free(ctx->serverPath, "cmp_ctx.c", 205);
+    CRYPTO_free(ctx->server, "cmp_ctx.c", 206);
+    CRYPTO_free(ctx->proxy, "cmp_ctx.c", 207);
+    CRYPTO_free(ctx->no_proxy, "cmp_ctx.c", 208);
+
+    X509_free(ctx->srvCert);
+    X509_free(ctx->validatedSrvCert);
+    X509_NAME_free(ctx->expected_sender);
+    X509_STORE_free(ctx->trusted);
+    OSSL_STACK_OF_X509_free(ctx->untrusted);
+
+    X509_free(ctx->cert);
+    OSSL_STACK_OF_X509_free(ctx->chain);
+    EVP_PKEY_free(ctx->pkey);
+    ASN1_OCTET_STRING_free(ctx->referenceValue);
+    if (ctx->secretValue != nullptr)
+        OPENSSL_cleanse(ctx->secretValue->data, ctx->secretValue->length);
+    ASN1_OCTET_STRING_free(ctx->secretValue);
+    EVP_MD_free(ctx->pbm_owf);
+
+    X509_NAME_free(ctx->recipient);
+    EVP_MD_free(ctx->digest);
+    ASN1_OCTET_STRING_free(ctx->transactionID);
+    ASN1_OCTET_STRING_free(ctx->senderNonce);
+    ASN1_OCTET_STRING_free(ctx->recipNonce);
+    ASN1_OCTET_STRING_free(ctx->first_senderNonce);
+    OPENSSL_sk_pop_free(ossl_check_OSSL_CMP_ITAV_sk_type(ctx->geninfo_ITAVs),ossl_check_OSSL_CMP_ITAV_freefunc_type(OSSL_CMP_ITAV_free));;
+    OSSL_STACK_OF_X509_free(ctx->extraCertsOut);
+
+    EVP_PKEY_free(ctx->newPkey);
+    X509_NAME_free(ctx->issuer);
+    ASN1_INTEGER_free(ctx->serialNumber);
+    X509_NAME_free(ctx->subjectName);
+    OPENSSL_sk_pop_free(ossl_check_GENERAL_NAME_sk_type(ctx->subjectAltNames),ossl_check_GENERAL_NAME_freefunc_type(GENERAL_NAME_free));
+    OPENSSL_sk_pop_free(ossl_check_X509_EXTENSION_sk_type(ctx->reqExtensions),ossl_check_X509_EXTENSION_freefunc_type(X509_EXTENSION_free));
+    OPENSSL_sk_pop_free(ossl_check_POLICYINFO_sk_type(ctx->policies),ossl_check_POLICYINFO_freefunc_type(POLICYINFO_free));
+    X509_free(ctx->oldCert);
+    X509_REQ_free(ctx->p10CSR);
+
+    OPENSSL_sk_pop_free(ossl_check_OSSL_CMP_ITAV_sk_type(ctx->genm_ITAVs),ossl_check_OSSL_CMP_ITAV_freefunc_type(OSSL_CMP_ITAV_free));;
+
+    OPENSSL_sk_pop_free(ossl_check_ASN1_UTF8STRING_sk_type(ctx->statusString),ossl_check_ASN1_UTF8STRING_freefunc_type(ASN1_UTF8STRING_free));
+    X509_free(ctx->newCert);
+    OSSL_STACK_OF_X509_free(ctx->newChain);
+    OSSL_STACK_OF_X509_free(ctx->caPubs);
+    OSSL_STACK_OF_X509_free(ctx->extraCertsIn);
+
+    CRYPTO_free(ctx, "cmp_ctx.c", 252);
+}
+
+extern "C" int ossl_cmp_ctx_set_status(OSSL_CMP_CTX *ctx, int val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 266, "ossl_cmp_ctx_set_status"),          ERR_set_error)((58), (103), nullptr); return 0; } ctx->status = val; return 1; }
+
+    /*
+     * Returns the PKIStatus from the last CertRepMessage
+     * or Revocation Response or error message, -1 on error
+     */
+    extern "C" int OSSL_CMP_CTX_get_status(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 282, "OSSL_CMP_CTX_get_status"),          ERR_set_error)((58), (103), nullptr); return -1; } return ctx->status; }
+
+    /*
+     * Returns the statusString from the last CertRepMessage
+     * or Revocation Response or error message, NULL on error
+     */
+    OSSL_CMP_PKIFREETEXT *OSSL_CMP_CTX_get0_statusString(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 288, __func__),          ERR_set_error)((58), (103), nullptr); return nullptr; } return ctx->statusString; }
+
+        int ossl_cmp_ctx_set0_statusString(OSSL_CMP_CTX *ctx, OSSL_CMP_PKIFREETEXT *val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 290, __func__),          ERR_set_error)((58), (103), nullptr); return 0; } OPENSSL_sk_pop_free(ossl_check_ASN1_UTF8STRING_sk_type(ctx->statusString),ossl_check_ASN1_UTF8STRING_freefunc_type(ASN1_UTF8STRING_free)); ctx->statusString = val; return 1; }
+
+    /* Set callback function for checking if the cert is ok or should be rejected */
+    extern "C" int OSSL_CMP_CTX_set_certConf_cb(OSSL_CMP_CTX *ctx, OSSL_CMP_certConf_cb_t val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 293, "OSSL_CMP_CTX_set_certConf_cb"),          ERR_set_error)((58), (103), nullptr); return 0; } ctx->certConf_cb = val; return 1; }
+
+    /*
+     * Set argument, respectively a pointer to a structure containing arguments,
+     * optionally to be used by the certConf callback.
+     */
+    extern "C" int OSSL_CMP_CTX_set_certConf_cb_arg(OSSL_CMP_CTX *ctx, void * val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 299, "OSSL_CMP_CTX_set_certConf_cb_arg"),          ERR_set_error)((58), (103), nullptr); return 0; } ctx->certConf_cb_arg = val; return 1; }
+
+    /*
+     * Get argument, respectively the pointer to a structure containing arguments,
+     * optionally to be used by certConf callback.
+     * Returns callback argument set previously (NULL if not set or on error)
+     */
+    extern "C" void * OSSL_CMP_CTX_get_certConf_cb_arg(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 306, "OSSL_CMP_CTX_get_certConf_cb_arg"),          ERR_set_error)((58), (103), nullptr); return nullptr; } return ctx->certConf_cb_arg; }
+
+/* Print CMP log messages (i.e., diagnostic info) via the log cb of the ctx */
+extern "C" int ossl_cmp_print_log(OSSL_CMP_severity level, const OSSL_CMP_CTX *ctx,
+               const char *func, const char *file, int line,
+               const char *level_str, const char *format, ...)
+{
+    va_list args;
+    char hugebuf[1024 * 2];
+    int res = 0;
+
+    if (ctx == nullptr || ctx->log_cb == nullptr)
+        return 1; /* silently drop message */
+
+    if (level > ctx->log_verbosity) /* excludes the case level is unknown */
+        return 1; /* suppress output since severity is not sufficient */
+
+    if (format == nullptr)
+        return 0;
+
+    va_start(args, format);
+
+    if (func == nullptr)
+        func = "(unset function name)";
+    if (file == nullptr)
+        file = "(unset file name)";
+    if (level_str == nullptr)
+        level_str = "(unset level string)";
+
+    {
+        if (BIO_vsnprintf(hugebuf, sizeof(hugebuf), format, args) > 0)
+            res = ctx->log_cb(func, file, line, level, hugebuf);
+    }
+
+    va_end(args);
+    return res;
+}
+
+/* Set a callback function for error reporting and logging messages */
+extern "C" int OSSL_CMP_CTX_set_log_cb(OSSL_CMP_CTX *ctx, OSSL_CMP_log_cb_t cb)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 398, "OSSL_CMP_CTX_set_log_cb"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+    ctx->log_cb = cb;
+
+    return 1;
+}
+
+/* Print OpenSSL and CMP errors via the log cb of the ctx or ERR_print_errors */
+extern "C" void OSSL_CMP_CTX_print_errors(const OSSL_CMP_CTX *ctx)
+{
+    if (ctx != nullptr && 3 > ctx->log_verbosity)
+        return; /* suppress output since severity is not sufficient */
+    OSSL_CMP_print_errors_cb(ctx == nullptr ? nullptr : ctx->log_cb);
+}
+
+/*
+ * Set or clear the reference value to be used for identification
+ * (i.e., the user name) when using PBMAC.
+ */
+extern "C" int OSSL_CMP_CTX_set1_referenceValue(OSSL_CMP_CTX *ctx,
+               const unsigned char *ref, int len)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 429, "OSSL_CMP_CTX_set1_referenceValue"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+    return ossl_cmp_asn1_octet_string_set1_bytes(&ctx->referenceValue, ref, len);
+}
+
+/* Set or clear the password to be used for protecting messages with PBMAC */
+extern "C" int OSSL_CMP_CTX_set1_secretValue(OSSL_CMP_CTX *ctx,
+               const unsigned char *sec, int len)
+{
+    ASN1_OCTET_STRING *secretValue = nullptr;
+
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 442, "OSSL_CMP_CTX_set1_secretValue"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+    if (ossl_cmp_asn1_octet_string_set1_bytes(&secretValue, sec, len) != 1)
+        return 0;
+    if (ctx->secretValue != nullptr) {
+        OPENSSL_cleanse(ctx->secretValue->data, ctx->secretValue->length);
+        ASN1_OCTET_STRING_free(ctx->secretValue);
+    }
+    ctx->secretValue = secretValue;
+    return 1;
+}
+
+/* Returns the cert chain computed by OSSL_CMP_certConf_cb(), NULL on error */
+extern "C" struct stack_st_X509 *OSSL_CMP_CTX_get1_newChain(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 466, "OSSL_CMP_CTX_get1_newChain"),          ERR_set_error)((58), (103), nullptr); return nullptr; } return X509_chain_up_ref(ctx->newChain); }
+
+    /*
+     * Copies any given stack of inbound X509 certificates to newChain
+     * of the OSSL_CMP_CTX structure so that they may be retrieved later.
+     */
+    extern "C" int ossl_cmp_ctx_set1_newChain(OSSL_CMP_CTX *ctx, struct stack_st_X509 *certs) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 484, "ossl_cmp_ctx_set1_newChain"),          ERR_set_error)((58), (103), nullptr); return 0; } OSSL_STACK_OF_X509_free(ctx->newChain); ctx->newChain = nullptr; return certs == nullptr || (ctx->newChain = X509_chain_up_ref(certs)) != nullptr; }
+
+    /* Returns the stack of extraCerts received in CertRepMessage, NULL on error */
+    extern "C" struct stack_st_X509 *OSSL_CMP_CTX_get1_extraCertsIn(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 487, "OSSL_CMP_CTX_get1_extraCertsIn"),          ERR_set_error)((58), (103), nullptr); return nullptr; } return X509_chain_up_ref(ctx->extraCertsIn); }
+
+    /*
+     * Copies any given stack of inbound X509 certificates to extraCertsIn
+     * of the OSSL_CMP_CTX structure so that they may be retrieved later.
+     */
+    extern "C" int ossl_cmp_ctx_set1_extraCertsIn(OSSL_CMP_CTX *ctx, struct stack_st_X509 *certs) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 493, "ossl_cmp_ctx_set1_extraCertsIn"),          ERR_set_error)((58), (103), nullptr); return 0; } OSSL_STACK_OF_X509_free(ctx->extraCertsIn); ctx->extraCertsIn = nullptr; return certs == nullptr || (ctx->extraCertsIn = X509_chain_up_ref(certs)) != nullptr; }
+
+    /*
+     * Copies any given stack as the new stack of X509
+     * certificates to send out in the extraCerts field.
+     */
+    extern "C" int OSSL_CMP_CTX_set1_extraCertsOut(OSSL_CMP_CTX *ctx, struct stack_st_X509 *certs) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 499, "OSSL_CMP_CTX_set1_extraCertsOut"),          ERR_set_error)((58), (103), nullptr); return 0; } OSSL_STACK_OF_X509_free(ctx->extraCertsOut); ctx->extraCertsOut = nullptr; return certs == nullptr || (ctx->extraCertsOut = X509_chain_up_ref(certs)) != nullptr; }
+
+    /*
+     * Add the given policy info object
+     * to the X509_EXTENSIONS of the requested certificate template.
+     */
+    extern "C" int OSSL_CMP_CTX_push0_policy(OSSL_CMP_CTX *ctx, POLICYINFO *pinfo)
+{
+    if (ctx == nullptr || pinfo == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 508, "OSSL_CMP_CTX_push0_policy"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+
+    if (ctx->policies == nullptr
+        && (ctx->policies = CERTIFICATEPOLICIES_new()) == nullptr)
+        return 0;
+
+    return OPENSSL_sk_push(ossl_check_POLICYINFO_sk_type(ctx->policies), ossl_check_POLICYINFO_type(pinfo));
+}
+
+/* Add an ITAV for geninfo of the PKI message header */
+extern "C" int OSSL_CMP_CTX_push0_geninfo_ITAV(OSSL_CMP_CTX *ctx, OSSL_CMP_ITAV *itav)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 523, "OSSL_CMP_CTX_push0_geninfo_ITAV"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+    return OSSL_CMP_ITAV_push0_stack_item(&ctx->geninfo_ITAVs, itav);
+}
+
+extern "C" int OSSL_CMP_CTX_reset_geninfo_ITAVs(OSSL_CMP_CTX *ctx)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 532, "OSSL_CMP_CTX_reset_geninfo_ITAVs"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+    OPENSSL_sk_pop_free(ossl_check_OSSL_CMP_ITAV_sk_type(ctx->geninfo_ITAVs),ossl_check_OSSL_CMP_ITAV_freefunc_type(OSSL_CMP_ITAV_free));;
+    ctx->geninfo_ITAVs = nullptr;
+    return 1;
+}
+
+struct stack_st_OSSL_CMP_ITAV *OSSL_CMP_CTX_get0_geninfo_ITAVs(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 540, __func__),          ERR_set_error)((58), (103), nullptr); return nullptr; } return ctx->geninfo_ITAVs; }
+
+    /* Add an itav for the body of outgoing general messages */
+    extern "C" int OSSL_CMP_CTX_push0_genm_ITAV(OSSL_CMP_CTX *ctx, OSSL_CMP_ITAV *itav)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 546, "OSSL_CMP_CTX_push0_genm_ITAV"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+    return OSSL_CMP_ITAV_push0_stack_item(&ctx->genm_ITAVs, itav);
+}
+
+/*
+ * Returns a duplicate of the stack of X509 certificates that
+ * were received in the caPubs field of the last CertRepMessage.
+ * Returns NULL on error
+ */
+extern "C" struct stack_st_X509 *OSSL_CMP_CTX_get1_caPubs(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 557, "OSSL_CMP_CTX_get1_caPubs"),          ERR_set_error)((58), (103), nullptr); return nullptr; } return X509_chain_up_ref(ctx->caPubs); }
+
+    /*
+     * Copies any given stack of certificates to the given
+     * OSSL_CMP_CTX structure so that they may be retrieved later.
+     */
+    extern "C" int ossl_cmp_ctx_set1_caPubs(OSSL_CMP_CTX *ctx, struct stack_st_X509 *certs) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 563, "ossl_cmp_ctx_set1_caPubs"),          ERR_set_error)((58), (103), nullptr); return 0; } OSSL_STACK_OF_X509_free(ctx->caPubs); ctx->caPubs = nullptr; return certs == nullptr || (ctx->caPubs = X509_chain_up_ref(certs)) != nullptr; }
+
+        extern "C" int ossl_cmp_ctx_set1_validatedSrvCert(OSSL_CMP_CTX *ctx, X509 *val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 607, "ossl_cmp_ctx_set1_validatedSrvCert"),          ERR_set_error)((58), (103), nullptr); return 0; } /* prevent misleading error later on malformed cert or provider issue */ if (val != nullptr && (!ossl_x509v3_cache_extensions(val))) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 607, "ossl_cmp_ctx_set1_validatedSrvCert"),          ERR_set_error)((58), (147), nullptr); return 0; } if (val != nullptr && !X509_up_ref(val)) return 0; X509_free(ctx->validatedSrvCert); ctx->validatedSrvCert = val; return 1; }
+
+    /*
+     * Pins the server certificate to be directly trusted (even if it is expired)
+     * for verifying response messages.
+     * Cert pointer is not consumed. It may be NULL to clear the entry.
+     */
+    extern "C" int OSSL_CMP_CTX_set1_srvCert(OSSL_CMP_CTX *ctx, X509 *val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 614, "OSSL_CMP_CTX_set1_srvCert"),          ERR_set_error)((58), (103), nullptr); return 0; } /* prevent misleading error later on malformed cert or provider issue */ if (val != nullptr && (!ossl_x509v3_cache_extensions(val))) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 614, "OSSL_CMP_CTX_set1_srvCert"),          ERR_set_error)((58), (147), nullptr); return 0; } if (val != nullptr && !X509_up_ref(val)) return 0; X509_free(ctx->srvCert); ctx->srvCert = val; return 1; }
+
+    /* Set the X509 name of the recipient to be placed in the PKIHeader */
+    /* this uses _dup */ extern "C" int OSSL_CMP_CTX_set1_recipient(OSSL_CMP_CTX *ctx, const X509_NAME *val) { X509_NAME *val_dup = nullptr; if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 617, "OSSL_CMP_CTX_set1_recipient"),          ERR_set_error)((58), (103), nullptr); return 0; } if (val != nullptr && (val_dup = X509_NAME_dup(val)) == nullptr) return 0; X509_NAME_free(ctx->recipient); ctx->recipient = val_dup; return 1; }
+
+    /* Store the X509 name of the expected sender in the PKIHeader of responses */
+    /* this uses _dup */ extern "C" int OSSL_CMP_CTX_set1_expected_sender(OSSL_CMP_CTX *ctx, const X509_NAME *val) { X509_NAME *val_dup = nullptr; if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 620, "OSSL_CMP_CTX_set1_expected_sender"),          ERR_set_error)((58), (103), nullptr); return 0; } if (val != nullptr && (val_dup = X509_NAME_dup(val)) == nullptr) return 0; X509_NAME_free(ctx->expected_sender); ctx->expected_sender = val_dup; return 1; }
+
+    /* Set the X509 name of the issuer to be placed in the certTemplate */
+    /* this uses _dup */ extern "C" int OSSL_CMP_CTX_set1_issuer(OSSL_CMP_CTX *ctx, const X509_NAME *val) { X509_NAME *val_dup = nullptr; if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 623, "OSSL_CMP_CTX_set1_issuer"),          ERR_set_error)((58), (103), nullptr); return 0; } if (val != nullptr && (val_dup = X509_NAME_dup(val)) == nullptr) return 0; X509_NAME_free(ctx->issuer); ctx->issuer = val_dup; return 1; }
+
+    /* Set the ASN1_INTEGER serial to be placed in the certTemplate for rr */
+    /* this uses _dup */ int OSSL_CMP_CTX_set1_serialNumber(OSSL_CMP_CTX *ctx, const ASN1_INTEGER *val) { ASN1_INTEGER *val_dup = nullptr; if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 626, __func__),          ERR_set_error)((58), (103), nullptr); return 0; } if (val != nullptr && (val_dup = ASN1_INTEGER_dup(val)) == nullptr) return 0; ASN1_INTEGER_free(ctx->serialNumber); ctx->serialNumber = val_dup; return 1; }
+    /*
+     * Set the subject name that will be placed in the certificate
+     * request. This will be the subject name on the received certificate.
+     */
+    /* this uses _dup */ extern "C" int OSSL_CMP_CTX_set1_subjectName(OSSL_CMP_CTX *ctx, const X509_NAME *val) { X509_NAME *val_dup = nullptr; if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 631, "OSSL_CMP_CTX_set1_subjectName"),          ERR_set_error)((58), (103), nullptr); return 0; } if (val != nullptr && (val_dup = X509_NAME_dup(val)) == nullptr) return 0; X509_NAME_free(ctx->subjectName); ctx->subjectName = val_dup; return 1; }
+
+    /* Set the X.509v3 certificate request extensions to be used in IR/CR/KUR */
+    extern "C" int OSSL_CMP_CTX_set0_reqExtensions(OSSL_CMP_CTX *ctx, X509_EXTENSIONS *exts)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 637, "OSSL_CMP_CTX_set0_reqExtensions"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+
+    if (OPENSSL_sk_num(ossl_check_const_GENERAL_NAME_sk_type(ctx->subjectAltNames)) > 0 && exts != nullptr
+        && X509v3_get_ext_by_NID(exts, 85, -1) >= 0) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 643, "OSSL_CMP_CTX_set0_reqExtensions"),          ERR_set_error)((58), (102), nullptr);
+        return 0;
+    }
+    OPENSSL_sk_pop_free(ossl_check_X509_EXTENSION_sk_type(ctx->reqExtensions),ossl_check_X509_EXTENSION_freefunc_type(X509_EXTENSION_free));
+    ctx->reqExtensions = exts;
+    return 1;
+}
+
+/* returns 1 if ctx contains a Subject Alternative Name extension, else 0 */
+extern "C" int OSSL_CMP_CTX_reqExtensions_have_SAN(OSSL_CMP_CTX *ctx)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 655, "OSSL_CMP_CTX_reqExtensions_have_SAN"),          ERR_set_error)((58), (103), nullptr);
+        return -1;
+    }
+    /* if one of the following conditions 'fail' this is not an error */
+    return ctx->reqExtensions != nullptr
+        && X509v3_get_ext_by_NID(ctx->reqExtensions,
+               85, -1)
+        >= 0;
+}
+
+/*
+ * Add a GENERAL_NAME structure that will be added to the CRMF
+ * request's extensions field to request subject alternative names.
+ */
+extern "C" int OSSL_CMP_CTX_push1_subjectAltName(OSSL_CMP_CTX *ctx,
+               const GENERAL_NAME *name)
+{
+    GENERAL_NAME *name_dup;
+
+    if (ctx == nullptr || name == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 675, "OSSL_CMP_CTX_push1_subjectAltName"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+
+    if (OSSL_CMP_CTX_reqExtensions_have_SAN(ctx) == 1) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 680, "OSSL_CMP_CTX_push1_subjectAltName"),          ERR_set_error)((58), (102), nullptr);
+        return 0;
+    }
+
+    if (ctx->subjectAltNames == nullptr
+        && (ctx->subjectAltNames = ((struct stack_st_GENERAL_NAME *)OPENSSL_sk_new_null())) == nullptr)
+        return 0;
+    if ((name_dup = GENERAL_NAME_dup(name)) == nullptr)
+        return 0;
+    if (!OPENSSL_sk_push(ossl_check_GENERAL_NAME_sk_type(ctx->subjectAltNames), ossl_check_GENERAL_NAME_type(name_dup))) {
+        GENERAL_NAME_free(name_dup);
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * Set our own client certificate, used for example in KUR and when
+ * doing the IR with existing certificate.
+ */
+extern "C" int OSSL_CMP_CTX_set1_cert(OSSL_CMP_CTX *ctx, X509 *val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 700, "OSSL_CMP_CTX_set1_cert"),          ERR_set_error)((58), (103), nullptr); return 0; } /* prevent misleading error later on malformed cert or provider issue */ if (val != nullptr && (!ossl_x509v3_cache_extensions(val))) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 700, "OSSL_CMP_CTX_set1_cert"),          ERR_set_error)((58), (147), nullptr); return 0; } if (val != nullptr && !X509_up_ref(val)) return 0; X509_free(ctx->cert); ctx->cert = val; return 1; }
+
+    extern "C" int OSSL_CMP_CTX_build_cert_chain(OSSL_CMP_CTX *ctx, X509_STORE *own_trusted,
+                   struct stack_st_X509 *candidates)
+{
+    struct stack_st_X509 *chain;
+
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 708, "OSSL_CMP_CTX_build_cert_chain"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+
+    if (!ossl_x509_add_certs_new(&ctx->untrusted, candidates,
+            0x1 | 0x4))
+        return 0;
+
+    ossl_cmp_print_log(7, ctx, "OSSL_CMP_CTX_build_cert_chain", "cmp_ctx.c", 716, "DEBUG", "%s", "trying to build chain for own CMP signer cert");
+    chain = X509_build_chain(ctx->cert, ctx->untrusted, own_trusted, 0,
+        ctx->libctx, ctx->propq);
+    if (chain == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 720, "OSSL_CMP_CTX_build_cert_chain"),          ERR_set_error)((58), (164), nullptr);
+        return 0;
+    }
+    ossl_cmp_print_log(7, ctx, "OSSL_CMP_CTX_build_cert_chain", "cmp_ctx.c", 723, "DEBUG", "%s", "success building chain for own CMP signer cert");
+    ctx->chain = chain;
+    return 1;
+}
+
+/*
+ * Set the old certificate that we are updating in KUR
+ * or the certificate to be revoked in RR, respectively.
+ * Also used as reference cert (defaulting to cert) for deriving subject DN
+ * and SANs. Its issuer is used as default recipient in the CMP message header.
+ */
+extern "C" int OSSL_CMP_CTX_set1_oldCert(OSSL_CMP_CTX *ctx, X509 *val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 734, "OSSL_CMP_CTX_set1_oldCert"),          ERR_set_error)((58), (103), nullptr); return 0; } /* prevent misleading error later on malformed cert or provider issue */ if (val != nullptr && (!ossl_x509v3_cache_extensions(val))) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 734, "OSSL_CMP_CTX_set1_oldCert"),          ERR_set_error)((58), (147), nullptr); return 0; } if (val != nullptr && !X509_up_ref(val)) return 0; X509_free(ctx->oldCert); ctx->oldCert = val; return 1; }
+
+    /* Set the PKCS#10 CSR to be sent in P10CR */
+    /* this uses _dup */ extern "C" int OSSL_CMP_CTX_set1_p10CSR(OSSL_CMP_CTX *ctx, const X509_REQ *val) { X509_REQ *val_dup = nullptr; if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 737, "OSSL_CMP_CTX_set1_p10CSR"),          ERR_set_error)((58), (103), nullptr); return 0; } if (val != nullptr && (val_dup = X509_REQ_dup(val)) == nullptr) return 0; X509_REQ_free(ctx->p10CSR); ctx->p10CSR = val_dup; return 1; }
+
+    /*
+     * Set the (newly received in IP/KUP/CP) certificate in the context.
+     * This only permits for one cert to be enrolled at a time.
+     */
+    int ossl_cmp_ctx_set0_newCert(OSSL_CMP_CTX *ctx, X509 *val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 743, __func__),          ERR_set_error)((58), (103), nullptr); return 0; } X509_free(ctx->newCert); ctx->newCert = val; return 1; }
+
+    /* Get successfully validated sender cert, if any, of current transaction */
+    X509 *OSSL_CMP_CTX_get0_validatedSrvCert(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 746, __func__),          ERR_set_error)((58), (103), nullptr); return nullptr; } return ctx->validatedSrvCert; }
+
+    /*
+     * Get the (newly received in IP/KUP/CP) client certificate from the context
+     * This only permits for one client cert to be received...
+     */
+    X509 *OSSL_CMP_CTX_get0_newCert(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 752, __func__),          ERR_set_error)((58), (103), nullptr); return nullptr; } return ctx->newCert; }
+
+    /* Set the client's current private key */
+    extern "C" int OSSL_CMP_CTX_set1_pkey(OSSL_CMP_CTX *ctx, EVP_PKEY *val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 755, "OSSL_CMP_CTX_set1_pkey"),          ERR_set_error)((58), (103), nullptr); return 0; } /* prevent misleading error later on malformed cert or provider issue */ if (val != nullptr && 0) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 755, "OSSL_CMP_CTX_set1_pkey"),          ERR_set_error)((58), (147), nullptr); return 0; } if (val != nullptr && !EVP_PKEY_up_ref(val)) return 0; EVP_PKEY_free(ctx->pkey); ctx->pkey = val; return 1; }
+
+    /* Set new key pair. Used e.g. when doing Key Update */
+    extern "C" int OSSL_CMP_CTX_set0_newPkey(OSSL_CMP_CTX *ctx, int priv, EVP_PKEY *pkey)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 761, "OSSL_CMP_CTX_set0_newPkey"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+
+    EVP_PKEY_free(ctx->newPkey);
+    ctx->newPkey = pkey;
+    ctx->newPkey_priv = priv;
+    return 1;
+}
+
+/* Get the private/public key to use for cert enrollment, or NULL on error */
+/* In case |priv| == 0, better use ossl_cmp_ctx_get0_newPubkey() below */
+extern "C" EVP_PKEY *OSSL_CMP_CTX_get0_newPkey(const OSSL_CMP_CTX *ctx, int priv)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 776, "OSSL_CMP_CTX_get0_newPkey"),          ERR_set_error)((58), (103), nullptr);
+        return nullptr;
+    }
+
+    if (ctx->newPkey != nullptr)
+        return priv && !ctx->newPkey_priv ? nullptr : ctx->newPkey;
+    if (ctx->p10CSR != nullptr)
+        return priv ? nullptr : X509_REQ_get0_pubkey(ctx->p10CSR);
+    return ctx->pkey; /* may be NULL */
+}
+
+extern "C" EVP_PKEY *ossl_cmp_ctx_get0_newPubkey(const OSSL_CMP_CTX *ctx)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1))
+        return nullptr;
+    if (ctx->newPkey != nullptr)
+        return ctx->newPkey;
+    if (ctx->p10CSR != nullptr)
+        return X509_REQ_get0_pubkey(ctx->p10CSR);
+    if (ctx->oldCert != nullptr)
+        return X509_get0_pubkey(ctx->oldCert);
+    if (ctx->cert != nullptr)
+        return X509_get0_pubkey(ctx->cert);
+    return ctx->pkey;
+}
+
+/* Set the given transactionID to the context */
+extern "C" int OSSL_CMP_CTX_set1_transactionID(OSSL_CMP_CTX *ctx, const ASN1_OCTET_STRING *id) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 813, "OSSL_CMP_CTX_set1_transactionID"),          ERR_set_error)((58), (103), nullptr); return 0; } return ossl_cmp_asn1_octet_string_set1(&ctx->transactionID, id); }
+
+    /* Set the nonce to be used for the recipNonce in the message created next */
+    extern "C" int ossl_cmp_ctx_set1_recipNonce(OSSL_CMP_CTX *ctx, const ASN1_OCTET_STRING *id) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 816, "ossl_cmp_ctx_set1_recipNonce"),          ERR_set_error)((58), (103), nullptr); return 0; } return ossl_cmp_asn1_octet_string_set1(&ctx->recipNonce, id); }
+
+    /* Stores the given nonce as the last senderNonce sent out */
+    extern "C" int OSSL_CMP_CTX_set1_senderNonce(OSSL_CMP_CTX *ctx, const ASN1_OCTET_STRING *id) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 819, "OSSL_CMP_CTX_set1_senderNonce"),          ERR_set_error)((58), (103), nullptr); return 0; } return ossl_cmp_asn1_octet_string_set1(&ctx->senderNonce, id); }
+
+    /* store the first req sender nonce for verifying delayed delivery */
+    extern "C" int ossl_cmp_ctx_set1_first_senderNonce(OSSL_CMP_CTX *ctx, const ASN1_OCTET_STRING *id) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 822, "ossl_cmp_ctx_set1_first_senderNonce"),          ERR_set_error)((58), (103), nullptr); return 0; } return ossl_cmp_asn1_octet_string_set1(&ctx->first_senderNonce, id); }
+
+    /* Set the proxy server to use for HTTP(S) connections */
+    /* this uses _dup */ extern "C" int OSSL_CMP_CTX_set1_proxy(OSSL_CMP_CTX *ctx, const char *val) { char *val_dup = nullptr; if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 825, "OSSL_CMP_CTX_set1_proxy"),          ERR_set_error)((58), (103), nullptr); return 0; } if (val != nullptr && (val_dup = CRYPTO_strdup(val, "cmp_ctx.c", 825)) == nullptr) return 0; CRYPTO_free(ctx->proxy, "cmp_ctx.c", 825); ctx->proxy = val_dup; return 1; }
+
+    /* Set the (HTTP) hostname of the CMP server */
+    /* this uses _dup */ extern "C" int OSSL_CMP_CTX_set1_server(OSSL_CMP_CTX *ctx, const char *val) { char *val_dup = nullptr; if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 828, "OSSL_CMP_CTX_set1_server"),          ERR_set_error)((58), (103), nullptr); return 0; } if (val != nullptr && (val_dup = CRYPTO_strdup(val, "cmp_ctx.c", 828)) == nullptr) return 0; CRYPTO_free(ctx->server, "cmp_ctx.c", 828); ctx->server = val_dup; return 1; }
+
+    /* Set the server exclusion list of the HTTP proxy server */
+    /* this uses _dup */ extern "C" int OSSL_CMP_CTX_set1_no_proxy(OSSL_CMP_CTX *ctx, const char *val) { char *val_dup = nullptr; if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 831, "OSSL_CMP_CTX_set1_no_proxy"),          ERR_set_error)((58), (103), nullptr); return 0; } if (val != nullptr && (val_dup = CRYPTO_strdup(val, "cmp_ctx.c", 831)) == nullptr) return 0; CRYPTO_free(ctx->no_proxy, "cmp_ctx.c", 831); ctx->no_proxy = val_dup; return 1; }
+
+    /* Set the http connect/disconnect callback function to be used for HTTP(S) */
+    extern "C" int OSSL_CMP_CTX_set_http_cb(OSSL_CMP_CTX *ctx, OSSL_HTTP_bio_cb_t val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 835, "OSSL_CMP_CTX_set_http_cb"),          ERR_set_error)((58), (103), nullptr); return 0; } ctx->http_cb = val; return 1; }
+
+    /* Set argument optionally to be used by the http connect/disconnect callback */
+    extern "C" int OSSL_CMP_CTX_set_http_cb_arg(OSSL_CMP_CTX *ctx, void * val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 838, "OSSL_CMP_CTX_set_http_cb_arg"),          ERR_set_error)((58), (103), nullptr); return 0; } ctx->http_cb_arg = val; return 1; }
+
+    /*
+     * Get argument optionally to be used by the http connect/disconnect callback
+     * Returns callback argument set previously (NULL if not set or on error)
+     */
+    extern "C" void * OSSL_CMP_CTX_get_http_cb_arg(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 844, "OSSL_CMP_CTX_get_http_cb_arg"),          ERR_set_error)((58), (103), nullptr); return nullptr; } return ctx->http_cb_arg; }
+
+    /* Set callback function for sending CMP request and receiving response */
+    extern "C" int OSSL_CMP_CTX_set_transfer_cb(OSSL_CMP_CTX *ctx, OSSL_CMP_transfer_cb_t val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 848, "OSSL_CMP_CTX_set_transfer_cb"),          ERR_set_error)((58), (103), nullptr); return 0; } ctx->transfer_cb = val; return 1; }
+
+    /* Set argument optionally to be used by the transfer callback */
+    extern "C" int OSSL_CMP_CTX_set_transfer_cb_arg(OSSL_CMP_CTX *ctx, void * val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 851, "OSSL_CMP_CTX_set_transfer_cb_arg"),          ERR_set_error)((58), (103), nullptr); return 0; } ctx->transfer_cb_arg = val; return 1; }
+
+    /*
+     * Get argument optionally to be used by the transfer callback.
+     * Returns callback argument set previously (NULL if not set or on error)
+     */
+    extern "C" void * OSSL_CMP_CTX_get_transfer_cb_arg(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 857, "OSSL_CMP_CTX_get_transfer_cb_arg"),          ERR_set_error)((58), (103), nullptr); return nullptr; } return ctx->transfer_cb_arg; }
+
+    /** Set the HTTP server port to be used */
+    extern "C" int OSSL_CMP_CTX_set_serverPort(OSSL_CMP_CTX *ctx, int val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 860, "OSSL_CMP_CTX_set_serverPort"),          ERR_set_error)((58), (103), nullptr); return 0; } ctx->serverPort = val; return 1; }
+
+    /* Set the HTTP path to be used on the server (e.g "pkix/") */
+    /* this uses _dup */ extern "C" int OSSL_CMP_CTX_set1_serverPath(OSSL_CMP_CTX *ctx, const char *val) { char *val_dup = nullptr; if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 863, "OSSL_CMP_CTX_set1_serverPath"),          ERR_set_error)((58), (103), nullptr); return 0; } if (val != nullptr && (val_dup = CRYPTO_strdup(val, "cmp_ctx.c", 863)) == nullptr) return 0; CRYPTO_free(ctx->serverPath, "cmp_ctx.c", 863); ctx->serverPath = val_dup; return 1; }
+
+    /* Set the failInfo error code as bit encoding in OSSL_CMP_CTX */
+    extern "C" int ossl_cmp_ctx_set_failInfoCode(OSSL_CMP_CTX *ctx, int val) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 866, "ossl_cmp_ctx_set_failInfoCode"),          ERR_set_error)((58), (103), nullptr); return 0; } ctx->failInfoCode = val; return 1; }
+
+    /*
+     * Get the failInfo error code in OSSL_CMP_CTX as bit encoding.
+     * Returns bit string as integer on success, -1 on error
+     */
+    extern "C" int OSSL_CMP_CTX_get_failInfoCode(const OSSL_CMP_CTX *ctx) { if (ctx == nullptr) { (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 872, "OSSL_CMP_CTX_get_failInfoCode"),          ERR_set_error)((58), (103), nullptr); return -1; } return ctx->failInfoCode; }
+
+    /* Set a Boolean or integer option of the context to the "val" arg */
+    extern "C" int OSSL_CMP_CTX_set_option(OSSL_CMP_CTX *ctx, int opt, int val)
+{
+    int min_val;
+
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 880, "OSSL_CMP_CTX_set_option"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+
+    switch (opt) {
+    case 27:
+        min_val = -1;
+    case 24:
+        min_val = -1;
+    default:
+        min_val = 0;
+    }
+    if (val < min_val) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 896, "OSSL_CMP_CTX_set_option"),          ERR_set_error)((58), (177), nullptr);
+        return 0;
+    }
+
+    switch (opt) {
+    case 0:
+        if (val > 8) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 903, "OSSL_CMP_CTX_set_option"),          ERR_set_error)((58), (175), nullptr);
+            return 0;
+        }
+        ctx->log_verbosity = val;
+    case 25:
+        ctx->implicitConfirm = val;
+    case 26:
+        ctx->disableConfirm = val;
+    case 30:
+        ctx->unprotectedSend = val;
+    case 31:
+        ctx->unprotectedErrors = val;
+    case 37:
+        ctx->noCacheExtraCerts = val;
+    case 20:
+        ctx->days = val;
+    case 21:
+        ctx->SubjectAltName_nodefault = val;
+    case 22:
+        ctx->setSubjectAltNameCritical = val;
+    case 23:
+        ctx->setPoliciesCritical = val;
+    case 35:
+        ctx->ignore_keyusage = val;
+    case 24:
+        if (val > 3) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 940, "OSSL_CMP_CTX_set_option"),          ERR_set_error)((58), (175), nullptr);
+            return 0;
+        }
+        ctx->popoMethod = val;
+    case 34:
+        if (!cmp_ctx_set_md(ctx, &ctx->digest, val))
+            return 0;
+    case 32:
+        if (!cmp_ctx_set_md(ctx, &ctx->pbm_owf, val))
+            return 0;
+    case 33:
+        ctx->pbm_mac = val;
+    case 10:
+        ctx->keep_alive = val;
+    case 11:
+        ctx->msg_timeout = val;
+    case 12:
+        ctx->total_timeout = val;
+    case 13:
+        ctx->tls_used = val;
+    case 36:
+        ctx->permitTAInExtraCertsForIR = val;
+    case 27:
+        if (val > 10) {
+            (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 973, "OSSL_CMP_CTX_set_option"),          ERR_set_error)((58), (175), nullptr);
+            return 0;
+        }
+        ctx->revocationReason = val;
+    default:
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 979, "OSSL_CMP_CTX_set_option"),          ERR_set_error)((58), (174), nullptr);
+        return 0;
+    }
+
+    return 1;
+}
+
+/*
+ * Reads a Boolean or integer option value from the context.
+ * Returns -1 on error (which is the default OSSL_CMP_OPT_REVOCATION_REASON)
+ */
+extern "C" int OSSL_CMP_CTX_get_option(const OSSL_CMP_CTX *ctx, int opt)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 993, "OSSL_CMP_CTX_get_option"),          ERR_set_error)((58), (103), nullptr);
+        return -1;
+    }
+
+    switch (opt) {
+    case 0:
+        return ctx->log_verbosity;
+    case 25:
+        return ctx->implicitConfirm;
+    case 26:
+        return ctx->disableConfirm;
+    case 30:
+        return ctx->unprotectedSend;
+    case 31:
+        return ctx->unprotectedErrors;
+    case 37:
+        return ctx->noCacheExtraCerts;
+    case 20:
+        return ctx->days;
+    case 21:
+        return ctx->SubjectAltName_nodefault;
+    case 22:
+        return ctx->setSubjectAltNameCritical;
+    case 23:
+        return ctx->setPoliciesCritical;
+    case 35:
+        return ctx->ignore_keyusage;
+    case 24:
+        return ctx->popoMethod;
+    case 34:
+        return EVP_MD_get_type(ctx->digest);
+    case 32:
+        return EVP_MD_get_type(ctx->pbm_owf);
+    case 33:
+        return ctx->pbm_mac;
+    case 10:
+        return ctx->keep_alive;
+    case 11:
+        return ctx->msg_timeout;
+    case 12:
+        return ctx->total_timeout;
+    case 13:
+        return ctx->tls_used;
+    case 36:
+        return ctx->permitTAInExtraCertsForIR;
+    case 27:
+        return ctx->revocationReason;
+    default:
+        (ERR_new(),                                                           ERR_set_debug("cmp_ctx.c", 1041, "OSSL_CMP_CTX_get_option"),          ERR_set_error)((58), (174), nullptr);
+        return -1;
+    }
+}

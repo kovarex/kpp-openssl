@@ -1,0 +1,892 @@
+/*
+ * Copyright 2006-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * RSA low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+/* RSA pkey context structure */
+
+private typedef struct {
+    /* Key gen parameters */
+    int nbits;
+    BIGNUM *pub_exp;
+    int primes;
+    /* Keygen callback info */
+    int gentmp[2];
+    /* RSA padding mode */
+    int pad_mode;
+    /* message digest */
+    const EVP_MD *md;
+    /* message digest for MGF1 */
+    const EVP_MD *mgf1md;
+    /* PSS salt length */
+    int saltlen;
+    /* Minimum salt length or -1 if no PSS parameter restriction */
+    int min_saltlen;
+    /* Temp buffer */
+    unsigned char *tbuf;
+    /* OAEP label */
+    unsigned char *oaep_label;
+    size_t oaep_labellen;
+    /* if to use implicit rejection in PKCS#1 v1.5 decryption */
+    int implicit_rejection;
+} RSA_PKEY_CTX;
+
+/* True if PSS parameters are restricted */
+
+private int pkey_rsa_init(EVP_PKEY_CTX *ctx)
+{
+    RSA_PKEY_CTX *rctx = (RSA_PKEY_CTX*)CRYPTO_zalloc(sizeof(*rctx), "rsa_pmeth.c", 64);
+
+    if (rctx == nullptr)
+        return 0;
+    rctx->nbits = 2048;
+    rctx->primes = 2;
+    if ((ctx->pmeth->pkey_id == 912))
+        rctx->pad_mode = 6;
+    else
+        rctx->pad_mode = 1;
+    /* Maximum for sign, auto for verify */
+    rctx->saltlen = -2;
+    rctx->min_saltlen = -1;
+    rctx->implicit_rejection = 1;
+    ctx->data = rctx;
+    ctx->keygen_info = rctx->gentmp;
+    ctx->keygen_info_count = 2;
+
+    return 1;
+}
+
+private int pkey_rsa_copy(EVP_PKEY_CTX *dst, const EVP_PKEY_CTX *src)
+{
+    RSA_PKEY_CTX *dctx, *sctx;
+
+    if (!pkey_rsa_init(dst))
+        return 0;
+    sctx = (RSA_PKEY_CTX*)src->data;
+    dctx = (RSA_PKEY_CTX*)dst->data;
+    dctx->nbits = sctx->nbits;
+    if (sctx->pub_exp) {
+        dctx->pub_exp = BN_dup(sctx->pub_exp);
+        if (!dctx->pub_exp)
+            return 0;
+    }
+    dctx->pad_mode = sctx->pad_mode;
+    dctx->md = sctx->md;
+    dctx->mgf1md = sctx->mgf1md;
+    dctx->saltlen = sctx->saltlen;
+    dctx->implicit_rejection = sctx->implicit_rejection;
+    if (sctx->oaep_label) {
+        CRYPTO_free(dctx->oaep_label, "rsa_pmeth.c", 105);
+        dctx->oaep_label = (unsigned char*)CRYPTO_memdup((sctx->oaep_label), sctx->oaep_labellen, "rsa_pmeth.c", 106);
+        if (!dctx->oaep_label)
+            return 0;
+        dctx->oaep_labellen = sctx->oaep_labellen;
+    }
+    return 1;
+}
+
+private int setup_tbuf(RSA_PKEY_CTX *ctx, EVP_PKEY_CTX *pk)
+{
+    if (ctx->tbuf != nullptr)
+        return 1;
+    if ((ctx->tbuf = (unsigned char*)CRYPTO_malloc(RSA_size(EVP_PKEY_get0_RSA(pk->pkey)), "rsa_pmeth.c", 118)) == nullptr)
+        return 0;
+    return 1;
+}
+
+private void pkey_rsa_cleanup(EVP_PKEY_CTX *ctx)
+{
+    RSA_PKEY_CTX *rctx = (RSA_PKEY_CTX*)ctx->data;
+    if (rctx) {
+        BN_free(rctx->pub_exp);
+        CRYPTO_free(rctx->tbuf, "rsa_pmeth.c", 128);
+        CRYPTO_free(rctx->oaep_label, "rsa_pmeth.c", 129);
+        CRYPTO_free(rctx, "rsa_pmeth.c", 130);
+    }
+}
+
+private int pkey_rsa_sign(EVP_PKEY_CTX *ctx, unsigned char *sig,
+    size_t *siglen, const unsigned char *tbs,
+    size_t tbslen)
+{
+    int ret;
+    RSA_PKEY_CTX *rctx = (RSA_PKEY_CTX*)ctx->data;
+    /*
+     * Discard const. Its marked as const because this may be a cached copy of
+     * the "real" key. These calls don't make any modifications that need to
+     * be reflected back in the "original" key.
+     */
+    RSA *rsa = (RSA *)EVP_PKEY_get0_RSA(ctx->pkey);
+    int md_size;
+
+    if (rctx->md) {
+        md_size = EVP_MD_get_size(rctx->md);
+        if (md_size <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 151, "pkey_rsa_sign"),          ERR_set_error)((4), (143), nullptr);
+            return -1;
+        }
+
+        if (tbslen != (size_t)md_size) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 156, "pkey_rsa_sign"),          ERR_set_error)((4), (143), nullptr);
+            return -1;
+        }
+
+        if (EVP_MD_get_type(rctx->md) == 95) {
+            unsigned int sltmp;
+            if (rctx->pad_mode != 1)
+                return -1;
+            ret = RSA_sign_ASN1_OCTET_STRING(0, tbs, tbslen, sig, &sltmp, rsa);
+
+            if (ret <= 0)
+                return ret;
+            ret = sltmp;
+        } else if (rctx->pad_mode == 5) {
+            if ((size_t)RSA_size(rsa) < tbslen + 1) {
+                (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 171, "pkey_rsa_sign"),          ERR_set_error)((4), (120), nullptr);
+                return -1;
+            }
+            if (!setup_tbuf(rctx, ctx)) {
+                (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 175, "pkey_rsa_sign"),          ERR_set_error)((4), ((4         | (0x2 << 18L))), nullptr);
+                return -1;
+            }
+            memcpy(rctx->tbuf, tbs, tbslen);
+            rctx->tbuf[tbslen] = RSA_X931_hash_id(EVP_MD_get_type(rctx->md));
+            ret = RSA_private_encrypt(tbslen + 1, rctx->tbuf,
+                sig, rsa, 5);
+        } else if (rctx->pad_mode == 1) {
+            unsigned int sltmp;
+            ret = RSA_sign(EVP_MD_get_type(rctx->md),
+                tbs, tbslen, sig, &sltmp, rsa);
+            if (ret <= 0)
+                return ret;
+            ret = sltmp;
+        } else if (rctx->pad_mode == 6) {
+            if (!setup_tbuf(rctx, ctx))
+                return -1;
+            if (!RSA_padding_add_PKCS1_PSS_mgf1(rsa,
+                    rctx->tbuf, tbs,
+                    rctx->md, rctx->mgf1md,
+                    rctx->saltlen))
+                return -1;
+            ret = RSA_private_encrypt(RSA_size(rsa), rctx->tbuf,
+                sig, rsa, 3);
+        } else {
+            return -1;
+        }
+    } else {
+        ret = RSA_private_encrypt(tbslen, tbs, sig, rsa, rctx->pad_mode);
+    }
+    if (ret < 0)
+        return ret;
+    *siglen = ret;
+    return 1;
+}
+
+private int pkey_rsa_verifyrecover(EVP_PKEY_CTX *ctx,
+    unsigned char *rout, size_t *routlen,
+    const unsigned char *sig, size_t siglen)
+{
+    int ret;
+    RSA_PKEY_CTX *rctx = (RSA_PKEY_CTX*)ctx->data;
+    /*
+     * Discard const. Its marked as const because this may be a cached copy of
+     * the "real" key. These calls don't make any modifications that need to
+     * be reflected back in the "original" key.
+     */
+    RSA *rsa = (RSA *)EVP_PKEY_get0_RSA(ctx->pkey);
+
+    if (rctx->md) {
+        if (rctx->pad_mode == 5) {
+            if (!setup_tbuf(rctx, ctx))
+                return -1;
+            ret = RSA_public_decrypt(siglen, sig, rctx->tbuf, rsa,
+                5);
+            if (ret <= 0)
+                return 0;
+            ret--;
+            if (rctx->tbuf[ret] != RSA_X931_hash_id(EVP_MD_get_type(rctx->md))) {
+                (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 234, "pkey_rsa_verifyrecover"),          ERR_set_error)((4), (100), nullptr);
+                return 0;
+            }
+            if (ret != EVP_MD_get_size(rctx->md)) {
+                (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 238, "pkey_rsa_verifyrecover"),          ERR_set_error)((4), (143), nullptr);
+                return 0;
+            }
+            if (rout)
+                memcpy(rout, rctx->tbuf, ret);
+        } else if (rctx->pad_mode == 1) {
+            size_t sltmp;
+            ret = ossl_rsa_verify(EVP_MD_get_type(rctx->md),
+                nullptr, 0, rout, &sltmp,
+                sig, siglen, rsa);
+            if (ret <= 0)
+                return 0;
+            ret = sltmp;
+        } else {
+            return -1;
+        }
+    } else {
+        ret = RSA_public_decrypt(siglen, sig, rout, rsa, rctx->pad_mode);
+    }
+    if (ret <= 0)
+        return ret;
+    *routlen = ret;
+    return 1;
+}
+
+private int pkey_rsa_verify(EVP_PKEY_CTX *ctx,
+    const unsigned char *sig, size_t siglen,
+    const unsigned char *tbs, size_t tbslen)
+{
+    RSA_PKEY_CTX *rctx = (RSA_PKEY_CTX*)ctx->data;
+    /*
+     * Discard const. Its marked as const because this may be a cached copy of
+     * the "real" key. These calls don't make any modifications that need to
+     * be reflected back in the "original" key.
+     */
+    RSA *rsa = (RSA *)EVP_PKEY_get0_RSA(ctx->pkey);
+    size_t rslen;
+    int md_size;
+
+    if (rctx->md) {
+        if (rctx->pad_mode == 1)
+            return RSA_verify(EVP_MD_get_type(rctx->md), tbs, tbslen,
+                sig, siglen, rsa);
+        md_size = EVP_MD_get_size(rctx->md);
+        if (md_size <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 283, "pkey_rsa_verify"),          ERR_set_error)((4), (143), nullptr);
+            return -1;
+        }
+        if (tbslen != (size_t)md_size) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 287, "pkey_rsa_verify"),          ERR_set_error)((4), (143), nullptr);
+            return -1;
+        }
+        if (rctx->pad_mode == 5) {
+            if (pkey_rsa_verifyrecover(ctx, nullptr, &rslen, sig, siglen) <= 0)
+                return 0;
+        } else if (rctx->pad_mode == 6) {
+            int ret;
+            if (!setup_tbuf(rctx, ctx))
+                return -1;
+            ret = RSA_public_decrypt(siglen, sig, rctx->tbuf,
+                rsa, 3);
+            if (ret <= 0)
+                return 0;
+            ret = RSA_verify_PKCS1_PSS_mgf1(rsa, tbs,
+                rctx->md, rctx->mgf1md,
+                rctx->tbuf, rctx->saltlen);
+            if (ret <= 0)
+                return 0;
+            return 1;
+        } else {
+            return -1;
+        }
+    } else {
+        if (!setup_tbuf(rctx, ctx))
+            return -1;
+        rslen = RSA_public_decrypt(siglen, sig, rctx->tbuf,
+            rsa, rctx->pad_mode);
+        if (rslen <= 0)
+            return 0;
+    }
+
+    if ((rslen != tbslen) || memcmp(tbs, rctx->tbuf, rslen))
+        return 0;
+
+    return 1;
+}
+
+private int pkey_rsa_encrypt(EVP_PKEY_CTX *ctx,
+    unsigned char *out, size_t *outlen,
+    const unsigned char *in, size_t inlen)
+{
+    int ret;
+    RSA_PKEY_CTX *rctx = (RSA_PKEY_CTX*)ctx->data;
+    /*
+     * Discard const. Its marked as const because this may be a cached copy of
+     * the "real" key. These calls don't make any modifications that need to
+     * be reflected back in the "original" key.
+     */
+    RSA *rsa = (RSA *)EVP_PKEY_get0_RSA(ctx->pkey);
+
+    if (rctx->pad_mode == 4) {
+        int klen = RSA_size(rsa);
+        if (!setup_tbuf(rctx, ctx))
+            return -1;
+        if (!RSA_padding_add_PKCS1_OAEP_mgf1(rctx->tbuf, klen,
+                in, inlen,
+                rctx->oaep_label,
+                rctx->oaep_labellen,
+                rctx->md, rctx->mgf1md))
+            return -1;
+        ret = RSA_public_encrypt(klen, rctx->tbuf, out, rsa, 3);
+    } else {
+        ret = RSA_public_encrypt(inlen, in, out, rsa, rctx->pad_mode);
+    }
+    if (ret < 0)
+        return ret;
+    *outlen = ret;
+    return 1;
+}
+
+private int pkey_rsa_decrypt(EVP_PKEY_CTX *ctx,
+    unsigned char *out, size_t *outlen,
+    const unsigned char *in, size_t inlen)
+{
+    int ret;
+    int pad_mode;
+    RSA_PKEY_CTX *rctx = (RSA_PKEY_CTX*)ctx->data;
+    /*
+     * Discard const. Its marked as const because this may be a cached copy of
+     * the "real" key. These calls don't make any modifications that need to
+     * be reflected back in the "original" key.
+     */
+    RSA *rsa = (RSA *)EVP_PKEY_get0_RSA(ctx->pkey);
+
+    if (rctx->pad_mode == 4) {
+        if (!setup_tbuf(rctx, ctx))
+            return -1;
+        ret = RSA_private_decrypt(inlen, in, rctx->tbuf, rsa, 3);
+        if (ret <= 0)
+            return ret;
+        ret = RSA_padding_check_PKCS1_OAEP_mgf1(out, ret, rctx->tbuf,
+            ret, ret,
+            rctx->oaep_label,
+            rctx->oaep_labellen,
+            rctx->md, rctx->mgf1md);
+    } else {
+        if (rctx->pad_mode == 1 && rctx->implicit_rejection == 0)
+            pad_mode = 8;
+        else
+            pad_mode = rctx->pad_mode;
+        ret = RSA_private_decrypt(inlen, in, out, rsa, pad_mode);
+    }
+    *outlen = constant_time_select_s(constant_time_msb_s(ret), *outlen, ret);
+    ret = constant_time_select_int(constant_time_msb(ret), ret, 1);
+    return ret;
+}
+
+private int check_padding_md(const EVP_MD *md, int padding)
+{
+    int mdnid;
+
+    if (!md)
+        return 1;
+
+    mdnid = EVP_MD_get_type(md);
+
+    if (padding == 3) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 405, "check_padding_md"),          ERR_set_error)((4), (141), nullptr);
+        return 0;
+    }
+
+    if (padding == 5) {
+        if (RSA_X931_hash_id(mdnid) == -1) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 411, "check_padding_md"),          ERR_set_error)((4), (142), nullptr);
+            return 0;
+        }
+    } else {
+        switch (mdnid) {
+        /* List of all supported RSA digests */
+        case 64, 675, 672, 673, 674, 1094, 1095, 4, 114, 3, 257, 95, 117, 1096, 1097, 1098, 1099:
+            return 1;
+
+        default:
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 437, "check_padding_md"),          ERR_set_error)((4), (157), nullptr);
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+private int pkey_rsa_ctrl(EVP_PKEY_CTX *ctx, int type, int p1, void *p2)
+{
+    RSA_PKEY_CTX *rctx = (RSA_PKEY_CTX*)ctx->data;
+    int md_size;
+
+    switch (type) {
+    case (0x1000 + 1):
+        if ((p1 >= 1) && (p1 <= 6)) {
+            if (!check_padding_md(rctx->md, p1))
+                return 0;
+            if (p1 == 6) {
+                if (!(ctx->operation & ((1 << 4) | (1 << 5))))
+                    goto bad_pad;
+                if (!rctx->md)
+                    rctx->md = EVP_sha1();
+            } else if ((ctx->pmeth->pkey_id == 912)) {
+                goto bad_pad;
+            }
+            if (p1 == 4) {
+                if (!(ctx->operation & ((1 << 9) | (1 << 10))))
+                    goto bad_pad;
+                if (!rctx->md)
+                    rctx->md = EVP_sha1();
+            }
+            rctx->pad_mode = p1;
+            return 1;
+        }
+    bad_pad:
+        (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 473, "pkey_rsa_ctrl"),          ERR_set_error)((4), (144), nullptr);
+        return -2;
+
+    case (0x1000 + 6):
+        *(int *)p2 = rctx->pad_mode;
+        return 1;
+
+    case (0x1000 + 2), (0x1000 + 7):
+        if (rctx->pad_mode != 6) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 483, "pkey_rsa_ctrl"),          ERR_set_error)((4), (146), nullptr);
+            return -2;
+        }
+        if (type == (0x1000 + 7)) {
+            *(int *)p2 = rctx->saltlen;
+        } else {
+            if (p1 < -3)
+                return -2;
+            if ((rctx->min_saltlen != -1)) {
+                if (p1 == -2
+                    && ctx->operation == (1 << 5)) {
+                    (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 494, "pkey_rsa_ctrl"),          ERR_set_error)((4), (146), nullptr);
+                    return -2;
+                }
+                md_size = EVP_MD_get_size(rctx->md);
+                if (md_size <= 0) {
+                    (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 499, "pkey_rsa_ctrl"),          ERR_set_error)((4), (143), nullptr);
+                    return -2;
+                }
+                if ((p1 == -1
+                        && rctx->min_saltlen > md_size)
+                    || (p1 >= 0 && p1 < rctx->min_saltlen)) {
+                    (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 505, "pkey_rsa_ctrl"),          ERR_set_error)((4), (164), nullptr);
+                    return 0;
+                }
+            }
+            rctx->saltlen = p1;
+        }
+        return 1;
+
+    case (0x1000 + 3):
+        if (p1 < 512) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 515, "pkey_rsa_ctrl"),          ERR_set_error)((4), (120), nullptr);
+            return -2;
+        }
+        rctx->nbits = p1;
+        return 1;
+
+    case (0x1000 + 4):
+        if (p2 == nullptr || !BN_is_odd((BIGNUM *)p2) || BN_is_one((BIGNUM *)p2)) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 523, "pkey_rsa_ctrl"),          ERR_set_error)((4), (101), nullptr);
+            return -2;
+        }
+        BN_free(rctx->pub_exp);
+        rctx->pub_exp = (BIGNUM*)p2;
+        return 1;
+
+    case (0x1000 + 13):
+        if (p1 < 2 || p1 > 5) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 532, "pkey_rsa_ctrl"),          ERR_set_error)((4), (165), nullptr);
+            return -2;
+        }
+        rctx->primes = p1;
+        return 1;
+
+    case (0x1000 + 9), (0x1000 + 11):
+        if (rctx->pad_mode != 4) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 541, "pkey_rsa_ctrl"),          ERR_set_error)((4), (141), nullptr);
+            return -2;
+        }
+        if (type == (0x1000 + 11))
+            *(const EVP_MD **)p2 = rctx->md;
+        else
+            rctx->md = (const EVP_MD*)p2;
+        return 1;
+
+    case 1:
+        if (!check_padding_md((const EVP_MD*)p2, rctx->pad_mode))
+            return 0;
+        if ((rctx->min_saltlen != -1)) {
+            if (EVP_MD_get_type(rctx->md) == EVP_MD_get_type((const EVP_MD*)p2))
+                return 1;
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 556, "pkey_rsa_ctrl"),          ERR_set_error)((4), (145), nullptr);
+            return 0;
+        }
+        rctx->md = (const EVP_MD*)p2;
+        return 1;
+
+    case 13:
+        *(const EVP_MD **)p2 = rctx->md;
+        return 1;
+
+    case (0x1000 + 5), (0x1000 + 8):
+        if (rctx->pad_mode != 6
+            && rctx->pad_mode != 4) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 570, "pkey_rsa_ctrl"),          ERR_set_error)((4), (156), nullptr);
+            return -2;
+        }
+        if (type == (0x1000 + 8)) {
+            if (rctx->mgf1md)
+                *(const EVP_MD **)p2 = rctx->mgf1md;
+            else
+                *(const EVP_MD **)p2 = rctx->md;
+        } else {
+            if ((rctx->min_saltlen != -1)) {
+                if (EVP_MD_get_type(rctx->mgf1md) == EVP_MD_get_type((const EVP_MD*)p2))
+                    return 1;
+                (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 582, "pkey_rsa_ctrl"),          ERR_set_error)((4), (152), nullptr);
+                return 0;
+            }
+            rctx->mgf1md = (const EVP_MD*)p2;
+        }
+        return 1;
+
+    case (0x1000 + 10):
+        if (rctx->pad_mode != 4) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 591, "pkey_rsa_ctrl"),          ERR_set_error)((4), (141), nullptr);
+            return -2;
+        }
+        CRYPTO_free(rctx->oaep_label, "rsa_pmeth.c", 594);
+        if (p2 && p1 > 0) {
+            rctx->oaep_label = (unsigned char*)p2;
+            rctx->oaep_labellen = p1;
+        } else {
+            rctx->oaep_label = nullptr;
+            rctx->oaep_labellen = 0;
+        }
+        return 1;
+
+    case (0x1000 + 12):
+        if (rctx->pad_mode != 4) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 606, "pkey_rsa_ctrl"),          ERR_set_error)((4), (141), nullptr);
+            return -2;
+        }
+        if (p2 == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 610, "pkey_rsa_ctrl"),          ERR_set_error)((6), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return 0;
+        }
+        *(unsigned char **)p2 = rctx->oaep_label;
+        return rctx->oaep_labellen;
+
+    case (0x1000 + 14):
+        if (rctx->pad_mode != 1) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 618, "pkey_rsa_ctrl"),          ERR_set_error)((4), (141), nullptr);
+            return -2;
+        }
+        rctx->implicit_rejection = p1;
+        return 1;
+
+    case 7, 5: fallthrough;
+    case 11:
+        return 1;
+
+    case 3, 4: fallthrough;
+    case 10, 9:
+        if (!(ctx->pmeth->pkey_id == 912))
+            return 1;
+    /* fall through */
+        fallthrough;
+    case 2:
+        (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 641, "pkey_rsa_ctrl"),          ERR_set_error)((4), (148), nullptr);
+        return -2;
+
+    default:
+        return -2;
+    }
+}
+
+private int pkey_rsa_ctrl_str(EVP_PKEY_CTX *ctx,
+    const char *type, const char *value)
+{
+    if (value == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 653, "pkey_rsa_ctrl_str"),          ERR_set_error)((4), (147), nullptr);
+        return 0;
+    }
+    if (strcmp(type, "rsa_padding_mode") == 0) {
+        int pm;
+
+        if (strcmp(value, "pkcs1") == 0) {
+            pm = 1;
+        } else if (strcmp(value, "none") == 0) {
+            pm = 3;
+        } else if (strcmp(value, "oeap") == 0) {
+            pm = 4;
+        } else if (strcmp(value, "oaep") == 0) {
+            pm = 4;
+        } else if (strcmp(value, "x931") == 0) {
+            pm = 5;
+        } else if (strcmp(value, "pss") == 0) {
+            pm = 6;
+        } else {
+            (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 672, "pkey_rsa_ctrl_str"),          ERR_set_error)((4), (118), nullptr);
+            return -2;
+        }
+        return EVP_PKEY_CTX_set_rsa_padding(ctx, pm);
+    }
+
+    if (strcmp(type, "rsa_pss_saltlen") == 0) {
+        int saltlen;
+
+        if (!strcmp(value, "digest"))
+            saltlen = -1;
+        else if (!strcmp(value, "max"))
+            saltlen = -3;
+        else if (!strcmp(value, "auto"))
+            saltlen = -2;
+        else
+            saltlen = atoi(value);
+        return EVP_PKEY_CTX_set_rsa_pss_saltlen(ctx, saltlen);
+    }
+
+    if (strcmp(type, "rsa_keygen_bits") == 0) {
+        int nbits = atoi(value);
+
+        return EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, nbits);
+    }
+
+    if (strcmp(type, "rsa_keygen_pubexp") == 0) {
+        int ret;
+
+        BIGNUM *pubexp = nullptr;
+        if (!BN_asc2bn(&pubexp, value))
+            return 0;
+        ret = EVP_PKEY_CTX_set1_rsa_keygen_pubexp(ctx, pubexp);
+        BN_free(pubexp);
+        return ret;
+    }
+
+    if (strcmp(type, "rsa_keygen_primes") == 0) {
+        int nprimes = atoi(value);
+
+        return EVP_PKEY_CTX_set_rsa_keygen_primes(ctx, nprimes);
+    }
+
+    if (strcmp(type, "rsa_mgf1_md") == 0)
+        return EVP_PKEY_CTX_md(ctx,
+            ((1 << 4) | (1 << 14)                   | (1 << 5) | (1 << 15)          | (1 << 6)                           | (1 << 7) | (1 << 8)) | ((1 << 9) | (1 << 10)),
+            (0x1000 + 5), value);
+
+    if ((ctx->pmeth->pkey_id == 912)) {
+        if (strcmp(type, "rsa_pss_keygen_mgf1_md") == 0)
+            return EVP_PKEY_CTX_md(ctx, (1 << 2),
+                (0x1000 + 5), value);
+
+        if (strcmp(type, "rsa_pss_keygen_md") == 0)
+            return EVP_PKEY_CTX_md(ctx, (1 << 2),
+                1, value);
+
+        if (strcmp(type, "rsa_pss_keygen_saltlen") == 0) {
+            int saltlen = atoi(value);
+
+            return EVP_PKEY_CTX_set_rsa_pss_keygen_saltlen(ctx, saltlen);
+        }
+    }
+
+    if (strcmp(type, "rsa_oaep_md") == 0)
+        return EVP_PKEY_CTX_md(ctx, ((1 << 9) | (1 << 10)),
+            (0x1000 + 9), value);
+
+    if (strcmp(type, "rsa_oaep_label") == 0) {
+        unsigned char *lab;
+        long lablen;
+        int ret;
+
+        lab = OPENSSL_hexstr2buf(value, &lablen);
+        if (!lab)
+            return 0;
+        ret = EVP_PKEY_CTX_set0_rsa_oaep_label(ctx, lab, lablen);
+        if (ret <= 0)
+            CRYPTO_free(lab, "rsa_pmeth.c", 751);
+        return ret;
+    }
+
+    return -2;
+}
+
+/* Set PSS parameters when generating a key, if necessary */
+private int rsa_set_pss_param(RSA *rsa, EVP_PKEY_CTX *ctx)
+{
+    RSA_PKEY_CTX *rctx = (RSA_PKEY_CTX*)ctx->data;
+
+    if (!(ctx->pmeth->pkey_id == 912))
+        return 1;
+    /* If all parameters are default values don't set pss */
+    if (rctx->md == nullptr && rctx->mgf1md == nullptr && rctx->saltlen == -2)
+        return 1;
+    rsa->pss = ossl_rsa_pss_params_create(rctx->md, rctx->mgf1md,
+        rctx->saltlen == -2
+            ? 0
+            : rctx->saltlen);
+    if (rsa->pss == nullptr)
+        return 0;
+    return 1;
+}
+
+private int pkey_rsa_keygen(EVP_PKEY_CTX *ctx, EVP_PKEY *pkey)
+{
+    RSA *rsa = nullptr;
+    RSA_PKEY_CTX *rctx = (RSA_PKEY_CTX*)ctx->data;
+    BN_GENCB *pcb;
+    int ret;
+
+    if (rctx->pub_exp == nullptr) {
+        rctx->pub_exp = BN_new();
+        if (rctx->pub_exp == nullptr || !BN_set_word(rctx->pub_exp, 0x10001L))
+            return 0;
+    }
+    rsa = RSA_new();
+    if (rsa == nullptr)
+        return 0;
+    if (ctx->pkey_gencb) {
+        pcb = BN_GENCB_new();
+        if (pcb == nullptr) {
+            RSA_free(rsa);
+            return 0;
+        }
+        evp_pkey_set_cb_translate(pcb, ctx);
+    } else {
+        pcb = nullptr;
+    }
+    ret = RSA_generate_multi_prime_key(rsa, rctx->nbits, rctx->primes,
+        rctx->pub_exp, pcb);
+    BN_GENCB_free(pcb);
+    if (ret > 0 && !rsa_set_pss_param(rsa, ctx)) {
+        RSA_free(rsa);
+        return 0;
+    }
+    if (ret > 0)
+        EVP_PKEY_assign(pkey, ctx->pmeth->pkey_id, rsa);
+    else
+        RSA_free(rsa);
+    return ret;
+}
+
+private const EVP_PKEY_METHOD rsa_pkey_meth = {
+    6,
+    2,
+    pkey_rsa_init,
+    pkey_rsa_copy,
+    pkey_rsa_cleanup,
+
+    nullptr, nullptr,
+
+    nullptr,
+    pkey_rsa_keygen,
+
+    nullptr,
+    pkey_rsa_sign,
+
+    nullptr,
+    pkey_rsa_verify,
+
+    nullptr,
+    pkey_rsa_verifyrecover,
+
+    nullptr, nullptr, nullptr, nullptr,
+
+    nullptr,
+    pkey_rsa_encrypt,
+
+    nullptr,
+    pkey_rsa_decrypt,
+
+    nullptr, nullptr,
+
+    pkey_rsa_ctrl,
+    pkey_rsa_ctrl_str
+};
+
+extern "C" const EVP_PKEY_METHOD *ossl_rsa_pkey_method(void)
+{
+    return &rsa_pkey_meth;
+}
+
+/*
+ * Called for PSS sign or verify initialisation: checks PSS parameter
+ * sanity and sets any restrictions on key usage.
+ */
+
+private int pkey_pss_init(EVP_PKEY_CTX *ctx)
+{
+    const RSA *rsa;
+    RSA_PKEY_CTX *rctx = (RSA_PKEY_CTX*)ctx->data;
+    const EVP_MD *md;
+    const EVP_MD *mgf1md;
+    int min_saltlen, max_saltlen, md_size;
+
+    /* Should never happen */
+    if (!(ctx->pmeth->pkey_id == 912))
+        return 0;
+    rsa = EVP_PKEY_get0_RSA(ctx->pkey);
+    /* If no restrictions just return */
+    if (rsa->pss == nullptr)
+        return 1;
+    /* Get and check parameters */
+    if (!ossl_rsa_pss_get_param(rsa->pss, &md, &mgf1md, &min_saltlen))
+        return 0;
+
+    /* See if minimum salt length exceeds maximum possible */
+    md_size = EVP_MD_get_size(md);
+    if (md_size <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 883, "pkey_pss_init"),          ERR_set_error)((4), (143), nullptr);
+        return 0;
+    }
+    max_saltlen = RSA_size(rsa) - md_size;
+    if ((RSA_bits(rsa) & 0x7) == 1)
+        max_saltlen--;
+    if (min_saltlen > max_saltlen) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pmeth.c", 890, "pkey_pss_init"),          ERR_set_error)((4), (150), nullptr);
+        return 0;
+    }
+
+    rctx->min_saltlen = min_saltlen;
+
+    /*
+     * Set PSS restrictions as defaults: we can then block any attempt to
+     * use invalid values in pkey_rsa_ctrl
+     */
+
+    rctx->md = md;
+    rctx->mgf1md = mgf1md;
+    rctx->saltlen = min_saltlen;
+
+    return 1;
+}
+
+private const EVP_PKEY_METHOD rsa_pss_pkey_meth = {
+    912,
+    2,
+    pkey_rsa_init,
+    pkey_rsa_copy,
+    pkey_rsa_cleanup,
+
+    nullptr, nullptr,
+
+    nullptr,
+    pkey_rsa_keygen,
+
+    pkey_pss_init,
+    pkey_rsa_sign,
+
+    pkey_pss_init,
+    pkey_rsa_verify,
+
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+
+    pkey_rsa_ctrl,
+    pkey_rsa_ctrl_str
+};
+
+extern "C" const EVP_PKEY_METHOD *ossl_rsa_pss_pkey_method(void)
+{
+    return &rsa_pss_pkey_meth;
+}

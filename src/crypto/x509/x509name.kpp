@@ -1,0 +1,351 @@
+/*
+ * Copyright 1995-2020 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" int X509_NAME_get_text_by_NID(const X509_NAME *name, int nid,
+               char *buf, int len)
+{
+    ASN1_OBJECT *obj;
+
+    obj = OBJ_nid2obj(nid);
+    if (obj == nullptr)
+        return -1;
+    return X509_NAME_get_text_by_OBJ(name, obj, buf, len);
+}
+
+extern "C" int X509_NAME_get_text_by_OBJ(const X509_NAME *name, const ASN1_OBJECT *obj,
+               char *buf, int len)
+{
+    int i;
+    const ASN1_STRING *data;
+
+    i = X509_NAME_get_index_by_OBJ(name, obj, -1);
+    if (i < 0)
+        return -1;
+    data = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, i));
+    if (buf == nullptr)
+        return data->length;
+    if (len <= 0)
+        return 0;
+    i = (data->length > (len - 1)) ? (len - 1) : data->length;
+    memcpy(buf, data->data, i);
+    buf[i] = '\0';
+    return i;
+}
+
+extern "C" int X509_NAME_entry_count(const X509_NAME *name)
+{
+    int ret;
+
+    if (name == nullptr)
+        return 0;
+    ret = OPENSSL_sk_num(ossl_check_const_X509_NAME_ENTRY_sk_type(name->entries));
+    return ret > 0 ? ret : 0;
+}
+
+extern "C" int X509_NAME_get_index_by_NID(const X509_NAME *name, int nid, int lastpos)
+{
+    ASN1_OBJECT *obj;
+
+    obj = OBJ_nid2obj(nid);
+    if (obj == nullptr)
+        return -2;
+    return X509_NAME_get_index_by_OBJ(name, obj, lastpos);
+}
+
+/* NOTE: you should be passing -1, not 0 as lastpos */
+extern "C" int X509_NAME_get_index_by_OBJ(const X509_NAME *name, const ASN1_OBJECT *obj,
+               int lastpos)
+{
+    int n;
+    X509_NAME_ENTRY *ne;
+    struct stack_st_X509_NAME_ENTRY *sk;
+
+    if (name == nullptr)
+        return -1;
+    if (lastpos < 0)
+        lastpos = -1;
+    sk = name->entries;
+    n = OPENSSL_sk_num(ossl_check_const_X509_NAME_ENTRY_sk_type(sk));
+    for (lastpos++; lastpos < n; lastpos++) {
+        ne = ((X509_NAME_ENTRY *)OPENSSL_sk_value(ossl_check_const_X509_NAME_ENTRY_sk_type(sk), (lastpos)));
+        if (OBJ_cmp(ne->object, obj) == 0)
+            return lastpos;
+    }
+    return -1;
+}
+
+extern "C" X509_NAME_ENTRY *X509_NAME_get_entry(const X509_NAME *name, int loc)
+{
+    if (name == nullptr || OPENSSL_sk_num(ossl_check_const_X509_NAME_ENTRY_sk_type(name->entries)) <= loc
+        || loc < 0)
+        return nullptr;
+
+    return ((X509_NAME_ENTRY *)OPENSSL_sk_value(ossl_check_const_X509_NAME_ENTRY_sk_type(name->entries), (loc)));
+}
+
+extern "C" X509_NAME_ENTRY *X509_NAME_delete_entry(X509_NAME *name, int loc)
+{
+    X509_NAME_ENTRY *ret;
+    int i, n, set_prev, set_next;
+    struct stack_st_X509_NAME_ENTRY *sk;
+
+    if (name == nullptr || OPENSSL_sk_num(ossl_check_const_X509_NAME_ENTRY_sk_type(name->entries)) <= loc
+        || loc < 0)
+        return nullptr;
+
+    sk = name->entries;
+    ret = ((X509_NAME_ENTRY *)OPENSSL_sk_delete(ossl_check_X509_NAME_ENTRY_sk_type(sk), (loc)));
+    n = OPENSSL_sk_num(ossl_check_const_X509_NAME_ENTRY_sk_type(sk));
+    name->modified = 1;
+    if (loc == n)
+        return ret;
+
+    /* else we need to fixup the set field */
+    if (loc != 0)
+        set_prev = (((X509_NAME_ENTRY *)OPENSSL_sk_value(ossl_check_const_X509_NAME_ENTRY_sk_type(sk), (loc - 1))))->set;
+    else
+        set_prev = ret->set - 1;
+    set_next = ((X509_NAME_ENTRY *)OPENSSL_sk_value(ossl_check_const_X509_NAME_ENTRY_sk_type(sk), (loc)))->set;
+
+    /*-
+     * set_prev is the previous set
+     * set is the current set
+     * set_next is the following
+     * prev  1 1    1 1     1 1     1 1
+     * set   1      1       2       2
+     * next  1 1    2 2     2 2     3 2
+     * so basically only if prev and next differ by 2, then
+     * re-number down by 1
+     */
+    if (set_prev + 1 < set_next)
+        for (i = loc; i < n; i++)
+            ((X509_NAME_ENTRY *)OPENSSL_sk_value(ossl_check_const_X509_NAME_ENTRY_sk_type(sk), (i)))->set--;
+    return ret;
+}
+
+extern "C" int X509_NAME_add_entry_by_OBJ(X509_NAME *name, const ASN1_OBJECT *obj, int type,
+               const unsigned char *bytes, int len, int loc,
+               int set)
+{
+    X509_NAME_ENTRY *ne;
+    int ret;
+
+    ne = X509_NAME_ENTRY_create_by_OBJ(nullptr, obj, type, bytes, len);
+    if (!ne)
+        return 0;
+    ret = X509_NAME_add_entry(name, ne, loc, set);
+    X509_NAME_ENTRY_free(ne);
+    return ret;
+}
+
+extern "C" int X509_NAME_add_entry_by_NID(X509_NAME *name, int nid, int type,
+               const unsigned char *bytes, int len, int loc,
+               int set)
+{
+    X509_NAME_ENTRY *ne;
+    int ret;
+    ne = X509_NAME_ENTRY_create_by_NID(nullptr, nid, type, bytes, len);
+    if (!ne)
+        return 0;
+    ret = X509_NAME_add_entry(name, ne, loc, set);
+    X509_NAME_ENTRY_free(ne);
+    return ret;
+}
+
+extern "C" int X509_NAME_add_entry_by_txt(X509_NAME *name, const char *field, int type,
+               const unsigned char *bytes, int len, int loc,
+               int set)
+{
+    X509_NAME_ENTRY *ne;
+    int ret;
+    ne = X509_NAME_ENTRY_create_by_txt(nullptr, field, type, bytes, len);
+    if (!ne)
+        return 0;
+    ret = X509_NAME_add_entry(name, ne, loc, set);
+    X509_NAME_ENTRY_free(ne);
+    return ret;
+}
+
+/*
+ * if set is -1, append to previous set, 0 'a new one', and 1, prepend to the
+ * guy we are about to stomp on.
+ */
+extern "C" int X509_NAME_add_entry(X509_NAME *name, const X509_NAME_ENTRY *ne, int loc,
+               int set)
+{
+    X509_NAME_ENTRY *new_name = nullptr;
+    int n, i, inc;
+    struct stack_st_X509_NAME_ENTRY *sk;
+
+    if (name == nullptr)
+        return 0;
+    sk = name->entries;
+    n = OPENSSL_sk_num(ossl_check_const_X509_NAME_ENTRY_sk_type(sk));
+    if (loc > n)
+        loc = n;
+    else if (loc < 0)
+        loc = n;
+    inc = (set == 0);
+    name->modified = 1;
+
+    if (set == -1) {
+        if (loc == 0) {
+            set = 0;
+            inc = 1;
+        } else {
+            set = ((X509_NAME_ENTRY *)OPENSSL_sk_value(ossl_check_const_X509_NAME_ENTRY_sk_type(sk), (loc - 1)))->set;
+        }
+    } else { /* if (set >= 0) */
+        if (loc >= n) {
+            if (loc != 0)
+                set = ((X509_NAME_ENTRY *)OPENSSL_sk_value(ossl_check_const_X509_NAME_ENTRY_sk_type(sk), (loc - 1)))->set + 1;
+            else
+                set = 0;
+        } else
+            set = ((X509_NAME_ENTRY *)OPENSSL_sk_value(ossl_check_const_X509_NAME_ENTRY_sk_type(sk), (loc)))->set;
+    }
+
+    if ((new_name = X509_NAME_ENTRY_dup(ne)) == nullptr)
+        goto err;
+    new_name->set = set;
+    if (!OPENSSL_sk_insert(ossl_check_X509_NAME_ENTRY_sk_type(sk), ossl_check_X509_NAME_ENTRY_type(new_name), (loc))) {
+        (ERR_new(),                                                           ERR_set_debug("x509name.c", 228, "X509_NAME_add_entry"),          ERR_set_error)((11), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    if (inc) {
+        n = OPENSSL_sk_num(ossl_check_const_X509_NAME_ENTRY_sk_type(sk));
+        for (i = loc + 1; i < n; i++)
+            ((X509_NAME_ENTRY *)OPENSSL_sk_value(ossl_check_const_X509_NAME_ENTRY_sk_type(sk), (i)))->set += 1;
+    }
+    return 1;
+err:
+    X509_NAME_ENTRY_free(new_name);
+    return 0;
+}
+
+extern "C" X509_NAME_ENTRY *X509_NAME_ENTRY_create_by_txt(X509_NAME_ENTRY **ne,
+    const char *field, int type,
+    const unsigned char *bytes,
+    int len)
+{
+    ASN1_OBJECT *obj;
+    X509_NAME_ENTRY *nentry;
+
+    obj = OBJ_txt2obj(field, 0);
+    if (obj == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x509name.c", 252, "X509_NAME_ENTRY_create_by_txt"),          ERR_set_error)(11, 119,
+            "name=%s", field);
+        return nullptr;
+    }
+    nentry = X509_NAME_ENTRY_create_by_OBJ(ne, obj, type, bytes, len);
+    ASN1_OBJECT_free(obj);
+    return nentry;
+}
+
+extern "C" X509_NAME_ENTRY *X509_NAME_ENTRY_create_by_NID(X509_NAME_ENTRY **ne, int nid,
+    int type,
+    const unsigned char *bytes,
+    int len)
+{
+    ASN1_OBJECT *obj;
+    X509_NAME_ENTRY *nentry;
+
+    obj = OBJ_nid2obj(nid);
+    if (obj == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x509name.c", 271, "X509_NAME_ENTRY_create_by_NID"),          ERR_set_error)((11), (109), nullptr);
+        return nullptr;
+    }
+    nentry = X509_NAME_ENTRY_create_by_OBJ(ne, obj, type, bytes, len);
+    ASN1_OBJECT_free(obj);
+    return nentry;
+}
+
+extern "C" X509_NAME_ENTRY *X509_NAME_ENTRY_create_by_OBJ(X509_NAME_ENTRY **ne,
+    const ASN1_OBJECT *obj, int type,
+    const unsigned char *bytes,
+    int len)
+{
+    X509_NAME_ENTRY *ret;
+
+    if ((ne == nullptr) || (*ne == nullptr)) {
+        if ((ret = X509_NAME_ENTRY_new()) == nullptr)
+            return nullptr;
+    } else
+        ret = *ne;
+
+    if (!X509_NAME_ENTRY_set_object(ret, obj))
+        goto err;
+    if (!X509_NAME_ENTRY_set_data(ret, type, bytes, len))
+        goto err;
+
+    if ((ne != nullptr) && (*ne == nullptr))
+        *ne = ret;
+    return ret;
+err:
+    if ((ne == nullptr) || (ret != *ne))
+        X509_NAME_ENTRY_free(ret);
+    return nullptr;
+}
+
+extern "C" int X509_NAME_ENTRY_set_object(X509_NAME_ENTRY *ne, const ASN1_OBJECT *obj)
+{
+    if ((ne == nullptr) || (obj == nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("x509name.c", 309, "X509_NAME_ENTRY_set_object"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    ASN1_OBJECT_free(ne->object);
+    ne->object = OBJ_dup(obj);
+    return ((ne->object == nullptr) ? 0 : 1);
+}
+
+extern "C" int X509_NAME_ENTRY_set_data(X509_NAME_ENTRY *ne, int type,
+               const unsigned char *bytes, int len)
+{
+    int i;
+
+    if ((ne == nullptr) || ((bytes == nullptr) && (len != 0)))
+        return 0;
+    if ((type > 0) && (type & 0x1000))
+        return ASN1_STRING_set_by_NID(&ne->value, bytes,
+                   len, type,
+                   OBJ_obj2nid(ne->object))
+            ? 1
+            : 0;
+    if (len < 0)
+        len = strlen((const char *)bytes);
+    i = ASN1_STRING_set(ne->value, bytes, len);
+    if (!i)
+        return 0;
+    if (type != -1) {
+        if (type == -2)
+            ne->value->type = ASN1_PRINTABLE_type(bytes, len);
+        else
+            ne->value->type = type;
+    }
+    return 1;
+}
+
+extern "C" ASN1_OBJECT *X509_NAME_ENTRY_get_object(const X509_NAME_ENTRY *ne)
+{
+    if (ne == nullptr)
+        return nullptr;
+    return ne->object;
+}
+
+extern "C" ASN1_STRING *X509_NAME_ENTRY_get_data(const X509_NAME_ENTRY *ne)
+{
+    if (ne == nullptr)
+        return nullptr;
+    return ne->value;
+}
+
+extern "C" int X509_NAME_ENTRY_set(const X509_NAME_ENTRY *ne)
+{
+    return ne->set;
+}

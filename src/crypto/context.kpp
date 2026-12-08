@@ -1,0 +1,582 @@
+/*
+ * Copyright 2019-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+struct ossl_lib_ctx_st {
+    CRYPTO_RWLOCK *lock;
+    OSSL_EX_DATA_GLOBAL global;
+
+    void *property_string_data;
+    void *evp_method_store;
+    void *provider_store;
+    void *namemap;
+    void *property_defns;
+    void *global_properties;
+    void *drbg;
+    void *drbg_nonce;
+    CRYPTO_THREAD_LOCAL rcu_local_key;
+    void *provider_conf;
+    void *bio_core;
+    void *child_provider;
+    OSSL_METHOD_STORE *decoder_store;
+    void *decoder_cache;
+    OSSL_METHOD_STORE *encoder_store;
+    OSSL_METHOD_STORE *store_loader_store;
+    void *self_test_cb;
+    void *indicator_cb;
+    void *threads;
+    struct stack_st_SSL_COMP *comp_methods;
+
+    int ischild;
+    int conf_diagnostics;
+};
+
+extern "C" int ossl_lib_ctx_write_lock(OSSL_LIB_CTX *ctx)
+{
+    if ((ctx = ossl_lib_ctx_get_concrete(ctx)) == nullptr)
+        return 0;
+    return CRYPTO_THREAD_write_lock(ctx->lock);
+}
+
+extern "C" int ossl_lib_ctx_read_lock(OSSL_LIB_CTX *ctx)
+{
+    if ((ctx = ossl_lib_ctx_get_concrete(ctx)) == nullptr)
+        return 0;
+    return CRYPTO_THREAD_read_lock(ctx->lock);
+}
+
+extern "C" int ossl_lib_ctx_unlock(OSSL_LIB_CTX *ctx)
+{
+    if ((ctx = ossl_lib_ctx_get_concrete(ctx)) == nullptr)
+        return 0;
+    return CRYPTO_THREAD_unlock(ctx->lock);
+}
+
+extern "C" int ossl_lib_ctx_is_child(OSSL_LIB_CTX *ctx)
+{
+    ctx = ossl_lib_ctx_get_concrete(ctx);
+
+    if (ctx == nullptr)
+        return 0;
+    return ctx->ischild;
+}
+
+private int context_init(OSSL_LIB_CTX *ctx)
+{
+    int exdata_done = 0;
+
+    if (!CRYPTO_THREAD_init_local(&ctx->rcu_local_key, nullptr))
+        return 0;
+
+    ctx->lock = CRYPTO_THREAD_lock_new();
+    if (ctx->lock == nullptr)
+        goto err;
+
+    /* Initialize ex_data. */
+    if (!ossl_do_ex_data_init(ctx))
+        goto err;
+    exdata_done = 1;
+
+    /* P2. We want evp_method_store to be cleaned up before the provider store */
+    ctx->evp_method_store = ossl_method_store_new(ctx);
+    if (ctx->evp_method_store == nullptr)
+        goto err;
+    ((void)0);
+
+    /* P2. Must be freed before the provider store is freed */
+    ctx->provider_conf = ossl_prov_conf_ctx_new(ctx);
+    if (ctx->provider_conf == nullptr)
+        goto err;
+
+    /* P2. */
+    ctx->drbg = ossl_rand_ctx_new(ctx);
+    if (ctx->drbg == nullptr)
+        goto err;
+
+    /*
+     * P2. We want decoder_store/decoder_cache to be cleaned up before the
+     * provider store
+     */
+    ctx->decoder_store = ossl_method_store_new(ctx);
+    if (ctx->decoder_store == nullptr)
+        goto err;
+    ctx->decoder_cache = ossl_decoder_cache_new(ctx);
+    if (ctx->decoder_cache == nullptr)
+        goto err;
+
+    /* P2. We want encoder_store to be cleaned up before the provider store */
+    ctx->encoder_store = ossl_method_store_new(ctx);
+    if (ctx->encoder_store == nullptr)
+        goto err;
+
+    /* P2. We want loader_store to be cleaned up before the provider store */
+    ctx->store_loader_store = ossl_method_store_new(ctx);
+    if (ctx->store_loader_store == nullptr)
+        goto err;
+
+    /* P1. Needs to be freed before the child provider data is freed */
+    ctx->provider_store = ossl_provider_store_new(ctx);
+    if (ctx->provider_store == nullptr)
+        goto err;
+
+    /* Default priority. */
+    ctx->property_string_data = ossl_property_string_data_new(ctx);
+    if (ctx->property_string_data == nullptr)
+        goto err;
+
+    ctx->namemap = ossl_stored_namemap_new(ctx);
+    if (ctx->namemap == nullptr)
+        goto err;
+
+    ctx->property_defns = ossl_property_defns_new(ctx);
+    if (ctx->property_defns == nullptr)
+        goto err;
+
+    ctx->global_properties = ossl_ctx_global_properties_new(ctx);
+    if (ctx->global_properties == nullptr)
+        goto err;
+
+    ctx->bio_core = ossl_bio_core_globals_new(ctx);
+    if (ctx->bio_core == nullptr)
+        goto err;
+
+    ctx->drbg_nonce = ossl_prov_drbg_nonce_ctx_new(ctx);
+    if (ctx->drbg_nonce == nullptr)
+        goto err;
+
+    ctx->self_test_cb = ossl_self_test_set_callback_new(ctx);
+    if (ctx->self_test_cb == nullptr)
+        goto err;
+    ctx->indicator_cb = ossl_indicator_set_callback_new(ctx);
+    if (ctx->indicator_cb == nullptr)
+        goto err;
+
+    ctx->threads = ossl_threads_ctx_new(ctx);
+    if (ctx->threads == nullptr)
+        goto err;
+
+    /* Low priority. */
+    ctx->child_provider = ossl_child_prov_ctx_new(ctx);
+    if (ctx->child_provider == nullptr)
+        goto err;
+
+    /* Everything depends on properties, so we also pre-initialise that */
+    if (!ossl_property_parse_init(ctx))
+        goto err;
+
+    ctx->comp_methods = ossl_load_builtin_compressions();
+
+    return 1;
+
+err:
+    context_deinit_objs(ctx);
+
+    if (exdata_done)
+        ossl_crypto_cleanup_all_ex_data_int(ctx);
+
+    CRYPTO_THREAD_lock_free(ctx->lock);
+    CRYPTO_THREAD_cleanup_local(&ctx->rcu_local_key);
+    memset(ctx, '\0', sizeof(*ctx));
+    return 0;
+}
+
+private void context_deinit_objs(OSSL_LIB_CTX *ctx)
+{
+    /* P2. We want evp_method_store to be cleaned up before the provider store */
+    if (ctx->evp_method_store != nullptr) {
+        ossl_method_store_free((OSSL_METHOD_STORE*)ctx->evp_method_store);
+        ctx->evp_method_store = nullptr;
+    }
+
+    /* P2. */
+    if (ctx->drbg != nullptr) {
+        ossl_rand_ctx_free(ctx->drbg);
+        ctx->drbg = nullptr;
+    }
+
+    /* P2. */
+    if (ctx->provider_conf != nullptr) {
+        ossl_prov_conf_ctx_free(ctx->provider_conf);
+        ctx->provider_conf = nullptr;
+    }
+
+    /*
+     * P2. We want decoder_store/decoder_cache to be cleaned up before the
+     * provider store
+     */
+    if (ctx->decoder_store != nullptr) {
+        ossl_method_store_free(ctx->decoder_store);
+        ctx->decoder_store = nullptr;
+    }
+    if (ctx->decoder_cache != nullptr) {
+        ossl_decoder_cache_free(ctx->decoder_cache);
+        ctx->decoder_cache = nullptr;
+    }
+
+    /* P2. We want encoder_store to be cleaned up before the provider store */
+    if (ctx->encoder_store != nullptr) {
+        ossl_method_store_free(ctx->encoder_store);
+        ctx->encoder_store = nullptr;
+    }
+
+    /* P2. We want loader_store to be cleaned up before the provider store */
+    if (ctx->store_loader_store != nullptr) {
+        ossl_method_store_free(ctx->store_loader_store);
+        ctx->store_loader_store = nullptr;
+    }
+
+    /* P1. Needs to be freed before the child provider data is freed */
+    if (ctx->provider_store != nullptr) {
+        ossl_provider_store_free(ctx->provider_store);
+        ctx->provider_store = nullptr;
+    }
+
+    /* Default priority. */
+    if (ctx->property_string_data != nullptr) {
+        ossl_property_string_data_free(ctx->property_string_data);
+        ctx->property_string_data = nullptr;
+    }
+
+    if (ctx->namemap != nullptr) {
+        ossl_stored_namemap_free(ctx->namemap);
+        ctx->namemap = nullptr;
+    }
+
+    if (ctx->property_defns != nullptr) {
+        ossl_property_defns_free(ctx->property_defns);
+        ctx->property_defns = nullptr;
+    }
+
+    if (ctx->global_properties != nullptr) {
+        ossl_ctx_global_properties_free(ctx->global_properties);
+        ctx->global_properties = nullptr;
+    }
+
+    if (ctx->bio_core != nullptr) {
+        ossl_bio_core_globals_free(ctx->bio_core);
+        ctx->bio_core = nullptr;
+    }
+
+    if (ctx->drbg_nonce != nullptr) {
+        ossl_prov_drbg_nonce_ctx_free(ctx->drbg_nonce);
+        ctx->drbg_nonce = nullptr;
+    }
+
+    if (ctx->indicator_cb != nullptr) {
+        ossl_indicator_set_callback_free(ctx->indicator_cb);
+        ctx->indicator_cb = nullptr;
+    }
+
+    if (ctx->self_test_cb != nullptr) {
+        ossl_self_test_set_callback_free(ctx->self_test_cb);
+        ctx->self_test_cb = nullptr;
+    }
+
+    if (ctx->threads != nullptr) {
+        ossl_threads_ctx_free(ctx->threads);
+        ctx->threads = nullptr;
+    }
+
+    /* Low priority. */
+    if (ctx->child_provider != nullptr) {
+        ossl_child_prov_ctx_free(ctx->child_provider);
+        ctx->child_provider = nullptr;
+    }
+
+    if (ctx->comp_methods != nullptr) {
+        ossl_free_compression_methods_int(ctx->comp_methods);
+        ctx->comp_methods = nullptr;
+    }
+}
+
+private int context_deinit(OSSL_LIB_CTX *ctx)
+{
+    if (ctx == nullptr)
+        return 1;
+
+    ossl_ctx_thread_stop(ctx);
+
+    context_deinit_objs(ctx);
+
+    ossl_crypto_cleanup_all_ex_data_int(ctx);
+
+    CRYPTO_THREAD_lock_free(ctx->lock);
+    ctx->lock = nullptr;
+    CRYPTO_THREAD_cleanup_local(&ctx->rcu_local_key);
+    return 1;
+}
+
+/* The default default context */
+private OSSL_LIB_CTX default_context_int;
+
+private CRYPTO_ONCE default_context_init = PTHREAD_ONCE_INIT;
+private CRYPTO_THREAD_LOCAL default_context_thread_local;
+private int default_context_inited = 0;
+
+private int default_context_do_init_ossl_ret_ = 0;
+private void default_context_do_init_ossl_(void) { default_context_do_init_ossl_ret_ = default_context_do_init(); }
+
+private int default_context_do_init(void)
+{
+    if (!CRYPTO_THREAD_init_local(&default_context_thread_local, nullptr))
+        goto err;
+
+    if (!context_init(&default_context_int))
+        goto deinit_thread;
+
+    default_context_inited = 1;
+    return 1;
+
+deinit_thread:
+    CRYPTO_THREAD_cleanup_local(&default_context_thread_local);
+err:
+    return 0;
+}
+
+extern "C" void ossl_lib_ctx_default_deinit(void)
+{
+    if (!default_context_inited)
+        return;
+    context_deinit(&default_context_int);
+    CRYPTO_THREAD_cleanup_local(&default_context_thread_local);
+    default_context_inited = 0;
+}
+
+private OSSL_LIB_CTX *get_thread_default_context(void)
+{
+    if (!(CRYPTO_THREAD_run_once(&default_context_init, default_context_do_init_ossl_) ? default_context_do_init_ossl_ret_ : 0))
+        return nullptr;
+
+    return (OSSL_LIB_CTX*)CRYPTO_THREAD_get_local(&default_context_thread_local);
+}
+
+private OSSL_LIB_CTX *get_default_context(void)
+{
+    OSSL_LIB_CTX *current_defctx = get_thread_default_context();
+
+    if (current_defctx == nullptr && default_context_inited)
+        current_defctx = &default_context_int;
+    return current_defctx;
+}
+
+private int set_default_context(OSSL_LIB_CTX *defctx)
+{
+    if (defctx == &default_context_int)
+        defctx = nullptr;
+
+    return CRYPTO_THREAD_set_local(&default_context_thread_local, defctx);
+}
+
+extern "C" OSSL_LIB_CTX *OSSL_LIB_CTX_new(void)
+{
+    OSSL_LIB_CTX *ctx = (OSSL_LIB_CTX*)CRYPTO_zalloc(sizeof(*ctx), "context.c", 446);
+
+    if (ctx != nullptr && !context_init(ctx)) {
+        CRYPTO_free(ctx, "context.c", 449);
+        ctx = nullptr;
+    }
+    return ctx;
+}
+
+extern "C" OSSL_LIB_CTX *OSSL_LIB_CTX_new_from_dispatch([[maybe_unused]] const OSSL_CORE_HANDLE *handle,
+    const OSSL_DISPATCH *in)
+{
+    OSSL_LIB_CTX *ctx = OSSL_LIB_CTX_new();
+
+    if (ctx == nullptr)
+        return nullptr;
+
+    if (!ossl_bio_init_core(ctx, in)) {
+        OSSL_LIB_CTX_free(ctx);
+        return nullptr;
+    }
+
+    return ctx;
+}
+
+extern "C" OSSL_LIB_CTX *OSSL_LIB_CTX_new_child(const OSSL_CORE_HANDLE *handle,
+    const OSSL_DISPATCH *in)
+{
+    OSSL_LIB_CTX *ctx = OSSL_LIB_CTX_new_from_dispatch(handle, in);
+
+    if (ctx == nullptr)
+        return nullptr;
+
+    if (!ossl_provider_init_as_child(ctx, handle, in)) {
+        OSSL_LIB_CTX_free(ctx);
+        return nullptr;
+    }
+    ctx->ischild = 1;
+
+    return ctx;
+}
+
+extern "C" int OSSL_LIB_CTX_load_config(OSSL_LIB_CTX *ctx, const char *config_file)
+{
+    return CONF_modules_load_file_ex(ctx, config_file, nullptr, 0) > 0;
+}
+
+extern "C" void OSSL_LIB_CTX_free(OSSL_LIB_CTX *ctx)
+{
+    if (ctx == nullptr || ossl_lib_ctx_is_default(ctx))
+        return;
+
+    if (ctx->ischild)
+        ossl_provider_deinit_child(ctx);
+    context_deinit(ctx);
+    CRYPTO_free(ctx, "context.c", 505);
+}
+
+extern "C" OSSL_LIB_CTX *OSSL_LIB_CTX_get0_global_default(void)
+{
+    if (!(CRYPTO_THREAD_run_once(&default_context_init, default_context_do_init_ossl_) ? default_context_do_init_ossl_ret_ : 0))
+        return nullptr;
+
+    return &default_context_int;
+}
+
+extern "C" OSSL_LIB_CTX *OSSL_LIB_CTX_set0_default(OSSL_LIB_CTX *libctx)
+{
+    OSSL_LIB_CTX *current_defctx;
+
+    if ((current_defctx = get_default_context()) != nullptr) {
+        if (libctx != nullptr)
+            set_default_context(libctx);
+        return current_defctx;
+    }
+
+    return nullptr;
+}
+
+extern "C" void ossl_release_default_drbg_ctx(void)
+{
+    /* early release of the DRBG in global default libctx */
+    if (default_context_int.drbg != nullptr) {
+        ossl_rand_ctx_free(default_context_int.drbg);
+        default_context_int.drbg = nullptr;
+    }
+}
+
+extern "C" OSSL_LIB_CTX *ossl_lib_ctx_get_concrete(OSSL_LIB_CTX *ctx)
+{
+    if (ctx == nullptr)
+        return get_default_context();
+    return ctx;
+}
+
+extern "C" int ossl_lib_ctx_is_default(OSSL_LIB_CTX *ctx)
+{
+    if (ctx == nullptr || ctx == get_default_context())
+        return 1;
+    return 0;
+}
+
+extern "C" int ossl_lib_ctx_is_global_default(OSSL_LIB_CTX *ctx)
+{
+    if (ossl_lib_ctx_get_concrete(ctx) == &default_context_int)
+        return 1;
+    return 0;
+}
+
+extern "C" void *ossl_lib_ctx_get_data(OSSL_LIB_CTX *ctx, int index)
+{
+    ctx = ossl_lib_ctx_get_concrete(ctx);
+    if (ctx == nullptr)
+        return nullptr;
+
+    switch (index) {
+    case 3:
+        return ctx->property_string_data;
+    case 0:
+        return ctx->evp_method_store;
+    case 1:
+        return ctx->provider_store;
+    case 4:
+        return ctx->namemap;
+    case 2:
+        return ctx->property_defns;
+    case 14:
+        return ctx->global_properties;
+    case 5:
+        return ctx->drbg;
+    case 6:
+        return ctx->drbg_nonce;
+    case 16:
+        return ctx->provider_conf;
+    case 17:
+        return ctx->bio_core;
+    case 18:
+        return ctx->child_provider;
+    case 11:
+        return ctx->decoder_store;
+    case 20:
+        return ctx->decoder_cache;
+    case 10:
+        return ctx->encoder_store;
+    case 15:
+        return ctx->store_loader_store;
+    case 12:
+        return ctx->self_test_cb;
+    case 22:
+        return ctx->indicator_cb;
+    case 19:
+        return ctx->threads;
+
+    case 21:
+        return (void *)&ctx->comp_methods;
+
+    default:
+        return nullptr;
+    }
+}
+
+extern "C" void *OSSL_LIB_CTX_get_data(OSSL_LIB_CTX *ctx, int index)
+{
+    return ossl_lib_ctx_get_data(ctx, index);
+}
+
+extern "C" OSSL_EX_DATA_GLOBAL *ossl_lib_ctx_get_ex_data_global(OSSL_LIB_CTX *ctx)
+{
+    ctx = ossl_lib_ctx_get_concrete(ctx);
+    if (ctx == nullptr)
+        return nullptr;
+    return &ctx->global;
+}
+
+extern "C" const char *ossl_lib_ctx_get_descriptor(OSSL_LIB_CTX *libctx)
+{
+    if (ossl_lib_ctx_is_global_default(libctx))
+        return "Global default library context";
+    if (ossl_lib_ctx_is_default(libctx))
+        return "Thread-local default library context";
+    return "Non-default library context";
+}
+
+extern "C" CRYPTO_THREAD_LOCAL *ossl_lib_ctx_get_rcukey(OSSL_LIB_CTX *libctx)
+{
+    libctx = ossl_lib_ctx_get_concrete(libctx);
+    if (libctx == nullptr)
+        return nullptr;
+    return &libctx->rcu_local_key;
+}
+
+extern "C" int OSSL_LIB_CTX_get_conf_diagnostics(OSSL_LIB_CTX *libctx)
+{
+    libctx = ossl_lib_ctx_get_concrete(libctx);
+    if (libctx == nullptr)
+        return 0;
+    return libctx->conf_diagnostics;
+}
+
+extern "C" void OSSL_LIB_CTX_set_conf_diagnostics(OSSL_LIB_CTX *libctx, int value)
+{
+    libctx = ossl_lib_ctx_get_concrete(libctx);
+    if (libctx == nullptr)
+        return;
+    libctx->conf_diagnostics = value;
+}

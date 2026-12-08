@@ -1,0 +1,204 @@
+/*
+ * Copyright 2018-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Forward declaration of everything implemented here.  This is not strictly
+ * necessary for the compiler, but provides an assurance that the signatures
+ * of the functions in the dispatch table are correct.
+ */
+
+private struct siphash_data_st {
+    void *provctx;
+    SIPHASH siphash; /* Siphash data */
+    SIPHASH sipcopy; /* Siphash data copy for reinitialization */
+    unsigned int crounds, drounds;
+};
+
+private unsigned int crounds(struct siphash_data_st *ctx) { return ctx->crounds != 0 ? ctx->crounds : 2; }
+private unsigned int drounds(struct siphash_data_st *ctx) { return ctx->drounds != 0 ? ctx->drounds : 4; }
+
+private void *siphash_new(void *provctx)
+{
+    struct siphash_data_st *ctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+    ctx = (siphash_data_st*)CRYPTO_zalloc(sizeof(*ctx), "siphash_prov.c", 62);
+    if (ctx != nullptr)
+        ctx->provctx = provctx;
+    return ctx;
+}
+
+private void siphash_free(void *vmacctx) { CRYPTO_free(vmacctx, "siphash_prov.c", 70); }
+
+private void *siphash_dup(void *vsrc)
+{
+    struct siphash_data_st *ssrc = (siphash_data_st*)vsrc;
+    struct siphash_data_st *sdst;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+    sdst = (siphash_data_st*)CRYPTO_malloc(sizeof(*sdst), "siphash_prov.c", 80);
+    if (sdst == nullptr)
+        return nullptr;
+
+    *sdst = *ssrc;
+    return sdst;
+}
+
+private size_t siphash_size(void *vmacctx)
+{
+    struct siphash_data_st *ctx = (siphash_data_st*)vmacctx;
+
+    return SipHash_hash_size(&ctx->siphash);
+}
+
+private int siphash_setkey(struct siphash_data_st *ctx,
+    const unsigned char *key, size_t keylen)
+{
+    int ret;
+
+    if (keylen != 16)
+        return 0;
+    ret = SipHash_Init(&ctx->siphash, key, crounds(ctx), drounds(ctx));
+    if (ret)
+        ctx->sipcopy = ctx->siphash;
+    return ret;
+}
+
+private int siphash_init(void *vmacctx, const unsigned char *key, size_t keylen,
+    const OSSL_PARAM *params)
+{
+    struct siphash_data_st *ctx = (siphash_data_st*)vmacctx;
+
+    if (!ossl_prov_is_running() || !siphash_set_params(ctx, params))
+        return 0;
+    /*
+     * Without a key, there is not much to do here,
+     * The actual initialization happens through controls.
+     */
+    if (key == nullptr) {
+        ctx->siphash = ctx->sipcopy;
+        return 1;
+    }
+    return siphash_setkey(ctx, key, keylen);
+}
+
+private int siphash_update(void *vmacctx, const unsigned char *data,
+    size_t datalen)
+{
+    struct siphash_data_st *ctx = (siphash_data_st*)vmacctx;
+
+    if (datalen == 0)
+        return 1;
+
+    SipHash_Update(&ctx->siphash, data, datalen);
+    return 1;
+}
+
+private int siphash_final(void *vmacctx, unsigned char *out, size_t *outl,
+    size_t outsize)
+{
+    struct siphash_data_st *ctx = (siphash_data_st*)vmacctx;
+    size_t hlen = siphash_size(ctx);
+
+    if (!ossl_prov_is_running() || outsize < hlen)
+        return 0;
+
+    *outl = hlen;
+    return SipHash_Final(&ctx->siphash, out, hlen);
+}
+
+private const OSSL_PARAM *siphash_gettable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM known_gettable_ctx_params[] = {
+        { (("size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+        { (("c-rounds")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+        { (("d-rounds")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+
+    return known_gettable_ctx_params;
+}
+
+private int siphash_get_ctx_params(void *vmacctx, OSSL_PARAM *params)
+{
+    struct siphash_data_st *ctx = (siphash_data_st*)vmacctx;
+    OSSL_PARAM *p;
+
+    if ((p = OSSL_PARAM_locate(params, "size")) != nullptr
+        && !OSSL_PARAM_set_size_t(p, siphash_size(vmacctx)))
+        return 0;
+    if ((p = OSSL_PARAM_locate(params, "c-rounds")) != nullptr
+        && !OSSL_PARAM_set_uint(p, crounds(ctx)))
+        return 0;
+    if ((p = OSSL_PARAM_locate(params, "d-rounds")) != nullptr
+        && !OSSL_PARAM_set_uint(p, drounds(ctx)))
+        return 0;
+    return 1;
+}
+
+private const OSSL_PARAM *siphash_settable_ctx_params( [[maybe_unused]] void *ctx,
+    [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM known_settable_ctx_params[] = {
+        { (("size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+        { (("key")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { (("c-rounds")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+        { (("d-rounds")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+
+    return known_settable_ctx_params;
+}
+
+private int siphash_set_params(void *vmacctx, const OSSL_PARAM *params)
+{
+    struct siphash_data_st *ctx = (siphash_data_st*)vmacctx;
+    const OSSL_PARAM *p = nullptr;
+    size_t size;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if ((p = OSSL_PARAM_locate_const(params, "size")) != nullptr) {
+        if (!OSSL_PARAM_get_size_t(p, &size)
+            || !SipHash_set_hash_size(&ctx->siphash, size)
+            || !SipHash_set_hash_size(&ctx->sipcopy, size))
+            return 0;
+    }
+    if ((p = OSSL_PARAM_locate_const(params, "c-rounds")) != nullptr
+        && !OSSL_PARAM_get_uint(p, &ctx->crounds))
+        return 0;
+    if ((p = OSSL_PARAM_locate_const(params, "d-rounds")) != nullptr
+        && !OSSL_PARAM_get_uint(p, &ctx->drounds))
+        return 0;
+    if ((p = OSSL_PARAM_locate_const(params, "key")) != nullptr)
+        if (p->data_type != 5
+            || !siphash_setkey(ctx, (const unsigned char*)p->data, p->data_size))
+            return 0;
+    return 1;
+}
+
+extern "C" const OSSL_DISPATCH ossl_siphash_functions[] = {
+    { 1, (void (*)(void))siphash_new },
+    { 2, (void (*)(void))siphash_dup },
+    { 3, (void (*)(void))siphash_free },
+    { 4, (void (*)(void))siphash_init },
+    { 5, (void (*)(void))siphash_update },
+    { 6, (void (*)(void))siphash_final },
+    { 11,
+        (void (*)(void))siphash_gettable_ctx_params },
+    { 8, (void (*)(void))siphash_get_ctx_params },
+    { 12,
+        (void (*)(void))siphash_settable_ctx_params },
+    { 9, (void (*)(void))siphash_set_params },
+    { 0, nullptr }
+           };

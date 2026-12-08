@@ -1,0 +1,601 @@
+/*
+ * Copyright 2024-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* NOTE - any changes to this struct may require updates to ossl_ml_dsa_dup() */
+struct ml_dsa_key_st {
+    OSSL_LIB_CTX *libctx;
+    const ML_DSA_PARAMS *params;
+
+    EVP_MD *shake128_md;
+    EVP_MD *shake256_md;
+
+    uint8_t rho[32]; /* public random seed */
+    uint8_t tr[64]; /* Pre-cached public key Hash */
+    uint8_t K[32]; /* Private random seed for signing */
+
+    /*
+     * The encoded public and private keys, these are non NULL if the key
+     * components are generated or loaded.
+     *
+     * For keys that are decoded, but not yet loaded or imported into the
+     * provider, the pub_encoding is NULL, while the seed or priv_encoding
+     * is not NULL.
+     */
+    uint8_t *pub_encoding;
+    uint8_t *priv_encoding;
+    uint8_t *seed;
+    int prov_flags;
+
+    /*
+     * t1 is the Polynomial encoding of the 10 MSB of each coefficient of the
+     * uncompressed public key polynomial t. This is saved as part of the
+     * public key. It is column vector of K polynomials.
+     * (There are 23 bits in q-modulus.. i.e 10 bits = 23 - 13)
+     * t1->poly is allocated.
+     */
+    VECTOR t1;
+    /*
+     * t0 is the Polynomial encoding of the 13 LSB of each coefficient of the
+     * uncompressed public key polynomial t. This is saved as part of the
+     * private key. It is column vector of K polynomials.
+     */
+    VECTOR t0;
+    VECTOR s2; /* private secret of size K with short coefficients (-4..4) or (-2..2) */
+    VECTOR s1; /* private secret of size L with short coefficients (-4..4) or (-2..2) */
+    /* The s1->poly block is allocated and has space for s2 and t0 also */
+};
+
+/*
+ * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" const ML_DSA_PARAMS *ossl_ml_dsa_key_params(const ML_DSA_KEY *key)
+{
+    return key->params;
+}
+
+/* Returns the seed data or NULL if there is no seed */
+extern "C" const uint8_t *ossl_ml_dsa_key_get_seed(const ML_DSA_KEY *key)
+{
+    return key->seed;
+}
+
+extern "C" int ossl_ml_dsa_key_get_prov_flags(const ML_DSA_KEY *key)
+{
+    return key->prov_flags;
+}
+
+extern "C" int ossl_ml_dsa_set_prekey(ML_DSA_KEY *key, int flags_set, int flags_clr,
+               const uint8_t *seed, size_t seed_len,
+               const uint8_t *sk, size_t sk_len)
+{
+    int ret = 0;
+
+    if (key == nullptr
+        || key->pub_encoding != nullptr
+        || key->priv_encoding != nullptr
+        || (sk != nullptr && sk_len != key->params->sk_len)
+        || (seed != nullptr && seed_len != 32)
+        || key->seed != nullptr)
+        return 0;
+
+    if (sk != nullptr
+        && (key->priv_encoding = (uint8_t*)CRYPTO_memdup((sk), sk_len, "ml_dsa_key.c", 52)) == nullptr)
+        goto end;
+    if (seed != nullptr
+        && (key->seed = (uint8_t*)CRYPTO_memdup((seed), seed_len, "ml_dsa_key.c", 55)) == nullptr)
+        goto end;
+    key->prov_flags |= flags_set;
+    key->prov_flags &= ~flags_clr;
+    ret = 1;
+
+end:
+    if (!ret) {
+        CRYPTO_free(key->priv_encoding, "ml_dsa_key.c", 63);
+        CRYPTO_free(key->seed, "ml_dsa_key.c", 64);
+        key->priv_encoding = key->seed = nullptr;
+    }
+    return ret;
+}
+
+/**
+ * @brief Create a new ML_DSA_KEY object
+ *
+ * @param libctx A OSSL_LIB_CTX object used for fetching algorithms.
+ * @param propq The property query used for fetching algorithms
+ * @param alg The algorithm name associated with the key type
+ * @returns The new ML_DSA_KEY object on success, or NULL on malloc failure
+ */
+extern "C" ML_DSA_KEY *ossl_ml_dsa_key_new(OSSL_LIB_CTX *libctx, const char *propq,
+    int evp_type)
+{
+    ML_DSA_KEY *ret;
+    const ML_DSA_PARAMS *params = ossl_ml_dsa_params_get(evp_type);
+
+    if (params == nullptr)
+        return nullptr;
+
+    ret = (ML_DSA_KEY*)CRYPTO_zalloc(sizeof(*ret), "ml_dsa_key.c", 87);
+    if (ret != nullptr) {
+        ret->libctx = libctx;
+        ret->params = params;
+        ret->prov_flags = ((1 << 0) | (1 << 1));
+        ret->shake128_md = EVP_MD_fetch(libctx, "SHAKE-128", propq);
+        ret->shake256_md = EVP_MD_fetch(libctx, "SHAKE-256", propq);
+        if (ret->shake128_md == nullptr || ret->shake256_md == nullptr)
+            goto err;
+    }
+    return ret;
+err:
+    ossl_ml_dsa_key_free(ret);
+    return nullptr;
+}
+
+extern "C" int ossl_ml_dsa_key_pub_alloc(ML_DSA_KEY *key)
+{
+    if (key->t1.poly != nullptr)
+        return 0;
+    return vector_alloc(&key->t1, key->params->k);
+}
+
+extern "C" int ossl_ml_dsa_key_priv_alloc(ML_DSA_KEY *key)
+{
+    size_t k = key->params->k, l = key->params->l;
+    POLY *poly;
+
+    if (key->s1.poly != nullptr)
+        return 0;
+    if (!vector_alloc(&key->s1, l + 2 * k))
+        return 0;
+
+    poly = key->s1.poly;
+    key->s1.num_poly = l;
+    vector_init(&key->s2, poly + l, k);
+    vector_init(&key->t0, poly + l + k, k);
+    return 1;
+}
+
+/**
+ * @brief Destroy an ML_DSA_KEY object
+ */
+extern "C" void ossl_ml_dsa_key_free(ML_DSA_KEY *key)
+{
+    if (key == nullptr)
+        return;
+
+    EVP_MD_free(key->shake128_md);
+    EVP_MD_free(key->shake256_md);
+    ossl_ml_dsa_key_reset(key);
+    CRYPTO_free(key, "ml_dsa_key.c", 138);
+}
+
+/**
+ * @brief Factory reset an ML_DSA_KEY object
+ */
+extern "C" void ossl_ml_dsa_key_reset(ML_DSA_KEY *key)
+{
+    /*
+     * The allocation for |s1.poly| subsumes those for |s2| and |t0|, which we
+     * must not access after |s1|'s poly is freed.
+     */
+    if (key->s1.poly != nullptr) {
+        vector_zero(&key->s1);
+        vector_zero(&key->s2);
+        vector_zero(&key->t0);
+        vector_free(&key->s1);
+        key->s2.poly = nullptr;
+        key->t0.poly = nullptr;
+    }
+    /* The |t1| vector is public and allocated separately */
+    vector_free(&key->t1);
+    OPENSSL_cleanse(key->K, sizeof(key->K));
+    CRYPTO_free(key->pub_encoding, "ml_dsa_key.c", 161);
+    key->pub_encoding = nullptr;
+    if (key->priv_encoding != nullptr)
+        CRYPTO_clear_free(key->priv_encoding, key->params->sk_len, "ml_dsa_key.c", 164);
+    key->priv_encoding = nullptr;
+    if (key->seed != nullptr)
+        CRYPTO_clear_free(key->seed, 32, "ml_dsa_key.c", 167);
+    key->seed = nullptr;
+}
+
+/**
+ * @brief Duplicate a key
+ *
+ * @param src A ML_DSA_KEY object to copy
+ * @param selection to select public and/or private components. Selecting the
+ *                  private key will also select the public key
+ * @returns The duplicated key, or NULL on failure.
+ */
+extern "C" ML_DSA_KEY *ossl_ml_dsa_key_dup(const ML_DSA_KEY *src, int selection)
+{
+    ML_DSA_KEY *ret = nullptr;
+
+    if (src == nullptr)
+        return nullptr;
+
+    /* Prekeys with just a seed or private key are not dupable */
+    if (src->pub_encoding == nullptr
+        && (src->priv_encoding != nullptr || src->seed != nullptr))
+        return nullptr;
+
+    ret = (ML_DSA_KEY*)CRYPTO_zalloc(sizeof(*ret), "ml_dsa_key.c", 191);
+    if (ret != nullptr) {
+        ret->libctx = src->libctx;
+        ret->params = src->params;
+        ret->prov_flags = src->prov_flags;
+        if ((selection & (0x01 | 0x02)) != 0) {
+            if (src->pub_encoding != nullptr) {
+                /* The public components are present if the private key is present */
+                memcpy(ret->rho, src->rho, sizeof(src->rho));
+                memcpy(ret->tr, src->tr, sizeof(src->tr));
+                if (src->t1.poly != nullptr) {
+                    if (!ossl_ml_dsa_key_pub_alloc(ret))
+                        goto err;
+                    vector_copy(&ret->t1, &src->t1);
+                }
+                if ((ret->pub_encoding = (uint8_t*)CRYPTO_memdup((src->pub_encoding), src->params->pk_len, "ml_dsa_key.c", 206)
+)
+                    == nullptr)
+                    goto err;
+            }
+            if ((selection & 0x01) != 0) {
+                if (src->priv_encoding != nullptr) {
+                    memcpy(ret->K, src->K, sizeof(src->K));
+                    if (src->s1.poly != nullptr) {
+                        if (!ossl_ml_dsa_key_priv_alloc(ret))
+                            goto err;
+                        vector_copy(&ret->s1, &src->s1);
+                        vector_copy(&ret->s2, &src->s2);
+                        vector_copy(&ret->t0, &src->t0);
+                    }
+                    if ((ret->priv_encoding = (uint8_t*)CRYPTO_memdup((src->priv_encoding), src->params->sk_len, "ml_dsa_key.c", 221)
+)
+                        == nullptr)
+                        goto err;
+                }
+                if (src->seed != nullptr
+                    && (ret->seed = (uint8_t*)CRYPTO_memdup((src->seed), 32, "ml_dsa_key.c", 227)
+)
+                        == nullptr)
+                    goto err;
+            }
+        }
+        EVP_MD_up_ref(src->shake128_md);
+        EVP_MD_up_ref(src->shake256_md);
+        ret->shake128_md = src->shake128_md;
+        ret->shake256_md = src->shake256_md;
+    }
+    return ret;
+err:
+    ossl_ml_dsa_key_free(ret);
+    return nullptr;
+}
+
+/**
+ * @brief Are 2 keys equal?
+ *
+ * To be equal the keys must have matching public or private key data and
+ * contain the same parameters.
+ * (Note that in OpenSSL that the private key always has a public key component).
+ *
+ * @param key1 A ML_DSA_KEY object
+ * @param key2 A ML_DSA_KEY object
+ * @param selection to select public and/or private component comparison.
+ * @returns 1 if the keys are equal otherwise it returns 0.
+ */
+extern "C" int ossl_ml_dsa_key_equal(const ML_DSA_KEY *key1, const ML_DSA_KEY *key2,
+               int selection)
+{
+    int key_checked = 0;
+
+    if (key1->params != key2->params)
+        return 0;
+
+    if ((selection & (0x01 | 0x02)) != 0) {
+        if ((selection & 0x02) != 0) {
+            if (key1->pub_encoding != nullptr && key2->pub_encoding != nullptr) {
+                if (memcmp(key1->pub_encoding, key2->pub_encoding,
+                        key1->params->pk_len)
+                    != 0)
+                    return 0;
+                key_checked = 1;
+            }
+        }
+        if (!key_checked
+            && (selection & 0x01) != 0) {
+            if (key1->priv_encoding != nullptr && key2->priv_encoding != nullptr) {
+                if (CRYPTO_memcmp(key1->priv_encoding, key2->priv_encoding,
+                        key1->params->sk_len)
+                    != 0)
+                    return 0;
+                key_checked = 1;
+            }
+        }
+        return key_checked;
+    }
+    return 1;
+}
+
+extern "C" int ossl_ml_dsa_key_has(const ML_DSA_KEY *key, int selection)
+{
+    if ((selection & (0x01 | 0x02)) != 0) {
+        /* Note that the public key always exists if there is a private key */
+        if (ossl_ml_dsa_key_get_pub(key) == nullptr)
+            return 0; /* No public key */
+        if ((selection & 0x01) != 0
+            && ossl_ml_dsa_key_get_priv(key) == nullptr)
+            return 0; /* No private key */
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * @brief Given a key containing private key values for rho, s1 & s2
+ * generate the public value t and return the compressed values t1, t0.
+ *
+ * @param key A private key containing params, rh0, s1 & s2.
+ * @param md_ctx A EVP_MD_CTX used for sampling.
+ * @param t1 The returned polynomial encoding of the 10 MSB of each coefficient
+ *        of the uncompressed public key polynomial t.
+ * @param t0 The returned polynomial encoding of the 13 LSB of each coefficient
+ *        of the uncompressed public key polynomial t.
+ * @returns 1 on success, or 0 on failure.
+ */
+private int public_from_private(const ML_DSA_KEY *key, EVP_MD_CTX *md_ctx,
+    VECTOR *t1, VECTOR *t0)
+{
+    int ret = 0;
+    const ML_DSA_PARAMS *params = key->params;
+    uint32_t k = params->k, l = params->l;
+    POLY *polys;
+    MATRIX a_ntt;
+    VECTOR s1_ntt;
+    VECTOR t;
+
+    polys = (POLY*)CRYPTO_malloc(sizeof(*polys) * (k + l + k * l), "ml_dsa_key.c", 326);
+    if (polys == nullptr)
+        return 0;
+
+    vector_init(&t, polys, k);
+    vector_init(&s1_ntt, t.poly + k, l);
+    matrix_init(&a_ntt, s1_ntt.poly + l, k, l);
+
+    /* Using rho generate A' = A in NTT form */
+    if (!matrix_expand_A(md_ctx, key->shake128_md, key->rho, &a_ntt))
+        goto err;
+
+    /* t = NTT_inv(A' * NTT(s1)) + s2 */
+    vector_copy(&s1_ntt, &key->s1);
+    vector_ntt(&s1_ntt);
+
+    matrix_mult_vector(&a_ntt, &s1_ntt, &t);
+    vector_ntt_inverse(&t);
+    vector_add(&t, &key->s2, &t);
+
+    /* Compress t */
+    vector_power2_round(&t, t1, t0);
+
+    ret = 1;
+err:
+    /*
+     * The low bits of |t| are private and |s1_ntt| is secret, wipe both.
+     * The trailing |a_ntt| matrix is not wiped: per FIPS 204 section 3.6.3
+     * the matrix A is easily computed from the public key and does not
+     * require any special protections.
+     */
+    OPENSSL_cleanse(polys, (k + l) * sizeof(*polys));
+    CRYPTO_free(polys, "ml_dsa_key.c", 358);
+    return ret;
+}
+
+extern "C" int ossl_ml_dsa_key_public_from_private(ML_DSA_KEY *key)
+{
+    int ret = 0;
+    VECTOR t0;
+    EVP_MD_CTX *md_ctx = nullptr;
+
+    if (!vector_alloc(&t0, key->params->k)) /* t0 is already in the private key */
+        return 0;
+    ret = ((md_ctx = EVP_MD_CTX_new()) != nullptr)
+        && ossl_ml_dsa_key_pub_alloc(key) /* allocate space for t1 */
+        && public_from_private(key, md_ctx, &key->t1, &t0)
+        && vector_equal(&t0, &key->t0) /* compare the generated t0 to the expected */
+        && ossl_ml_dsa_pk_encode(key)
+        && shake_xof(md_ctx, key->shake256_md,
+            key->pub_encoding, key->params->pk_len,
+            key->tr, sizeof(key->tr));
+    vector_zero(&t0);
+    vector_free(&t0);
+    EVP_MD_CTX_free(md_ctx);
+    return ret;
+}
+
+extern "C" int ossl_ml_dsa_key_pairwise_check(const ML_DSA_KEY *key)
+{
+    int ret = 0;
+    VECTOR t1, t0;
+    POLY *polys = nullptr;
+    uint32_t k = key->params->k;
+    EVP_MD_CTX *md_ctx = nullptr;
+
+    if (key->pub_encoding == nullptr || key->priv_encoding == nullptr)
+        return 0;
+
+    polys = (POLY*)CRYPTO_malloc(sizeof(*polys) * (2 * k), "ml_dsa_key.c", 395);
+    if (polys == nullptr)
+        return 0;
+    md_ctx = EVP_MD_CTX_new();
+    if (md_ctx == nullptr)
+        goto err;
+
+    vector_init(&t1, polys, k);
+    vector_init(&t0, polys + k, k);
+    if (!public_from_private(key, md_ctx, &t1, &t0))
+        goto err;
+
+    ret = vector_equal(&t1, &key->t1) && vector_equal(&t0, &key->t0);
+err:
+    EVP_MD_CTX_free(md_ctx);
+    CRYPTO_clear_free(polys, 2 * k * sizeof(*polys), "ml_dsa_key.c", 410);
+    return ret;
+}
+
+/*
+ * @brief Generate a public-private key pair from a seed.
+ * See FIPS 204, Algorithm 6 ML-DSA.KeyGen_internal().
+ *
+ * @param out The generated key (which contains params on input)
+ *
+ * @returns 1 on success or 0 on failure.
+ */
+private int keygen_internal(ML_DSA_KEY *out)
+{
+    int ret = 0;
+    uint8_t augmented_seed[32 + 2];
+    uint8_t expanded_seed[32 + 64 + 32];
+    const uint8_t *const rho = expanded_seed; /* p = Public Random Seed */
+    const uint8_t *const priv_seed = expanded_seed + 32;
+    const uint8_t *const K = priv_seed + 64;
+    const ML_DSA_PARAMS *params = out->params;
+    EVP_MD_CTX *md_ctx = nullptr;
+
+    if (out->seed == nullptr
+        || (md_ctx = EVP_MD_CTX_new()) == nullptr
+        || !ossl_ml_dsa_key_pub_alloc(out)
+        || !ossl_ml_dsa_key_priv_alloc(out))
+        goto err;
+
+    /* augmented_seed = seed || k || l */
+    memcpy(augmented_seed, out->seed, 32);
+    augmented_seed[32] = (uint8_t)params->k;
+    augmented_seed[32 + 1] = (uint8_t)params->l;
+    /* Expand the seed into p[32], p'[64], K[32] */
+    if (!shake_xof(md_ctx, out->shake256_md, augmented_seed, sizeof(augmented_seed),
+            expanded_seed, sizeof(expanded_seed)))
+        goto err;
+
+    memcpy(out->rho, rho, sizeof(out->rho));
+    memcpy(out->K, K, sizeof(out->K));
+
+    ret = vector_expand_S(md_ctx, out->shake256_md, params->eta, priv_seed, &out->s1, &out->s2)
+        && public_from_private(out, md_ctx, &out->t1, &out->t0)
+        && ossl_ml_dsa_pk_encode(out)
+        && shake_xof(md_ctx, out->shake256_md, out->pub_encoding, out->params->pk_len,
+            out->tr, sizeof(out->tr))
+        && ossl_ml_dsa_sk_encode(out);
+
+err:
+    if (out->seed != nullptr && (out->prov_flags & (1 << 1)) == 0) {
+        CRYPTO_clear_free(out->seed, 32, "ml_dsa_key.c", 460);
+        out->seed = nullptr;
+    }
+    EVP_MD_CTX_free(md_ctx);
+    OPENSSL_cleanse(augmented_seed, sizeof(augmented_seed));
+    OPENSSL_cleanse(expanded_seed, sizeof(expanded_seed));
+    return ret;
+}
+
+extern "C" int ossl_ml_dsa_generate_key(ML_DSA_KEY *out)
+{
+    size_t seed_len = 32;
+    uint8_t *sk;
+    int ret;
+
+    if (out->seed == nullptr) {
+        if ((out->seed = (uint8_t*)CRYPTO_malloc(seed_len, "ml_dsa_key.c", 476)) == nullptr)
+            return 0;
+        if (RAND_priv_bytes_ex(out->libctx, out->seed, seed_len, 0) <= 0) {
+            CRYPTO_free(out->seed, "ml_dsa_key.c", 479);
+            out->seed = nullptr;
+            return 0;
+        }
+    }
+    /* We're generating from a seed, drop private prekey encoding */
+    sk = out->priv_encoding;
+    out->priv_encoding = nullptr;
+    if (sk == nullptr) {
+        ret = keygen_internal(out);
+    } else {
+        if ((ret = keygen_internal(out)) != 0
+            && memcmp(out->priv_encoding, sk, out->params->sk_len) != 0) {
+            ret = 0;
+            ossl_ml_dsa_key_reset(out);
+            (ERR_new(),                                                           ERR_set_debug("ml_dsa_key.c", 494, "ossl_ml_dsa_generate_key"),          ERR_set_error)(57, 158,
+                "explicit %s private key does not match seed",
+                out->params->alg);
+        }
+        CRYPTO_clear_free(sk, out->params->sk_len, "ml_dsa_key.c", 498);
+    }
+    return ret;
+}
+
+/**
+ * @brief This is used when a ML DSA key is used for an operation.
+ * This checks that the algorithm is the same (i.e. uses the same parameters)
+ *
+ * @param key A ML_DSA key to use for an operation.
+ * @param evp_type The algorithm nid associated with an operation
+ *
+ * @returns 1 if the algorithm matches, or 0 otherwise.
+ */
+
+extern "C" int ossl_ml_dsa_key_matches(const ML_DSA_KEY *key, int evp_type)
+{
+    return (key->params->evp_type == evp_type);
+}
+
+/* Returns the public key data or NULL if there is no public key */
+extern "C" const uint8_t *ossl_ml_dsa_key_get_pub(const ML_DSA_KEY *key)
+{
+    return key->pub_encoding;
+}
+
+/* Returns the encoded public key size */
+extern "C" size_t ossl_ml_dsa_key_get_pub_len(const ML_DSA_KEY *key)
+{
+    return key->params->pk_len;
+}
+
+extern "C" size_t ossl_ml_dsa_key_get_collision_strength_bits(const ML_DSA_KEY *key)
+{
+    return key->params->bit_strength;
+}
+
+/* Returns the private key data or NULL if there is no private key */
+extern "C" const uint8_t *ossl_ml_dsa_key_get_priv(const ML_DSA_KEY *key)
+{
+    return key->priv_encoding;
+}
+
+extern "C" size_t ossl_ml_dsa_key_get_priv_len(const ML_DSA_KEY *key)
+{
+    return key->params->sk_len;
+}
+
+extern "C" size_t ossl_ml_dsa_key_get_sig_len(const ML_DSA_KEY *key)
+{
+    return key->params->sig_len;
+}
+
+extern "C" OSSL_LIB_CTX *ossl_ml_dsa_key_get0_libctx(const ML_DSA_KEY *key)
+{
+    return key != nullptr ? key->libctx : nullptr;
+}
+
+extern "C" const char *ossl_ml_dsa_key_get_name(const ML_DSA_KEY *key)
+{
+    return key->params->alg;
+}

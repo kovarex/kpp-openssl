@@ -1,0 +1,176 @@
+/*
+ * Copyright 2019-2022 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private typedef struct {
+    OSSL_FUNC_BIO_read_ex_fn *c_bio_read_ex;
+    OSSL_FUNC_BIO_write_ex_fn *c_bio_write_ex;
+    OSSL_FUNC_BIO_gets_fn *c_bio_gets;
+    OSSL_FUNC_BIO_puts_fn *c_bio_puts;
+    OSSL_FUNC_BIO_ctrl_fn *c_bio_ctrl;
+    OSSL_FUNC_BIO_up_ref_fn *c_bio_up_ref;
+    OSSL_FUNC_BIO_free_fn *c_bio_free;
+} BIO_CORE_GLOBALS;
+
+extern "C" void ossl_bio_core_globals_free(void *vbcg)
+{
+    CRYPTO_free(vbcg, "bss_core.c", 27);
+}
+
+extern "C" void *ossl_bio_core_globals_new([[maybe_unused]] OSSL_LIB_CTX *ctx)
+{
+    return CRYPTO_zalloc(sizeof(BIO_CORE_GLOBALS), "bss_core.c", 32);
+}
+
+private inline BIO_CORE_GLOBALS *get_globals(OSSL_LIB_CTX *libctx)
+{
+    return (BIO_CORE_GLOBALS*)ossl_lib_ctx_get_data(libctx, 17);
+}
+
+private int bio_core_read_ex(BIO *bio, char *data, size_t data_len,
+    size_t *bytes_read)
+{
+    BIO_CORE_GLOBALS *bcgbl = get_globals(bio->libctx);
+
+    if (bcgbl == nullptr || bcgbl->c_bio_read_ex == nullptr)
+        return 0;
+    return bcgbl->c_bio_read_ex((OSSL_CORE_BIO*)BIO_get_data(bio), data, data_len, bytes_read);
+}
+
+private int bio_core_write_ex(BIO *bio, const char *data, size_t data_len,
+    size_t *written)
+{
+    BIO_CORE_GLOBALS *bcgbl = get_globals(bio->libctx);
+
+    if (bcgbl == nullptr || bcgbl->c_bio_write_ex == nullptr)
+        return 0;
+    return bcgbl->c_bio_write_ex((OSSL_CORE_BIO*)BIO_get_data(bio), data, data_len, written);
+}
+
+private long bio_core_ctrl(BIO *bio, int cmd, long num, void *ptr)
+{
+    BIO_CORE_GLOBALS *bcgbl = get_globals(bio->libctx);
+
+    if (bcgbl == nullptr || bcgbl->c_bio_ctrl == nullptr)
+        return -1;
+    return bcgbl->c_bio_ctrl((OSSL_CORE_BIO*)BIO_get_data(bio), cmd, num, ptr);
+}
+
+private int bio_core_gets(BIO *bio, char *buf, int size)
+{
+    BIO_CORE_GLOBALS *bcgbl = get_globals(bio->libctx);
+
+    if (bcgbl == nullptr || bcgbl->c_bio_gets == nullptr)
+        return -1;
+    return bcgbl->c_bio_gets((OSSL_CORE_BIO*)BIO_get_data(bio), buf, size);
+}
+
+private int bio_core_puts(BIO *bio, const char *str)
+{
+    BIO_CORE_GLOBALS *bcgbl = get_globals(bio->libctx);
+
+    if (bcgbl == nullptr || bcgbl->c_bio_puts == nullptr)
+        return -1;
+    return bcgbl->c_bio_puts((OSSL_CORE_BIO*)BIO_get_data(bio), str);
+}
+
+private int bio_core_new(BIO *bio)
+{
+    BIO_set_init(bio, 1);
+
+    return 1;
+}
+
+private int bio_core_free(BIO *bio)
+{
+    BIO_CORE_GLOBALS *bcgbl = get_globals(bio->libctx);
+
+    if (bcgbl == nullptr)
+        return 0;
+
+    BIO_set_init(bio, 0);
+    bcgbl->c_bio_free((OSSL_CORE_BIO*)BIO_get_data(bio));
+
+    return 1;
+}
+
+private const BIO_METHOD corebiometh = {
+    (25 | 0x0400),
+    (char*)"BIO to Core filter",
+    bio_core_write_ex,
+    nullptr,
+    bio_core_read_ex,
+    nullptr,
+    bio_core_puts,
+    bio_core_gets,
+    bio_core_ctrl,
+    bio_core_new,
+    bio_core_free,
+    nullptr,
+};
+
+extern "C" const BIO_METHOD *BIO_s_core(void)
+{
+    return &corebiometh;
+}
+
+extern "C" BIO *BIO_new_from_core_bio(OSSL_LIB_CTX *libctx, OSSL_CORE_BIO *corebio)
+{
+    BIO *outbio;
+    BIO_CORE_GLOBALS *bcgbl = get_globals(libctx);
+
+    /* Check the library context has been initialised with the callbacks */
+    if (bcgbl == nullptr || (bcgbl->c_bio_write_ex == nullptr && bcgbl->c_bio_read_ex == nullptr))
+        return nullptr;
+
+    if ((outbio = BIO_new_ex(libctx, BIO_s_core())) == nullptr)
+        return nullptr;
+
+    if (!bcgbl->c_bio_up_ref(corebio)) {
+        BIO_free(outbio);
+        return nullptr;
+    }
+    BIO_set_data(outbio, corebio);
+    return outbio;
+}
+
+extern "C" int ossl_bio_init_core(OSSL_LIB_CTX *libctx, const OSSL_DISPATCH *fns)
+{
+    BIO_CORE_GLOBALS *bcgbl = get_globals(libctx);
+
+    if (bcgbl == nullptr)
+        return 0;
+
+    for (; fns->function_id != 0; fns++) {
+        switch (fns->function_id) {
+        case 42:
+            if (bcgbl->c_bio_read_ex == nullptr)
+                bcgbl->c_bio_read_ex = OSSL_FUNC_BIO_read_ex(fns);
+        case 43:
+            if (bcgbl->c_bio_write_ex == nullptr)
+                bcgbl->c_bio_write_ex = OSSL_FUNC_BIO_write_ex(fns);
+        case 49:
+            if (bcgbl->c_bio_gets == nullptr)
+                bcgbl->c_bio_gets = OSSL_FUNC_BIO_gets(fns);
+        case 48:
+            if (bcgbl->c_bio_puts == nullptr)
+                bcgbl->c_bio_puts = OSSL_FUNC_BIO_puts(fns);
+        case 50:
+            if (bcgbl->c_bio_ctrl == nullptr)
+                bcgbl->c_bio_ctrl = OSSL_FUNC_BIO_ctrl(fns);
+        case 44:
+            if (bcgbl->c_bio_up_ref == nullptr)
+                bcgbl->c_bio_up_ref = OSSL_FUNC_BIO_up_ref(fns);
+        case 45:
+            if (bcgbl->c_bio_free == nullptr)
+                bcgbl->c_bio_free = OSSL_FUNC_BIO_free(fns);
+        }
+    }
+
+    return 1;
+}

@@ -1,0 +1,225 @@
+/*
+ * Copyright 2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" void *evp_skeymgmt_generate(const EVP_SKEYMGMT *skeymgmt, const OSSL_PARAM *params)
+{
+    void *provctx = ossl_provider_ctx(EVP_SKEYMGMT_get0_provider(skeymgmt));
+
+    return (skeymgmt->generate != nullptr) ? skeymgmt->generate(provctx, params) : nullptr;
+}
+
+extern "C" void *evp_skeymgmt_import(const EVP_SKEYMGMT *skeymgmt, int selection, const OSSL_PARAM *params)
+{
+    void *provctx = ossl_provider_ctx(EVP_SKEYMGMT_get0_provider(skeymgmt));
+
+    /* This is mandatory, no need to check for its presence */
+    return skeymgmt->import(provctx, selection, params);
+}
+
+extern "C" int evp_skeymgmt_export(const EVP_SKEYMGMT *skeymgmt, void *keydata,
+               int selection, OSSL_CALLBACK *param_cb, void *cbarg)
+{
+    /* This is mandatory, no need to check for its presence */
+    return skeymgmt->export_(keydata, selection, param_cb, cbarg);
+}
+
+extern "C" void evp_skeymgmt_freedata(const EVP_SKEYMGMT *skeymgmt, void *keydata)
+{
+    /* This is mandatory, no need to check for its presence */
+    skeymgmt->free(keydata);
+}
+
+private void *skeymgmt_new(void)
+{
+    EVP_SKEYMGMT *skeymgmt = nullptr;
+
+    if ((skeymgmt = (EVP_SKEYMGMT*)CRYPTO_zalloc(sizeof(*skeymgmt), "skeymgmt_meth.c", 52)) == nullptr)
+        return nullptr;
+    if (!CRYPTO_NEW_REF(&skeymgmt->refcnt, 1)) {
+        EVP_SKEYMGMT_free(skeymgmt);
+        return nullptr;
+    }
+    return skeymgmt;
+}
+
+private void *skeymgmt_from_algorithm(int name_id,
+    const OSSL_ALGORITHM *algodef,
+    OSSL_PROVIDER *prov)
+{
+    const OSSL_DISPATCH *fns = algodef->implementation;
+    EVP_SKEYMGMT *skeymgmt = nullptr;
+
+    if ((skeymgmt = (EVP_SKEYMGMT*)skeymgmt_new()) == nullptr)
+        return nullptr;
+
+    skeymgmt->name_id = name_id;
+    if ((skeymgmt->type_name = ossl_algorithm_get1_first_name(algodef)) == nullptr) {
+        EVP_SKEYMGMT_free(skeymgmt);
+        return nullptr;
+    }
+    skeymgmt->description = algodef->algorithm_description;
+
+    for (; fns->function_id != 0; fns++) {
+        switch (fns->function_id) {
+        case 1:
+            if (skeymgmt->free == nullptr)
+                skeymgmt->free = OSSL_FUNC_skeymgmt_free(fns);
+        case 2:
+            if (skeymgmt->import == nullptr)
+                skeymgmt->import = OSSL_FUNC_skeymgmt_import(fns);
+        case 3:
+            if (skeymgmt->export_ == nullptr)
+                skeymgmt->export_ = OSSL_FUNC_skeymgmt_export(fns);
+        case 4:
+            if (skeymgmt->generate == nullptr)
+                skeymgmt->generate = OSSL_FUNC_skeymgmt_generate(fns);
+        case 5:
+            if (skeymgmt->get_key_id == nullptr)
+                skeymgmt->get_key_id = OSSL_FUNC_skeymgmt_get_key_id(fns);
+        case 6:
+            if (skeymgmt->imp_params == nullptr)
+                skeymgmt->imp_params = OSSL_FUNC_skeymgmt_imp_settable_params(fns);
+        case 7:
+            if (skeymgmt->gen_params == nullptr)
+                skeymgmt->gen_params = OSSL_FUNC_skeymgmt_gen_settable_params(fns);
+        }
+    }
+
+    /* Check that the provider is sensible */
+    if (skeymgmt->free == nullptr
+        || skeymgmt->import == nullptr
+        || skeymgmt->export_ == nullptr) {
+        EVP_SKEYMGMT_free(skeymgmt);
+        (ERR_new(),                                                           ERR_set_debug("skeymgmt_meth.c", 116, "skeymgmt_from_algorithm"),          ERR_set_error)((6), (193), nullptr);
+        return nullptr;
+    }
+
+    if (!ossl_provider_up_ref(prov)) {
+        EVP_SKEYMGMT_free(skeymgmt);
+        (ERR_new(),                                                           ERR_set_debug("skeymgmt_meth.c", 122, "skeymgmt_from_algorithm"),          ERR_set_error)((6), (134), nullptr);
+        return nullptr;
+    }
+    skeymgmt->prov = prov;
+
+    return skeymgmt;
+}
+
+extern "C" EVP_SKEYMGMT *evp_skeymgmt_fetch_from_prov(OSSL_PROVIDER *prov,
+    const char *name,
+    const char *properties)
+{
+    return (EVP_SKEYMGMT*)evp_generic_fetch_from_prov(prov,
+        15,
+        name, properties,
+        skeymgmt_from_algorithm,
+        (int (*)(void *))EVP_SKEYMGMT_up_ref,
+        (void (*)(void *))EVP_SKEYMGMT_free);
+}
+
+extern "C" EVP_SKEYMGMT *EVP_SKEYMGMT_fetch(OSSL_LIB_CTX *ctx, const char *algorithm,
+    const char *properties)
+{
+    return (EVP_SKEYMGMT*)evp_generic_fetch(ctx, 15, algorithm, properties,
+        skeymgmt_from_algorithm,
+        (int (*)(void *))EVP_SKEYMGMT_up_ref,
+        (void (*)(void *))EVP_SKEYMGMT_free);
+}
+
+extern "C" int EVP_SKEYMGMT_up_ref(EVP_SKEYMGMT *skeymgmt)
+{
+    int ref = 0;
+
+    CRYPTO_UP_REF(&skeymgmt->refcnt, &ref);
+    return 1;
+}
+
+extern "C" void EVP_SKEYMGMT_free(EVP_SKEYMGMT *skeymgmt)
+{
+    int ref = 0;
+
+    if (skeymgmt == nullptr)
+        return;
+
+    CRYPTO_DOWN_REF(&skeymgmt->refcnt, &ref);
+    if (ref > 0)
+        return;
+    CRYPTO_free(skeymgmt->type_name, "skeymgmt_meth.c", 169);
+    ossl_provider_free(skeymgmt->prov);
+    CRYPTO_FREE_REF(&skeymgmt->refcnt);
+    CRYPTO_free(skeymgmt, "skeymgmt_meth.c", 172);
+}
+
+extern "C" const OSSL_PROVIDER *EVP_SKEYMGMT_get0_provider(const EVP_SKEYMGMT *skeymgmt)
+{
+    return (skeymgmt != nullptr) ? skeymgmt->prov : nullptr;
+}
+
+extern "C" const char *EVP_SKEYMGMT_get0_description(const EVP_SKEYMGMT *skeymgmt)
+{
+    return (skeymgmt != nullptr) ? skeymgmt->description : nullptr;
+}
+
+extern "C" const char *EVP_SKEYMGMT_get0_name(const EVP_SKEYMGMT *skeymgmt)
+{
+    return (skeymgmt != nullptr) ? skeymgmt->type_name : nullptr;
+}
+
+extern "C" int EVP_SKEYMGMT_is_a(const EVP_SKEYMGMT *skeymgmt, const char *name)
+{
+    return skeymgmt != nullptr
+        && evp_is_a(skeymgmt->prov, skeymgmt->name_id, nullptr, name);
+}
+
+extern "C" void EVP_SKEYMGMT_do_all_provided(OSSL_LIB_CTX *libctx,
+    void (*fn)(EVP_SKEYMGMT *skeymgmt, void *arg),
+    void *arg)
+{
+    evp_generic_do_all(libctx, 15,
+        (void (*)(void *, void *))fn, arg,
+        skeymgmt_from_algorithm,
+        (int (*)(void *))EVP_SKEYMGMT_up_ref,
+        (void (*)(void *))EVP_SKEYMGMT_free);
+}
+
+extern "C" int EVP_SKEYMGMT_names_do_all(const EVP_SKEYMGMT *skeymgmt,
+               void (*fn)(const char *name, void *data),
+               void *data)
+{
+    if (skeymgmt == nullptr)
+        return 0;
+
+    if (skeymgmt->prov != nullptr)
+        return evp_names_do_all(skeymgmt->prov, skeymgmt->name_id, fn, data);
+
+    return 1;
+}
+
+extern "C" const OSSL_PARAM *EVP_SKEYMGMT_get0_gen_settable_params(const EVP_SKEYMGMT *skeymgmt)
+{
+    void *provctx = nullptr;
+
+    if (skeymgmt == nullptr)
+        return nullptr;
+
+    provctx = ossl_provider_ctx(EVP_SKEYMGMT_get0_provider(skeymgmt));
+
+    return (skeymgmt->gen_params != nullptr) ? skeymgmt->gen_params(provctx) : nullptr;
+}
+
+extern "C" const OSSL_PARAM *EVP_SKEYMGMT_get0_imp_settable_params(const EVP_SKEYMGMT *skeymgmt)
+{
+    void *provctx = nullptr;
+
+    if (skeymgmt == nullptr)
+        return nullptr;
+
+    provctx = ossl_provider_ctx(EVP_SKEYMGMT_get0_provider(skeymgmt));
+
+    return (skeymgmt->imp_params != nullptr) ? skeymgmt->imp_params(provctx) : nullptr;
+}

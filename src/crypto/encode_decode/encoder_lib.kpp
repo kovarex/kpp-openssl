@@ -1,0 +1,818 @@
+/*
+ * Copyright 2019-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Number of octets per line */
+private const auto LABELED_BUF_PRINT_WIDTH = 15;
+
+// TODO(kpp) macro: #define BN_FMTu "%lu"
+// TODO(kpp) macro: #define BN_FMTx "%lx"
+
+private struct encoder_process_data_st {
+    OSSL_ENCODER_CTX *ctx;
+
+    /* Current BIO */
+    BIO *bio;
+
+    /* Index of the current encoder instance to be processed */
+    int current_encoder_inst_index;
+
+    /* Processing data passed down through recursion */
+    int level; /* Recursion level */
+    OSSL_ENCODER_INSTANCE *next_encoder_inst;
+    int count_output_structure;
+
+    /* Processing data passed up through recursion */
+    OSSL_ENCODER_INSTANCE *prev_encoder_inst;
+    unsigned char *running_output;
+    size_t running_output_length;
+    /* Data type = the name of the first succeeding encoder implementation */
+    const char *data_type;
+};
+
+extern "C" int OSSL_ENCODER_to_bio(OSSL_ENCODER_CTX *ctx, BIO *out)
+{
+    struct encoder_process_data_st data;
+
+    memset(&data, 0, sizeof(data));
+    data.ctx = ctx;
+    data.bio = out;
+    data.current_encoder_inst_index = OSSL_ENCODER_CTX_get_num_encoders(ctx);
+
+    if (data.current_encoder_inst_index == 0) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 78, "OSSL_ENCODER_to_bio"),          ERR_set_error)(59, 101,
+            "No encoders were found. For standard encoders you need "
+            "at least one of the default or base providers "
+            "available. Did you forget to load them?");
+        return 0;
+    }
+
+    if (ctx->cleanup == nullptr || ctx->construct == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 86, "OSSL_ENCODER_to_bio"),          ERR_set_error)((59), ((261 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    return encoder_process(&data) > 0;
+}
+
+private BIO *bio_from_file(FILE *fp)
+{
+    BIO *b;
+
+    if ((b = BIO_new(BIO_s_file())) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 99, "bio_from_file"),          ERR_set_error)((59), ((7         | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+    BIO_ctrl(b, 106, 0x00, (char *)(fp));
+    return b;
+}
+
+extern "C" int OSSL_ENCODER_to_fp(OSSL_ENCODER_CTX *ctx, FILE *fp)
+{
+    BIO *b = bio_from_file(fp);
+    int ret = 0;
+
+    if (b != nullptr)
+        ret = OSSL_ENCODER_to_bio(ctx, b);
+
+    BIO_free(b);
+    return ret;
+}
+
+extern "C" int OSSL_ENCODER_to_data(OSSL_ENCODER_CTX *ctx, unsigned char **pdata,
+               size_t *pdata_len)
+{
+    BIO *out;
+    BUF_MEM *buf = nullptr;
+    int ret = 0;
+
+    if (pdata_len == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 127, "OSSL_ENCODER_to_data"),          ERR_set_error)((59), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    out = BIO_new(BIO_s_mem());
+
+    if (out != nullptr
+        && OSSL_ENCODER_to_bio(ctx, out)
+        && BIO_ctrl(out, 115, 0, (char *)(&buf)) > 0) {
+        ret = 1; /* Hope for the best. A too small buffer will clear this */
+
+        if (pdata != nullptr && *pdata != nullptr) {
+            if (*pdata_len < buf->length)
+                /*
+                 * It's tempting to do |*pdata_len = (size_t)buf->length|
+                 * However, it's believed to be confusing more than helpful,
+                 * so we don't.
+                 */
+                ret = 0;
+            else
+                *pdata_len -= buf->length;
+        } else {
+            /* The buffer with the right size is already allocated for us */
+            *pdata_len = (size_t)buf->length;
+        }
+
+        if (ret) {
+            if (pdata != nullptr) {
+                if (*pdata != nullptr) {
+                    memcpy(*pdata, buf->data, buf->length);
+                    *pdata += buf->length;
+                } else {
+                    /* In this case, we steal the data from BIO_s_mem() */
+                    *pdata = (unsigned char *)buf->data;
+                    buf->data = nullptr;
+                }
+            }
+        }
+    }
+    BIO_free(out);
+    return ret;
+}
+
+extern "C" int OSSL_ENCODER_CTX_set_selection(OSSL_ENCODER_CTX *ctx, int selection)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 173, "OSSL_ENCODER_CTX_set_selection"),          ERR_set_error)((59), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (!__builtin_expect(!!((selection != 0) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 178, "OSSL_ENCODER_CTX_set_selection"),          ERR_set_error)((59), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    ctx->selection = selection;
+    return 1;
+}
+
+extern "C" int OSSL_ENCODER_CTX_set_output_type(OSSL_ENCODER_CTX *ctx,
+               const char *output_type)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1) || !__builtin_expect(!!((output_type != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 190, "OSSL_ENCODER_CTX_set_output_type"),          ERR_set_error)((59), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    ctx->output_type = output_type;
+    return 1;
+}
+
+extern "C" int OSSL_ENCODER_CTX_set_output_structure(OSSL_ENCODER_CTX *ctx,
+               const char *output_structure)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1) || !__builtin_expect(!!((output_structure != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 202, "OSSL_ENCODER_CTX_set_output_structure"),          ERR_set_error)((59), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    ctx->output_structure = output_structure;
+    return 1;
+}
+
+private OSSL_ENCODER_INSTANCE *ossl_encoder_instance_new(OSSL_ENCODER *encoder,
+    void *encoderctx)
+{
+    OSSL_ENCODER_INSTANCE *encoder_inst = nullptr;
+    const OSSL_PROVIDER *prov;
+    OSSL_LIB_CTX *libctx;
+    const OSSL_PROPERTY_LIST *props;
+    const OSSL_PROPERTY_DEFINITION *prop;
+
+    if (!__builtin_expect(!!((encoder != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 220, "ossl_encoder_instance_new"),          ERR_set_error)((59), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+
+    if ((encoder_inst = (OSSL_ENCODER_INSTANCE*)CRYPTO_zalloc(sizeof(*encoder_inst), "encoder_lib.c", 224)) == nullptr)
+        return nullptr;
+
+    if (!OSSL_ENCODER_up_ref(encoder)) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 228, "ossl_encoder_instance_new"),          ERR_set_error)((59), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    prov = OSSL_ENCODER_get0_provider(encoder);
+    libctx = ossl_provider_libctx(prov);
+    props = ossl_encoder_parsed_properties(encoder);
+    if (props == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 236, "ossl_encoder_instance_new"),          ERR_set_error)(60, (270 | (0x2 << 18L)),
+            "there are no property definitions with encoder %s",
+            OSSL_ENCODER_get0_name(encoder));
+        goto err;
+    }
+
+    /* The "output" property is mandatory */
+    prop = ossl_property_find_property(props, libctx, "output");
+    encoder_inst->output_type = ossl_property_get_string_value(libctx, prop);
+    if (encoder_inst->output_type == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 246, "ossl_encoder_instance_new"),          ERR_set_error)(60, (270 | (0x2 << 18L)),
+            "the mandatory 'output' property is missing "
+            "for encoder %s (properties: %s)",
+            OSSL_ENCODER_get0_name(encoder),
+            OSSL_ENCODER_get0_properties(encoder));
+        goto err;
+    }
+
+    /* The "structure" property is optional */
+    prop = ossl_property_find_property(props, libctx, "structure");
+    if (prop != nullptr)
+        encoder_inst->output_structure
+            = ossl_property_get_string_value(libctx, prop);
+
+    encoder_inst->encoder = encoder;
+    encoder_inst->encoderctx = encoderctx;
+    return encoder_inst;
+err:
+    ossl_encoder_instance_free(encoder_inst);
+    return nullptr;
+}
+
+extern "C" void ossl_encoder_instance_free(OSSL_ENCODER_INSTANCE *encoder_inst)
+{
+    if (encoder_inst != nullptr) {
+        if (encoder_inst->encoder != nullptr)
+            encoder_inst->encoder->freectx(encoder_inst->encoderctx);
+        encoder_inst->encoderctx = nullptr;
+        OSSL_ENCODER_free(encoder_inst->encoder);
+        encoder_inst->encoder = nullptr;
+        CRYPTO_free(encoder_inst, "encoder_lib.c", 276);
+    }
+}
+
+private int ossl_encoder_ctx_add_encoder_inst(OSSL_ENCODER_CTX *ctx,
+    OSSL_ENCODER_INSTANCE *ei)
+{
+    int ok;
+
+    if (ctx->encoder_insts == nullptr
+        && (ctx->encoder_insts = sk_OSSL_ENCODER_INSTANCE_new_null()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 287, "ossl_encoder_ctx_add_encoder_inst"),          ERR_set_error)((59), ((15          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    ok = (sk_OSSL_ENCODER_INSTANCE_push(ctx->encoder_insts, ei) > 0);
+    if (ok) {
+        do { BIO *trc_out = nullptr; if (0)
+        {
+            BIO_printf(trc_out,
+                "(ctx %p) Added encoder instance %p (encoder %p):\n"
+                "    %s with %s\n",
+                (void *)ctx, (void *)ei, (void *)ei->encoder,
+                OSSL_ENCODER_get0_name(ei->encoder),
+                OSSL_ENCODER_get0_properties(ei->encoder));
+        }
+        } while (0);
+    }
+    return ok;
+}
+
+extern "C" int OSSL_ENCODER_CTX_add_encoder(OSSL_ENCODER_CTX *ctx, OSSL_ENCODER *encoder)
+{
+    OSSL_ENCODER_INSTANCE *encoder_inst = nullptr;
+    const OSSL_PROVIDER *prov = nullptr;
+    void *encoderctx = nullptr;
+    void *provctx = nullptr;
+
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1) || !__builtin_expect(!!((encoder != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 315, "OSSL_ENCODER_CTX_add_encoder"),          ERR_set_error)((59), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    prov = OSSL_ENCODER_get0_provider(encoder);
+    provctx = OSSL_PROVIDER_get0_provider_ctx(prov);
+
+    if ((encoderctx = encoder->newctx(provctx)) == nullptr
+        || (encoder_inst = ossl_encoder_instance_new(encoder, encoderctx)) == nullptr)
+        goto err;
+    /* Avoid double free of encoderctx on further errors */
+    encoderctx = nullptr;
+
+    if (!ossl_encoder_ctx_add_encoder_inst(ctx, encoder_inst))
+        goto err;
+
+    return 1;
+err:
+    ossl_encoder_instance_free(encoder_inst);
+    if (encoderctx != nullptr)
+        encoder->freectx(encoderctx);
+    return 0;
+}
+
+extern "C" int OSSL_ENCODER_CTX_add_extra([[maybe_unused]] OSSL_ENCODER_CTX *ctx,
+               [[maybe_unused]] OSSL_LIB_CTX *libctx, [[maybe_unused]] const char *propq) { return 1; }
+
+extern "C" int OSSL_ENCODER_CTX_get_num_encoders(OSSL_ENCODER_CTX *ctx)
+{
+    if (ctx == nullptr || ctx->encoder_insts == nullptr)
+        return 0;
+    return sk_OSSL_ENCODER_INSTANCE_num(ctx->encoder_insts);
+}
+
+extern "C" int OSSL_ENCODER_CTX_set_construct(OSSL_ENCODER_CTX *ctx,
+               OSSL_ENCODER_CONSTRUCT *construct)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 356, "OSSL_ENCODER_CTX_set_construct"),          ERR_set_error)((59), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    ctx->construct = construct;
+    return 1;
+}
+
+extern "C" int OSSL_ENCODER_CTX_set_construct_data(OSSL_ENCODER_CTX *ctx,
+               void *construct_data)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 367, "OSSL_ENCODER_CTX_set_construct_data"),          ERR_set_error)((59), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    ctx->construct_data = construct_data;
+    return 1;
+}
+
+extern "C" int OSSL_ENCODER_CTX_set_cleanup(OSSL_ENCODER_CTX *ctx,
+               OSSL_ENCODER_CLEANUP *cleanup)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 378, "OSSL_ENCODER_CTX_set_cleanup"),          ERR_set_error)((59), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    ctx->cleanup = cleanup;
+    return 1;
+}
+
+extern "C" OSSL_ENCODER *
+OSSL_ENCODER_INSTANCE_get_encoder(OSSL_ENCODER_INSTANCE *encoder_inst)
+{
+    if (encoder_inst == nullptr)
+        return nullptr;
+    return encoder_inst->encoder;
+}
+
+extern "C" void *
+OSSL_ENCODER_INSTANCE_get_encoder_ctx(OSSL_ENCODER_INSTANCE *encoder_inst)
+{
+    if (encoder_inst == nullptr)
+        return nullptr;
+    return encoder_inst->encoderctx;
+}
+
+extern "C" const char *
+OSSL_ENCODER_INSTANCE_get_output_type(OSSL_ENCODER_INSTANCE *encoder_inst)
+{
+    if (encoder_inst == nullptr)
+        return nullptr;
+    return encoder_inst->output_type;
+}
+
+extern "C" const char *
+OSSL_ENCODER_INSTANCE_get_output_structure(OSSL_ENCODER_INSTANCE *encoder_inst)
+{
+    if (encoder_inst == nullptr)
+        return nullptr;
+    return encoder_inst->output_structure;
+}
+
+private int encoder_process(struct encoder_process_data_st *data)
+{
+    OSSL_ENCODER_INSTANCE *current_encoder_inst = nullptr;
+    OSSL_ENCODER *current_encoder = nullptr;
+    OSSL_ENCODER_CTX *current_encoder_ctx = nullptr;
+    BIO *allocated_out = nullptr;
+    const void *original_data = nullptr;
+    OSSL_PARAM abstract[10];
+    const OSSL_PARAM *current_abstract = nullptr;
+    int i;
+    int ok = -1; /* -1 signifies that the lookup loop gave nothing */
+    int top = 0;
+
+    if (data->next_encoder_inst == nullptr) {
+        /* First iteration, where we prepare for what is to come */
+
+        data->count_output_structure = data->ctx->output_structure == nullptr ? -1 : 0;
+        top = 1;
+    }
+
+    for (i = data->current_encoder_inst_index; i-- > 0;) {
+        OSSL_ENCODER *next_encoder = nullptr;
+        const char *current_output_type;
+        const char *current_output_structure;
+        struct encoder_process_data_st new_data;
+
+        if (!top)
+            next_encoder = OSSL_ENCODER_INSTANCE_get_encoder(data->next_encoder_inst);
+
+        current_encoder_inst = sk_OSSL_ENCODER_INSTANCE_value(data->ctx->encoder_insts, i);
+        current_encoder = OSSL_ENCODER_INSTANCE_get_encoder(current_encoder_inst);
+        current_encoder_ctx = (OSSL_ENCODER_CTX*)OSSL_ENCODER_INSTANCE_get_encoder_ctx(current_encoder_inst);
+        current_output_type = OSSL_ENCODER_INSTANCE_get_output_type(current_encoder_inst);
+        current_output_structure = OSSL_ENCODER_INSTANCE_get_output_structure(current_encoder_inst);
+        memset(&new_data, 0, sizeof(new_data));
+        new_data.ctx = data->ctx;
+        new_data.current_encoder_inst_index = i;
+        new_data.next_encoder_inst = current_encoder_inst;
+        new_data.count_output_structure = data->count_output_structure;
+        new_data.level = data->level + 1;
+
+        do { BIO *trc_out = nullptr; if (0)
+        {
+            BIO_printf(trc_out,
+                "[%d] (ctx %p) Considering encoder instance %p (encoder %p)\n",
+                data->level, (void *)data->ctx,
+                (void *)current_encoder_inst, (void *)current_encoder);
+        }
+        } while (0);
+
+        /*
+         * If this is the top call, we check if the output type of the current
+         * encoder matches the desired output type.
+         * If this isn't the top call, i.e. this is deeper in the recursion,
+         * we instead check if the output type of the current encoder matches
+         * the name of the next encoder (the one found by the parent call).
+         */
+        if (top) {
+            if (data->ctx->output_type != nullptr
+                && OPENSSL_strcasecmp(current_output_type,
+                       data->ctx->output_type)
+                    != 0) {
+                do { BIO *trc_out = nullptr; if (0)
+                {
+                    BIO_printf(trc_out,
+                        "[%d]    Skipping because current encoder output type (%s) != desired output type (%s)\n",
+                        data->level,
+                        current_output_type, data->ctx->output_type);
+                }
+                } while (0);
+                continue;
+            }
+        } else {
+            if (!OSSL_ENCODER_is_a(next_encoder, current_output_type)) {
+                do { BIO *trc_out = nullptr; if (0)
+                {
+                    BIO_printf(trc_out,
+                        "[%d]    Skipping because current encoder output type (%s) != name of encoder %p\n",
+                        data->level,
+                        current_output_type, (void *)next_encoder);
+                }
+                } while (0);
+                continue;
+            }
+        }
+
+        /*
+         * If the caller and the current encoder specify an output structure,
+         * Check if they match.  If they do, count the match, otherwise skip
+         * the current encoder.
+         */
+        if (data->ctx->output_structure != nullptr
+            && current_output_structure != nullptr) {
+            if (OPENSSL_strcasecmp(data->ctx->output_structure,
+                    current_output_structure)
+                != 0) {
+                do { BIO *trc_out = nullptr; if (0)
+                {
+                    BIO_printf(trc_out,
+                        "[%d]    Skipping because current encoder output structure (%s) != ctx output structure (%s)\n",
+                        data->level,
+                        current_output_structure,
+                        data->ctx->output_structure);
+                }
+                } while (0);
+                continue;
+            }
+
+            data->count_output_structure++;
+        }
+
+        /*
+         * Recurse to process the encoder implementations before the current
+         * one.
+         */
+        ok = encoder_process(&new_data);
+
+        data->prev_encoder_inst = new_data.prev_encoder_inst;
+        data->running_output = new_data.running_output;
+        data->running_output_length = new_data.running_output_length;
+
+        /*
+         * ok == -1     means that the recursion call above gave no further
+         *              encoders, and that the one we're currently at should
+         *              be tried.
+         * ok == 0      means that something failed in the recursion call
+         *              above, making the result unsuitable for a chain.
+         *              In this case, we simply continue to try finding a
+         *              suitable encoder at this recursion level.
+         * ok == 1      means that the recursion call was successful, and we
+         *              try to use the result at this recursion level.
+         */
+        if (ok != 0)
+            break;
+
+        do { BIO *trc_out = nullptr; if (0)
+        {
+            BIO_printf(trc_out,
+                "[%d]    Skipping because recursion level %d failed\n",
+                data->level, new_data.level);
+        }
+        } while (0);
+    }
+
+    /*
+     * If |i < 0|, we didn't find any useful encoder in this recursion, so
+     * we do the rest of the process only if |i >= 0|.
+     */
+    if (i < 0) {
+        ok = -1;
+
+        do { BIO *trc_out = nullptr; if (0)
+        {
+            BIO_printf(trc_out,
+                "[%d] (ctx %p) No suitable encoder found\n",
+                data->level, (void *)data->ctx);
+        }
+        } while (0);
+    } else {
+        /* Preparations */
+
+        switch (ok) {
+        case 0:
+        case -1:
+            /*
+             * We have reached the beginning of the encoder instance sequence,
+             * so we prepare the object to be encoded.
+             */
+
+            /*
+             * |data->count_output_structure| is one of these values:
+             *
+             * -1       There is no desired output structure
+             *  0       There is a desired output structure, and it wasn't
+             *          matched by any of the encoder instances that were
+             *          considered
+             * >0       There is a desired output structure, and at least one
+             *          of the encoder instances matched it
+             */
+            if (data->count_output_structure == 0)
+                return 0;
+
+            original_data = data->ctx->construct(current_encoder_inst,
+                data->ctx->construct_data);
+
+            /* Also set the data type, using the encoder implementation name */
+            data->data_type = OSSL_ENCODER_get0_name(current_encoder);
+
+            /* Assume that the constructor recorded an error */
+            if (original_data != nullptr)
+                ok = 1;
+            else
+                ok = 0;
+        case 1:
+            if (!__builtin_expect(!!((data->running_output != nullptr) != 0), 1)) {
+                (ERR_new(),                                                           ERR_set_debug("encoder_lib.c", 614, "encoder_process"),          ERR_set_error)((59), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                ok = 0;
+                break;
+            }
+
+            {
+                /*
+                 * Create an object abstraction from the latest output, which
+                 * was stolen from the previous round.
+                 */
+
+                OSSL_PARAM *abstract_p = abstract;
+                const char *prev_output_structure = OSSL_ENCODER_INSTANCE_get_output_structure(data->prev_encoder_inst);
+
+                *abstract_p++ = OSSL_PARAM_construct_utf8_string("data-type",
+                    (char *)data->data_type, 0);
+                if (prev_output_structure != nullptr)
+                    *abstract_p++ = OSSL_PARAM_construct_utf8_string("data-structure",
+                        (char *)prev_output_structure,
+                        0);
+                *abstract_p++ = OSSL_PARAM_construct_octet_string("data",
+                    data->running_output,
+                    data->running_output_length);
+                *abstract_p = OSSL_PARAM_construct_end();
+                current_abstract = abstract;
+            }
+        }
+
+        /* Calling the encoder implementation */
+
+        if (ok) {
+            OSSL_CORE_BIO *cbio = nullptr;
+            BIO *current_out = nullptr;
+
+            /*
+             * If we're at the last encoder instance to use, we're setting up
+             * final output.  Otherwise, set up an intermediary memory output.
+             */
+            if (top)
+                current_out = data->bio;
+            else if ((current_out = allocated_out = BIO_new(BIO_s_mem()))
+                == nullptr)
+                ok = 0; /* Assume BIO_new() recorded an error */
+
+            if (ok)
+                ok = (cbio = ossl_core_bio_new_from_bio(current_out)) != nullptr;
+            if (ok) {
+                ok = current_encoder->encode(current_encoder_ctx, cbio,
+                    original_data, current_abstract,
+                    data->ctx->selection,
+                    ossl_pw_passphrase_callback_enc,
+                    &data->ctx->pwdata);
+                do { BIO *trc_out = nullptr; if (0)
+                {
+                    BIO_printf(trc_out,
+                        "[%d] (ctx %p) Running encoder instance %p => %d\n",
+                        data->level, (void *)data->ctx,
+                        (void *)current_encoder_inst, ok);
+                }
+                } while (0);
+            }
+
+            ossl_core_bio_free(cbio);
+            data->prev_encoder_inst = current_encoder_inst;
+        }
+    }
+
+    /* Cleanup and collecting the result */
+
+    CRYPTO_free(data->running_output, "encoder_lib.c", 684);
+    data->running_output = nullptr;
+
+    /*
+     * Steal the output from the BIO_s_mem, if we did allocate one.
+     * That'll be the data for an object abstraction in the next round.
+     */
+    if (allocated_out != nullptr) {
+        BUF_MEM *buf;
+
+        BIO_ctrl(allocated_out, 115, 0, (char *)(&buf));
+        data->running_output = (unsigned char *)buf->data;
+        data->running_output_length = buf->length;
+        memset(buf, 0, sizeof(*buf));
+    }
+
+    BIO_free(allocated_out);
+    if (original_data != nullptr)
+        data->ctx->cleanup(data->ctx->construct_data);
+    return ok;
+}
+
+extern "C" int ossl_bio_print_labeled_bignum(BIO *out, const char *label, const BIGNUM *bn)
+{
+    int ret = 0, use_sep = 0;
+    char *hex_str = nullptr, *p;
+    const char spaces[] = "    ";
+    const char *post_label_spc = " ";
+
+    const char *neg = "";
+    int bytes;
+
+    if (bn == nullptr)
+        return 0;
+    if (label == nullptr) {
+        label = "";
+        post_label_spc = "";
+    }
+
+    if (BN_is_zero(bn))
+        return BIO_printf(out, "%s%s0\n", label, post_label_spc);
+
+    if (((BN_num_bits(bn) + 7) / 8) <= 8) {
+        unsigned long *words = bn_get_words(bn);
+
+        if (BN_is_negative(bn))
+            neg = "-";
+
+        return BIO_printf(out, "%s%s%s" "%lu" " (%s0x" "%lx" ")\n",
+            label, post_label_spc, neg, words[0], neg, words[0]);
+    }
+
+    hex_str = BN_bn2hex(bn);
+    if (hex_str == nullptr)
+        return 0;
+
+    p = hex_str;
+    if (*p == '-') {
+        ++p;
+        neg = " (Negative)";
+    }
+    if (BIO_printf(out, "%s%s\n", label, neg) <= 0)
+        goto err;
+
+    /* Keep track of how many bytes we have printed out so far */
+    bytes = 0;
+
+    if (BIO_printf(out, "%s", spaces) <= 0)
+        goto err;
+
+    /* Add a leading 00 if the top bit is set */
+    if (*p >= '8') {
+        if (BIO_printf(out, "%02x", 0) <= 0)
+            goto err;
+        ++bytes;
+        use_sep = 1;
+    }
+    while (*p != '\0') {
+        /* Do a newline after every 15 hex bytes + add the space indent */
+        if ((bytes % 15) == 0 && bytes > 0) {
+            if (BIO_printf(out, ":\n%s", spaces) <= 0)
+                goto err;
+            use_sep = 0; /* The first byte on the next line doesn't have a : */
+        }
+        if (BIO_printf(out, "%s%c%c", use_sep ? ":" : "",
+                tolower((unsigned char)p[0]),
+                tolower((unsigned char)p[1]))
+            <= 0)
+            goto err;
+        ++bytes;
+        p += 2;
+        use_sep = 1;
+    }
+    if (BIO_printf(out, "\n") <= 0)
+        goto err;
+    ret = 1;
+err:
+    CRYPTO_free(hex_str, "encoder_lib.c", 781);
+    return ret;
+}
+
+extern "C" int ossl_bio_print_labeled_buf(BIO *out, const char *label,
+               const unsigned char *buf, size_t buflen)
+{
+    size_t i;
+
+    if (BIO_printf(out, "%s\n", label) <= 0)
+        return 0;
+
+    for (i = 0; i < buflen; i++) {
+        if ((i % LABELED_BUF_PRINT_WIDTH) == 0) {
+            if (i > 0 && BIO_printf(out, "\n") <= 0)
+                return 0;
+            if (BIO_printf(out, "    ") <= 0)
+                return 0;
+        }
+
+        if (BIO_printf(out, "%02x%s", buf[i],
+                (i == buflen - 1) ? "" : ":")
+            <= 0)
+            return 0;
+    }
+    if (BIO_printf(out, "\n") <= 0)
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_bio_print_ffc_params(BIO *out, const FFC_PARAMS *ffc)
+{
+    if (ffc->nid != 0) {
+        const DH_NAMED_GROUP *group = ossl_ffc_uid_to_dh_named_group(ffc->nid);
+        const char *name = ossl_ffc_named_group_get_name(group);
+
+        if (name == nullptr)
+            goto err;
+        if (BIO_printf(out, "GROUP: %s\n", name) <= 0)
+            goto err;
+        return 1;
+    }
+
+    if (!ossl_bio_print_labeled_bignum(out, "P:   ", ffc->p))
+        goto err;
+    if (ffc->q != nullptr) {
+        if (!ossl_bio_print_labeled_bignum(out, "Q:   ", ffc->q))
+            goto err;
+    }
+    if (!ossl_bio_print_labeled_bignum(out, "G:   ", ffc->g))
+        goto err;
+    if (ffc->j != nullptr) {
+        if (!ossl_bio_print_labeled_bignum(out, "J:   ", ffc->j))
+            goto err;
+    }
+    if (ffc->seed != nullptr) {
+        if (!ossl_bio_print_labeled_buf(out, "SEED:", ffc->seed, ffc->seedlen))
+            goto err;
+    }
+    if (ffc->gindex != -1) {
+        if (BIO_printf(out, "gindex: %d\n", ffc->gindex) <= 0)
+            goto err;
+    }
+    if (ffc->pcounter != -1) {
+        if (BIO_printf(out, "pcounter: %d\n", ffc->pcounter) <= 0)
+            goto err;
+    }
+    if (ffc->h != 0) {
+        if (BIO_printf(out, "h: %d\n", ffc->h) <= 0)
+            goto err;
+    }
+    return 1;
+err:
+    return 0;
+}

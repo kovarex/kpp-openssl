@@ -1,0 +1,178 @@
+/*
+ * Copyright 2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+// macro written out at its uses: OSSL_QUIC_RECORD_RX_LOCAL_H
+
+/*
+ * RXE
+ * ===
+ *
+ * RX Entries (RXEs) store processed (i.e., decrypted) data received from the
+ * network. One RXE is used per received QUIC packet.
+ *
+ * The OSSL_QRX_PKT handed out to users of the QRX is the first member, so a
+ * packet pointer can be cast back to its RXE. It is intended that only the
+ * QRX implementation access this structure directly, tests which need to
+ * construct a packet without a QRX being the exception.
+ */
+typedef struct rxe_st RXE;
+
+struct rxe_st {
+    OSSL_QRX_PKT pkt;
+    struct { RXE *next, *prev;  } ossl_list_rxe;
+    size_t data_len, alloc_len, refcount;
+
+    /* Extra fields for per-packet information. */
+    QUIC_PKT_HDR hdr; /* data/len are decrypted payload */
+
+    /* Decoded packet number. */
+    QUIC_PN pn;
+
+    /* Addresses copied from URXE. */
+    BIO_ADDR peer, local;
+
+    /* Time we received the packet (not when we processed it). */
+    OSSL_TIME time;
+
+    /* Total length of the datagram which contained this packet. */
+    size_t datagram_len;
+
+    /*
+     * The key epoch the packet was received with. Always 0 for non-1-RTT
+     * packets.
+     */
+    uint64_t key_epoch;
+
+    /*
+     * Monotonically increases with each datagram received.
+     * For diagnostic use only.
+     */
+    uint64_t datagram_id;
+
+    /*
+     * alloc_len allocated bytes (of which data_len bytes are valid) follow this
+     * structure.
+     */
+};
+
+typedef struct ossl_list_st_rxe OSSL_LIST_rxe;
+struct ossl_list_st_rxe { RXE *alpha, *omega; size_t num_elems; };
+__attribute__((unused)) inline void ossl_list_rxe_init(OSSL_LIST_rxe *list) { memset(list, 0, sizeof(*list)); }
+
+__attribute__((unused)) inline void ossl_list_rxe_init_elem(RXE *elem)
+{
+  memset(&elem->ossl_list_rxe, 0, sizeof(elem->ossl_list_rxe));
+}
+
+__attribute__((unused)) inline int ossl_list_rxe_is_empty(const OSSL_LIST_rxe *list) { return list->num_elems == 0; }
+__attribute__((unused)) inline size_t ossl_list_rxe_num(const OSSL_LIST_rxe *list) { return list->num_elems; }
+__attribute__((unused)) inline RXE * ossl_list_rxe_head(const OSSL_LIST_rxe *list) { return list->alpha; }
+__attribute__((unused)) inline RXE * ossl_list_rxe_tail(const OSSL_LIST_rxe *list) { return list->omega; }
+
+__attribute__((unused)) inline RXE * ossl_list_rxe_next(const RXE *elem)
+{
+  assert(elem->ossl_list_rxe.next == nullptr || elem->ossl_list_rxe.next ->ossl_list_rxe.prev == elem);
+  return elem->ossl_list_rxe.next;
+}
+
+__attribute__((unused)) inline RXE * ossl_list_rxe_prev(const RXE *elem)
+{
+  assert(elem->ossl_list_rxe.prev == nullptr || elem->ossl_list_rxe.prev ->ossl_list_rxe.next == elem);
+  return elem->ossl_list_rxe.prev;
+}
+
+__attribute__((unused)) inline void ossl_list_rxe_remove(OSSL_LIST_rxe *list, RXE *elem)
+{
+  if (list->alpha == elem)
+    list->alpha = elem->ossl_list_rxe.next;
+  if (list->omega == elem)
+    list->omega = elem->ossl_list_rxe.prev;
+  if (elem->ossl_list_rxe.prev != nullptr)
+    elem->ossl_list_rxe.prev->ossl_list_rxe.next = elem->ossl_list_rxe.next;
+  if (elem->ossl_list_rxe.next != nullptr)
+    elem->ossl_list_rxe.next->ossl_list_rxe.prev = elem->ossl_list_rxe.prev;
+  list->num_elems--;
+  memset(&elem->ossl_list_rxe, 0, sizeof(elem->ossl_list_rxe));
+}
+
+__attribute__((unused)) inline void ossl_list_rxe_insert_head(OSSL_LIST_rxe *list, RXE *elem)
+{
+  if (list->alpha != nullptr)
+    list->alpha->ossl_list_rxe.prev = elem;
+  elem->ossl_list_rxe.next = list->alpha;
+  elem->ossl_list_rxe.prev = nullptr;
+  list->alpha = elem;
+  if (list->omega == nullptr)
+    list->omega = elem;
+  list->num_elems++;
+}
+
+__attribute__((unused)) inline void ossl_list_rxe_insert_tail(OSSL_LIST_rxe *list, RXE *elem)
+{
+  if (list->omega != nullptr)
+    list->omega->ossl_list_rxe.next = elem;
+  elem->ossl_list_rxe.prev = list->omega;
+  elem->ossl_list_rxe.next = nullptr;
+  list->omega = elem;
+  if (list->alpha == nullptr)
+    list->alpha = elem;
+  list->num_elems++;
+}
+
+__attribute__((unused)) inline void ossl_list_rxe_insert_before(OSSL_LIST_rxe *list, RXE *e, RXE *elem)
+{
+  elem->ossl_list_rxe.next = e;
+  elem->ossl_list_rxe.prev = e->ossl_list_rxe.prev;
+  if (e->ossl_list_rxe.prev != nullptr)
+    e->ossl_list_rxe.prev->ossl_list_rxe.next = elem;
+  e->ossl_list_rxe.prev = elem;
+  if (list->alpha == e)
+    list->alpha = elem;
+  list->num_elems++;
+}
+
+__attribute__((unused)) inline void ossl_list_rxe_insert_after(OSSL_LIST_rxe *list, RXE *e, RXE *elem)
+{
+  elem->ossl_list_rxe.prev = e;
+  elem->ossl_list_rxe.next = e->ossl_list_rxe.next;
+  if (e->ossl_list_rxe.next != nullptr)
+    e->ossl_list_rxe.next->ossl_list_rxe.prev = elem;
+  e->ossl_list_rxe.next = elem;
+  if (list->omega == e)
+    list->omega = elem;
+  list->num_elems++;
+}
+
+__attribute__((unused)) inline void ossl_list_rxe_join(OSSL_LIST_rxe *lh, OSSL_LIST_rxe *lt)
+{
+  if (lt == nullptr || lh == nullptr || lt->num_elems == 0 || lh == lt)
+    return;
+  lh->num_elems += lt->num_elems;
+  if (lh->omega == nullptr)
+  {
+    assert(lh->alpha == nullptr);
+    lh->omega = lt->omega;
+    lh->alpha = lt->alpha;
+  }
+  else
+  {
+    if (lt->alpha != nullptr)
+      ((RXE *)lt->alpha)->ossl_list_rxe.prev = lh->omega;
+    ((RXE *)lh->omega)->ossl_list_rxe.next = lt->alpha;
+  };
+  lh->omega = lt->omega;
+  lt->alpha = nullptr;
+  lt->omega = nullptr;
+  lt->num_elems = 0;
+}
+
+struct ossl_list_st_rxe;
+typedef OSSL_LIST_rxe RXE_LIST;
+
+inline unsigned char *rxe_data(const RXE *e) { return (unsigned char *)(e + 1); }

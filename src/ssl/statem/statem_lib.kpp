@@ -1,0 +1,2752 @@
+/*
+ * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright (c) 2002, Oracle and/or its affiliates. All rights reserved
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Map error codes to TLS/SSL alart types.
+ */
+private typedef struct x509err2alert_st {
+    int x509err;
+    int alert;
+} X509ERR2ALERT;
+
+/* Fixed value used in the ServerHello random field to identify an HRR */
+extern "C" const unsigned char hrrrandom[] = {
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02,
+    0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+    0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c
+           };
+
+extern "C" int ossl_statem_set_mutator(SSL *s,
+               ossl_statem_mutate_handshake_cb mutate_handshake_cb,
+               ossl_statem_finish_mutate_handshake_cb finish_mutate_handshake_cb,
+               void *mutatearg)
+{
+    SSL_CONNECTION *sc = ((s) == nullptr ? nullptr : ((s)->type == 0 ? ( SSL_CONNECTION *)(s) : (((((s)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(s)) : nullptr)));
+
+    if (sc == nullptr)
+        return 0;
+
+    sc->statem.mutate_handshake_cb = mutate_handshake_cb;
+    sc->statem.mutatearg = mutatearg;
+    sc->statem.finish_mutate_handshake_cb = finish_mutate_handshake_cb;
+
+    return 1;
+}
+
+/*
+ * send s->init_buf in records of type 'type' (SSL3_RT_HANDSHAKE or
+ * SSL3_RT_CHANGE_CIPHER_SPEC)
+ */
+extern "C" int ssl3_do_write(SSL_CONNECTION *s, uint8_t type)
+{
+    int ret;
+    size_t written = 0;
+    SSL *ssl = (&(s)->ssl);
+    SSL *ussl = ((s)->user_ssl);
+
+    /*
+     * If we're running the test suite then we may need to mutate the message
+     * we've been asked to write. Does not happen in normal operation.
+     */
+    if (s->statem.mutate_handshake_cb != nullptr
+        && !s->statem.write_in_progress
+        && type == 22
+        && s->init_num >= 4) {
+        unsigned char *msg;
+        size_t msglen;
+
+        if (!s->statem.mutate_handshake_cb((unsigned char *)s->init_buf->data,
+                s->init_num,
+                &msg, &msglen,
+                s->statem.mutatearg))
+            return -1;
+        if (msglen < 4
+            || !BUF_MEM_grow(s->init_buf, msglen))
+            return -1;
+        memcpy(s->init_buf->data, msg, msglen);
+        s->init_num = msglen;
+        s->init_msg = s->init_buf->data + 4;
+        s->statem.finish_mutate_handshake_cb(s->statem.mutatearg);
+        s->statem.write_in_progress = 1;
+    }
+
+    ret = ssl3_write_bytes(ssl, type, &s->init_buf->data[s->init_off],
+        s->init_num, &written);
+    if (ret <= 0)
+        return -1;
+    if (type == 22)
+        /*
+         * should not be done for 'Hello Request's, but in that case we'll
+         * ignore the result anyway
+         * TLS1.3 KeyUpdate and NewSessionTicket do not need to be added
+         */
+        if (!(!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)
+            || (s->statem.hand_state != TLS_ST_SW_SESSION_TICKET
+                && s->statem.hand_state != TLS_ST_CW_KEY_UPDATE
+                && s->statem.hand_state != TLS_ST_SW_KEY_UPDATE))
+            if (!ssl3_finish_mac(s,
+                    (unsigned char *)&s->init_buf->data[s->init_off],
+                    written))
+                return -1;
+    if (written == s->init_num) {
+        s->statem.write_in_progress = 0;
+        if (s->msg_callback)
+            s->msg_callback(1, s->version, type, s->init_buf->data,
+                (size_t)(s->init_off + s->init_num), ussl,
+                s->msg_callback_arg);
+        return 1;
+    }
+    s->init_off += written;
+    s->init_num -= written;
+    return 0;
+}
+
+extern "C" int tls_close_construct_packet(SSL_CONNECTION *s, WPACKET *pkt, int htype)
+{
+    size_t msglen;
+
+    if ((htype != 0x0101 && !WPACKET_close(pkt))
+        || !WPACKET_get_length(pkt, &msglen)
+        || msglen > INT_MAX)
+        return 0;
+    s->init_num = (int)msglen;
+    s->init_off = 0;
+
+    return 1;
+}
+
+extern "C" int tls_setup_handshake(SSL_CONNECTION *s)
+{
+    int ver_min, ver_max, ok;
+    SSL *ssl = (&(s)->ssl);
+    SSL_CTX *sctx = ((s)->ssl.ctx);
+
+    if (!ssl3_init_finished_mac(s)) {
+        /* SSLfatal() already called */
+        return 0;
+    }
+
+    /* Reset any extension flags */
+    memset(s->ext.extflags, 0, sizeof(s->ext.extflags));
+
+    if (ssl_get_min_max_version(s, &ver_min, &ver_max, nullptr) != 0) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 155, "tls_setup_handshake"),          ossl_statem_fatal)((s), (70), (191), nullptr);
+        return 0;
+    }
+
+    /* Sanity check that we have MD5-SHA1 if we need it */
+    if (sctx->ssl_digest_methods[9] == nullptr) {
+        int negotiated_minversion;
+        int md5sha1_needed_maxversion = ((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)
+            ? 0xFEFF
+            : 0x0302;
+
+        /* We don't have MD5-SHA1 - do we need it? */
+        if (ssl_version_cmp(s, ver_max, md5sha1_needed_maxversion) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 168, "tls_setup_handshake"),          ossl_statem_fatal)(s, 40,
+                297,
+                "The max supported SSL/TLS version needs the"
+                " MD5-SHA1 digest but it is not available"
+                " in the loaded providers. Use (D)TLSv1.2 or"
+                " above, or load different providers");
+            return 0;
+        }
+
+        ok = 1;
+
+        /* Don't allow TLSv1.1 or below to be negotiated */
+        negotiated_minversion = ((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) ? 0xFEFD : 0x0303;
+        if (ssl_version_cmp(s, ver_min, negotiated_minversion) < 0)
+            ok = SSL_ctrl(ssl, 123, negotiated_minversion, nullptr);
+        if (!ok) {
+            /* Shouldn't happen */
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 185, "tls_setup_handshake"),          ossl_statem_fatal)((s), (40), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return 0;
+        }
+    }
+
+    ok = 0;
+    if (s->server) {
+        struct stack_st_SSL_CIPHER *ciphers = SSL_get_ciphers(ssl);
+        int i;
+
+        /*
+         * Sanity check that the maximum version we accept has ciphers
+         * enabled. For clients we do this check during construction of the
+         * ClientHello.
+         */
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_SSL_CIPHER_sk_type(ciphers)); i++) {
+            const SSL_CIPHER *c = ((const SSL_CIPHER *)OPENSSL_sk_value(ossl_check_const_SSL_CIPHER_sk_type(ciphers), (i)));
+            int cipher_minprotover = ((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)
+                ? c->min_dtls
+                : c->min_tls;
+            int cipher_maxprotover = ((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)
+                ? c->max_dtls
+                : c->max_tls;
+
+            if (ssl_version_cmp(s, ver_max, cipher_minprotover) >= 0
+                && ssl_version_cmp(s, ver_max, cipher_maxprotover) <= 0) {
+                ok = 1;
+                break;
+            }
+        }
+        if (!ok) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 216, "tls_setup_handshake"),          ossl_statem_fatal)(s, 40,
+                181,
+                "No ciphers enabled for max supported "
+                "SSL/TLS version");
+            return 0;
+        }
+        if (((s)->s3.tmp.finish_md_len == 0 || (s)->s3.tmp.peer_finish_md_len == 0)) {
+            /* N.B. s->session_ctx == s->ctx here */
+            ssl_tsan_counter(s->session_ctx, &s->session_ctx->stats.sess_accept);
+        } else {
+            /* N.B. s->ctx may not equal s->session_ctx */
+            ssl_tsan_counter(sctx, &sctx->stats.sess_accept_renegotiate);
+
+            s->s3.tmp.cert_request = 0;
+        }
+    } else {
+        if (((s)->s3.tmp.finish_md_len == 0 || (s)->s3.tmp.peer_finish_md_len == 0))
+            ssl_tsan_counter(s->session_ctx, &s->session_ctx->stats.sess_connect);
+        else
+            ssl_tsan_counter(s->session_ctx,
+                &s->session_ctx->stats.sess_connect_renegotiate);
+
+        /* mark client_random uninitialized */
+        memset(s->s3.client_random, 0, sizeof(s->s3.client_random));
+        s->hit = 0;
+
+        s->s3.tmp.cert_req = 0;
+
+        if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8))
+            s->statem.use_timer = 1;
+    }
+
+    return 1;
+}
+
+/*
+ * Size of the to-be-signed TLS13 data, without the hash size itself:
+ * 64 bytes of value 32, 33 context bytes, 1 byte separator
+ */
+private const auto TLS13_TBS_START_SIZE = 64;
+private const auto TLS13_TBS_PREAMBLE_SIZE = (TLS13_TBS_START_SIZE + 33 + 1);
+
+private int get_cert_verify_tbs_data(SSL_CONNECTION *s, unsigned char *tls13tbs,
+    void **hdata, size_t *hdatalen)
+{
+    /* ASCII: "TLS 1.3, server CertificateVerify", in hex for EBCDIC compatibility */
+    static const char servercontext[] = "\x54\x4c\x53\x20\x31\x2e\x33\x2c\x20\x73\x65\x72"
+                                        "\x76\x65\x72\x20\x43\x65\x72\x74\x69\x66\x69\x63\x61\x74\x65\x56\x65\x72\x69\x66\x79";
+    /* ASCII: "TLS 1.3, client CertificateVerify", in hex for EBCDIC compatibility */
+    static const char clientcontext[] = "\x54\x4c\x53\x20\x31\x2e\x33\x2c\x20\x63\x6c\x69"
+                                        "\x65\x6e\x74\x20\x43\x65\x72\x74\x69\x66\x69\x63\x61\x74\x65\x56\x65\x72\x69\x66\x79";
+
+    if ((!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)) {
+        size_t hashlen;
+
+        /* Set the first 64 bytes of to-be-signed data to octet 32 */
+        memset(tls13tbs, 32, TLS13_TBS_START_SIZE);
+        /* This copies the 33 bytes of context plus the 0 separator byte */
+        if (s->statem.hand_state == TLS_ST_CR_CERT_VRFY
+            || s->statem.hand_state == TLS_ST_SW_CERT_VRFY)
+            strcpy((char *)tls13tbs + TLS13_TBS_START_SIZE, servercontext);
+        else
+            strcpy((char *)tls13tbs + TLS13_TBS_START_SIZE, clientcontext);
+
+        /*
+         * If we're currently reading then we need to use the saved handshake
+         * hash value. We can't use the current handshake hash state because
+         * that includes the CertVerify itself.
+         */
+        if (s->statem.hand_state == TLS_ST_CR_CERT_VRFY
+            || s->statem.hand_state == TLS_ST_SR_CERT_VRFY) {
+            memcpy(tls13tbs + TLS13_TBS_PREAMBLE_SIZE, s->cert_verify_hash,
+                s->cert_verify_hash_len);
+            hashlen = s->cert_verify_hash_len;
+        } else if (!ssl_handshake_hash(s, tls13tbs + TLS13_TBS_PREAMBLE_SIZE,
+                       64, &hashlen)) {
+            /* SSLfatal() already called */
+            return 0;
+        }
+
+        *hdata = tls13tbs;
+        *hdatalen = TLS13_TBS_PREAMBLE_SIZE + hashlen;
+    } else {
+        size_t retlen;
+        long retlen_l;
+
+        retlen = retlen_l = BIO_ctrl(s->s3.handshake_buffer, 3, 0, (char *)(hdata));
+        if (retlen_l <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 304, "get_cert_verify_tbs_data"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return 0;
+        }
+        *hdatalen = retlen;
+    }
+
+    return 1;
+}
+
+extern "C" CON_FUNC_RETURN tls_construct_cert_verify(SSL_CONNECTION *s, WPACKET *pkt)
+{
+    EVP_PKEY *pkey = nullptr;
+    const EVP_MD *md = nullptr;
+    EVP_MD_CTX *mctx = nullptr;
+    EVP_PKEY_CTX *pctx = nullptr;
+    size_t hdatalen = 0, siglen = 0;
+    void *hdata;
+    unsigned char *sig = nullptr;
+    unsigned char tls13tbs[TLS13_TBS_PREAMBLE_SIZE + 64];
+    const SIGALG_LOOKUP *lu = s->s3.tmp.sigalg;
+    SSL_CTX *sctx = ((s)->ssl.ctx);
+
+    if (lu == nullptr || s->s3.tmp.cert == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 327, "tls_construct_cert_verify"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+    pkey = s->s3.tmp.cert->privatekey;
+
+    if (pkey == nullptr || !tls1_lookup_md(sctx, lu, &md)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 333, "tls_construct_cert_verify"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    mctx = EVP_MD_CTX_new();
+    if (mctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 339, "tls_construct_cert_verify"),          ossl_statem_fatal)((s), (80), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    /* Get the data to be signed */
+    if (!get_cert_verify_tbs_data(s, tls13tbs, &hdata, &hdatalen)) {
+        /* SSLfatal() already called */
+        goto err;
+    }
+
+    if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x2) && !WPACKET_put_bytes__((pkt), (lu->sigalg), 2)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 350, "tls_construct_cert_verify"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    if (EVP_DigestSignInit_ex(mctx, &pctx,
+            md == nullptr ? nullptr : EVP_MD_get0_name(md),
+            sctx->libctx, sctx->propq, pkey,
+            nullptr)
+        <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 359, "tls_construct_cert_verify"),          ossl_statem_fatal)((s), (80), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (lu->sig == 912) {
+        if (EVP_PKEY_CTX_set_rsa_padding(pctx, 6) <= 0
+            || EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx,
+                   -1)
+                <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 368, "tls_construct_cert_verify"),          ossl_statem_fatal)((s), (80), ((6         | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    }
+    if (s->version == 0x0300) {
+        /*
+         * Here we use EVP_DigestSignUpdate followed by EVP_DigestSignFinal
+         * in order to add the EVP_CTRL_SSL3_MASTER_SECRET call between them.
+         */
+        if (EVP_DigestSignUpdate(mctx, hdata, hdatalen) <= 0
+            || EVP_MD_CTX_ctrl(mctx, 0x1d,
+                   (int)s->session->master_key_length,
+                   s->session->master_key)
+                <= 0
+            || EVP_DigestSignFinal(mctx, nullptr, &siglen) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 384, "tls_construct_cert_verify"),          ossl_statem_fatal)((s), (80), ((6         | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        sig = (unsigned char*)CRYPTO_malloc(siglen, "statem_lib.c", 387);
+        if (sig == nullptr
+            || EVP_DigestSignFinal(mctx, sig, &siglen) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 390, "tls_construct_cert_verify"),          ossl_statem_fatal)((s), (80), ((6         | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    } else {
+        /*
+         * Here we *must* use EVP_DigestSign() because Ed25519/Ed448 does not
+         * support streaming via EVP_DigestSignUpdate/EVP_DigestSignFinal
+         */
+        if (EVP_DigestSign(mctx, nullptr, &siglen, (const unsigned char*)hdata, hdatalen) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 399, "tls_construct_cert_verify"),          ossl_statem_fatal)((s), (80), ((6         | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        sig = (unsigned char*)CRYPTO_malloc(siglen, "statem_lib.c", 402);
+        if (sig == nullptr
+            || EVP_DigestSign(mctx, sig, &siglen, (const unsigned char*)hdata, hdatalen) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 405, "tls_construct_cert_verify"),          ossl_statem_fatal)((s), (80), ((6         | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    }
+
+    {
+        int pktype = lu->sig;
+
+        if (pktype == 811
+            || pktype == 979
+            || pktype == 980)
+            BUF_reverse(sig, nullptr, siglen);
+    }
+
+    if (!WPACKET_sub_memcpy__((pkt), (sig), (siglen), 2)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 422, "tls_construct_cert_verify"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    /* Digest cached records and discard handshake buffer */
+    if (!ssl3_digest_cached_records(s, 0)) {
+        /* SSLfatal() already called */
+        goto err;
+    }
+
+    CRYPTO_free(sig, "statem_lib.c", 432);
+    EVP_MD_CTX_free(mctx);
+    return CON_FUNC_SUCCESS;
+err:
+    CRYPTO_free(sig, "statem_lib.c", 436);
+    EVP_MD_CTX_free(mctx);
+    return CON_FUNC_ERROR;
+}
+
+extern "C" MSG_PROCESS_RETURN tls_process_cert_verify(SSL_CONNECTION *s, PACKET *pkt)
+{
+    EVP_PKEY *pkey = nullptr;
+    const unsigned char *data;
+    unsigned char *gost_data = nullptr;
+    MSG_PROCESS_RETURN ret = MSG_PROCESS_ERROR;
+    int j;
+    unsigned int len;
+    const EVP_MD *md = nullptr;
+    size_t hdatalen = 0;
+    void *hdata;
+    unsigned char tls13tbs[TLS13_TBS_PREAMBLE_SIZE + 64];
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    EVP_PKEY_CTX *pctx = nullptr;
+    SSL_CTX *sctx = ((s)->ssl.ctx);
+
+    if (mctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 460, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (80), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    pkey = tls_get_peer_pkey(s);
+    if (pkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 466, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    if (ssl_cert_lookup_by_pkey(pkey, nullptr, sctx) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 471, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (47), (220), nullptr);
+        goto err;
+    }
+
+    if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x2)) {
+        unsigned int sigalg;
+
+        if (!PACKET_get_net_2(pkt, &sigalg)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 480, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (50), (240), nullptr);
+            goto err;
+        }
+        if (tls12_check_peer_sigalg(s, sigalg, pkey) <= 0) {
+            /* SSLfatal() already called */
+            goto err;
+        }
+    } else if (!tls1_set_peer_legacy_sigalg(s, pkey)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 488, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (80), (333), nullptr);
+        goto err;
+    }
+
+    if (!tls1_lookup_md(sctx, s->s3.tmp.peer_sigalg, &md)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 494, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x2))
+        ((void)0);
+
+    /* Check for broken implementations of GOST ciphersuites */
+    /*
+     * If key is GOST and len is exactly 64 or 128, it is signature without
+     * length field (CryptoPro implementations at least till TLS 1.2)
+     */
+    if (!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x2)
+        && ((PACKET_remaining(pkt) == 64
+                && (EVP_PKEY_get_id(pkey) == 811
+                    || EVP_PKEY_get_id(pkey) == 979))
+            || (PACKET_remaining(pkt) == 128
+                && EVP_PKEY_get_id(pkey) == 980))) {
+        len = PACKET_remaining(pkt);
+    } else
+        if (!PACKET_get_net_2(pkt, &len)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 518, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (50), (159), nullptr);
+        goto err;
+    }
+
+    if (!PACKET_get_bytes(pkt, &data, len)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 523, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (50), (159), nullptr);
+        goto err;
+    }
+    if (PACKET_remaining(pkt) != 0) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 527, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (50), (159), nullptr);
+        goto err;
+    }
+
+    if (!get_cert_verify_tbs_data(s, tls13tbs, &hdata, &hdatalen)) {
+        /* SSLfatal() already called */
+        goto err;
+    }
+
+    ((void)0);
+
+    if (EVP_DigestVerifyInit_ex(mctx, &pctx,
+            md == nullptr ? nullptr : EVP_MD_get0_name(md),
+            sctx->libctx, sctx->propq, pkey,
+            nullptr)
+        <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 544, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (80), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    {
+        int pktype = EVP_PKEY_get_id(pkey);
+        if (pktype == 811
+            || pktype == 979
+            || pktype == 980) {
+            if ((gost_data = (unsigned char*)CRYPTO_malloc(len, "statem_lib.c", 553)) == nullptr)
+                goto err;
+            BUF_reverse(gost_data, data, len);
+            data = gost_data;
+        }
+    }
+
+    if ((s->s3.tmp.peer_sigalg != nullptr && s->s3.tmp.peer_sigalg->sig == 912)) {
+        if (EVP_PKEY_CTX_set_rsa_padding(pctx, 6) <= 0
+            || EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx,
+                   -1)
+                <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 566, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (80), ((6         | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    }
+    if (s->version == 0x0300) {
+        if (EVP_DigestVerifyUpdate(mctx, hdata, hdatalen) <= 0
+            || EVP_MD_CTX_ctrl(mctx, 0x1d,
+                   (int)s->session->master_key_length,
+                   s->session->master_key)
+                <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 576, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (80), ((6         | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        if (EVP_DigestVerifyFinal(mctx, data, len) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 580, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (51), (123), nullptr);
+            goto err;
+        }
+    } else {
+        j = EVP_DigestVerify(mctx, data, len, (const unsigned char*)hdata, hdatalen);
+        if (j <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 591, "tls_process_cert_verify"),          ossl_statem_fatal)((s), (51), (123), nullptr);
+            goto err;
+        }
+    }
+
+    /*
+     * In TLSv1.3 on the client side we make sure we prepare the client
+     * certificate after the CertVerify instead of when we get the
+     * CertificateRequest. This is because in TLSv1.3 the CertificateRequest
+     * comes *before* the Certificate message. In TLSv1.2 it comes after. We
+     * want to make sure that SSL_get1_peer_certificate() will return the actual
+     * server certificate from the client_cert_cb callback.
+     */
+    if (!s->server && (!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000) && s->s3.tmp.cert_req == 1)
+        ret = MSG_PROCESS_CONTINUE_PROCESSING;
+    else
+        ret = MSG_PROCESS_CONTINUE_READING;
+err:
+    BIO_free(s->s3.handshake_buffer);
+    s->s3.handshake_buffer = nullptr;
+    EVP_MD_CTX_free(mctx);
+    CRYPTO_free(gost_data, "statem_lib.c", 613);
+    return ret;
+}
+
+extern "C" CON_FUNC_RETURN tls_construct_finished(SSL_CONNECTION *s, WPACKET *pkt)
+{
+    size_t finish_md_len;
+    const char *sender;
+    size_t slen;
+    SSL *ssl = (&(s)->ssl);
+
+    /* This is a real handshake so make sure we clean it up at the end */
+    if (!s->server && s->post_handshake_auth != SSL_PHA_REQUESTED)
+        s->statem.cleanuphand = 1;
+
+    /*
+     * If we attempted to write early data or we're in middlebox compat mode
+     * then we deferred changing the handshake write keys to the last possible
+     * moment. If we didn't already do this when we sent the client certificate
+     * then we need to do it now.
+     */
+    if ((!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)
+        && !s->server
+        && !(((s)->s3.flags & 0x2000) != 0)
+        && (s->early_data_state != SSL_EARLY_DATA_NONE
+            || (s->options & ((uint64_t)1 << (uint64_t)20)) != 0)
+        && s->s3.tmp.cert_req == 0
+        && (!ssl->method->ssl3_enc->change_cipher_state(s,
+            0x080 | (0x010 | 0x002)))) {
+        /* SSLfatal() already called */
+        return CON_FUNC_ERROR;
+    }
+
+    if (s->server) {
+        sender = ssl->method->ssl3_enc->server_finished_label;
+        slen = ssl->method->ssl3_enc->server_finished_label_len;
+    } else {
+        sender = ssl->method->ssl3_enc->client_finished_label;
+        slen = ssl->method->ssl3_enc->client_finished_label_len;
+    }
+
+    finish_md_len = ssl->method->ssl3_enc->final_finish_mac(s,
+        sender, slen,
+        s->s3.tmp.finish_md);
+    if (finish_md_len == 0) {
+        /* SSLfatal() already called */
+        return CON_FUNC_ERROR;
+    }
+
+    s->s3.tmp.finish_md_len = finish_md_len;
+
+    if (!WPACKET_memcpy(pkt, s->s3.tmp.finish_md, finish_md_len)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 667, "tls_construct_finished"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return CON_FUNC_ERROR;
+    }
+
+    /*
+     * Log the master secret, if logging is enabled. We don't log it for
+     * TLSv1.3: there's a different key schedule for that.
+     */
+    if (!(!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)
+        && !ssl_log_secret(s, "CLIENT_RANDOM", s->session->master_key,
+            s->session->master_key_length)) {
+        /* SSLfatal() already called */
+        return CON_FUNC_ERROR;
+    }
+
+    /*
+     * Copy the finished so we can use it for renegotiation checks
+     */
+    if (!__builtin_expect(!!((finish_md_len <= 64) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 686, "tls_construct_finished"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return CON_FUNC_ERROR;
+    }
+    if (!s->server) {
+        memcpy(s->s3.previous_client_finished, s->s3.tmp.finish_md,
+            finish_md_len);
+        s->s3.previous_client_finished_len = finish_md_len;
+    } else {
+        memcpy(s->s3.previous_server_finished, s->s3.tmp.finish_md,
+            finish_md_len);
+        s->s3.previous_server_finished_len = finish_md_len;
+    }
+
+    return CON_FUNC_SUCCESS;
+}
+
+extern "C" CON_FUNC_RETURN tls_construct_key_update(SSL_CONNECTION *s, WPACKET *pkt)
+{
+    if (!WPACKET_put_bytes__((pkt), (s->key_update), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 705, "tls_construct_key_update"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return CON_FUNC_ERROR;
+    }
+
+    s->key_update = -1;
+    return CON_FUNC_SUCCESS;
+}
+
+extern "C" MSG_PROCESS_RETURN tls_process_key_update(SSL_CONNECTION *s, PACKET *pkt)
+{
+    unsigned int updatetype;
+
+    /*
+     * A KeyUpdate message signals a key change so the end of the message must
+     * be on a record boundary.
+     */
+    if (RECORD_LAYER_processed_read_pending(&s->rlayer)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 722, "tls_process_key_update"),          ossl_statem_fatal)((s), (10), (182), nullptr);
+        return MSG_PROCESS_ERROR;
+    }
+
+    if (!PACKET_get_1(pkt, &updatetype)
+        || PACKET_remaining(pkt) != 0) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 728, "tls_process_key_update"),          ossl_statem_fatal)((s), (50), (122), nullptr);
+        return MSG_PROCESS_ERROR;
+    }
+
+    /*
+     * There are only two defined key update types. Fail if we get a value we
+     * didn't recognise.
+     */
+    if (updatetype != 0
+        && updatetype != 1) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 738, "tls_process_key_update"),          ossl_statem_fatal)((s), (47), (122), nullptr);
+        return MSG_PROCESS_ERROR;
+    }
+
+    /*
+     * If we get a request for us to update our sending keys too then, we need
+     * to additionally send a KeyUpdate message. However that message should
+     * not also request an update (otherwise we get into an infinite loop).
+     */
+    if (updatetype == 1)
+        s->key_update = 0;
+
+    if (!tls13_update_key(s, 0)) {
+        /* SSLfatal() already called */
+        return MSG_PROCESS_ERROR;
+    }
+
+    return MSG_PROCESS_FINISHED_READING;
+}
+
+/*
+ * ssl3_take_mac calculates the Finished MAC for the handshakes messages seen
+ * to far.
+ */
+extern "C" int ssl3_take_mac(SSL_CONNECTION *s)
+{
+    const char *sender;
+    size_t slen;
+    SSL *ssl = (&(s)->ssl);
+
+    if (!s->server) {
+        sender = ssl->method->ssl3_enc->server_finished_label;
+        slen = ssl->method->ssl3_enc->server_finished_label_len;
+    } else {
+        sender = ssl->method->ssl3_enc->client_finished_label;
+        slen = ssl->method->ssl3_enc->client_finished_label_len;
+    }
+
+    s->s3.tmp.peer_finish_md_len = ssl->method->ssl3_enc->final_finish_mac(s, sender, slen,
+        s->s3.tmp.peer_finish_md);
+
+    if (s->s3.tmp.peer_finish_md_len == 0) {
+        /* SSLfatal() already called */
+        return 0;
+    }
+
+    return 1;
+}
+
+extern "C" MSG_PROCESS_RETURN tls_process_change_cipher_spec(SSL_CONNECTION *s,
+    PACKET *pkt)
+{
+    size_t remain;
+
+    remain = PACKET_remaining(pkt);
+    /*
+     * 'Change Cipher Spec' is just a single byte, which should already have
+     * been consumed by ssl_get_message() so there should be no bytes left,
+     * unless we're using DTLS1_BAD_VER, which has an extra 2 bytes
+     */
+    if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
+        if ((s->version == 0x0100
+                && remain != 1 + 1)
+            || (s->version != 0x0100
+                && remain != 1 - 1)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 803, "tls_process_change_cipher_spec"),          ossl_statem_fatal)((s), (50), (103), nullptr);
+            return MSG_PROCESS_ERROR;
+        }
+    } else {
+        if (remain != 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 808, "tls_process_change_cipher_spec"),          ossl_statem_fatal)((s), (50), (103), nullptr);
+            return MSG_PROCESS_ERROR;
+        }
+    }
+
+    /* Check we have a cipher to change to */
+    if (s->s3.tmp.new_cipher == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 815, "tls_process_change_cipher_spec"),          ossl_statem_fatal)((s), (10), (133), nullptr);
+        return MSG_PROCESS_ERROR;
+    }
+
+    s->s3.change_cipher_spec = 1;
+    if (!ssl3_do_change_cipher_spec(s)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 821, "tls_process_change_cipher_spec"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return MSG_PROCESS_ERROR;
+    }
+
+    if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
+        if (s->version == 0x0100)
+            s->d1->handshake_read_seq++;
+    }
+
+    return MSG_PROCESS_CONTINUE_READING;
+}
+
+extern "C" MSG_PROCESS_RETURN tls_process_finished(SSL_CONNECTION *s, PACKET *pkt)
+{
+    size_t md_len;
+    SSL *ssl = (&(s)->ssl);
+    int was_first = ((s)->s3.tmp.finish_md_len == 0 || (s)->s3.tmp.peer_finish_md_len == 0);
+    int ok;
+
+    /* This is a real handshake so make sure we clean it up at the end */
+    if (s->server) {
+        /*
+         * To get this far we must have read encrypted data from the client. We
+         * no longer tolerate unencrypted alerts. This is ignored if less than
+         * TLSv1.3
+         */
+        if (s->rlayer.rrlmethod->set_plain_alerts != nullptr)
+            s->rlayer.rrlmethod->set_plain_alerts(s->rlayer.rrl, 0);
+        if (s->post_handshake_auth != SSL_PHA_REQUESTED)
+            s->statem.cleanuphand = 1;
+        if ((!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)
+            && !tls13_save_handshake_digest_for_pha(s)) {
+            /* SSLfatal() already called */
+            return MSG_PROCESS_ERROR;
+        }
+    }
+
+    /*
+     * In TLSv1.3 a Finished message signals a key change so the end of the
+     * message must be on a record boundary.
+     */
+    if ((!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)
+        && RECORD_LAYER_processed_read_pending(&s->rlayer)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 874, "tls_process_finished"),          ossl_statem_fatal)((s), (10), (182), nullptr);
+        return MSG_PROCESS_ERROR;
+    }
+
+    /* If this occurs, we have missed a message */
+    if (!(!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000) && !s->s3.change_cipher_spec) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 880, "tls_process_finished"),          ossl_statem_fatal)((s), (10), (154), nullptr);
+        return MSG_PROCESS_ERROR;
+    }
+    s->s3.change_cipher_spec = 0;
+
+    md_len = s->s3.tmp.peer_finish_md_len;
+
+    if (md_len != PACKET_remaining(pkt)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 888, "tls_process_finished"),          ossl_statem_fatal)((s), (50), (111), nullptr);
+        return MSG_PROCESS_ERROR;
+    }
+
+    ok = CRYPTO_memcmp(PACKET_data(pkt), s->s3.tmp.peer_finish_md,
+        md_len);
+    if (ok != 0) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 902, "tls_process_finished"),          ossl_statem_fatal)((s), (51), (149), nullptr);
+        return MSG_PROCESS_ERROR;
+    }
+
+    /*
+     * Copy the finished so we can use it for renegotiation checks
+     */
+    if (!__builtin_expect(!!((md_len <= 64) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 910, "tls_process_finished"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return MSG_PROCESS_ERROR;
+    }
+    if (s->server) {
+        memcpy(s->s3.previous_client_finished, s->s3.tmp.peer_finish_md,
+            md_len);
+        s->s3.previous_client_finished_len = md_len;
+    } else {
+        memcpy(s->s3.previous_server_finished, s->s3.tmp.peer_finish_md,
+            md_len);
+        s->s3.previous_server_finished_len = md_len;
+    }
+
+    /*
+     * In TLS1.3 we also have to change cipher state and do any final processing
+     * of the initial server flight (if we are a client)
+     */
+    if ((!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)) {
+        if (s->server) {
+            if (s->post_handshake_auth != SSL_PHA_REQUESTED && !ssl->method->ssl3_enc->change_cipher_state(s, 0x100 | (0x020 | 0x001))) {
+                /* SSLfatal() already called */
+                return MSG_PROCESS_ERROR;
+            }
+        } else {
+            /* TLS 1.3 gets the secret size from the handshake md */
+            size_t dummy;
+            if (!ssl->method->ssl3_enc->generate_master_secret(s,
+                    s->master_secret, s->handshake_secret, 0,
+                    &dummy)) {
+                /* SSLfatal() already called */
+                return MSG_PROCESS_ERROR;
+            }
+            if (!tls13_store_server_finished_hash(s)) {
+                /* SSLfatal() already called */
+                return MSG_PROCESS_ERROR;
+            }
+
+            /*
+             * For non-QUIC we set up the client's app data read keys now, so
+             * that we can go straight into reading 0.5RTT data from the server.
+             * For QUIC we don't do that, and instead defer setting up the keys
+             * until after we have set up the write keys in order to ensure that
+             * write keys are always set up before read keys (so that if we read
+             * a message we have the correct keys in place to ack it)
+             */
+            if (!(((s)->s3.flags & 0x2000) != 0)
+                && !ssl->method->ssl3_enc->change_cipher_state(s,
+                    0x100 | (0x010 | 0x001))) {
+                /* SSLfatal() already called */
+                return MSG_PROCESS_ERROR;
+            }
+            if (!tls_process_initial_server_flight(s)) {
+                /* SSLfatal() already called */
+                return MSG_PROCESS_ERROR;
+            }
+        }
+    }
+
+    if (was_first
+        && !((s)->s3.tmp.finish_md_len == 0 || (s)->s3.tmp.peer_finish_md_len == 0)
+        && s->rlayer.rrlmethod->set_first_handshake != nullptr)
+        s->rlayer.rrlmethod->set_first_handshake(s->rlayer.rrl, 0);
+
+    return MSG_PROCESS_FINISHED_READING;
+}
+
+extern "C" CON_FUNC_RETURN tls_construct_change_cipher_spec(SSL_CONNECTION *s, WPACKET *pkt)
+{
+    if (!WPACKET_put_bytes__((pkt), (1), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 979, "tls_construct_change_cipher_spec"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return CON_FUNC_ERROR;
+    }
+
+    return CON_FUNC_SUCCESS;
+}
+
+/* Add a certificate to the WPACKET */
+private int ssl_add_cert_to_wpacket(SSL_CONNECTION *s, WPACKET *pkt,
+    X509 *x, int chain, int for_comp)
+{
+    int len;
+    unsigned char *outbytes;
+    int context = 0x01000;
+
+    if (for_comp)
+        context |= 0x08000;
+
+    len = i2d_X509(x, nullptr);
+    if (len < 0) {
+        if (!for_comp)
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1000, "ssl_add_cert_to_wpacket"),          ossl_statem_fatal)((s), (80), ((7         | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    if (!WPACKET_sub_allocate_bytes__((pkt), (len), (&outbytes), 3)
+        || i2d_X509(x, &outbytes) != len) {
+        if (!for_comp)
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1006, "ssl_add_cert_to_wpacket"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (((!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000) || for_comp)
+        && !tls_construct_extensions(s, pkt, context, x, chain)) {
+        /* SSLfatal() already called */
+        return 0;
+    }
+
+    return 1;
+}
+
+/* Add certificate chain to provided WPACKET */
+private int ssl_add_cert_chain(SSL_CONNECTION *s, WPACKET *pkt, CERT_PKEY *cpk, int for_comp)
+{
+    int i, chain_count;
+    X509 *x;
+    struct stack_st_X509 *extra_certs;
+    struct stack_st_X509 *chain = nullptr;
+    X509_STORE *chain_store;
+    SSL_CTX *sctx = ((s)->ssl.ctx);
+
+    if (cpk == nullptr || cpk->x509 == nullptr)
+        return 1;
+
+    x = cpk->x509;
+
+    /*
+     * If we have a certificate specific chain use it, else use parent ctx.
+     */
+    if (cpk->chain != nullptr)
+        extra_certs = cpk->chain;
+    else
+        extra_certs = sctx->extra_certs;
+
+    if ((s->mode & 0x00000008U) || extra_certs)
+        chain_store = nullptr;
+    else if (s->cert->chain_store)
+        chain_store = s->cert->chain_store;
+    else
+        chain_store = sctx->cert_store;
+
+    if (chain_store != nullptr) {
+        X509_STORE_CTX *xs_ctx = X509_STORE_CTX_new_ex(sctx->libctx,
+            sctx->propq);
+
+        if (xs_ctx == nullptr) {
+            if (!for_comp)
+                (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1055, "ssl_add_cert_chain"),          ossl_statem_fatal)((s), (80), ((11          | (0x2 << 18L))), nullptr);
+            return 0;
+        }
+        if (!X509_STORE_CTX_init(xs_ctx, chain_store, x, nullptr)) {
+            X509_STORE_CTX_free(xs_ctx);
+            if (!for_comp)
+                (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1061, "ssl_add_cert_chain"),          ossl_statem_fatal)((s), (80), ((11          | (0x2 << 18L))), nullptr);
+            return 0;
+        }
+        /*
+         * It is valid for the chain not to be complete (because normally we
+         * don't include the root cert in the chain). Therefore we deliberately
+         * ignore the error return from this call. We're not actually verifying
+         * the cert - we're just building as much of the chain as we can
+         */
+        (void)X509_verify_cert(xs_ctx);
+        /* Don't leave errors in the queue */
+        ERR_clear_error();
+        chain = X509_STORE_CTX_get0_chain(xs_ctx);
+        i = ssl_security_cert_chain(s, chain, nullptr);
+        if (i != 1) {
+            X509_STORE_CTX_free(xs_ctx);
+            if (!for_comp)
+                (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1084, "ssl_add_cert_chain"),          ossl_statem_fatal)((s), (80), (i), nullptr);
+            return 0;
+        }
+        chain_count = OPENSSL_sk_num(ossl_check_const_X509_sk_type(chain));
+        for (i = 0; i < chain_count; i++) {
+            x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(chain), (i)));
+
+            if (!ssl_add_cert_to_wpacket(s, pkt, x, i, for_comp)) {
+                /* SSLfatal() already called */
+                X509_STORE_CTX_free(xs_ctx);
+                return 0;
+            }
+        }
+        X509_STORE_CTX_free(xs_ctx);
+    } else {
+        i = ssl_security_cert_chain(s, extra_certs, x);
+        if (i != 1) {
+            if (!for_comp)
+                (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1102, "ssl_add_cert_chain"),          ossl_statem_fatal)((s), (80), (i), nullptr);
+            return 0;
+        }
+        if (!ssl_add_cert_to_wpacket(s, pkt, x, 0, for_comp)) {
+            /* SSLfatal() already called */
+            return 0;
+        }
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(extra_certs)); i++) {
+            x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(extra_certs), (i)));
+            if (!ssl_add_cert_to_wpacket(s, pkt, x, i + 1, for_comp)) {
+                /* SSLfatal() already called */
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+extern "C" EVP_PKEY *tls_get_peer_pkey(const SSL_CONNECTION *sc)
+{
+    if (sc->session->peer_rpk != nullptr)
+        return sc->session->peer_rpk;
+    if (sc->session->peer != nullptr)
+        return X509_get0_pubkey(sc->session->peer);
+    return nullptr;
+}
+
+extern "C" int tls_process_rpk(SSL_CONNECTION *sc, PACKET *pkt, EVP_PKEY **peer_rpk)
+{
+    EVP_PKEY *pkey = nullptr;
+    int ret = 0;
+    RAW_EXTENSION *rawexts = nullptr;
+    PACKET extensions;
+    PACKET context;
+    unsigned long cert_len = 0, spki_len = 0;
+    const unsigned char *spki, *spkistart;
+    SSL_CTX *sctx = ((sc)->ssl.ctx);
+
+    /*-
+     * ----------------------------
+     * TLS 1.3 Certificate message:
+     * ----------------------------
+     * https://datatracker.ietf.org/doc/html/rfc8446#section-4.4.2
+     *
+     *   enum {
+     *       X509(0),
+     *       RawPublicKey(2),
+     *       (255)
+     *   } CertificateType;
+     *
+     *   struct {
+     *       select (certificate_type) {
+     *           case RawPublicKey:
+     *             // From RFC 7250 ASN.1_subjectPublicKeyInfo
+     *             opaque ASN1_subjectPublicKeyInfo<1..2^24-1>;
+     *
+     *           case X509:
+     *             opaque cert_data<1..2^24-1>;
+     *       };
+     *       Extension extensions<0..2^16-1>;
+     *   } CertificateEntry;
+     *
+     *   struct {
+     *       opaque certificate_request_context<0..2^8-1>;
+     *       CertificateEntry certificate_list<0..2^24-1>;
+     *   } Certificate;
+     *
+     * The client MUST send a Certificate message if and only if the server
+     * has requested client authentication via a CertificateRequest message
+     * (Section 4.3.2).  If the server requests client authentication but no
+     * suitable certificate is available, the client MUST send a Certificate
+     * message containing no certificates (i.e., with the "certificate_list"
+     * field having length 0).
+     *
+     * ----------------------------
+     * TLS 1.2 Certificate message:
+     * ----------------------------
+     * https://datatracker.ietf.org/doc/html/rfc7250#section-3
+     *
+     *   opaque ASN.1Cert<1..2^24-1>;
+     *
+     *   struct {
+     *       select(certificate_type){
+     *
+     *            // certificate type defined in this document.
+     *            case RawPublicKey:
+     *              opaque ASN.1_subjectPublicKeyInfo<1..2^24-1>;
+     *
+     *           // X.509 certificate defined in RFC 5246
+     *           case X.509:
+     *             ASN.1Cert certificate_list<0..2^24-1>;
+     *
+     *           // Additional certificate type based on
+     *           // "TLS Certificate Types" subregistry
+     *       };
+     *   } Certificate;
+     *
+     * -------------
+     * Consequently:
+     * -------------
+     * After the (TLS 1.3 only) context octet string (1 byte length + data) the
+     * Certificate message has a 3-byte length that is zero in the client to
+     * server message when the client has no RPK to send.  In that case, there
+     * are no (TLS 1.3 only) per-certificate extensions either, because the
+     * [CertificateEntry] list is empty.
+     *
+     * In the server to client direction, or when the client had an RPK to send,
+     * the TLS 1.3 message just prepends the length of the RPK+extensions,
+     * while TLS <= 1.2 sends just the RPK (octet-string).
+     *
+     * The context must be zero-length in the server to client direction, and
+     * must match the value recorded in the certificate request in the client
+     * to server direction.
+     */
+    if ((!((&(sc)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(sc)->ssl)->method->version >= 0x0304 && (&(sc)->ssl)->method->version != 0x10000)) {
+        if (!PACKET_get_length_prefixed_1(pkt, &context)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1218, "tls_process_rpk"),          ossl_statem_fatal)((sc), (50), (282), nullptr);
+            goto err;
+        }
+        if (sc->server) {
+            if (sc->pha_context == nullptr) {
+                if (PACKET_remaining(&context) != 0) {
+                    (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1224, "tls_process_rpk"),          ossl_statem_fatal)((sc), (50), (282), nullptr);
+                    goto err;
+                }
+            } else {
+                if (!PACKET_equal(&context, sc->pha_context, sc->pha_context_len)) {
+                    (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1229, "tls_process_rpk"),          ossl_statem_fatal)((sc), (50), (282), nullptr);
+                    goto err;
+                }
+            }
+        } else {
+            if (PACKET_remaining(&context) != 0) {
+                (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1235, "tls_process_rpk"),          ossl_statem_fatal)((sc), (50), (282), nullptr);
+                goto err;
+            }
+        }
+    }
+
+    if (!PACKET_get_net_3(pkt, &cert_len)
+        || PACKET_remaining(pkt) != cert_len) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1243, "tls_process_rpk"),          ossl_statem_fatal)((sc), (50), (159), nullptr);
+        goto err;
+    }
+
+    /*
+     * The list length may be zero when there is no RPK.  In the case of TLS
+     * 1.2 this is actually the RPK length, which cannot be zero as specified,
+     * but that breaks the ability of the client to decline client auth. We
+     * overload the 0 RPK length to mean "no RPK".  This interpretation is
+     * also used some other (reference?) implementations, but is not supported
+     * by the verbatim RFC7250 text.
+     */
+    if (cert_len == 0)
+        return 1;
+
+    if ((!((&(sc)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(sc)->ssl)->method->version >= 0x0304 && (&(sc)->ssl)->method->version != 0x10000)) {
+        /*
+         * With TLS 1.3, a non-empty explicit-length RPK octet-string followed
+         * by a possibly empty extension block.
+         */
+        if (!PACKET_get_net_3(pkt, &spki_len)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1264, "tls_process_rpk"),          ossl_statem_fatal)((sc), (50), (159), nullptr);
+            goto err;
+        }
+        if (spki_len == 0) {
+            /* empty RPK */
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1269, "tls_process_rpk"),          ossl_statem_fatal)((sc), (50), (349), nullptr);
+            goto err;
+        }
+    } else {
+        spki_len = cert_len;
+    }
+
+    if (!PACKET_get_bytes(pkt, &spki, spki_len)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1277, "tls_process_rpk"),          ossl_statem_fatal)((sc), (50), (159), nullptr);
+        goto err;
+    }
+    spkistart = spki;
+    if ((pkey = d2i_PUBKEY_ex(nullptr, &spki, spki_len, sctx->libctx, sctx->propq)) == nullptr
+        || spki != (spkistart + spki_len)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1283, "tls_process_rpk"),          ossl_statem_fatal)((sc), (50), (159), nullptr);
+        goto err;
+    }
+    if (EVP_PKEY_missing_parameters(pkey)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1287, "tls_process_rpk"),          ossl_statem_fatal)((sc), (80), (239), nullptr);
+        goto err;
+    }
+
+    /* Process the Extensions block */
+    if ((!((&(sc)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(sc)->ssl)->method->version >= 0x0304 && (&(sc)->ssl)->method->version != 0x10000)) {
+        if (PACKET_remaining(pkt) != (cert_len - 3 - spki_len)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1295, "tls_process_rpk"),          ossl_statem_fatal)((sc), (50), (271), nullptr);
+            goto err;
+        }
+        if (!PACKET_as_length_prefixed_2(pkt, &extensions)
+            || PACKET_remaining(pkt) != 0) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1300, "tls_process_rpk"),          ossl_statem_fatal)((sc), (50), (159), nullptr);
+            goto err;
+        }
+        if (!tls_collect_extensions(sc, &extensions, 0x10000,
+                &rawexts, nullptr, 1)) {
+            /* SSLfatal already called */
+            goto err;
+        }
+        /* chain index is always zero and fin always 1 for RPK */
+        if (!tls_parse_all_extensions(sc, 0x10000,
+                rawexts, nullptr, 0, 1)) {
+            /* SSLfatal already called */
+            goto err;
+        }
+    }
+    ret = 1;
+    if (peer_rpk != nullptr) {
+        *peer_rpk = pkey;
+        pkey = nullptr;
+    }
+
+err:
+    CRYPTO_free(rawexts, "statem_lib.c", 1322);
+    EVP_PKEY_free(pkey);
+    return ret;
+}
+
+extern "C" unsigned long tls_output_rpk(SSL_CONNECTION *sc, WPACKET *pkt, CERT_PKEY *cpk)
+{
+    int pdata_len = 0;
+    unsigned char *pdata = nullptr;
+    X509_PUBKEY *xpk = nullptr;
+    unsigned long ret = 0;
+    X509 *x509 = nullptr;
+
+    if (cpk != nullptr && cpk->x509 != nullptr) {
+        x509 = cpk->x509;
+        /* Get the RPK from the certificate */
+        xpk = X509_get_X509_PUBKEY(cpk->x509);
+        if (xpk == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1340, "tls_output_rpk"),          ossl_statem_fatal)((sc), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            goto err;
+        }
+        pdata_len = i2d_X509_PUBKEY(xpk, &pdata);
+    } else if (cpk != nullptr && cpk->privatekey != nullptr) {
+        /* Get the RPK from the private key */
+        pdata_len = i2d_PUBKEY(cpk->privatekey, &pdata);
+    } else {
+        /* The server RPK is not optional */
+        if (sc->server) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1350, "tls_output_rpk"),          ossl_statem_fatal)((sc), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            goto err;
+        }
+        /* The client can send a zero length certificate list */
+        if (!WPACKET_sub_memcpy__((pkt), (pdata), (pdata_len), 3)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1355, "tls_output_rpk"),          ossl_statem_fatal)((sc), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            goto err;
+        }
+        return 1;
+    }
+
+    if (pdata_len <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1362, "tls_output_rpk"),          ossl_statem_fatal)((sc), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    /*
+     * TLSv1.2 is _just_ the raw public key
+     * TLSv1.3 includes extensions, so there's a length wrapper
+     */
+    if ((!((&(sc)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(sc)->ssl)->method->version >= 0x0304 && (&(sc)->ssl)->method->version != 0x10000)) {
+        if (!WPACKET_start_sub_packet_len__((pkt), 3)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1372, "tls_output_rpk"),          ossl_statem_fatal)((sc), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            goto err;
+        }
+    }
+
+    if (!WPACKET_sub_memcpy__((pkt), (pdata), (pdata_len), 3)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1378, "tls_output_rpk"),          ossl_statem_fatal)((sc), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    if ((!((&(sc)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(sc)->ssl)->method->version >= 0x0304 && (&(sc)->ssl)->method->version != 0x10000)) {
+        /*
+         * Only send extensions relevant to raw public keys. Until such
+         * extensions are defined, this will be an empty set of extensions.
+         * |x509| may be NULL, which raw public-key extensions need to handle.
+         */
+        if (!tls_construct_extensions(sc, pkt, 0x10000,
+                x509, 0)) {
+            /* SSLfatal() already called */
+            goto err;
+        }
+        if (!WPACKET_close(pkt)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1394, "tls_output_rpk"),          ossl_statem_fatal)((sc), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            goto err;
+        }
+    }
+
+    ret = 1;
+err:
+    CRYPTO_free(pdata, "statem_lib.c", 1401);
+    return ret;
+}
+
+extern "C" unsigned long ssl3_output_cert_chain(SSL_CONNECTION *s, WPACKET *pkt,
+    CERT_PKEY *cpk, int for_comp)
+{
+    if (!WPACKET_start_sub_packet_len__((pkt), 3)) {
+        if (!for_comp)
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1410, "ssl3_output_cert_chain"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (!ssl_add_cert_chain(s, pkt, cpk, for_comp))
+        return 0;
+
+    if (!WPACKET_close(pkt)) {
+        if (!for_comp)
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1419, "ssl3_output_cert_chain"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    return 1;
+}
+
+/*
+ * Tidy up after the end of a handshake. In the case of SCTP this may result
+ * in NBIO events. If |clearbufs| is set then init_buf and the wbio buffer is
+ * freed up as well.
+ */
+extern "C" WORK_STATE tls_finish_handshake(SSL_CONNECTION *s,  [[maybe_unused]] WORK_STATE wst,
+    int clearbufs, int stop)
+{
+    void (*cb)(const SSL *ssl, int type, int val) = nullptr;
+    int cleanuphand = s->statem.cleanuphand;
+    SSL *ssl = ((s)->user_ssl);
+    SSL_CTX *sctx = ((s)->ssl.ctx);
+
+    if (clearbufs) {
+        if (!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)
+        ) {
+            /*
+             * We don't do this in DTLS over UDP because we may still need the init_buf
+             * in case there are any unexpected retransmits
+             */
+            BUF_MEM_free(s->init_buf);
+            s->init_buf = nullptr;
+        }
+
+        if (!ssl_free_wbio_buffer(s)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1460, "tls_finish_handshake"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return WORK_ERROR;
+        }
+        s->init_num = 0;
+    }
+
+    if ((!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000) && !s->server
+        && s->post_handshake_auth == SSL_PHA_REQUESTED)
+        s->post_handshake_auth = SSL_PHA_EXT_SENT;
+
+    /*
+     * Only set if there was a Finished message and this isn't after a TLSv1.3
+     * post handshake exchange
+     */
+    if (cleanuphand) {
+        /* skipped if we just sent a HelloRequest */
+        s->renegotiate = 0;
+        s->new_session = 0;
+        s->statem.cleanuphand = 0;
+        s->ext.ticket_expected = 0;
+
+        ssl3_cleanup_key_block(s);
+
+        if (s->server) {
+            /*
+             * In TLSv1.3 we update the cache as part of constructing the
+             * NewSessionTicket
+             */
+            if (!(!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000))
+                ssl_update_cache(s, 0x0002);
+
+            /* N.B. s->ctx may not equal s->session_ctx */
+            ssl_tsan_counter(sctx, &sctx->stats.sess_accept_good);
+            s->handshake_func = ossl_statem_accept;
+        } else {
+            if ((!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)) {
+                /*
+                 * We encourage applications to only use TLSv1.3 tickets once,
+                 * so we remove this one from the cache.
+                 */
+                if ((s->session_ctx->session_cache_mode
+                        & 0x0001)
+                    != 0)
+                    SSL_CTX_remove_session(s->session_ctx, s->session);
+            } else {
+                /*
+                 * In TLSv1.3 we update the cache as part of processing the
+                 * NewSessionTicket
+                 */
+                ssl_update_cache(s, 0x0001);
+            }
+            if (s->hit)
+                ssl_tsan_counter(s->session_ctx,
+                    &s->session_ctx->stats.sess_hit);
+
+            s->handshake_func = ossl_statem_connect;
+            ssl_tsan_counter(s->session_ctx,
+                &s->session_ctx->stats.sess_connect_good);
+        }
+
+        if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
+            /* done with handshaking */
+            s->d1->handshake_read_seq = 0;
+            s->d1->handshake_write_seq = 0;
+            s->d1->next_handshake_write_seq = 0;
+            dtls1_clear_received_buffer(s);
+        }
+    }
+
+    if (s->info_callback != nullptr)
+        cb = s->info_callback;
+    else if (sctx->info_callback != nullptr)
+        cb = sctx->info_callback;
+
+    /* The callback may expect us to not be in init at handshake done */
+    ossl_statem_set_in_init(s, 0);
+
+    if (cb != nullptr) {
+        if (cleanuphand
+            || !(!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)
+            || ((s)->s3.tmp.finish_md_len == 0 || (s)->s3.tmp.peer_finish_md_len == 0))
+            cb(ssl, 0x20, 1);
+    }
+
+    if (!stop) {
+        /* If we've got more work to do we go back into init */
+        ossl_statem_set_in_init(s, 1);
+        return WORK_FINISHED_CONTINUE;
+    }
+
+    return WORK_FINISHED_STOP;
+}
+
+extern "C" int tls_get_message_header(SSL_CONNECTION *s, int *mt)
+{
+    /* s->init_num < SSL3_HM_HEADER_LENGTH */
+    int skip_message, i;
+    uint8_t recvd_type;
+    unsigned char *p;
+    size_t l, readbytes;
+    SSL *ssl = (&(s)->ssl);
+    SSL *ussl = ((s)->user_ssl);
+
+    p = (unsigned char *)s->init_buf->data;
+
+    do {
+        while (s->init_num < 4) {
+            i = ssl->method->ssl_read_bytes(ssl, 22, &recvd_type,
+                &p[s->init_num],
+                4 - s->init_num,
+                0, &readbytes);
+            if (i <= 0) {
+                s->rwstate = 3;
+                return 0;
+            }
+            if (recvd_type == 20) {
+                /*
+                 * A ChangeCipherSpec must be a single byte and may not occur
+                 * in the middle of a handshake message.
+                 */
+                if (s->init_num != 0 || readbytes != 1 || p[0] != 1) {
+                    (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1581, "tls_get_message_header"),          ossl_statem_fatal)((s), (10), (103), nullptr);
+                    return 0;
+                }
+                if (s->statem.hand_state == TLS_ST_BEFORE
+                    && (s->s3.flags & 0x0800) != 0) {
+                    /*
+                     * We are stateless and we received a CCS. Probably this is
+                     * from a client between the first and second ClientHellos.
+                     * We should ignore this, but return an error because we do
+                     * not return success until we see the second ClientHello
+                     * with a valid cookie.
+                     */
+                    return 0;
+                }
+                s->s3.tmp.message_type = *mt = 0x0101;
+                s->init_num = readbytes - 1;
+                s->init_msg = s->init_buf->data;
+                s->s3.tmp.message_size = readbytes;
+                return 1;
+            } else if (recvd_type != 22) {
+                (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1602, "tls_get_message_header"),          ossl_statem_fatal)((s), (10), (133), nullptr);
+                return 0;
+            }
+            s->init_num += readbytes;
+        }
+
+        skip_message = 0;
+        if (!s->server)
+            if (s->statem.hand_state != TLS_ST_OK
+                && p[0] == 0)
+                /*
+                 * The server may always send 'Hello Request' messages --
+                 * we are doing a handshake anyway now, so ignore them if
+                 * their format is correct. Does not count for 'Finished'
+                 * MAC.
+                 */
+                if (p[1] == 0 && p[2] == 0 && p[3] == 0) {
+                    s->init_num = 0;
+                    skip_message = 1;
+
+                    if (s->msg_callback)
+                        s->msg_callback(0, s->version, 22,
+                            p, 4, ussl,
+                            s->msg_callback_arg);
+                }
+    } while (skip_message);
+    /* s->init_num == SSL3_HM_HEADER_LENGTH */
+
+    *mt = *p;
+    s->s3.tmp.message_type = *(p++);
+
+    if (RECORD_LAYER_is_sslv2_record(&s->rlayer)) {
+        /*
+         * Only happens with SSLv3+ in an SSLv2 backward compatible
+         * ClientHello
+         *
+         * Total message size is the remaining record bytes to read
+         * plus the SSL3_HM_HEADER_LENGTH bytes that we already read
+         */
+        l = s->rlayer.tlsrecs[0].length + 4;
+        s->s3.tmp.message_size = l;
+
+        s->init_msg = s->init_buf->data;
+        s->init_num = 4;
+    } else {
+        ((l = (((unsigned long)((p)[0])) << 16) | (((unsigned long)((p)[1])) << 8) | (((unsigned long)((p)[2])))), (p) += 3);
+        /* BUF_MEM_grow takes an 'int' parameter */
+        if (l > (INT_MAX - 4)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1651, "tls_get_message_header"),          ossl_statem_fatal)((s), (47), (152), nullptr);
+            return 0;
+        }
+        s->s3.tmp.message_size = l;
+
+        s->init_msg = s->init_buf->data + 4;
+        s->init_num = 0;
+    }
+
+    return 1;
+}
+
+private int grow_init_buf(SSL_CONNECTION *s, size_t size)
+{
+    size_t msg_offset = (char *)s->init_msg - s->init_buf->data;
+
+    if (!BUF_MEM_grow_clean(s->init_buf, size))
+        return 0;
+
+    if (size < msg_offset)
+        return 0;
+
+    s->init_msg = s->init_buf->data + msg_offset;
+
+    return 1;
+}
+
+extern "C" int tls_get_message_body(SSL_CONNECTION *s, size_t *len)
+{
+    size_t toread, readbytes;
+    unsigned char *p;
+    int i;
+    SSL *ssl = (&(s)->ssl);
+    SSL *ussl = ((s)->user_ssl);
+
+    if (s->s3.tmp.message_type == 0x0101) {
+        /* We've already read everything in */
+        *len = (unsigned long)s->init_num;
+        return 1;
+    }
+
+    toread = s->s3.tmp.message_size - s->init_num;
+    while (toread > 0) {
+        size_t chunk = toread > 16384 ? 16384 : toread;
+
+        /*
+         * We incrementally allocate the buffer to guard against the peer
+         * claiming a very large message size and then not sending it.
+         */
+        if (!grow_init_buf(s, s->init_num + chunk + 4)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 1703, "tls_get_message_body"),          ossl_statem_fatal)((s), (80), ((7         | (0x2 << 18L))), nullptr);
+            return 0;
+        }
+
+        /* init_msg location can change after grow_init_buf */
+        p = (unsigned char*)s->init_msg;
+        i = ssl->method->ssl_read_bytes(ssl, 22, nullptr,
+            &p[s->init_num], chunk, 0, &readbytes);
+        if (i <= 0) {
+            s->rwstate = 3;
+            *len = 0;
+            return 0;
+        }
+        s->init_num += readbytes;
+        toread -= readbytes;
+    }
+
+    /*
+     * If receiving Finished, record MAC of prior handshake messages for
+     * Finished verification.
+     */
+    if (*(s->init_buf->data) == 20 && !ssl3_take_mac(s)) {
+        /* SSLfatal() already called */
+        *len = 0;
+        return 0;
+    }
+
+    /* Feed this message into MAC computation. */
+    if (RECORD_LAYER_is_sslv2_record(&s->rlayer)) {
+        if (!ssl3_finish_mac(s, (unsigned char *)s->init_buf->data,
+                s->init_num)) {
+            /* SSLfatal() already called */
+            *len = 0;
+            return 0;
+        }
+        if (s->msg_callback)
+            s->msg_callback(0, 0x0002, 0, s->init_buf->data,
+                (size_t)s->init_num, ussl, s->msg_callback_arg);
+    } else {
+        /*
+         * We defer feeding in the HRR until later. We'll do it as part of
+         * processing the message
+         * The TLsv1.3 handshake transcript stops at the ClientFinished
+         * message.
+         */
+        /* KeyUpdate and NewSessionTicket do not need to be added */
+        if (!(!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)
+            || (s->s3.tmp.message_type != 4
+                && s->s3.tmp.message_type != 24)) {
+            if (s->s3.tmp.message_type != 2
+                || s->init_num < (4 + 2) + 32
+                || memcmp(hrrrandom,
+                       s->init_buf->data + (4 + 2),
+                       32)
+                    != 0) {
+                if (!ssl3_finish_mac(s, (unsigned char *)s->init_buf->data,
+                        s->init_num + 4)) {
+                    /* SSLfatal() already called */
+                    *len = 0;
+                    return 0;
+                }
+            }
+        }
+        if (s->msg_callback)
+            s->msg_callback(0, s->version, 22, s->init_buf->data,
+                (size_t)s->init_num + 4, ussl,
+                s->msg_callback_arg);
+    }
+
+    *len = s->init_num;
+    return 1;
+}
+
+private const X509ERR2ALERT x509table[] = {
+    { 50, 40 },
+    { 67, 42 },
+    { 94, 42 },
+    { 68, 42 },
+    { 22, 48 },
+    { 10, 45 },
+    { 9, 42 },
+    { 28, 42 },
+    { 23, 44 },
+    { 7, 51 },
+    { 27, 42 },
+    { 12, 45 },
+    { 11, 42 },
+    { 8, 51 },
+    { 65, 42 },
+    { 18, 48 },
+    { 66, 42 },
+    { 63, 42 },
+    { 14, 42 },
+    { 13, 42 },
+    { 15, 42 },
+    { 16, 42 },
+    { 62, 42 },
+    { 79, 48 },
+    { 69, 80 },
+    { 26, 43 },
+    { 64, 42 },
+    { 17, 80 },
+    { 25, 48 },
+    { 19, 48 },
+    { 70, 80 },
+    { 6, 42 },
+    { 4, 42 },
+    { 5, 42 },
+    { 3, 48 },
+    { 33, 48 },
+    { 2, 48 },
+    { 20, 48 },
+    { 21, 48 },
+    { 1, 80 },
+
+    /* Last entry; return this if we don't find the value above. */
+    { 0, 46 }
+};
+
+extern "C" int ssl_x509err2alert(int x509err)
+{
+    const X509ERR2ALERT *tp;
+
+    for (tp = x509table; tp->x509err != 0; ++tp)
+        if (tp->x509err == x509err)
+            break;
+    return tp->alert;
+}
+
+extern "C" int ssl_allow_compression(SSL_CONNECTION *s)
+{
+    if (s->options & ((uint64_t)1 << (uint64_t)17))
+        return 0;
+    return ssl_security(s, (15 | 0), 0, 0, nullptr);
+}
+
+/*
+ * SSL/TLS/DTLS version comparison
+ *
+ * Returns
+ *      0 if versiona is equal to versionb
+ *      1 if versiona is greater than versionb
+ *     -1 if versiona is less than versionb
+ */
+extern "C" int ssl_version_cmp(const SSL_CONNECTION *s, int versiona, int versionb)
+{
+    int dtls = ((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8);
+
+    if (versiona == versionb)
+        return 0;
+    if (!dtls)
+        return versiona < versionb ? -1 : 1;
+    return ((((versiona) == 0x0100) ? 0xff00 : (versiona)) > (((versionb) == 0x0100) ? 0xff00 : (versionb))) ? -1 : 1;
+}
+
+private typedef struct {
+    int version;
+    const SSL_METHOD *(*cmeth)(void);
+    const SSL_METHOD *(*smeth)(void);
+} version_info;
+
+/* Must be in order high to low */
+private const version_info tls_version_table[] = {
+    { 0x0304, tlsv1_3_client_method, tlsv1_3_server_method },
+    { 0x0303, tlsv1_2_client_method, tlsv1_2_server_method },
+    { 0x0302, tlsv1_1_client_method, tlsv1_1_server_method },
+    { 0x0301, tlsv1_client_method, tlsv1_server_method },
+    { 0x0300, nullptr, nullptr },
+    { 0, nullptr, nullptr },
+};
+
+/* Must be in order high to low */
+private const version_info dtls_version_table[] = {
+    { 0xFEFD, dtlsv1_2_client_method, dtlsv1_2_server_method },
+    { 0xFEFF, dtlsv1_client_method, dtlsv1_server_method },
+    { 0x0100, dtls_bad_ver_client_method, nullptr },
+    { 0, nullptr, nullptr },
+};
+
+/*
+ * ssl_method_error - Check whether an SSL_METHOD is enabled.
+ *
+ * @s: The SSL handle for the candidate method
+ * @method: the intended method.
+ *
+ * Returns 0 on success, or an SSL error reason on failure.
+ */
+private int ssl_method_error(const SSL_CONNECTION *s, const SSL_METHOD *method)
+{
+    int version = method->version;
+
+    if ((s->min_proto_version != 0 && ssl_version_cmp(s, version, s->min_proto_version) < 0) || ssl_security(s, (9 | 0), 0, version, nullptr) == 0)
+        return 396;
+
+    if (s->max_proto_version != 0 && ssl_version_cmp(s, version, s->max_proto_version) > 0)
+        return 166;
+
+    if ((s->options & method->mask) != 0)
+        return 258;
+    if ((method->flags & (1U << 1)) != 0 && (s->cert->cert_flags & 0x30000))
+        return 158;
+
+    return 0;
+}
+
+/*
+ * Only called by servers. Returns 1 if the server has a TLSv1.3 capable
+ * certificate type, or has PSK or a certificate callback configured, or has
+ * a servername callback configure. Otherwise returns 0.
+ */
+private int is_tls13_capable(const SSL_CONNECTION *s)
+{
+    size_t i;
+    int curve;
+    SSL_CTX *sctx = ((s)->ssl.ctx);
+
+    if (!__builtin_expect(!!((sctx != nullptr) != 0), 1) || !__builtin_expect(!!((s->session_ctx != nullptr) != 0), 1))
+        return 0;
+
+    /*
+     * A servername callback can change the available certs, so if a servername
+     * cb is set then we just assume TLSv1.3 will be ok
+     */
+    if (sctx->ext.servername_cb != nullptr
+        || s->session_ctx->ext.servername_cb != nullptr)
+        return 1;
+
+    if (s->psk_server_callback != nullptr)
+        return 1;
+
+    if (s->psk_find_session_cb != nullptr || s->cert->cert_cb != nullptr)
+        return 1;
+
+    /* All provider-based sig algs are required to support at least TLS1.3 */
+    for (i = 0; i < s->ssl_pkey_num; i++) {
+        /* Skip over certs disallowed for TLSv1.3 */
+        switch (i) {
+        case 2, 4, 5, 6:
+            continue;
+        default:
+        }
+        if (!ssl_has_cert(s, i))
+            continue;
+        if (i != 3)
+            return 1;
+        /*
+         * Prior to TLSv1.3 sig algs allowed any curve to be used. TLSv1.3 is
+         * more restrictive so check that our sig algs are consistent with this
+         * EC cert. See section 4.2.3 of RFC8446.
+         */
+        curve = ssl_get_EC_curve_nid(s->cert->pkeys[3].privatekey);
+        if (tls_check_sigalg_curve(s, curve))
+            return 1;
+    }
+
+    return 0;
+}
+
+/*
+ * ssl_version_supported - Check that the specified `version` is supported by
+ * `SSL *` instance
+ *
+ * @s: The SSL handle for the candidate method
+ * @version: Protocol version to test against
+ *
+ * Returns 1 when supported, otherwise 0
+ */
+extern "C" int ssl_version_supported(const SSL_CONNECTION *s, int version,
+               const SSL_METHOD **meth)
+{
+    const version_info *vent;
+    const version_info *table;
+
+    switch ((&(s)->ssl)->method->version) {
+    default:
+        /* Version should match method version for non-ANY method */
+        return ssl_version_cmp(s, version, s->version) == 0;
+    case 0x10000:
+        table = tls_version_table;
+    case 0x1FFFF:
+        table = dtls_version_table;
+    }
+
+    for (vent = table;
+        vent->version != 0 && ssl_version_cmp(s, version, vent->version) <= 0;
+        ++vent) {
+        const SSL_METHOD *(*thismeth)(void) = s->server ? vent->smeth
+                                                        : vent->cmeth;
+
+        if (thismeth != nullptr
+            && ssl_version_cmp(s, version, vent->version) == 0
+            && ssl_method_error(s, thismeth()) == 0
+            && (!s->server
+                || version != 0x0304
+                || is_tls13_capable(s))) {
+            if (meth != nullptr)
+                *meth = thismeth();
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * ssl_check_version_downgrade - In response to RFC7507 SCSV version
+ * fallback indication from a client check whether we're using the highest
+ * supported protocol version.
+ *
+ * @s server SSL handle.
+ *
+ * Returns 1 when using the highest enabled version, 0 otherwise.
+ */
+extern "C" int ssl_check_version_downgrade(SSL_CONNECTION *s)
+{
+    const version_info *vent;
+    const version_info *table;
+    SSL *ssl = (&(s)->ssl);
+
+    /*
+     * Check that the current protocol is the highest enabled version
+     * (according to ssl->defltmethod, as version negotiation may have changed
+     * s->method).
+     */
+    if (s->version == ssl->defltmeth->version)
+        return 1;
+
+    /*
+     * Apparently we're using a version-flexible SSL_METHOD (not at its
+     * highest protocol version).
+     */
+    if (ssl->defltmeth->version == TLS_method()->version)
+        table = tls_version_table;
+    else if (ssl->defltmeth->version == DTLS_method()->version)
+        table = dtls_version_table;
+    else {
+        /* Unexpected state; fail closed. */
+        return 0;
+    }
+
+    for (vent = table; vent->version != 0; ++vent) {
+        if (vent->smeth != nullptr && ssl_method_error(s, vent->smeth()) == 0)
+            return s->version == vent->version;
+    }
+    return 0;
+}
+
+/*
+ * ssl_set_version_bound - set an upper or lower bound on the supported (D)TLS
+ * protocols, provided the initial (D)TLS method is version-flexible.  This
+ * function sanity-checks the proposed value and makes sure the method is
+ * version-flexible, then sets the limit if all is well.
+ *
+ * @method_version: The version of the current SSL_METHOD.
+ * @version: the intended limit.
+ * @bound: pointer to limit to be updated.
+ *
+ * Returns 1 on success, 0 on failure.
+ */
+extern "C" int ssl_set_version_bound(int method_version, int version, int *bound)
+{
+    int valid_tls;
+    int valid_dtls;
+
+    if (version == 0) {
+        *bound = version;
+        return 1;
+    }
+
+    valid_tls = version >= 0x0300 && version <= 0x0304;
+    valid_dtls =
+        /* We support client side pre-standardisation version of DTLS */
+        (version == 0x0100)
+        || (((((version) == 0x0100) ? 0xff00 : (version)) >= (((0xFEFD) == 0x0100) ? 0xff00 : (0xFEFD)))
+            && ((((version) == 0x0100) ? 0xff00 : (version)) <= (((0xFEFF) == 0x0100) ? 0xff00 : (0xFEFF))));
+
+    if (!valid_tls && !valid_dtls)
+        return 0;
+
+    /*-
+     * Restrict TLS methods to TLS protocol versions.
+     * Restrict DTLS methods to DTLS protocol versions.
+     * Note, DTLS version numbers are decreasing, use comparison macros.
+     *
+     * Note that for both lower-bounds we use explicit versions, not
+     * (D)TLS_MIN_VERSION.  This is because we don't want to break user
+     * configurations.  If the MIN (supported) version ever rises, the user's
+     * "floor" remains valid even if no longer available.  We don't expect the
+     * MAX ceiling to ever get lower, so making that variable makes sense.
+     *
+     * We ignore attempts to set bounds on version-inflexible methods,
+     * returning success.
+     */
+    switch (method_version) {
+    default:
+
+    case 0x10000:
+        if (valid_tls)
+            *bound = version;
+
+    case 0x1FFFF:
+        if (valid_dtls)
+            *bound = version;
+    }
+    return 1;
+}
+
+private void check_for_downgrade(SSL_CONNECTION *s, int vers, DOWNGRADE *dgrd)
+{
+    if (vers == 0x0303
+        && ssl_version_supported(s, 0x0304, nullptr)) {
+        *dgrd = DOWNGRADE_TO_1_2;
+    } else if (!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)
+        && vers < 0x0303
+        /*
+         * We need to ensure that a server that disables TLSv1.2
+         * (creating a hole between TLSv1.3 and TLSv1.1) can still
+         * complete handshakes with clients that support TLSv1.2 and
+         * below. Therefore we do not enable the sentinel if TLSv1.3 is
+         * enabled and TLSv1.2 is not.
+         */
+        && ssl_version_supported(s, 0x0303, nullptr)) {
+        *dgrd = DOWNGRADE_TO_1_1;
+    } else {
+        *dgrd = DOWNGRADE_NONE;
+    }
+}
+
+/*
+ * ssl_choose_server_version - Choose server (D)TLS version.  Called when the
+ * client HELLO is received to select the final server protocol version and
+ * the version specific method.
+ *
+ * @s: server SSL handle.
+ *
+ * Returns 0 on success or an SSL error reason number on failure.
+ */
+extern "C" int ssl_choose_server_version(SSL_CONNECTION *s, CLIENTHELLO_MSG *hello,
+               DOWNGRADE *dgrd)
+{
+    /*-
+     * With version-flexible methods we have an initial state with:
+     *
+     *   s->method->version == (D)TLS_ANY_VERSION,
+     *   s->version == (D)TLS_MAX_VERSION_INTERNAL.
+     *
+     * So we detect version-flexible methods via the method version, not the
+     * handle version.
+     */
+    SSL *ssl = (&(s)->ssl);
+    int server_version = ssl->method->version;
+    int client_version = hello->legacy_version;
+    const version_info *vent;
+    const version_info *table;
+    int disabled = 0;
+    RAW_EXTENSION *suppversions;
+
+    s->client_version = client_version;
+
+    switch (server_version) {
+    default:
+        if (!(!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)) {
+            if (ssl_version_cmp(s, client_version, s->version) < 0)
+                return 266;
+            *dgrd = DOWNGRADE_NONE;
+            /*
+             * If this SSL handle is not from a version flexible method we don't
+             * (and never did) check min/max FIPS or Suite B constraints.  Hope
+             * that's OK.  It is up to the caller to not choose fixed protocol
+             * versions they don't want.  If not, then easy to fix, just return
+             * ssl_method_error(s, s->method)
+             */
+            return 0;
+        }
+        /*
+         * Fall through if we are TLSv1.3 already (this means we must be after
+         * a HelloRetryRequest
+         */
+        /* fall thru */
+        fallthrough;
+    case 0x10000:
+        table = tls_version_table;
+    case 0x1FFFF:
+        table = dtls_version_table;
+    }
+
+    suppversions = &hello->pre_proc_exts[TLSEXT_IDX_supported_versions];
+
+    /* If we did an HRR then supported versions is mandatory */
+    if (!suppversions->present && s->hello_retry_request != ssl_connection_st::SSL_HRR_NONE)
+        return 258;
+
+    if (suppversions->present && !((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
+        unsigned int candidate_vers = 0;
+        unsigned int best_vers = 0;
+        const SSL_METHOD *best_method = nullptr;
+        PACKET versionslist;
+
+        suppversions->parsed = 1;
+
+        if (!PACKET_as_length_prefixed_1(&suppversions->data, &versionslist)) {
+            /* Trailing or invalid data? */
+            return 159;
+        }
+
+        /*
+         * The TLSv1.3 spec says the client MUST set this to TLS1_2_VERSION.
+         * The spec only requires servers to check that it isn't SSLv3:
+         * "Any endpoint receiving a Hello message with
+         * ClientHello.legacy_version or ServerHello.legacy_version set to
+         * 0x0300 MUST abort the handshake with a "protocol_version" alert."
+         * We are slightly stricter and require that it isn't SSLv3 or lower.
+         * We tolerate TLSv1 and TLSv1.1.
+         */
+        if (client_version <= 0x0300)
+            return 292;
+
+        while (PACKET_get_net_2(&versionslist, &candidate_vers)) {
+            if (ssl_version_cmp(s, candidate_vers, best_vers) <= 0)
+                continue;
+            if (ssl_version_supported(s, candidate_vers, &best_method))
+                best_vers = candidate_vers;
+        }
+        if (PACKET_remaining(&versionslist) != 0) {
+            /* Trailing data? */
+            return 159;
+        }
+
+        if (best_vers > 0) {
+            if (s->hello_retry_request != ssl_connection_st::SSL_HRR_NONE) {
+                /*
+                 * This is after a HelloRetryRequest so we better check that we
+                 * negotiated TLSv1.3
+                 */
+                if (best_vers != 0x0304)
+                    return 258;
+                return 0;
+            }
+            check_for_downgrade(s, best_vers, dgrd);
+            s->version = best_vers;
+            ssl->method = best_method;
+            if (!ssl_set_record_protocol_version(s, best_vers))
+                return (259 | ((0x1 << 18L) | (0x2 << 18L)));
+
+            return 0;
+        }
+        return 258;
+    }
+
+    /*
+     * If the supported versions extension isn't present, then the highest
+     * version we can negotiate is TLSv1.2
+     */
+    if (ssl_version_cmp(s, client_version, 0x0304) >= 0)
+        client_version = 0x0303;
+
+    /*
+     * No supported versions extension, so we just use the version supplied in
+     * the ClientHello.
+     */
+    for (vent = table; vent->version != 0; ++vent) {
+        const SSL_METHOD *method;
+
+        if (vent->smeth == nullptr || ssl_version_cmp(s, client_version, vent->version) < 0)
+            continue;
+        method = vent->smeth();
+        if (ssl_method_error(s, method) == 0) {
+            check_for_downgrade(s, vent->version, dgrd);
+            s->version = vent->version;
+            ssl->method = method;
+            if (!ssl_set_record_protocol_version(s, s->version))
+                return (259 | ((0x1 << 18L) | (0x2 << 18L)));
+
+            return 0;
+        }
+        disabled = 1;
+    }
+    return disabled ? 258 : 396;
+}
+
+/*
+ * ssl_choose_client_version - Choose client (D)TLS version.  Called when the
+ * server HELLO is received to select the final client protocol version and
+ * the version specific method.
+ *
+ * @s: client SSL handle.
+ * @version: The proposed version from the server's HELLO.
+ * @extensions: The extensions received
+ *
+ * Returns 1 on success or 0 on error.
+ */
+extern "C" int ssl_choose_client_version(SSL_CONNECTION *s, int version,
+               RAW_EXTENSION *extensions)
+{
+    const version_info *vent;
+    const version_info *table;
+    int ret, ver_min, ver_max, real_max, origv;
+    SSL *ssl = (&(s)->ssl);
+
+    origv = s->version;
+    s->version = version;
+
+    /* This will overwrite s->version if the extension is present */
+    if (!tls_parse_extension(s, TLSEXT_IDX_supported_versions,
+            0x00100
+                | 0x00200,
+            extensions,
+            nullptr, 0)) {
+        s->version = origv;
+        return 0;
+    }
+
+    if (s->hello_retry_request != ssl_connection_st::SSL_HRR_NONE
+        && s->version != 0x0304) {
+        s->version = origv;
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2367, "ssl_choose_client_version"),          ossl_statem_fatal)((s), (70), (266), nullptr);
+        return 0;
+    }
+
+    switch (ssl->method->version) {
+    default:
+        if (s->version != ssl->method->version) {
+            s->version = origv;
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2375, "ssl_choose_client_version"),          ossl_statem_fatal)((s), (70), (266), nullptr);
+            return 0;
+        }
+        /*
+         * If this SSL handle is not from a version flexible method we don't
+         * (and never did) check min/max, FIPS or Suite B constraints.  Hope
+         * that's OK.  It is up to the caller to not choose fixed protocol
+         * versions they don't want.  If not, then easy to fix, just return
+         * ssl_method_error(s, s->method)
+         */
+        if (!ssl_set_record_protocol_version(s, s->version)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2386, "ssl_choose_client_version"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return 0;
+        }
+        return 1;
+    case 0x10000:
+        table = tls_version_table;
+    case 0x1FFFF:
+        table = dtls_version_table;
+    }
+
+    ret = ssl_get_min_max_version(s, &ver_min, &ver_max, &real_max);
+    if (ret != 0) {
+        s->version = origv;
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2401, "ssl_choose_client_version"),          ossl_statem_fatal)((s), (70), (ret), nullptr);
+        return 0;
+    }
+    if (ssl_version_cmp(s, s->version, ver_min) < 0
+        || ssl_version_cmp(s, s->version, ver_max) > 0) {
+        s->version = origv;
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2407, "ssl_choose_client_version"),          ossl_statem_fatal)((s), (70), (258), nullptr);
+        return 0;
+    }
+
+    if ((s->mode & 0x00000080U) == 0)
+        real_max = ver_max;
+
+    /* Check for downgrades */
+    /* TODO(DTLSv1.3): Update this code for DTLSv1.3 */
+    if (!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && real_max > s->version) {
+        /* Signal applies to all versions */
+        if (memcmp(tls11downgrade,
+                s->s3.server_random + 32
+                    - sizeof(tls11downgrade),
+                sizeof(tls11downgrade))
+            == 0) {
+            s->version = origv;
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2424, "ssl_choose_client_version"),          ossl_statem_fatal)((s), (47), (373), nullptr);
+            return 0;
+        }
+        /* Only when accepting TLS1.3 */
+        if (real_max == 0x0304
+            && memcmp(tls12downgrade,
+                   s->s3.server_random + 32
+                       - sizeof(tls12downgrade),
+                   sizeof(tls12downgrade))
+                == 0) {
+            s->version = origv;
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2436, "ssl_choose_client_version"),          ossl_statem_fatal)((s), (47), (373), nullptr);
+            return 0;
+        }
+    }
+
+    for (vent = table; vent->version != 0; ++vent) {
+        if (vent->cmeth == nullptr || s->version != vent->version)
+            continue;
+
+        ssl->method = vent->cmeth();
+        if (!ssl_set_record_protocol_version(s, s->version)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2448, "ssl_choose_client_version"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return 0;
+        }
+        return 1;
+    }
+
+    s->version = origv;
+    (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2455, "ssl_choose_client_version"),          ossl_statem_fatal)((s), (70), (258), nullptr);
+    return 0;
+}
+
+/*
+ * ssl_get_min_max_version - get minimum and maximum protocol version
+ * @s: The SSL connection
+ * @min_version: The minimum supported version
+ * @max_version: The maximum supported version
+ * @real_max:    The highest version below the lowest compile time version hole
+ *               where that hole lies above at least one run-time enabled
+ *               protocol.
+ *
+ * Work out what version we should be using for the initial ClientHello if the
+ * version is initially (D)TLS_ANY_VERSION.  We apply any explicit SSL_OP_NO_xxx
+ * options, the MinProtocol and MaxProtocol configuration commands, any Suite B
+ * constraints and any floor imposed by the security level here,
+ * so we don't advertise the wrong protocol version to only reject the outcome later.
+ *
+ * Computing the right floor matters.  If, e.g., TLS 1.0 and 1.2 are enabled,
+ * TLS 1.1 is disabled, but the security level, Suite-B  and/or MinProtocol
+ * only allow TLS 1.2, we want to advertise TLS1.2, *not* TLS1.
+ *
+ * Returns 0 on success or an SSL error reason number on failure.  On failure
+ * min_version and max_version will also be set to 0.
+ */
+extern "C" int ssl_get_min_max_version(const SSL_CONNECTION *s, int *min_version,
+               int *max_version, int *real_max)
+{
+    int version, tmp_real_max;
+    int hole;
+    const SSL_METHOD *method;
+    const version_info *table;
+    const version_info *vent;
+    const SSL *ssl = (&(s)->ssl);
+
+    switch (ssl->method->version) {
+    default:
+        /*
+         * If this SSL handle is not from a version flexible method we don't
+         * (and never did) check min/max FIPS or Suite B constraints.  Hope
+         * that's OK.  It is up to the caller to not choose fixed protocol
+         * versions they don't want.  If not, then easy to fix, just return
+         * ssl_method_error(s, s->method)
+         */
+        *min_version = *max_version = s->version;
+        /*
+         * Providing a real_max only makes sense where we're using a version
+         * flexible method.
+         */
+        if (!__builtin_expect(!!((real_max == nullptr) != 0), 1))
+            return (259 | ((0x1 << 18L) | (0x2 << 18L)));
+        return 0;
+    case 0x10000:
+        table = tls_version_table;
+    case 0x1FFFF:
+        table = dtls_version_table;
+    }
+
+    /*
+     * SSL_OP_NO_X disables all protocols above X *if* there are some protocols
+     * below X enabled. This is required in order to maintain the "version
+     * capability" vector contiguous. Any versions with a NULL client method
+     * (protocol version client is disabled at compile-time) is also a "hole".
+     *
+     * Our initial state is hole == 1, version == 0.  That is, versions above
+     * the first version in the method table are disabled (a "hole" above
+     * the valid protocol entries) and we don't have a selected version yet.
+     *
+     * Whenever "hole == 1", and we hit an enabled method, its version becomes
+     * the selected version.  We're no longer in a hole, so "hole" becomes 0.
+     *
+     * If "hole == 0" and we hit an enabled method, we support a contiguous
+     * range of at least two methods.  If we hit a disabled method,
+     * then hole becomes true again, but nothing else changes yet,
+     * because all the remaining methods may be disabled too.
+     * If we again hit an enabled method after the new hole, it becomes
+     * selected, as we start from scratch.
+     */
+    *min_version = version = 0;
+    hole = 1;
+    if (real_max != nullptr)
+        *real_max = 0;
+    tmp_real_max = 0;
+    for (vent = table; vent->version != 0; ++vent) {
+        /*
+         * A table entry with a NULL client method is still a hole in the
+         * "version capability" vector.
+         */
+        if (vent->cmeth == nullptr) {
+            hole = 1;
+            tmp_real_max = 0;
+            continue;
+        }
+        method = vent->cmeth();
+
+        if (hole == 1 && tmp_real_max == 0)
+            tmp_real_max = vent->version;
+
+        if (ssl_method_error(s, method) != 0) {
+            hole = 1;
+        } else if (!hole) {
+            *min_version = method->version;
+        } else {
+            if (real_max != nullptr && tmp_real_max != 0)
+                *real_max = tmp_real_max;
+            version = method->version;
+            *min_version = version;
+            hole = 0;
+        }
+    }
+
+    *max_version = version;
+
+    /* Fail if everything is disabled */
+    if (version == 0)
+        return 191;
+
+    return 0;
+}
+
+/*
+ * ssl_set_client_hello_version - Work out what version we should be using for
+ * the initial ClientHello.legacy_version field.
+ *
+ * @s: client SSL handle.
+ *
+ * Returns 0 on success or an SSL error reason number on failure.
+ */
+extern "C" int ssl_set_client_hello_version(SSL_CONNECTION *s)
+{
+    int ver_min, ver_max, ret;
+
+    /*
+     * In a renegotiation we always send the same client_version that we sent
+     * last time, regardless of which version we eventually negotiated.
+     */
+    if (!((s)->s3.tmp.finish_md_len == 0 || (s)->s3.tmp.peer_finish_md_len == 0))
+        return 0;
+
+    ret = ssl_get_min_max_version(s, &ver_min, &ver_max, nullptr);
+
+    if (ret != 0)
+        return ret;
+
+    s->version = ver_max;
+
+    if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
+        if (ver_max == 0x0100) {
+            /*
+             * Even though this is technically before version negotiation,
+             * because we have asked for DTLS1_BAD_VER we will never negotiate
+             * anything else, and this has impacts on the record layer for when
+             * we read the ServerHello. So we need to tell the record layer
+             * about this immediately.
+             */
+            if (!ssl_set_record_protocol_version(s, ver_max))
+                return 0;
+        }
+    } else if (ver_max > 0x0303) {
+        /* TLS1.3 always uses TLS1.2 in the legacy_version field */
+        ver_max = 0x0303;
+    }
+
+    s->client_version = ver_max;
+    return 0;
+}
+
+/*
+ * Checks a list of |groups| to determine if the |group_id| is in it. If it is
+ * and |checkallow| is 1 then additionally check if the group is allowed to be
+ * used. Returns 1 if the group is in the list (and allowed if |checkallow| is
+ * 1) or 0 otherwise. If provided a pointer it will also return the position
+ * where the group was found.
+ */
+extern "C" int check_in_list(SSL_CONNECTION *s, uint16_t group_id, const uint16_t *groups,
+               size_t num_groups, int checkallow, size_t *pos)
+{
+    size_t i;
+
+    if (groups == nullptr || num_groups == 0)
+        return 0;
+
+    for (i = 0; i < num_groups; i++) {
+        uint16_t group = groups[i];
+
+        if (group_id == group
+            && (!checkallow
+                || tls_group_allowed(s, group, (6 | (2 << 16))))) {
+            if (pos != nullptr)
+                *pos = i;
+            return 1;
+        }
+    }
+
+    return 0;
+}
+
+/* Replace ClientHello1 in the transcript hash with a synthetic message */
+extern "C" int create_synthetic_message_hash(SSL_CONNECTION *s,
+               const unsigned char *hashval,
+               size_t hashlen, const unsigned char *hrr,
+               size_t hrrlen)
+{
+    unsigned char hashvaltmp[64];
+    unsigned char msghdr[4];
+
+    memset(msghdr, 0, sizeof(msghdr));
+
+    if (hashval == nullptr) {
+        hashval = hashvaltmp;
+        hashlen = 0;
+        /* Get the hash of the initial ClientHello */
+        if (!ssl3_digest_cached_records(s, 0)
+            || !ssl_handshake_hash(s, hashvaltmp, sizeof(hashvaltmp),
+                &hashlen)) {
+            /* SSLfatal() already called */
+            return 0;
+        }
+    }
+
+    /* Reinitialise the transcript hash */
+    if (!ssl3_init_finished_mac(s)) {
+        /* SSLfatal() already called */
+        return 0;
+    }
+
+    /* Inject the synthetic message_hash message */
+    msghdr[0] = 254;
+    msghdr[4 - 1] = (unsigned char)hashlen;
+    if (!ssl3_finish_mac(s, msghdr, 4)
+        || !ssl3_finish_mac(s, hashval, hashlen)) {
+        /* SSLfatal() already called */
+        return 0;
+    }
+
+    /*
+     * Now re-inject the HRR and current message if appropriate (we just deleted
+     * it when we reinitialised the transcript hash above). Only necessary after
+     * receiving a ClientHello2 with a cookie.
+     */
+    if (hrr != nullptr
+        && (!ssl3_finish_mac(s, hrr, hrrlen)
+            || !ssl3_finish_mac(s, (unsigned char *)s->init_buf->data,
+                s->s3.tmp.message_size
+                    + 4))) {
+        /* SSLfatal() already called */
+        return 0;
+    }
+
+    return 1;
+}
+
+private int ca_dn_cmp(const X509_NAME *const *a, const X509_NAME *const *b) { return X509_NAME_cmp(*a, *b); }
+
+extern "C" int parse_ca_names(SSL_CONNECTION *s, PACKET *pkt)
+{
+    struct stack_st_X509_NAME *ca_sk = ((struct stack_st_X509_NAME *)OPENSSL_sk_new(ossl_check_X509_NAME_compfunc_type(ca_dn_cmp)));
+    X509_NAME *xn = nullptr;
+    PACKET cadns;
+
+    if (ca_sk == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2722, "parse_ca_names"),          ossl_statem_fatal)((s), (80), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    /* get the CA RDNs */
+    if (!PACKET_get_length_prefixed_2(pkt, &cadns)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2727, "parse_ca_names"),          ossl_statem_fatal)((s), (50), (159), nullptr);
+        goto err;
+    }
+
+    while (PACKET_remaining(&cadns)) {
+        const unsigned char *namestart, *namebytes;
+        unsigned int name_len;
+
+        if (!PACKET_get_net_2(&cadns, &name_len)
+            || !PACKET_get_bytes(&cadns, &namebytes, name_len)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2737, "parse_ca_names"),          ossl_statem_fatal)((s), (50), (159), nullptr);
+            goto err;
+        }
+
+        namestart = namebytes;
+        if ((xn = d2i_X509_NAME(nullptr, &namebytes, name_len)) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2743, "parse_ca_names"),          ossl_statem_fatal)((s), (50), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        if (namebytes != (namestart + name_len)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2747, "parse_ca_names"),          ossl_statem_fatal)((s), (50), (131), nullptr);
+            goto err;
+        }
+
+        if (!OPENSSL_sk_push(ossl_check_X509_NAME_sk_type(ca_sk), ossl_check_X509_NAME_type(xn))) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2752, "parse_ca_names"),          ossl_statem_fatal)((s), (80), ((15          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        xn = nullptr;
+    }
+
+    OPENSSL_sk_pop_free(ossl_check_X509_NAME_sk_type(s->s3.tmp.peer_ca_names),ossl_check_X509_NAME_freefunc_type(X509_NAME_free));
+    s->s3.tmp.peer_ca_names = ca_sk;
+
+    return 1;
+
+err:
+    OPENSSL_sk_pop_free(ossl_check_X509_NAME_sk_type(ca_sk),ossl_check_X509_NAME_freefunc_type(X509_NAME_free));
+    X509_NAME_free(xn);
+    return 0;
+}
+
+extern "C" const struct stack_st_X509_NAME *get_ca_names(SSL_CONNECTION *s)
+{
+    const struct stack_st_X509_NAME *ca_sk = nullptr;
+    SSL *ssl = (&(s)->ssl);
+
+    if (s->server) {
+        ca_sk = SSL_get_client_CA_list(ssl);
+        if (ca_sk != nullptr && OPENSSL_sk_num(ossl_check_const_X509_NAME_sk_type(ca_sk)) == 0)
+            ca_sk = nullptr;
+    }
+
+    if (ca_sk == nullptr)
+        ca_sk = SSL_get0_CA_list(ssl);
+
+    return ca_sk;
+}
+
+extern "C" int construct_ca_names(SSL_CONNECTION *s, const struct stack_st_X509_NAME *ca_sk,
+               WPACKET *pkt)
+{
+    /* Start sub-packet for client CA list */
+    if (!WPACKET_start_sub_packet_len__((pkt), 2)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2791, "construct_ca_names"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if ((ca_sk != nullptr) && !(s->options & ((uint64_t)1 << (uint64_t)9))) {
+        int i;
+
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_NAME_sk_type(ca_sk)); i++) {
+            unsigned char *namebytes;
+            X509_NAME *name = ((X509_NAME *)OPENSSL_sk_value(ossl_check_const_X509_NAME_sk_type(ca_sk), (i)));
+            int namelen;
+
+            if (name == nullptr
+                || (namelen = i2d_X509_NAME(name, nullptr)) < 0
+                || !WPACKET_sub_allocate_bytes__((pkt), (namelen), (&namebytes), 2)
+                || i2d_X509_NAME(name, &namebytes) != namelen) {
+                (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2808, "construct_ca_names"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                return 0;
+            }
+        }
+    }
+
+    if (!WPACKET_close(pkt)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2815, "construct_ca_names"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    return 1;
+}
+
+/* Create a buffer containing data to be signed for server key exchange */
+extern "C" size_t construct_key_exchange_tbs(SSL_CONNECTION *s, unsigned char **ptbs,
+    const void *param, size_t paramlen)
+{
+    size_t tbslen = 2 * 32 + paramlen;
+    unsigned char *tbs = (unsigned char*)CRYPTO_malloc(tbslen, "statem_lib.c", 2827);
+
+    if (tbs == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2830, "construct_key_exchange_tbs"),          ossl_statem_fatal)((s), (80), ((15          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    memcpy(tbs, s->s3.client_random, 32);
+    memcpy(tbs + 32, s->s3.server_random, 32);
+
+    memcpy(tbs + 32 * 2, param, paramlen);
+
+    *ptbs = tbs;
+    return tbslen;
+}
+
+/*
+ * Saves the current handshake digest for Post-Handshake Auth,
+ * Done after ClientFinished is processed, done exactly once
+ */
+extern "C" int tls13_save_handshake_digest_for_pha(SSL_CONNECTION *s)
+{
+    if (s->pha_dgst == nullptr) {
+        if (!ssl3_digest_cached_records(s, 1))
+            /* SSLfatal() already called */
+            return 0;
+
+        s->pha_dgst = EVP_MD_CTX_new();
+        if (s->pha_dgst == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2855, "tls13_save_handshake_digest_for_pha"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return 0;
+        }
+        if (!EVP_MD_CTX_copy_ex(s->pha_dgst,
+                s->s3.handshake_dgst)) {
+            (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2860, "tls13_save_handshake_digest_for_pha"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            EVP_MD_CTX_free(s->pha_dgst);
+            s->pha_dgst = nullptr;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * Restores the Post-Handshake Auth handshake digest
+ * Done just before sending/processing the Cert Request
+ */
+extern "C" int tls13_restore_handshake_digest_for_pha(SSL_CONNECTION *s)
+{
+    if (s->pha_dgst == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2876, "tls13_restore_handshake_digest_for_pha"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    if (!EVP_MD_CTX_copy_ex(s->s3.handshake_dgst,
+            s->pha_dgst)) {
+        (ERR_new(),                                                           ERR_set_debug("statem_lib.c", 2881, "tls13_restore_handshake_digest_for_pha"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    return 1;
+}

@@ -1,0 +1,561 @@
+/*
+ * Copyright 2015-2024 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright 2004-2014, Akamai Technologies. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * This file is in two halves. The first half implements the public API
+ * to be used by external consumers, and to be used by OpenSSL to store
+ * data in a "secure arena." The second half implements the secure arena.
+ * For details on that implementation, see below (look for uppercase
+ * "SECURE HEAP IMPLEMENTATION").
+ */
+
+private const auto MAP_CONCEAL = 0;
+private const auto HAVE_MADVISE = 1;
+
+private const auto PAGE_SIZE = 4096;
+
+private size_t secure_mem_used;
+
+private int secure_mem_initialized;
+
+private CRYPTO_RWLOCK *sec_malloc_lock = nullptr;
+
+/*
+ * These are the functions that must be implemented by a secure heap (sh).
+ */
+
+extern "C" int CRYPTO_secure_malloc_init(size_t size, size_t minsize)
+{
+    int ret = 0;
+
+    if (!secure_mem_initialized) {
+        sec_malloc_lock = CRYPTO_THREAD_lock_new();
+        if (sec_malloc_lock == nullptr)
+            return 0;
+        if ((ret = sh_init(size, minsize)) != 0) {
+            secure_mem_initialized = 1;
+        } else {
+            CRYPTO_THREAD_lock_free(sec_malloc_lock);
+            sec_malloc_lock = nullptr;
+        }
+    }
+
+    return ret;
+}
+
+extern "C" int CRYPTO_secure_malloc_done(void)
+{
+    if (secure_mem_used == 0) {
+        sh_done();
+        secure_mem_initialized = 0;
+        CRYPTO_THREAD_lock_free(sec_malloc_lock);
+        sec_malloc_lock = nullptr;
+        return 1;
+    }
+    return 0;
+}
+
+extern "C" int CRYPTO_secure_malloc_initialized(void)
+{
+    return secure_mem_initialized;
+}
+
+extern "C" void *CRYPTO_secure_malloc(size_t num, const char *file, int line)
+{
+    void *ret = nullptr;
+    size_t actual_size;
+    int reason = 111;
+
+    if (!secure_mem_initialized) {
+        return CRYPTO_malloc(num, file, line);
+    }
+    if (!CRYPTO_THREAD_write_lock(sec_malloc_lock)) {
+        reason = (15          | (0x2 << 18L));
+        goto err;
+    }
+    ret = sh_malloc(num);
+    actual_size = ret ? sh_actual_size((char*)ret) : 0;
+    secure_mem_used += actual_size;
+    CRYPTO_THREAD_unlock(sec_malloc_lock);
+err:
+    if (ret == nullptr && (file != nullptr || line != 0)) {
+        ERR_new();
+        ERR_set_debug(file, line, nullptr);
+        ERR_set_error(15, reason, nullptr);
+    }
+    return ret;
+}
+
+extern "C" void *CRYPTO_secure_zalloc(size_t num, const char *file, int line)
+{
+    if (secure_mem_initialized)
+        /* CRYPTO_secure_malloc() zeroes allocations when it is implemented */
+        return CRYPTO_secure_malloc(num, file, line);
+    return CRYPTO_zalloc(num, file, line);
+}
+
+extern "C" void CRYPTO_secure_free(void *ptr, const char *file, int line)
+{
+    size_t actual_size;
+
+    if (ptr == nullptr)
+        return;
+    if (!CRYPTO_secure_allocated(ptr)) {
+        CRYPTO_free(ptr, file, line);
+        return;
+    }
+    if (!CRYPTO_THREAD_write_lock(sec_malloc_lock))
+        return;
+    actual_size = sh_actual_size((char*)ptr);
+    OPENSSL_cleanse(ptr, actual_size);
+    secure_mem_used -= actual_size;
+    sh_free(ptr);
+    CRYPTO_THREAD_unlock(sec_malloc_lock);
+}
+
+extern "C" void CRYPTO_secure_clear_free(void *ptr, size_t num,
+    const char *file, int line)
+{
+    size_t actual_size;
+
+    if (ptr == nullptr)
+        return;
+    if (!CRYPTO_secure_allocated(ptr)) {
+        OPENSSL_cleanse(ptr, num);
+        CRYPTO_free(ptr, file, line);
+        return;
+    }
+    if (!CRYPTO_THREAD_write_lock(sec_malloc_lock))
+        return;
+    actual_size = sh_actual_size((char*)ptr);
+    OPENSSL_cleanse(ptr, actual_size);
+    secure_mem_used -= actual_size;
+    sh_free(ptr);
+    CRYPTO_THREAD_unlock(sec_malloc_lock);
+}
+
+extern "C" int CRYPTO_secure_allocated(const void *ptr)
+{
+    if (!secure_mem_initialized)
+        return 0;
+    /*
+     * Only read accesses to the arena take place in sh_allocated() and this
+     * is only changed by the sh_init() and sh_done() calls which are not
+     * locked.  Hence, it is safe to make this check without a lock too.
+     */
+    return sh_allocated((const char*)ptr);
+}
+
+extern "C" size_t CRYPTO_secure_used(void)
+{
+    size_t ret = 0;
+
+    if (!CRYPTO_THREAD_read_lock(sec_malloc_lock))
+        return 0;
+
+    ret = secure_mem_used;
+
+    CRYPTO_THREAD_unlock(sec_malloc_lock);
+    return ret;
+}
+
+extern "C" size_t CRYPTO_secure_actual_size(void *ptr)
+{
+    size_t actual_size;
+
+    if (!CRYPTO_THREAD_write_lock(sec_malloc_lock))
+        return 0;
+    actual_size = sh_actual_size((char*)ptr);
+    CRYPTO_THREAD_unlock(sec_malloc_lock);
+    return actual_size;
+}
+
+/*
+ * SECURE HEAP IMPLEMENTATION
+ */
+
+/*
+ * The implementation provided here uses a fixed-sized mmap() heap,
+ * which is locked into memory, not written to core files, and protected
+ * on either side by an unmapped page, which will catch pointer overruns
+ * (or underruns) and an attempt to read data out of the secure heap.
+ * Free'd memory is zero'd or otherwise cleansed.
+ *
+ * This is a pretty standard buddy allocator.  We keep areas in a multiple
+ * of "sh.minsize" units.  The freelist and bitmaps are kept separately,
+ * so all (and only) data is kept in the mmap'd heap.
+ *
+ * This code assumes eight-bit bytes.  The numbers 3 and 7 are all over the
+ * place.
+ */
+
+private typedef struct sh_list_st {
+    struct sh_list_st *next;
+    struct sh_list_st **p_next;
+} SH_LIST;
+
+private typedef struct sh_st {
+    char *map_result;
+    size_t map_size;
+    char *arena;
+    size_t arena_size;
+    char **freelist;
+    ssize_t freelist_size;
+    size_t minsize;
+    unsigned char *bittable;
+    unsigned char *bitmalloc;
+    size_t bittable_size; /* size in bits */
+} SH;
+
+private SH sh;
+
+private size_t sh_getlist(char *ptr)
+{
+    ssize_t list = sh.freelist_size - 1;
+    size_t bit = (sh.arena_size + ptr - sh.arena) / sh.minsize;
+
+    for (; bit; bit >>= 1, list--) {
+        if ((sh.bittable[(bit) >> 3] & (((size_t)1) << ((bit) & 7))))
+            break;
+        (void)(((bit & 1) == 0) ? 0 : (OPENSSL_die("assertion failed: " "(bit & 1) == 0", "mem_sec.c", 349), 1));
+    }
+
+    return list;
+}
+
+private int sh_testbit(char *ptr, int list, unsigned char *table)
+{
+    size_t bit;
+
+    (void)((list >= 0 && list < sh.freelist_size) ? 0 : (OPENSSL_die("assertion failed: " "list >= 0 && list < sh.freelist_size", "mem_sec.c", 359), 1));
+    (void)((((ptr - sh.arena) & ((sh.arena_size >> list) - 1)) == 0) ? 0 : (OPENSSL_die("assertion failed: " "((ptr - sh.arena) & ((sh.arena_size >> list) - 1)) == 0", "mem_sec.c", 360), 1));
+    bit = (((size_t)1) << list) + ((ptr - sh.arena) / (sh.arena_size >> list));
+    (void)((bit > 0 && bit < sh.bittable_size) ? 0 : (OPENSSL_die("assertion failed: " "bit > 0 && bit < sh.bittable_size", "mem_sec.c", 362), 1));
+    return (table[(bit) >> 3] & (((size_t)1) << ((bit) & 7)));
+}
+
+private void sh_clearbit(char *ptr, int list, unsigned char *table)
+{
+    size_t bit;
+
+    (void)((list >= 0 && list < sh.freelist_size) ? 0 : (OPENSSL_die("assertion failed: " "list >= 0 && list < sh.freelist_size", "mem_sec.c", 370), 1));
+    (void)((((ptr - sh.arena) & ((sh.arena_size >> list) - 1)) == 0) ? 0 : (OPENSSL_die("assertion failed: " "((ptr - sh.arena) & ((sh.arena_size >> list) - 1)) == 0", "mem_sec.c", 371), 1));
+    bit = (((size_t)1) << list) + ((ptr - sh.arena) / (sh.arena_size >> list));
+    (void)((bit > 0 && bit < sh.bittable_size) ? 0 : (OPENSSL_die("assertion failed: " "bit > 0 && bit < sh.bittable_size", "mem_sec.c", 373), 1));
+    (void)(((table[(bit) >> 3] & (((size_t)1) << ((bit) & 7)))) ? 0 : (OPENSSL_die("assertion failed: " "TESTBIT(table, bit)", "mem_sec.c", 374), 1));
+    (table[(bit) >> 3] &= (0xFF & ~(((size_t)1) << ((bit) & 7))));
+}
+
+private void sh_setbit(char *ptr, int list, unsigned char *table)
+{
+    size_t bit;
+
+    (void)((list >= 0 && list < sh.freelist_size) ? 0 : (OPENSSL_die("assertion failed: " "list >= 0 && list < sh.freelist_size", "mem_sec.c", 382), 1));
+    (void)((((ptr - sh.arena) & ((sh.arena_size >> list) - 1)) == 0) ? 0 : (OPENSSL_die("assertion failed: " "((ptr - sh.arena) & ((sh.arena_size >> list) - 1)) == 0", "mem_sec.c", 383), 1));
+    bit = (((size_t)1) << list) + ((ptr - sh.arena) / (sh.arena_size >> list));
+    (void)((bit > 0 && bit < sh.bittable_size) ? 0 : (OPENSSL_die("assertion failed: " "bit > 0 && bit < sh.bittable_size", "mem_sec.c", 385), 1));
+    (void)((!(table[(bit) >> 3] & (((size_t)1) << ((bit) & 7)))) ? 0 : (OPENSSL_die("assertion failed: " "!TESTBIT(table, bit)", "mem_sec.c", 386), 1));
+    (table[(bit) >> 3] |= (((size_t)1) << ((bit) & 7)));
+}
+
+private void sh_add_to_list(char **list, char *ptr)
+{
+    SH_LIST *temp;
+
+    (void)((((char *)(list) >= (char *)sh.freelist && (char *)(list) < (char *)&sh.freelist[sh.freelist_size])) ? 0 : (OPENSSL_die("assertion failed: " "WITHIN_FREELIST(list)", "mem_sec.c", 394), 1));
+    (void)((((char *)(ptr) >= sh.arena && (char *)(ptr) < &sh.arena[sh.arena_size])) ? 0 : (OPENSSL_die("assertion failed: " "WITHIN_ARENA(ptr)", "mem_sec.c", 395), 1));
+
+    temp = (SH_LIST *)ptr;
+    temp->next = *(SH_LIST **)list;
+    (void)((temp->next == nullptr || ((char *)(temp->next) >= sh.arena && (char *)(temp->next) < &sh.arena[sh.arena_size])) ? 0 : (OPENSSL_die("assertion failed: " "temp->next == NULL || WITHIN_ARENA(temp->next)", "mem_sec.c", 399), 1));
+    temp->p_next = (SH_LIST **)list;
+
+    if (temp->next != nullptr) {
+        (void)(((char **)temp->next->p_next == list) ? 0 : (OPENSSL_die("assertion failed: " "(char **)temp->next->p_next == list", "mem_sec.c", 403), 1));
+        temp->next->p_next = &(temp->next);
+    }
+
+    *list = ptr;
+}
+
+private void sh_remove_from_list(char *ptr)
+{
+    SH_LIST *temp, *temp2;
+
+    temp = (SH_LIST *)ptr;
+    if (temp->next != nullptr)
+        temp->next->p_next = temp->p_next;
+    *temp->p_next = temp->next;
+    if (temp->next == nullptr)
+        return;
+
+    temp2 = temp->next;
+    (void)((((char *)(temp2->p_next) >= (char *)sh.freelist && (char *)(temp2->p_next) < (char *)&sh.freelist[sh.freelist_size]) || ((char *)(temp2->p_next) >= sh.arena && (char *)(temp2->p_next) < &sh.arena[sh.arena_size])) ? 0 : (OPENSSL_die("assertion failed: " "WITHIN_FREELIST(temp2->p_next) || WITHIN_ARENA(temp2->p_next)", "mem_sec.c", 422), 1));
+}
+
+private int sh_init(size_t size, size_t minsize)
+{
+    int ret;
+    size_t i;
+    size_t pgsize;
+    size_t aligned;
+
+    memset(&sh, 0, sizeof(sh));
+
+    /* make sure size is a powers of 2 */
+    (void)((size > 0) ? 0 : (OPENSSL_die("assertion failed: " "size > 0", "mem_sec.c", 439), 1));
+    (void)(((size & (size - 1)) == 0) ? 0 : (OPENSSL_die("assertion failed: " "(size & (size - 1)) == 0", "mem_sec.c", 440), 1));
+    if (size == 0 || (size & (size - 1)) != 0)
+        goto err;
+
+    if (minsize <= sizeof(SH_LIST)) {
+        (void)((sizeof(SH_LIST) <= 65536) ? 0 : (OPENSSL_die("assertion failed: " "sizeof(SH_LIST) <= 65536", "mem_sec.c", 445), 1));
+        /*
+         * Compute the minimum possible allocation size.
+         * This must be a power of 2 and at least as large as the SH_LIST
+         * structure.
+         */
+        minsize = sizeof(SH_LIST) - 1;
+        minsize |= minsize >> 1;
+        minsize |= minsize >> 2;
+        if (sizeof(SH_LIST) > 16)
+            minsize |= minsize >> 4;
+        if (sizeof(SH_LIST) > 256)
+            minsize |= minsize >> 8;
+        minsize++;
+    } else {
+        /* make sure minsize is a powers of 2 */
+        (void)(((minsize & (minsize - 1)) == 0) ? 0 : (OPENSSL_die("assertion failed: " "(minsize & (minsize - 1)) == 0", "mem_sec.c", 461), 1));
+        if ((minsize & (minsize - 1)) != 0)
+            goto err;
+    }
+
+    sh.arena_size = size;
+    sh.minsize = minsize;
+    sh.bittable_size = (sh.arena_size / sh.minsize) * 2;
+
+    /* Prevent allocations of size 0 later on */
+    if (sh.bittable_size >> 3 == 0)
+        goto err;
+
+    sh.freelist_size = -1;
+    for (i = sh.bittable_size; i; i >>= 1)
+        sh.freelist_size++;
+
+    sh.freelist = (char**)CRYPTO_zalloc(sh.freelist_size * sizeof(char *), "mem_sec.c", 478);
+    (void)((sh.freelist != nullptr) ? 0 : (OPENSSL_die("assertion failed: " "sh.freelist != NULL", "mem_sec.c", 479), 1));
+    if (sh.freelist == nullptr)
+        goto err;
+
+    sh.bittable = (unsigned char*)CRYPTO_zalloc(sh.bittable_size >> 3, "mem_sec.c", 483);
+    (void)((sh.bittable != nullptr) ? 0 : (OPENSSL_die("assertion failed: " "sh.bittable != NULL", "mem_sec.c", 484), 1));
+    if (sh.bittable == nullptr)
+        goto err;
+
+    sh.bitmalloc = (unsigned char*)CRYPTO_zalloc(sh.bittable_size >> 3, "mem_sec.c", 488);
+    (void)((sh.bitmalloc != nullptr) ? 0 : (OPENSSL_die("assertion failed: " "sh.bitmalloc != NULL", "mem_sec.c", 489), 1));
+    if (sh.bitmalloc == nullptr)
+        goto err;
+
+    /* Allocate space for heap, and two extra pages as guards */
+    {
+        long tmppgsize = sysconf(_SC_PAGE_SIZE);
+        if (tmppgsize < 1)
+            pgsize = PAGE_SIZE;
+        else
+            pgsize = (size_t)tmppgsize;
+    }
+    sh.map_size = pgsize + sh.arena_size + pgsize;
+
+    sh.map_result = (char*)mmap(nullptr, sh.map_size,
+        PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_CONCEAL, -1, 0);
+    if (sh.map_result == MAP_FAILED)
+        goto err;
+
+    sh.arena = (char *)(sh.map_result + pgsize);
+    sh_setbit(sh.arena, 0, sh.bittable);
+    sh_add_to_list(&sh.freelist[0], sh.arena);
+
+    /* Now try to add guard pages and lock into memory. */
+    ret = 1;
+
+    /* Starting guard is already aligned from mmap. */
+    if (mprotect(sh.map_result, pgsize, PROT_NONE) < 0)
+        ret = 2;
+
+    /* Ending guard page - need to round up to page boundary */
+    aligned = (pgsize + sh.arena_size + (pgsize - 1)) & ~(pgsize - 1);
+    if (mprotect(sh.map_result + aligned, pgsize, PROT_NONE) < 0)
+        ret = 2;
+
+    if (syscall(SYS_mlock2, sh.arena, sh.arena_size, MLOCK_ONFAULT) < 0) {
+        if ((*std::platform::errnoLocation()) == ENOSYS) {
+            if (mlock(sh.arena, sh.arena_size) < 0)
+                ret = 2;
+        } else {
+            ret = 2;
+        }
+    }
+    if (madvise(sh.arena, sh.arena_size, MADV_DONTDUMP) < 0)
+        ret = 2;
+
+    return ret;
+
+err:
+    sh_done();
+    return 0;
+}
+
+private void sh_done(void)
+{
+    CRYPTO_free(sh.freelist, "mem_sec.c", 595);
+    CRYPTO_free(sh.bittable, "mem_sec.c", 596);
+    CRYPTO_free(sh.bitmalloc, "mem_sec.c", 597);
+    if (sh.map_result != MAP_FAILED && sh.map_size)
+        munmap(sh.map_result, sh.map_size);
+    memset(&sh, 0, sizeof(sh));
+}
+
+private int sh_allocated(const char *ptr)
+{
+    return ((char *)(ptr) >= sh.arena && (char *)(ptr) < &sh.arena[sh.arena_size]) ? 1 : 0;
+}
+
+private char *sh_find_my_buddy(char *ptr, int list)
+{
+    size_t bit;
+    char *chunk = nullptr;
+
+    bit = (((size_t)1) << list) + (ptr - sh.arena) / (sh.arena_size >> list);
+    bit ^= 1;
+
+    if ((sh.bittable[(bit) >> 3] & (((size_t)1) << ((bit) & 7))) && !(sh.bitmalloc[(bit) >> 3] & (((size_t)1) << ((bit) & 7))))
+        chunk = sh.arena + ((bit & ((((size_t)1) << list) - 1)) * (sh.arena_size >> list));
+
+    return chunk;
+}
+
+private void *sh_malloc(size_t size)
+{
+    ssize_t list, slist;
+    size_t i;
+    char *chunk;
+
+    if (size > sh.arena_size)
+        return nullptr;
+
+    list = sh.freelist_size - 1;
+    for (i = sh.minsize; i < size; i <<= 1)
+        list--;
+    if (list < 0)
+        return nullptr;
+
+    /* try to find a larger entry to split */
+    for (slist = list; slist >= 0; slist--)
+        if (sh.freelist[slist] != nullptr)
+            break;
+    if (slist < 0)
+        return nullptr;
+
+    /* split larger entry */
+    while (slist != list) {
+        char *temp = sh.freelist[slist];
+
+        /* remove from bigger list */
+        (void)((!sh_testbit(temp, slist, sh.bitmalloc)) ? 0 : (OPENSSL_die("assertion failed: " "!sh_testbit(temp, slist, sh.bitmalloc)", "mem_sec.c", 654), 1));
+        sh_clearbit(temp, slist, sh.bittable);
+        sh_remove_from_list(temp);
+        (void)((temp != sh.freelist[slist]) ? 0 : (OPENSSL_die("assertion failed: " "temp != sh.freelist[slist]", "mem_sec.c", 657), 1));
+
+        /* done with bigger list */
+        slist++;
+
+        /* add to smaller list */
+        (void)((!sh_testbit(temp, slist, sh.bitmalloc)) ? 0 : (OPENSSL_die("assertion failed: " "!sh_testbit(temp, slist, sh.bitmalloc)", "mem_sec.c", 663), 1));
+        sh_setbit(temp, slist, sh.bittable);
+        sh_add_to_list(&sh.freelist[slist], temp);
+        (void)((sh.freelist[slist] == temp) ? 0 : (OPENSSL_die("assertion failed: " "sh.freelist[slist] == temp", "mem_sec.c", 666), 1));
+
+        /* split in 2 */
+        temp += sh.arena_size >> slist;
+        (void)((!sh_testbit(temp, slist, sh.bitmalloc)) ? 0 : (OPENSSL_die("assertion failed: " "!sh_testbit(temp, slist, sh.bitmalloc)", "mem_sec.c", 670), 1));
+        sh_setbit(temp, slist, sh.bittable);
+        sh_add_to_list(&sh.freelist[slist], temp);
+        (void)((sh.freelist[slist] == temp) ? 0 : (OPENSSL_die("assertion failed: " "sh.freelist[slist] == temp", "mem_sec.c", 673), 1));
+
+        (void)((temp - (sh.arena_size >> slist) == sh_find_my_buddy(temp, slist)) ? 0 : (OPENSSL_die("assertion failed: " "temp - (sh.arena_size >> slist) == sh_find_my_buddy(temp, slist)", "mem_sec.c", 675), 1));
+    }
+
+    /* peel off memory to hand back */
+    chunk = sh.freelist[list];
+    (void)((sh_testbit(chunk, list, sh.bittable)) ? 0 : (OPENSSL_die("assertion failed: " "sh_testbit(chunk, list, sh.bittable)", "mem_sec.c", 680), 1));
+    sh_setbit(chunk, list, sh.bitmalloc);
+    sh_remove_from_list(chunk);
+
+    (void)((((char *)(chunk) >= sh.arena && (char *)(chunk) < &sh.arena[sh.arena_size])) ? 0 : (OPENSSL_die("assertion failed: " "WITHIN_ARENA(chunk)", "mem_sec.c", 684), 1));
+
+    /* zero the free list header as a precaution against information leakage */
+    memset(chunk, 0, sizeof(SH_LIST));
+
+    return chunk;
+}
+
+private void sh_free(void *ptr)
+{
+    size_t list;
+    void *buddy;
+
+    if (ptr == nullptr)
+        return;
+    (void)((((char *)(ptr) >= sh.arena && (char *)(ptr) < &sh.arena[sh.arena_size])) ? 0 : (OPENSSL_die("assertion failed: " "WITHIN_ARENA(ptr)", "mem_sec.c", 699), 1));
+    if (!((char *)(ptr) >= sh.arena && (char *)(ptr) < &sh.arena[sh.arena_size]))
+        return;
+
+    list = sh_getlist((char*)ptr);
+    (void)((sh_testbit((char*)ptr, list, sh.bittable)) ? 0 : (OPENSSL_die("assertion failed: " "sh_testbit(ptr, list, sh.bittable)", "mem_sec.c", 704), 1));
+    sh_clearbit((char*)ptr, list, sh.bitmalloc);
+    sh_add_to_list(&sh.freelist[list], (char*)ptr);
+
+    /* Try to coalesce two adjacent free areas. */
+    while ((buddy = sh_find_my_buddy((char*)ptr, list)) != nullptr) {
+        (void)((ptr == sh_find_my_buddy((char*)buddy, list)) ? 0 : (OPENSSL_die("assertion failed: " "ptr == sh_find_my_buddy(buddy, list)", "mem_sec.c", 710), 1));
+        (void)((ptr != nullptr) ? 0 : (OPENSSL_die("assertion failed: " "ptr != NULL", "mem_sec.c", 711), 1));
+        (void)((!sh_testbit((char*)ptr, list, sh.bitmalloc)) ? 0 : (OPENSSL_die("assertion failed: " "!sh_testbit(ptr, list, sh.bitmalloc)", "mem_sec.c", 712), 1));
+        sh_clearbit((char*)ptr, list, sh.bittable);
+        sh_remove_from_list((char*)ptr);
+        (void)((!sh_testbit((char*)ptr, list, sh.bitmalloc)) ? 0 : (OPENSSL_die("assertion failed: " "!sh_testbit(ptr, list, sh.bitmalloc)", "mem_sec.c", 715), 1));
+        sh_clearbit((char*)buddy, list, sh.bittable);
+        sh_remove_from_list((char*)buddy);
+
+        list--;
+
+        /* Zero the higher addressed block's free list pointers */
+        memset(ptr > buddy ? ptr : buddy, 0, sizeof(SH_LIST));
+        if (ptr > buddy)
+            ptr = buddy;
+
+        (void)((!sh_testbit((char*)ptr, list, sh.bitmalloc)) ? 0 : (OPENSSL_die("assertion failed: " "!sh_testbit(ptr, list, sh.bitmalloc)", "mem_sec.c", 726), 1));
+        sh_setbit((char*)ptr, list, sh.bittable);
+        sh_add_to_list(&sh.freelist[list], (char*)ptr);
+        (void)((sh.freelist[list] == ptr) ? 0 : (OPENSSL_die("assertion failed: " "sh.freelist[list] == ptr", "mem_sec.c", 729), 1));
+    }
+}
+
+private size_t sh_actual_size(char *ptr)
+{
+    int list;
+
+    (void)((((char *)(ptr) >= sh.arena && (char *)(ptr) < &sh.arena[sh.arena_size])) ? 0 : (OPENSSL_die("assertion failed: " "WITHIN_ARENA(ptr)", "mem_sec.c", 737), 1));
+    if (!((char *)(ptr) >= sh.arena && (char *)(ptr) < &sh.arena[sh.arena_size]))
+        return 0;
+    list = sh_getlist(ptr);
+    (void)((sh_testbit(ptr, list, sh.bittable)) ? 0 : (OPENSSL_die("assertion failed: " "sh_testbit(ptr, list, sh.bittable)", "mem_sec.c", 741), 1));
+    return sh.arena_size / (((size_t)1) << list);
+}

@@ -1,0 +1,448 @@
+/*
+ * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Test instrumentation only; see poll_builder.h. Always NULL in production
+ * use.
+ */
+extern "C" void (*ossl_quic_poll_translate_test_step_cb)(size_t idx, void *arg) = nullptr;
+extern "C" void *ossl_quic_poll_translate_test_step_cb_arg = nullptr;
+
+private int poll_translate_ssl_quic(SSL *ssl,
+    QUIC_REACTOR_WAIT_CTX *wctx,
+    RIO_POLL_BUILDER *rpb,
+    uint64_t events,
+    int *abort_blocking)
+{
+    BIO_POLL_DESCRIPTOR rd, wd;
+    int fd1 = -1, fd2 = -1, fd_nfy = -1;
+    int fd1_r = 0, fd1_w = 0, fd2_w = 0;
+
+    if (SSL_net_read_desired(ssl)) {
+        if (!SSL_get_rpoll_descriptor(ssl, &rd)) {
+            (ERR_new(),                                                           ERR_set_debug("poll_immediate.c", 71, "poll_translate_ssl_quic"),          ERR_set_error)(20, 418,
+                "SSL_poll requires the network BIOs underlying "
+                "a QUIC SSL object provide poll descriptors");
+            return 0;
+        }
+
+        if (rd.type != 1) {
+            (ERR_new(),                                                           ERR_set_debug("poll_immediate.c", 78, "poll_translate_ssl_quic"),          ERR_set_error)(20, 418,
+                "SSL_poll requires the poll descriptors of the "
+                "network BIOs underlying a QUIC SSL object be "
+                "of socket type");
+            return 0;
+        }
+
+        fd1 = rd.value.fd;
+        fd1_r = 1;
+    }
+
+    if (SSL_net_write_desired(ssl)) {
+        if (!SSL_get_wpoll_descriptor(ssl, &wd)) {
+            (ERR_new(),                                                           ERR_set_debug("poll_immediate.c", 91, "poll_translate_ssl_quic"),          ERR_set_error)(20, 418,
+                "SSL_poll requires the network BIOs underlying "
+                "a QUIC SSL object provide poll descriptors");
+            return 0;
+        }
+
+        if (wd.type != 1) {
+            (ERR_new(),                                                           ERR_set_debug("poll_immediate.c", 98, "poll_translate_ssl_quic"),          ERR_set_error)(20, 418,
+                "SSL_poll requires the poll descriptors of the "
+                "network BIOs underlying a QUIC SSL object be "
+                "of socket type");
+            return 0;
+        }
+
+        fd2 = wd.value.fd;
+        fd2_w = 1;
+    }
+
+    if (fd2 == fd1) {
+        fd2 = -1;
+        fd1_w = fd2_w;
+    }
+
+    if (fd1 != -1)
+        if (!ossl_rio_poll_builder_add_fd(rpb, fd1, fd1_r, fd1_w))
+            return 0;
+
+    if (fd2 != -1 && fd2_w)
+        if (!ossl_rio_poll_builder_add_fd(rpb, fd2, /*r = */ 0, fd2_w))
+            return 0;
+
+    /*
+     * Add the notifier FD for the QUIC domain this SSL object is a part of (if
+     * there is one). This ensures we get woken up if another thread calls into
+     * that QUIC domain and some readiness event relevant to the SSL_poll call
+     * on this thread arises without the underlying network socket ever becoming
+     * readable.
+     */
+    fd_nfy = ossl_quic_get_notifier_fd(ssl);
+    if (fd_nfy != -1) {
+        uint64_t revents = 0;
+
+        if (!ossl_rio_poll_builder_add_fd(rpb, fd_nfy, /*r = */ 1, /*w = */ 0))
+            return 0;
+
+        /* Tell QUIC domain we need to receive notifications. */
+        ossl_quic_enter_blocking_section(ssl, wctx);
+
+        /*
+         * Only after the above call returns is it guaranteed that any readiness
+         * events will cause the above notifier to become readable. Therefore,
+         * it is possible the object became ready after our initial
+         * poll_readout() call (before we determined that nothing was ready and
+         * we needed to block). We now need to do another readout, in which case
+         * blocking is to be aborted. do_tick is 0 because ticking here would
+         * block on the notifier condvar while still registered.
+         */
+        if (!ossl_quic_conn_poll_events(ssl, events, /*do_tick = */ 0, &revents)) {
+            ossl_quic_deregister_blocking_section(ssl, wctx);
+            return 0;
+        }
+
+        if (revents != 0) {
+            ossl_quic_deregister_blocking_section(ssl, wctx);
+            *abort_blocking = 1;
+            return 1;
+        }
+    }
+
+    return 1;
+}
+
+private void postpoll_translation_deregister_ssl_quic(SSL *ssl,
+    QUIC_REACTOR_WAIT_CTX *wctx)
+{
+    if (ossl_quic_get_notifier_fd(ssl) != -1)
+        ossl_quic_deregister_blocking_section(ssl, wctx);
+}
+
+private void postpoll_translation_cleanup(SSL_POLL_ITEM *items,
+    size_t num_items,
+    size_t stride,
+    QUIC_REACTOR_WAIT_CTX *wctx)
+{
+    SSL_POLL_ITEM *item;
+    SSL *ssl;
+    size_t i;
+
+    /*
+     * QUIC cleanup uses two phases: deregister each QUIC item here without
+     * waiting for its notifier, then drain the recorded cycles below. See
+     * quic_reactor.h for the QUIC leave-ordering invariant.
+     */
+    for (i = 0; i < num_items; ++i) {
+        item = &(*(SSL_POLL_ITEM *)((char *)(items) + (i) * (stride)));
+
+        switch (item->desc.type) {
+        case 2:
+            ssl = item->desc.value.ssl;
+            if (ssl == nullptr)
+                break;
+
+            switch (ssl->type) {
+            case 0x82, 0x80, 0x81:
+                postpoll_translation_deregister_ssl_quic(ssl, wctx);
+            default:
+            }
+        default:
+        }
+    }
+
+    /*
+     * Phase 2 also prevents the retry loop from re-registering before the
+     * signal cycle observed by this blocking attempt has been drained.
+     */
+    ossl_quic_reactor_wait_ctx_drain(wctx);
+}
+
+private int poll_translate(SSL_POLL_ITEM *items,
+    size_t num_items,
+    size_t stride,
+    QUIC_REACTOR_WAIT_CTX *wctx,
+    RIO_POLL_BUILDER *rpb,
+    OSSL_TIME *p_earliest_wakeup_deadline,
+    int *abort_blocking,
+    size_t *p_result_count)
+{
+    int ok = 1;
+    SSL_POLL_ITEM *item;
+    size_t result_count = 0;
+    SSL *ssl;
+    OSSL_TIME earliest_wakeup_deadline = ossl_time_infinite();
+    struct timeval timeout;
+    int is_infinite = 0;
+    size_t i;
+
+    for (i = 0; i < num_items; ++i) {
+        item = &(*(SSL_POLL_ITEM *)((char *)(items) + (i) * (stride)));
+
+        if (ossl_quic_poll_translate_test_step_cb != nullptr)
+            ossl_quic_poll_translate_test_step_cb(i,
+                ossl_quic_poll_translate_test_step_cb_arg);
+
+        switch (item->desc.type) {
+        case 2:
+            ssl = item->desc.value.ssl;
+            if (ssl == nullptr)
+                /* NULL items are no-ops and have revents reported as 0 */
+                break;
+
+            switch (ssl->type) {
+            case 0x82, 0x80, 0x81:
+                if (!poll_translate_ssl_quic(ssl, wctx, rpb, item->events,
+                        abort_blocking))
+                    { size_t idx_ = (i); (*(SSL_POLL_ITEM *)((char *)(items) + (idx_) * (stride))).revents = (1U << 0); ++result_count; do { size_t j; for (j = (idx_ + 1); j < num_items; ++j) (*(SSL_POLL_ITEM *)((char *)(items) + (j) * (stride))).revents = 0; ok = 0; goto out; } while (0); }
+
+                if (*abort_blocking)
+                    goto out;
+
+                if (!SSL_get_event_timeout(ssl, &timeout, &is_infinite))
+                    { size_t idx_ = (i++); (*(SSL_POLL_ITEM *)((char *)(items) + (idx_) * (stride))).revents = (1U << 0); ++result_count; do { size_t j; for (j = (idx_ + 1); j < num_items; ++j) (*(SSL_POLL_ITEM *)((char *)(items) + (j) * (stride))).revents = 0; ok = 0; goto out; } while (0); } /* need to clean up this item too */
+
+                if (!is_infinite)
+                    earliest_wakeup_deadline
+                        = ossl_time_min(earliest_wakeup_deadline,
+                            ossl_time_add(ossl_time_now(),
+                                ossl_time_from_timeval(timeout)));
+
+            default:
+                (ERR_new(),                                                           ERR_set_debug("poll_immediate.c", 276, "poll_translate"),          ERR_set_error)(20, 418,
+                    "SSL_poll currently only supports QUIC SSL "
+                    "objects");
+                { size_t idx_ = (i); (*(SSL_POLL_ITEM *)((char *)(items) + (idx_) * (stride))).revents = (1U << 0); ++result_count; do { size_t j; for (j = (idx_ + 1); j < num_items; ++j) (*(SSL_POLL_ITEM *)((char *)(items) + (j) * (stride))).revents = 0; ok = 0; goto out; } while (0); }
+            }
+
+        case 1:
+            (ERR_new(),                                                           ERR_set_debug("poll_immediate.c", 284, "poll_translate"),          ERR_set_error)(20, 418,
+                "SSL_poll currently does not support polling "
+                "sockets");
+            { size_t idx_ = (i); (*(SSL_POLL_ITEM *)((char *)(items) + (idx_) * (stride))).revents = (1U << 0); ++result_count; do { size_t j; for (j = (idx_ + 1); j < num_items; ++j) (*(SSL_POLL_ITEM *)((char *)(items) + (j) * (stride))).revents = 0; ok = 0; goto out; } while (0); }
+
+            fallthrough;
+        default:
+            (ERR_new(),                                                           ERR_set_debug("poll_immediate.c", 290, "poll_translate"),          ERR_set_error)(20, 418,
+                "SSL_poll does not support unknown poll descriptor "
+                "type %d",
+                item->desc.type);
+            { size_t idx_ = (i); (*(SSL_POLL_ITEM *)((char *)(items) + (idx_) * (stride))).revents = (1U << 0); ++result_count; do { size_t j; for (j = (idx_ + 1); j < num_items; ++j) (*(SSL_POLL_ITEM *)((char *)(items) + (j) * (stride))).revents = 0; ok = 0; goto out; } while (0); }
+        }
+    }
+
+out:
+    /*
+     * poll_translate_ssl_quic() either leaves the triggering item unregistered
+     * or deregisters it before returning. SSL_get_event_timeout() failures
+     * increment i so the registered triggering item is included in the cleanup
+     * prefix. Phase 2 drains every reactor recorded in wctx, including one
+     * already deregistered by the triggering item.
+     */
+    if (!ok || *abort_blocking)
+        postpoll_translation_cleanup(items, i, stride, wctx);
+
+    *p_earliest_wakeup_deadline = earliest_wakeup_deadline;
+    *p_result_count = result_count;
+    return ok;
+}
+
+private int poll_block(SSL_POLL_ITEM *items,
+    size_t num_items,
+    size_t stride,
+    OSSL_TIME user_deadline,
+    size_t *p_result_count)
+{
+    int ok = 0, abort_blocking = 0;
+    RIO_POLL_BUILDER rpb;
+    QUIC_REACTOR_WAIT_CTX wctx;
+    OSSL_TIME earliest_wakeup_deadline;
+
+    /*
+     * Blocking is somewhat involved and involves the following steps:
+     *
+     * - Translation, in which the various logical items (SSL objects, etc.) to
+     *   be polled are translated into items an OS polling API understands.
+     *
+     * - Synchronisation bookkeeping. This ensures that we can be woken up
+     *   not just by readiness of any underlying file descriptor distilled from
+     *   the provided items but also by other threads, which might do work
+     *   on a relevant QUIC object to cause the object to be ready without the
+     *   underlying file descriptor ever becoming ready from our perspective.
+     *
+     * - The blocking call to the OS polling API.
+     *
+     * - Currently we do not do reverse translation but simply call
+     *   poll_readout() again to read out all readiness state for all
+     *   descriptors which the user passed.
+     *
+     *   TODO(QUIC POLLING): In the future we will do reverse translation here
+     *   also to facilitate a more efficient readout.
+     */
+    ossl_quic_reactor_wait_ctx_init(&wctx);
+    ossl_rio_poll_builder_init(&rpb);
+
+    if (!poll_translate(items, num_items, stride, &wctx, &rpb,
+            &earliest_wakeup_deadline,
+            &abort_blocking,
+            p_result_count))
+        goto out;
+
+    if (abort_blocking) {
+        /*
+         * Nothing actually failed; we just shouldn't block because an item
+         * may have become ready while we were setting up. The caller's
+         * retry loop will call poll_readout() again to pick this up.
+         */
+        ok = 1;
+        goto out;
+    }
+
+    earliest_wakeup_deadline = ossl_time_min(earliest_wakeup_deadline,
+        user_deadline);
+
+    ok = ossl_rio_poll_builder_poll(&rpb, earliest_wakeup_deadline);
+
+    postpoll_translation_cleanup(items, num_items, stride, &wctx);
+
+out:
+    ossl_rio_poll_builder_cleanup(&rpb);
+    ossl_quic_reactor_wait_ctx_cleanup(&wctx);
+    return ok;
+}
+
+private int poll_readout(SSL_POLL_ITEM *items,
+    size_t num_items,
+    size_t stride,
+    int do_tick,
+    size_t *p_result_count)
+{
+    int ok = 1;
+    size_t i, result_count = 0;
+    SSL_POLL_ITEM *item;
+    SSL *ssl;
+    uint64_t events;
+    uint64_t revents;
+
+    for (i = 0; i < num_items; ++i) {
+        item = &(*(SSL_POLL_ITEM *)((char *)(items) + (i) * (stride)));
+        events = item->events;
+        revents = 0;
+
+        switch (item->desc.type) {
+        case 2:
+            ssl = item->desc.value.ssl;
+            if (ssl == nullptr)
+                /* NULL items are no-ops and have revents reported as 0 */
+                break;
+
+            switch (ssl->type) {
+            case 0x82, 0x80, 0x81:
+                if (!ossl_quic_conn_poll_events(ssl, events, do_tick, &revents))
+                    /* above call raises ERR */
+                    { size_t idx_ = (i); (*(SSL_POLL_ITEM *)((char *)(items) + (idx_) * (stride))).revents = (1U << 0); ++result_count; do { size_t j; for (j = (idx_ + 1); j < num_items; ++j) (*(SSL_POLL_ITEM *)((char *)(items) + (j) * (stride))).revents = 0; ok = 0; goto out; } while (0); }
+
+                if (revents != 0)
+                    ++result_count;
+
+            default:
+                (ERR_new(),                                                           ERR_set_debug("poll_immediate.c", 424, "poll_readout"),          ERR_set_error)(20, 418,
+                    "SSL_poll currently only supports QUIC SSL "
+                    "objects");
+                { size_t idx_ = (i); (*(SSL_POLL_ITEM *)((char *)(items) + (idx_) * (stride))).revents = (1U << 0); ++result_count; do { size_t j; for (j = (idx_ + 1); j < num_items; ++j) (*(SSL_POLL_ITEM *)((char *)(items) + (j) * (stride))).revents = 0; ok = 0; goto out; } while (0); }
+            }
+        case 1:
+            (ERR_new(),                                                           ERR_set_debug("poll_immediate.c", 431, "poll_readout"),          ERR_set_error)(20, 418,
+                "SSL_poll currently does not support polling "
+                "sockets");
+            { size_t idx_ = (i); (*(SSL_POLL_ITEM *)((char *)(items) + (idx_) * (stride))).revents = (1U << 0); ++result_count; do { size_t j; for (j = (idx_ + 1); j < num_items; ++j) (*(SSL_POLL_ITEM *)((char *)(items) + (j) * (stride))).revents = 0; ok = 0; goto out; } while (0); }
+            fallthrough;
+        default:
+            (ERR_new(),                                                           ERR_set_debug("poll_immediate.c", 436, "poll_readout"),          ERR_set_error)(20, 418,
+                "SSL_poll does not support unknown poll descriptor "
+                "type %d",
+                item->desc.type);
+            { size_t idx_ = (i); (*(SSL_POLL_ITEM *)((char *)(items) + (idx_) * (stride))).revents = (1U << 0); ++result_count; do { size_t j; for (j = (idx_ + 1); j < num_items; ++j) (*(SSL_POLL_ITEM *)((char *)(items) + (j) * (stride))).revents = 0; ok = 0; goto out; } while (0); }
+        }
+
+        item->revents = revents;
+    }
+
+out:
+    if (p_result_count != nullptr)
+        *p_result_count = result_count;
+
+    return ok;
+}
+
+extern "C" int SSL_poll(SSL_POLL_ITEM *items,
+               size_t num_items,
+               size_t stride,
+               const struct timeval *timeout,
+               uint64_t flags,
+               size_t *p_result_count)
+{
+    int ok = 1;
+    size_t result_count = 0;
+     int do_tick = ((flags & (1U << 0)) == 0);
+    OSSL_TIME deadline;
+
+    /* Trivial case. */
+    if (num_items == 0) {
+        if (timeout == nullptr)
+            goto out;
+        OSSL_sleep((ossl_time2ticks(ossl_time_from_timeval(*timeout)) / (((uint64_t)1000000000) / 1000)));
+        goto out;
+    }
+
+    /* Convert timeout to deadline. */
+    if (timeout == nullptr)
+        deadline = ossl_time_infinite();
+    else if (timeout->tv_sec == 0 && timeout->tv_usec == 0)
+        deadline = ossl_time_zero();
+    else
+        deadline = ossl_time_add(ossl_time_now(),
+            ossl_time_from_timeval(*timeout));
+
+    /* Loop until we have something to report. */
+    for (;;) {
+        /* Readout phase - poll current state of each item. */
+        if (!poll_readout(items, num_items, stride, do_tick, &result_count)) {
+            ok = 0;
+            goto out;
+        }
+
+        /*
+         * If we got anything, or we are in immediate mode (zero timeout), or
+         * the deadline has expired, we're done.
+         */
+        if (result_count > 0
+            || ossl_time_is_zero(deadline) /* (avoids now call) */
+            || ossl_time_compare(ossl_time_now(), deadline) >= 0)
+            goto out;
+
+        /*
+         * Block until something is ready. Ignore NO_HANDLE_EVENTS from this
+         * point onwards.
+         */
+        do_tick = 1;
+        if (!poll_block(items, num_items, stride, deadline, &result_count)) {
+            ok = 0;
+            goto out;
+        }
+    }
+
+    /* TODO(QUIC POLLING): Support for polling FDs */
+
+out:
+    if (p_result_count != nullptr)
+        *p_result_count = result_count;
+
+    return ok;
+}

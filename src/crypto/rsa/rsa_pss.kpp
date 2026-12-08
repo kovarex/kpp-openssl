@@ -1,0 +1,397 @@
+/*
+ * Copyright 2005-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * RSA low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+private const unsigned char zeroes[] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+
+extern "C" int RSA_verify_PKCS1_PSS(RSA *rsa, const unsigned char *mHash,
+               const EVP_MD *Hash, const unsigned char *EM,
+               int sLen) { return RSA_verify_PKCS1_PSS_mgf1(rsa, mHash, Hash, nullptr, EM, sLen); }
+
+extern "C" int RSA_verify_PKCS1_PSS_mgf1(RSA *rsa, const unsigned char *mHash,
+               const EVP_MD *Hash, const EVP_MD *mgf1Hash,
+               const unsigned char *EM, int sLen)
+{
+    return ossl_rsa_verify_PKCS1_PSS_mgf1(rsa, mHash, Hash, mgf1Hash, EM, &sLen);
+}
+
+extern "C" int ossl_rsa_verify_PKCS1_PSS_mgf1(RSA *rsa, const unsigned char *mHash,
+               const EVP_MD *Hash, const EVP_MD *mgf1Hash,
+               const unsigned char *EM, int *sLenOut)
+{
+    int i;
+    int ret = 0;
+    int sLen = *sLenOut;
+    int hLen, maskedDBLen, MSBits, emLen;
+    const unsigned char *H;
+    unsigned char *DB = nullptr;
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    unsigned char H_[64];
+
+    if (ctx == nullptr)
+        goto err;
+
+    if (mgf1Hash == nullptr)
+        mgf1Hash = Hash;
+
+    hLen = EVP_MD_get_size(Hash);
+    if (hLen <= 0)
+        goto err;
+    /*-
+     * Negative sLen has special meanings:
+     *      -1      sLen == hLen
+     *      -2      salt length is autorecovered from signature
+     *      -3      salt length is maximized
+     *      -4      salt length is autorecovered from signature
+     *      -N      reserved
+     */
+    if (sLen == -1) {
+        sLen = hLen;
+    } else if (sLen < -4) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pss.c", 78, "ossl_rsa_verify_PKCS1_PSS_mgf1"),          ERR_set_error)((4), (136), nullptr);
+        goto err;
+    }
+
+    MSBits = (BN_num_bits(rsa->n) - 1) & 0x7;
+    emLen = RSA_size(rsa);
+    if (EM[0] & (0xFF << MSBits)) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pss.c", 85, "ossl_rsa_verify_PKCS1_PSS_mgf1"),          ERR_set_error)((4), (133), nullptr);
+        goto err;
+    }
+    if (MSBits == 0) {
+        EM++;
+        emLen--;
+    }
+    if (emLen < hLen + 2) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pss.c", 93, "ossl_rsa_verify_PKCS1_PSS_mgf1"),          ERR_set_error)((4), (109), nullptr);
+        goto err;
+    }
+    if (sLen == -3) {
+        sLen = emLen - hLen - 2;
+    } else if (sLen > emLen - hLen - 2) { /* sLen can be small negative */
+        (ERR_new(),                                                           ERR_set_debug("rsa_pss.c", 99, "ossl_rsa_verify_PKCS1_PSS_mgf1"),          ERR_set_error)((4), (109), nullptr);
+        goto err;
+    }
+    if (EM[emLen - 1] != 0xbc) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pss.c", 103, "ossl_rsa_verify_PKCS1_PSS_mgf1"),          ERR_set_error)((4), (134), nullptr);
+        goto err;
+    }
+    maskedDBLen = emLen - hLen - 1;
+    H = EM + maskedDBLen;
+    DB = (unsigned char*)CRYPTO_malloc(maskedDBLen, "rsa_pss.c", 108);
+    if (DB == nullptr)
+        goto err;
+    if (PKCS1_MGF1(DB, maskedDBLen, H, hLen, mgf1Hash) < 0)
+        goto err;
+    for (i = 0; i < maskedDBLen; i++)
+        DB[i] ^= EM[i];
+    if (MSBits)
+        DB[0] &= 0xFF >> (8 - MSBits);
+    for (i = 0; DB[i] == 0 && i < (maskedDBLen - 1); i++)
+        ;
+    if (DB[i++] != 0x1) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pss.c", 120, "ossl_rsa_verify_PKCS1_PSS_mgf1"),          ERR_set_error)((4), (135), nullptr);
+        goto err;
+    }
+    if (sLen != -2
+        && sLen != -4
+        && (maskedDBLen - i) != sLen) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pss.c", 126, "ossl_rsa_verify_PKCS1_PSS_mgf1"),          ERR_set_error)(4, 136,
+            "expected: %d retrieved: %d", sLen,
+            maskedDBLen - i);
+        goto err;
+    } else {
+        sLen = maskedDBLen - i;
+    }
+    if (!EVP_DigestInit_ex(ctx, Hash, nullptr)
+        || !EVP_DigestUpdate(ctx, zeroes, sizeof(zeroes))
+        || !EVP_DigestUpdate(ctx, mHash, hLen))
+        goto err;
+    if (sLen != 0) {
+        if (!EVP_DigestUpdate(ctx, DB + i, sLen))
+            goto err;
+    }
+    if (!EVP_DigestFinal_ex(ctx, H_, nullptr))
+        goto err;
+    if (memcmp(H_, H, hLen)) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pss.c", 144, "ossl_rsa_verify_PKCS1_PSS_mgf1"),          ERR_set_error)((4), (104), nullptr);
+        ret = 0;
+    } else {
+        ret = 1;
+    }
+
+    *sLenOut = sLen;
+err:
+    CRYPTO_free(DB, "rsa_pss.c", 152);
+    EVP_MD_CTX_free(ctx);
+
+    return ret;
+}
+
+extern "C" int RSA_padding_add_PKCS1_PSS(RSA *rsa, unsigned char *EM,
+               const unsigned char *mHash,
+               const EVP_MD *Hash, int sLen) { return RSA_padding_add_PKCS1_PSS_mgf1(rsa, EM, mHash, Hash, nullptr, sLen); }
+
+extern "C" int RSA_padding_add_PKCS1_PSS_mgf1(RSA *rsa, unsigned char *EM,
+               const unsigned char *mHash,
+               const EVP_MD *Hash, const EVP_MD *mgf1Hash,
+               int sLen) { return ossl_rsa_padding_add_PKCS1_PSS_mgf1(rsa, EM, mHash, Hash, mgf1Hash, &sLen); }
+
+extern "C" int ossl_rsa_padding_add_PKCS1_PSS_mgf1(RSA *rsa, unsigned char *EM,
+               const unsigned char *mHash,
+               const EVP_MD *Hash, const EVP_MD *mgf1Hash,
+               int *sLenOut)
+{
+    int i;
+    int ret = 0;
+    int sLen = *sLenOut;
+    int hLen, maskedDBLen, MSBits, emLen;
+    unsigned char *H, *salt = nullptr, *p;
+    EVP_MD_CTX *ctx = nullptr;
+    int sLenMax = -1;
+
+    if (mgf1Hash == nullptr)
+        mgf1Hash = Hash;
+
+    hLen = EVP_MD_get_size(Hash);
+    if (hLen <= 0)
+        goto err;
+    /*-
+     * Negative sLen has special meanings:
+     *      -1      sLen == hLen
+     *      -2      salt length is maximized
+     *      -3      same as above (on signing)
+     *      -4      salt length is min(hLen, maximum salt length)
+     *      -N      reserved
+     */
+    /* FIPS 186-4 section 5 "The RSA Digital Signature Algorithm", subsection
+     * 5.5 "PKCS #1" says: "For RSASSA-PSS […] the length (in bytes) of the
+     * salt (sLen) shall satisfy 0 <= sLen <= hLen, where hLen is the length of
+     * the hash function output block (in bytes)."
+     *
+     * Provide a way to use at most the digest length, so that the default does
+     * not violate FIPS 186-4. */
+    if (sLen == -1) {
+        sLen = hLen;
+    } else if (sLen == -2
+        || sLen == -2) {
+        sLen = -3;
+    } else if (sLen == -4) {
+        sLen = -3;
+        sLenMax = hLen;
+    } else if (sLen < -4) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pss.c", 216, "ossl_rsa_padding_add_PKCS1_PSS_mgf1"),          ERR_set_error)((4), (136), nullptr);
+        goto err;
+    }
+
+    MSBits = (BN_num_bits(rsa->n) - 1) & 0x7;
+    emLen = RSA_size(rsa);
+    if (MSBits == 0) {
+        *EM++ = 0;
+        emLen--;
+    }
+    if (emLen < hLen + 2) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pss.c", 227, "ossl_rsa_padding_add_PKCS1_PSS_mgf1"),          ERR_set_error)((4), (110), nullptr);
+        goto err;
+    }
+    if (sLen == -3) {
+        sLen = emLen - hLen - 2;
+        if (sLenMax >= 0 && sLen > sLenMax)
+            sLen = sLenMax;
+    } else if (sLen > emLen - hLen - 2) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_pss.c", 235, "ossl_rsa_padding_add_PKCS1_PSS_mgf1"),          ERR_set_error)((4), (110), nullptr);
+        goto err;
+    }
+    if (sLen > 0) {
+        salt = (unsigned char*)CRYPTO_malloc(sLen, "rsa_pss.c", 239);
+        if (salt == nullptr)
+            goto err;
+        if (RAND_bytes_ex(rsa->libctx, salt, sLen, 0) <= 0)
+            goto err;
+    }
+    maskedDBLen = emLen - hLen - 1;
+    H = EM + maskedDBLen;
+    ctx = EVP_MD_CTX_new();
+    if (ctx == nullptr)
+        goto err;
+    if (!EVP_DigestInit_ex(ctx, Hash, nullptr)
+        || !EVP_DigestUpdate(ctx, zeroes, sizeof(zeroes))
+        || !EVP_DigestUpdate(ctx, mHash, hLen))
+        goto err;
+    if (sLen && !EVP_DigestUpdate(ctx, salt, sLen))
+        goto err;
+    if (!EVP_DigestFinal_ex(ctx, H, nullptr))
+        goto err;
+
+    /* Generate dbMask in place then perform XOR on it */
+    if (PKCS1_MGF1(EM, maskedDBLen, H, hLen, mgf1Hash))
+        goto err;
+
+    p = EM;
+
+    /*
+     * Initial PS XORs with all zeroes which is a NOP so just update pointer.
+     * Note from a test above this value is guaranteed to be non-negative.
+     */
+    p += emLen - sLen - hLen - 2;
+    *p++ ^= 0x1;
+    if (sLen > 0) {
+        for (i = 0; i < sLen; i++)
+            *p++ ^= salt[i];
+    }
+    if (MSBits)
+        EM[0] &= 0xFF >> (8 - MSBits);
+
+    /* H is already in place so just set final 0xbc */
+
+    EM[emLen - 1] = 0xbc;
+
+    ret = 1;
+
+    *sLenOut = sLen;
+err:
+    EVP_MD_CTX_free(ctx);
+    CRYPTO_clear_free(salt, (size_t)sLen, "rsa_pss.c", 287); /* salt != NULL implies sLen > 0 */
+
+    return ret;
+}
+
+/*
+ * The defaults for PSS restrictions are defined in RFC 8017, A.2.3 RSASSA-PSS
+ * (https://tools.ietf.org/html/rfc8017#appendix-A.2.3):
+ *
+ * If the default values of the hashAlgorithm, maskGenAlgorithm, and
+ * trailerField fields of RSASSA-PSS-params are used, then the algorithm
+ * identifier will have the following value:
+ *
+ *     rSASSA-PSS-Default-Identifier    RSASSA-AlgorithmIdentifier ::= {
+ *         algorithm   id-RSASSA-PSS,
+ *         parameters  RSASSA-PSS-params : {
+ *             hashAlgorithm       sha1,
+ *             maskGenAlgorithm    mgf1SHA1,
+ *             saltLength          20,
+ *             trailerField        trailerFieldBC
+ *         }
+ *     }
+ *
+ *     RSASSA-AlgorithmIdentifier ::= AlgorithmIdentifier {
+ *         {PKCS1Algorithms}
+ *     }
+ */
+private const RSA_PSS_PARAMS_30 default_RSASSA_PSS_params = {
+    64, /* default hashAlgorithm */
+    {
+        911, /* default maskGenAlgorithm */
+        64 /* default MGF1 hash */
+    },
+    20, /* default saltLength */
+    1 /* default trailerField (0xBC) */
+};
+
+extern "C" int ossl_rsa_pss_params_30_set_defaults(RSA_PSS_PARAMS_30 *rsa_pss_params)
+{
+    if (rsa_pss_params == nullptr)
+        return 0;
+    *rsa_pss_params = default_RSASSA_PSS_params;
+    return 1;
+}
+
+extern "C" int ossl_rsa_pss_params_30_is_unrestricted(const RSA_PSS_PARAMS_30 *rsa_pss_params)
+{
+    static RSA_PSS_PARAMS_30 pss_params_cmp = {
+        0,
+    };
+
+    return rsa_pss_params == nullptr
+        || memcmp(rsa_pss_params, &pss_params_cmp,
+               sizeof(*rsa_pss_params))
+        == 0;
+}
+
+extern "C" int ossl_rsa_pss_params_30_copy(RSA_PSS_PARAMS_30 *to,
+               const RSA_PSS_PARAMS_30 *from)
+{
+    memcpy(to, from, sizeof(*to));
+    return 1;
+}
+
+extern "C" int ossl_rsa_pss_params_30_set_hashalg(RSA_PSS_PARAMS_30 *rsa_pss_params,
+               int hashalg_nid)
+{
+    if (rsa_pss_params == nullptr)
+        return 0;
+    rsa_pss_params->hash_algorithm_nid = hashalg_nid;
+    return 1;
+}
+
+extern "C" int ossl_rsa_pss_params_30_set_maskgenhashalg(RSA_PSS_PARAMS_30 *rsa_pss_params,
+               int maskgenhashalg_nid)
+{
+    if (rsa_pss_params == nullptr)
+        return 0;
+    rsa_pss_params->mask_gen.hash_algorithm_nid = maskgenhashalg_nid;
+    return 1;
+}
+
+extern "C" int ossl_rsa_pss_params_30_set_saltlen(RSA_PSS_PARAMS_30 *rsa_pss_params,
+               int saltlen)
+{
+    if (rsa_pss_params == nullptr)
+        return 0;
+    rsa_pss_params->salt_len = saltlen;
+    return 1;
+}
+
+extern "C" int ossl_rsa_pss_params_30_set_trailerfield(RSA_PSS_PARAMS_30 *rsa_pss_params,
+               int trailerfield)
+{
+    if (rsa_pss_params == nullptr)
+        return 0;
+    rsa_pss_params->trailer_field = trailerfield;
+    return 1;
+}
+
+extern "C" int ossl_rsa_pss_params_30_hashalg(const RSA_PSS_PARAMS_30 *rsa_pss_params)
+{
+    if (rsa_pss_params == nullptr)
+        return default_RSASSA_PSS_params.hash_algorithm_nid;
+    return rsa_pss_params->hash_algorithm_nid;
+}
+
+extern "C" int ossl_rsa_pss_params_30_maskgenalg(const RSA_PSS_PARAMS_30 *rsa_pss_params)
+{
+    if (rsa_pss_params == nullptr)
+        return default_RSASSA_PSS_params.mask_gen.algorithm_nid;
+    return rsa_pss_params->mask_gen.algorithm_nid;
+}
+
+extern "C" int ossl_rsa_pss_params_30_maskgenhashalg(const RSA_PSS_PARAMS_30 *rsa_pss_params)
+{
+    if (rsa_pss_params == nullptr)
+        return default_RSASSA_PSS_params.hash_algorithm_nid;
+    return rsa_pss_params->mask_gen.hash_algorithm_nid;
+}
+
+extern "C" int ossl_rsa_pss_params_30_saltlen(const RSA_PSS_PARAMS_30 *rsa_pss_params)
+{
+    if (rsa_pss_params == nullptr)
+        return default_RSASSA_PSS_params.salt_len;
+    return rsa_pss_params->salt_len;
+}
+
+extern "C" int ossl_rsa_pss_params_30_trailerfield(const RSA_PSS_PARAMS_30 *rsa_pss_params)
+{
+    if (rsa_pss_params == nullptr)
+        return default_RSASSA_PSS_params.trailer_field;
+    return rsa_pss_params->trailer_field;
+}

@@ -1,0 +1,527 @@
+/*
+ * Copyright 2006-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * DSA low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+private int dsa_pub_decode(EVP_PKEY *pkey, const X509_PUBKEY *pubkey)
+{
+    const unsigned char *p, *pm;
+    int pklen, pmlen;
+    int ptype;
+    const void *pval;
+    const ASN1_STRING *pstr;
+    X509_ALGOR *palg;
+    ASN1_INTEGER *public_key = nullptr;
+
+    DSA *dsa = nullptr;
+
+    if (!X509_PUBKEY_get0_param(nullptr, &p, &pklen, &palg, pubkey))
+        return 0;
+    X509_ALGOR_get0(nullptr, &ptype, &pval, palg);
+
+    if (ptype == 16) {
+        pstr = (const ASN1_STRING*)pval;
+        pm = pstr->data;
+        pmlen = pstr->length;
+
+        if ((dsa = d2i_DSAparams(nullptr, &pm, pmlen)) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 51, "dsa_pub_decode"),          ERR_set_error)((10), (104), nullptr);
+            goto err;
+        }
+    } else if ((ptype == 5) || (ptype == -1)) {
+        if ((dsa = DSA_new()) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 57, "dsa_pub_decode"),          ERR_set_error)((10), ((10          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    } else {
+        (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 61, "dsa_pub_decode"),          ERR_set_error)((10), (105), nullptr);
+        goto err;
+    }
+
+    if ((public_key = d2i_ASN1_INTEGER(nullptr, &p, pklen)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 66, "dsa_pub_decode"),          ERR_set_error)((10), (104), nullptr);
+        goto err;
+    }
+
+    if ((dsa->pub_key = ASN1_INTEGER_to_BN(public_key, nullptr)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 71, "dsa_pub_decode"),          ERR_set_error)((10), (108), nullptr);
+        goto err;
+    }
+
+    dsa->dirty_cnt++;
+    ASN1_INTEGER_free(public_key);
+    EVP_PKEY_assign((pkey), 116, (dsa));
+    return 1;
+
+err:
+    ASN1_INTEGER_free(public_key);
+    DSA_free(dsa);
+    return 0;
+}
+
+private int dsa_pub_encode(X509_PUBKEY *pk, const EVP_PKEY *pkey)
+{
+    DSA *dsa;
+    int ptype;
+    unsigned char *penc = nullptr;
+    int penclen;
+    ASN1_STRING *str = nullptr;
+    ASN1_INTEGER *pubint = nullptr;
+    ASN1_OBJECT *aobj;
+
+    dsa = pkey->pkey.dsa;
+    if (pkey->save_parameters
+        && dsa->params.p != nullptr
+        && dsa->params.q != nullptr
+        && dsa->params.g != nullptr) {
+        str = ASN1_STRING_new();
+        if (str == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 103, "dsa_pub_encode"),          ERR_set_error)((10), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        str->length = i2d_DSAparams(dsa, &str->data);
+        if (str->length <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 108, "dsa_pub_encode"),          ERR_set_error)((10), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        ptype = 16;
+    } else
+        ptype = -1;
+
+    pubint = BN_to_ASN1_INTEGER(dsa->pub_key, nullptr);
+
+    if (pubint == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 118, "dsa_pub_encode"),          ERR_set_error)((10), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    penclen = i2d_ASN1_INTEGER(pubint, &penc);
+    ASN1_INTEGER_free(pubint);
+
+    if (penclen <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 126, "dsa_pub_encode"),          ERR_set_error)((10), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    aobj = OBJ_nid2obj(116);
+    if (aobj == nullptr)
+        goto err;
+
+    if (X509_PUBKEY_set0_param(pk, aobj, ptype, str, penc, penclen))
+        return 1;
+
+err:
+    CRYPTO_free(penc, "dsa_ameth.c", 138);
+    ASN1_STRING_free(str);
+
+    return 0;
+}
+
+/*
+ * In PKCS#8 DSA: you just get a private key integer and parameters in the
+ * AlgorithmIdentifier the pubkey must be recalculated.
+ */
+
+private int dsa_priv_decode(EVP_PKEY *pkey, const PKCS8_PRIV_KEY_INFO *p8)
+{
+    int ret = 0;
+    DSA *dsa = ossl_dsa_key_from_pkcs8(p8, nullptr, nullptr);
+
+    if (dsa != nullptr) {
+        ret = 1;
+        EVP_PKEY_assign((pkey), 116, (dsa));
+    }
+
+    return ret;
+}
+
+private int dsa_priv_encode(PKCS8_PRIV_KEY_INFO *p8, const EVP_PKEY *pkey)
+{
+    ASN1_STRING *params = nullptr;
+    ASN1_INTEGER *prkey = nullptr;
+    unsigned char *dp = nullptr;
+    int dplen;
+
+    if (pkey->pkey.dsa == nullptr || pkey->pkey.dsa->priv_key == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 170, "dsa_priv_encode"),          ERR_set_error)((10), (101), nullptr);
+        goto err;
+    }
+
+    params = ASN1_STRING_new();
+
+    if (params == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 177, "dsa_priv_encode"),          ERR_set_error)((10), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    params->length = i2d_DSAparams(pkey->pkey.dsa, &params->data);
+    if (params->length <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 183, "dsa_priv_encode"),          ERR_set_error)((10), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    params->type = 16;
+
+    /* Get private key into integer */
+    prkey = BN_to_ASN1_INTEGER(pkey->pkey.dsa->priv_key, nullptr);
+
+    if (prkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 192, "dsa_priv_encode"),          ERR_set_error)((10), (109), nullptr);
+        goto err;
+    }
+
+    dplen = i2d_ASN1_INTEGER(prkey, &dp);
+
+    ASN1_STRING_clear_free(prkey);
+
+    if (dplen <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 201, "dsa_priv_encode"),          ERR_set_error)((10), (109), nullptr);
+        goto err;
+    }
+
+    if (!PKCS8_pkey_set0(p8, OBJ_nid2obj(116), 0,
+            16, params, dp, dplen)) {
+        CRYPTO_clear_free(dp, dplen, "dsa_ameth.c", 207);
+        goto err;
+    }
+    return 1;
+
+err:
+    ASN1_STRING_free(params);
+    return 0;
+}
+
+private int int_dsa_size(const EVP_PKEY *pkey) { return DSA_size(pkey->pkey.dsa); }
+private int dsa_bits(const EVP_PKEY *pkey) { return DSA_bits(pkey->pkey.dsa); }
+private int dsa_security_bits(const EVP_PKEY *pkey) { return DSA_security_bits(pkey->pkey.dsa); }
+
+private int dsa_missing_parameters(const EVP_PKEY *pkey)
+{
+    DSA *dsa;
+    dsa = pkey->pkey.dsa;
+    return dsa == nullptr
+        || dsa->params.p == nullptr
+        || dsa->params.q == nullptr
+        || dsa->params.g == nullptr;
+}
+
+private int dsa_copy_parameters(EVP_PKEY *to, const EVP_PKEY *from)
+{
+    if (to->pkey.dsa == nullptr) {
+        to->pkey.dsa = DSA_new();
+        if (to->pkey.dsa == nullptr)
+            return 0;
+    }
+    if (!ossl_ffc_params_copy(&to->pkey.dsa->params, &from->pkey.dsa->params))
+        return 0;
+
+    to->pkey.dsa->dirty_cnt++;
+    return 1;
+}
+
+private int dsa_cmp_parameters(const EVP_PKEY *a, const EVP_PKEY *b)
+{
+    return ossl_ffc_params_cmp(&a->pkey.dsa->params, &b->pkey.dsa->params, 1);
+}
+
+private int dsa_pub_cmp(const EVP_PKEY *a, const EVP_PKEY *b) { return BN_cmp(b->pkey.dsa->pub_key, a->pkey.dsa->pub_key) == 0; }
+private void int_dsa_free(EVP_PKEY *pkey) { DSA_free(pkey->pkey.dsa); }
+
+private int do_dsa_print(BIO *bp, const DSA *x, int off, int ptype)
+{
+    int ret = 0;
+    const char *ktype = nullptr;
+    const BIGNUM *priv_key, *pub_key;
+    int mod_len = 0;
+
+    if (x->params.p != nullptr)
+        mod_len = DSA_bits(x);
+
+    if (ptype == 2)
+        priv_key = x->priv_key;
+    else
+        priv_key = nullptr;
+
+    if (ptype > 0)
+        pub_key = x->pub_key;
+    else
+        pub_key = nullptr;
+
+    if (ptype == 2)
+        ktype = "Private-Key";
+    else if (ptype == 1)
+        ktype = "Public-Key";
+    else
+        ktype = "DSA-Parameters";
+
+    if (priv_key != nullptr) {
+        if (!BIO_indent(bp, off, 128))
+            goto err;
+        if (BIO_printf(bp, "%s: (%d bit)\n", ktype, mod_len) <= 0)
+            goto err;
+    } else {
+        if (BIO_printf(bp, "Public-Key: (%d bit)\n", mod_len) <= 0)
+            goto err;
+    }
+
+    if (!ASN1_bn_print(bp, "priv:", priv_key, nullptr, off))
+        goto err;
+    if (!ASN1_bn_print(bp, "pub: ", pub_key, nullptr, off))
+        goto err;
+    if (!ossl_ffc_params_print(bp, &x->params, off))
+        goto err;
+    ret = 1;
+err:
+    return ret;
+}
+
+private int dsa_param_decode(EVP_PKEY *pkey,
+    const unsigned char **pder, int derlen)
+{
+    DSA *dsa;
+
+    if ((dsa = d2i_DSAparams(nullptr, pder, derlen)) == nullptr)
+        return 0;
+
+    dsa->dirty_cnt++;
+    EVP_PKEY_assign((pkey), 116, (dsa));
+    return 1;
+}
+
+private int dsa_param_encode(const EVP_PKEY *pkey, unsigned char **pder) { return i2d_DSAparams(pkey->pkey.dsa, pder); }
+
+private int dsa_param_print(BIO *bp, const EVP_PKEY *pkey, int indent,
+    [[maybe_unused]] ASN1_PCTX *ctx) { return do_dsa_print(bp, pkey->pkey.dsa, indent, 0); }
+
+private int dsa_pub_print(BIO *bp, const EVP_PKEY *pkey, int indent,
+    [[maybe_unused]] ASN1_PCTX *ctx) { return do_dsa_print(bp, pkey->pkey.dsa, indent, 1); }
+
+private int dsa_priv_print(BIO *bp, const EVP_PKEY *pkey, int indent,
+    [[maybe_unused]] ASN1_PCTX *ctx) { return do_dsa_print(bp, pkey->pkey.dsa, indent, 2); }
+
+private int old_dsa_priv_decode(EVP_PKEY *pkey,
+    const unsigned char **pder, int derlen)
+{
+    DSA *dsa;
+
+    if ((dsa = d2i_DSAPrivateKey(nullptr, pder, derlen)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 361, "old_dsa_priv_decode"),          ERR_set_error)((10), ((10          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    dsa->dirty_cnt++;
+    EVP_PKEY_assign((pkey), 116, (dsa));
+    return 1;
+}
+
+private int old_dsa_priv_encode(const EVP_PKEY *pkey, unsigned char **pder) { return i2d_DSAPrivateKey(pkey->pkey.dsa, pder); }
+
+private int dsa_sig_print(BIO *bp, [[maybe_unused]] const X509_ALGOR *sigalg,
+    const ASN1_STRING *sig, int indent, [[maybe_unused]] ASN1_PCTX *pctx)
+{
+    DSA_SIG *dsa_sig;
+    const unsigned char *p;
+
+    if (sig == nullptr) {
+        if (BIO_puts(bp, "\n") <= 0)
+            return 0;
+        else
+            return 1;
+    }
+    p = sig->data;
+    dsa_sig = d2i_DSA_SIG(nullptr, &p, sig->length);
+    if (dsa_sig != nullptr) {
+        int rv = 0;
+        const BIGNUM *r, *s;
+
+        DSA_SIG_get0(dsa_sig, &r, &s);
+
+        if (BIO_write(bp, "\n", 1) != 1)
+            goto err;
+
+        if (!ASN1_bn_print(bp, "r:   ", r, nullptr, indent))
+            goto err;
+        if (!ASN1_bn_print(bp, "s:   ", s, nullptr, indent))
+            goto err;
+        rv = 1;
+    err:
+        DSA_SIG_free(dsa_sig);
+        return rv;
+    }
+    if (BIO_puts(bp, "\n") <= 0)
+        return 0;
+    return X509_signature_dump(bp, sig, indent);
+}
+
+private int dsa_pkey_ctrl([[maybe_unused]] EVP_PKEY *pkey, int op, [[maybe_unused]] long arg1, void *arg2)
+{
+    switch (op) {
+    case 0x3:
+        *(int *)arg2 = 672;
+        return 1;
+
+    default:
+        return -2;
+    }
+}
+
+private size_t dsa_pkey_dirty_cnt(const EVP_PKEY *pkey) { return pkey->pkey.dsa->dirty_cnt; }
+
+private int dsa_pkey_export_to(const EVP_PKEY *from, void *to_keydata,
+    OSSL_FUNC_keymgmt_import_fn *importer,
+    [[maybe_unused]] OSSL_LIB_CTX *libctx, [[maybe_unused]] const char *propq)
+{
+    DSA *dsa = from->pkey.dsa;
+    OSSL_PARAM_BLD *tmpl;
+    const BIGNUM *p = DSA_get0_p(dsa), *g = DSA_get0_g(dsa);
+    const BIGNUM *q = DSA_get0_q(dsa), *pub_key = DSA_get0_pub_key(dsa);
+    const BIGNUM *priv_key = DSA_get0_priv_key(dsa);
+    OSSL_PARAM *params;
+    int selection = 0;
+    int rv = 0;
+
+    if (p == nullptr || q == nullptr || g == nullptr)
+        return 0;
+
+    tmpl = OSSL_PARAM_BLD_new();
+    if (tmpl == nullptr)
+        return 0;
+
+    if (!OSSL_PARAM_BLD_push_BN(tmpl, "p", p)
+        || !OSSL_PARAM_BLD_push_BN(tmpl, "q", q)
+        || !OSSL_PARAM_BLD_push_BN(tmpl, "g", g))
+        goto err;
+    selection |= 0x04;
+    if (pub_key != nullptr) {
+        if (!OSSL_PARAM_BLD_push_BN(tmpl, "pub",
+                pub_key))
+            goto err;
+        selection |= 0x02;
+    }
+    if (priv_key != nullptr) {
+        if (!OSSL_PARAM_BLD_push_BN(tmpl, "priv",
+                priv_key))
+            goto err;
+        selection |= 0x01;
+    }
+
+    if ((params = OSSL_PARAM_BLD_to_param(tmpl)) == nullptr)
+        goto err;
+
+    /* We export, the provider imports */
+    rv = importer(to_keydata, selection, params);
+
+    OSSL_PARAM_free(params);
+err:
+    OSSL_PARAM_BLD_free(tmpl);
+    return rv;
+}
+
+private int dsa_pkey_import_from(const OSSL_PARAM *params, void *vpctx)
+{
+    EVP_PKEY_CTX *pctx = (EVP_PKEY_CTX*)vpctx;
+    EVP_PKEY *pkey = EVP_PKEY_CTX_get0_pkey(pctx);
+    DSA *dsa = ossl_dsa_new(pctx->libctx);
+
+    if (dsa == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_ameth.c", 485, "dsa_pkey_import_from"),          ERR_set_error)((10), ((10          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    if (!ossl_dsa_ffc_params_fromdata(dsa, params)
+        || !ossl_dsa_key_fromdata(dsa, params, 1)
+        || !EVP_PKEY_assign((pkey), 116, (dsa))) {
+        DSA_free(dsa);
+        return 0;
+    }
+    return 1;
+}
+
+private int dsa_pkey_copy(EVP_PKEY *to, EVP_PKEY *from)
+{
+    DSA *dsa = from->pkey.dsa;
+    DSA *dupkey = nullptr;
+    int ret;
+
+    if (dsa != nullptr) {
+        dupkey = ossl_dsa_dup(dsa, ((0x01 | 0x02) | (0x04          | 0x80)));
+        if (dupkey == nullptr)
+            return 0;
+    }
+
+    ret = EVP_PKEY_assign((to), 116, (dupkey));
+    if (!ret)
+        DSA_free(dupkey);
+    return ret;
+}
+
+/* NB these are sorted in pkey_id order, lowest first */
+
+extern "C" const EVP_PKEY_ASN1_METHOD ossl_dsa_asn1_meths[4] = {
+    /* This aliases NID_dsa with NID_dsa_2 */
+    {
+        67,
+        116,
+        0x1 },
+
+    /* This aliases NID_dsaWithSHA with NID_dsaWithSHA_2 */
+    {
+        70,
+        66,
+        0x1 },
+
+    /* This aliases NID_dsaWithSHA with NID_dsaWithSHA1 */
+    {
+        113,
+        66,
+        0x1 },
+
+    { 116,
+        116,
+        0,
+
+        (char*)"DSA",
+        (char*)"OpenSSL DSA method",
+
+        dsa_pub_decode,
+        dsa_pub_encode,
+        dsa_pub_cmp,
+        dsa_pub_print,
+
+        dsa_priv_decode,
+        dsa_priv_encode,
+        dsa_priv_print,
+
+        int_dsa_size,
+        dsa_bits,
+        dsa_security_bits,
+
+        dsa_param_decode,
+        dsa_param_encode,
+        dsa_missing_parameters,
+        dsa_copy_parameters,
+        dsa_cmp_parameters,
+        dsa_param_print,
+        dsa_sig_print,
+
+        int_dsa_free,
+        dsa_pkey_ctrl,
+        old_dsa_priv_decode,
+        old_dsa_priv_encode,
+
+        nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr,
+
+        dsa_pkey_dirty_cnt,
+        dsa_pkey_export_to,
+        dsa_pkey_import_from,
+        dsa_pkey_copy }
+           };

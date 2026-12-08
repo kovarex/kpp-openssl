@@ -1,0 +1,413 @@
+/*
+ * Copyright 2004-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * SHA512 low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+/*-
+ * IMPLEMENTATION NOTES.
+ *
+ * As you might have noticed, 32-bit hash algorithms:
+ *
+ * - permit SHA_LONG to be wider than 32-bit
+ * - optimized versions implement two transform functions: one operating
+ *   on [aligned] data in host byte order, and one operating on data in input
+ *   stream byte order;
+ * - share common byte-order neutral collector and padding function
+ *   implementations, crypto/md32_common.h;
+ *
+ * Neither of the above applies to this SHA-512 implementation. Reasons
+ * [in reverse order] are:
+ *
+ * - it's the only 64-bit hash algorithm for the moment of this writing,
+ *   there is no need for common collector/padding implementation [yet];
+ * - by supporting only one transform function [which operates on
+ *   *aligned* data in input stream byte order, big-endian in this case]
+ *   we minimize burden of maintenance in two ways: a) collector/padding
+ *   function is simpler; b) only one transform function to stare at;
+ * - SHA_LONG64 is required to be exactly 64-bit in order to be able to
+ *   apply a number of optimizations to mitigate potential performance
+ *   penalties caused by previous design decision;
+ *
+ * Caveat lector.
+ *
+ * Implementation relies on the fact that "long long" is 64-bit on
+ * both 32- and 64-bit platforms. If some compiler vendor comes up
+ * with 128-bit long long, adjustment to sha.h would be required.
+ * As this implementation relies on 64-bit integer type, it's totally
+ * inappropriate for platforms which don't support it, most notably
+ * 16-bit platforms.
+ */
+
+// macro written out at its uses: SHA512_BLOCK_CAN_MANAGE_UNALIGNED_DATA
+
+extern "C" int sha512_224_init(SHA512_CTX *c)
+{
+    c->h[0] = 0x8c3d37c819544da2ULL;
+    c->h[1] = 0x73e1996689dcd4d6ULL;
+    c->h[2] = 0x1dfab7ae32ff9c82ULL;
+    c->h[3] = 0x679dd514582f9fcfULL;
+    c->h[4] = 0x0f6d2b697bd44da8ULL;
+    c->h[5] = 0x77e36f7304c48942ULL;
+    c->h[6] = 0x3f9d85a86a1d36c8ULL;
+    c->h[7] = 0x1112e6ad91d692a1ULL;
+
+    c->Nl = 0;
+    c->Nh = 0;
+    c->num = 0;
+    c->md_len = 28;
+    return 1;
+}
+
+extern "C" int sha512_256_init(SHA512_CTX *c)
+{
+    c->h[0] = 0x22312194fc2bf72cULL;
+    c->h[1] = 0x9f555fa3c84c64c2ULL;
+    c->h[2] = 0x2393b86b6f53b151ULL;
+    c->h[3] = 0x963877195940eabdULL;
+    c->h[4] = 0x96283ee2a88effe3ULL;
+    c->h[5] = 0xbe5e1e2553863992ULL;
+    c->h[6] = 0x2b0199fc2c85b8aaULL;
+    c->h[7] = 0x0eb72ddc81c52ca2ULL;
+
+    c->Nl = 0;
+    c->Nh = 0;
+    c->num = 0;
+    c->md_len = 32;
+    return 1;
+}
+
+extern "C" int SHA384_Init(SHA512_CTX *c)
+{
+    c->h[0] = 0xcbbb9d5dc1059ed8ULL;
+    c->h[1] = 0x629a292a367cd507ULL;
+    c->h[2] = 0x9159015a3070dd17ULL;
+    c->h[3] = 0x152fecd8f70e5939ULL;
+    c->h[4] = 0x67332667ffc00b31ULL;
+    c->h[5] = 0x8eb44a8768581511ULL;
+    c->h[6] = 0xdb0c2e0d64f98fa7ULL;
+    c->h[7] = 0x47b5481dbefa4fa4ULL;
+
+    c->Nl = 0;
+    c->Nh = 0;
+    c->num = 0;
+    c->md_len = 48;
+    return 1;
+}
+
+extern "C" int SHA512_Init(SHA512_CTX *c)
+{
+    c->h[0] = 0x6a09e667f3bcc908ULL;
+    c->h[1] = 0xbb67ae8584caa73bULL;
+    c->h[2] = 0x3c6ef372fe94f82bULL;
+    c->h[3] = 0xa54ff53a5f1d36f1ULL;
+    c->h[4] = 0x510e527fade682d1ULL;
+    c->h[5] = 0x9b05688c2b3e6c1fULL;
+    c->h[6] = 0x1f83d9abfb41bd6bULL;
+    c->h[7] = 0x5be0cd19137e2179ULL;
+
+    c->Nl = 0;
+    c->Nh = 0;
+    c->num = 0;
+    c->md_len = 64;
+    return 1;
+}
+
+extern "C" int SHA512_Final(unsigned char *md, SHA512_CTX *c)
+{
+    unsigned char *p = (unsigned char *)c->u.p;
+    size_t n = c->num;
+
+    p[n] = 0x80; /* There always is a room for one */
+    n++;
+    if (n > (sizeof(c->u) - 16)) {
+        memset(p + n, 0, sizeof(c->u) - n);
+        n = 0;
+        sha512_block_data_order(c, p, 1);
+    }
+
+    memset(p + n, 0, sizeof(c->u) - 16 - n);
+    p[sizeof(c->u) - 1] = (unsigned char)(c->Nl);
+    p[sizeof(c->u) - 2] = (unsigned char)(c->Nl >> 8);
+    p[sizeof(c->u) - 3] = (unsigned char)(c->Nl >> 16);
+    p[sizeof(c->u) - 4] = (unsigned char)(c->Nl >> 24);
+    p[sizeof(c->u) - 5] = (unsigned char)(c->Nl >> 32);
+    p[sizeof(c->u) - 6] = (unsigned char)(c->Nl >> 40);
+    p[sizeof(c->u) - 7] = (unsigned char)(c->Nl >> 48);
+    p[sizeof(c->u) - 8] = (unsigned char)(c->Nl >> 56);
+    p[sizeof(c->u) - 9] = (unsigned char)(c->Nh);
+    p[sizeof(c->u) - 10] = (unsigned char)(c->Nh >> 8);
+    p[sizeof(c->u) - 11] = (unsigned char)(c->Nh >> 16);
+    p[sizeof(c->u) - 12] = (unsigned char)(c->Nh >> 24);
+    p[sizeof(c->u) - 13] = (unsigned char)(c->Nh >> 32);
+    p[sizeof(c->u) - 14] = (unsigned char)(c->Nh >> 40);
+    p[sizeof(c->u) - 15] = (unsigned char)(c->Nh >> 48);
+    p[sizeof(c->u) - 16] = (unsigned char)(c->Nh >> 56);
+
+    sha512_block_data_order(c, p, 1);
+
+    if (md == nullptr)
+        return 0;
+
+    switch (c->md_len) {
+    /* Let compiler decide if it's appropriate to unroll... */
+    case 28:
+        for (n = 0; n < 28 / 8; n++) {
+            unsigned long long t = c->h[n];
+
+            *(md++) = (unsigned char)(t >> 56);
+            *(md++) = (unsigned char)(t >> 48);
+            *(md++) = (unsigned char)(t >> 40);
+            *(md++) = (unsigned char)(t >> 32);
+            *(md++) = (unsigned char)(t >> 24);
+            *(md++) = (unsigned char)(t >> 16);
+            *(md++) = (unsigned char)(t >> 8);
+            *(md++) = (unsigned char)(t);
+        }
+        /*
+         * For 224 bits, there are four bytes left over that have to be
+         * processed separately.
+         */
+        {
+            unsigned long long t = c->h[28 / 8];
+
+            *(md++) = (unsigned char)(t >> 56);
+            *(md++) = (unsigned char)(t >> 48);
+            *(md++) = (unsigned char)(t >> 40);
+            *(md++) = (unsigned char)(t >> 32);
+        }
+    case 32:
+        for (n = 0; n < 32 / 8; n++) {
+            unsigned long long t = c->h[n];
+
+            *(md++) = (unsigned char)(t >> 56);
+            *(md++) = (unsigned char)(t >> 48);
+            *(md++) = (unsigned char)(t >> 40);
+            *(md++) = (unsigned char)(t >> 32);
+            *(md++) = (unsigned char)(t >> 24);
+            *(md++) = (unsigned char)(t >> 16);
+            *(md++) = (unsigned char)(t >> 8);
+            *(md++) = (unsigned char)(t);
+        }
+    case 48:
+        for (n = 0; n < 48 / 8; n++) {
+            unsigned long long t = c->h[n];
+
+            *(md++) = (unsigned char)(t >> 56);
+            *(md++) = (unsigned char)(t >> 48);
+            *(md++) = (unsigned char)(t >> 40);
+            *(md++) = (unsigned char)(t >> 32);
+            *(md++) = (unsigned char)(t >> 24);
+            *(md++) = (unsigned char)(t >> 16);
+            *(md++) = (unsigned char)(t >> 8);
+            *(md++) = (unsigned char)(t);
+        }
+    case 64:
+        for (n = 0; n < 64 / 8; n++) {
+            unsigned long long t = c->h[n];
+
+            *(md++) = (unsigned char)(t >> 56);
+            *(md++) = (unsigned char)(t >> 48);
+            *(md++) = (unsigned char)(t >> 40);
+            *(md++) = (unsigned char)(t >> 32);
+            *(md++) = (unsigned char)(t >> 24);
+            *(md++) = (unsigned char)(t >> 16);
+            *(md++) = (unsigned char)(t >> 8);
+            *(md++) = (unsigned char)(t);
+        }
+    /* ... as well as make sure md_len is not abused. */
+    default:
+        return 0;
+    }
+
+    return 1;
+}
+
+extern "C" int SHA384_Final(unsigned char *md, SHA512_CTX *c)
+{
+    return SHA512_Final(md, c);
+}
+
+extern "C" int SHA512_Update(SHA512_CTX *c, const void *_data, size_t len)
+{
+    unsigned long long l;
+    unsigned char *p = c->u.p;
+    const unsigned char *data = (const unsigned char *)_data;
+
+    if (len == 0)
+        return 1;
+
+    l = (c->Nl + (((unsigned long long)len) << 3)) & 0xffffffffffffffffULL;
+    if (l < c->Nl)
+        c->Nh++;
+    if (sizeof(len) >= 8)
+        c->Nh += (((unsigned long long)len) >> 61);
+    c->Nl = l;
+
+    if (c->num != 0) {
+        size_t n = sizeof(c->u) - c->num;
+
+        if (len < n) {
+            memcpy(p + c->num, data, len), c->num += (unsigned int)len;
+            return 1;
+        } else {
+            memcpy(p + c->num, data, n), c->num = 0;
+            len -= n, data += n;
+            sha512_block_data_order(c, p, 1);
+        }
+    }
+
+    if (len >= sizeof(c->u)) {
+            sha512_block_data_order(c, data, len / sizeof(c->u)),
+                data += len, len %= sizeof(c->u), data -= len;
+    }
+
+    if (len != 0)
+        memcpy(p, data, len), c->num = (int)len;
+
+    return 1;
+}
+
+extern "C" int SHA384_Update(SHA512_CTX *c, const void *data, size_t len)
+{
+    return SHA512_Update(c, data, len);
+}
+
+extern "C" void SHA512_Transform(SHA512_CTX *c, const unsigned char *data)
+{
+    sha512_block_data_order(c, data, 1);
+}
+
+private const unsigned long long K512[80] = {
+    0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL,
+    0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
+    0x3956c25bf348b538ULL, 0x59f111f1b605d019ULL,
+    0x923f82a4af194f9bULL, 0xab1c5ed5da6d8118ULL,
+    0xd807aa98a3030242ULL, 0x12835b0145706fbeULL,
+    0x243185be4ee4b28cULL, 0x550c7dc3d5ffb4e2ULL,
+    0x72be5d74f27b896fULL, 0x80deb1fe3b1696b1ULL,
+    0x9bdc06a725c71235ULL, 0xc19bf174cf692694ULL,
+    0xe49b69c19ef14ad2ULL, 0xefbe4786384f25e3ULL,
+    0x0fc19dc68b8cd5b5ULL, 0x240ca1cc77ac9c65ULL,
+    0x2de92c6f592b0275ULL, 0x4a7484aa6ea6e483ULL,
+    0x5cb0a9dcbd41fbd4ULL, 0x76f988da831153b5ULL,
+    0x983e5152ee66dfabULL, 0xa831c66d2db43210ULL,
+    0xb00327c898fb213fULL, 0xbf597fc7beef0ee4ULL,
+    0xc6e00bf33da88fc2ULL, 0xd5a79147930aa725ULL,
+    0x06ca6351e003826fULL, 0x142929670a0e6e70ULL,
+    0x27b70a8546d22ffcULL, 0x2e1b21385c26c926ULL,
+    0x4d2c6dfc5ac42aedULL, 0x53380d139d95b3dfULL,
+    0x650a73548baf63deULL, 0x766a0abb3c77b2a8ULL,
+    0x81c2c92e47edaee6ULL, 0x92722c851482353bULL,
+    0xa2bfe8a14cf10364ULL, 0xa81a664bbc423001ULL,
+    0xc24b8b70d0f89791ULL, 0xc76c51a30654be30ULL,
+    0xd192e819d6ef5218ULL, 0xd69906245565a910ULL,
+    0xf40e35855771202aULL, 0x106aa07032bbd1b8ULL,
+    0x19a4c116b8d2d0c8ULL, 0x1e376c085141ab53ULL,
+    0x2748774cdf8eeb99ULL, 0x34b0bcb5e19b48a8ULL,
+    0x391c0cb3c5c95a63ULL, 0x4ed8aa4ae3418acbULL,
+    0x5b9cca4f7763e373ULL, 0x682e6ff3d6b2b8a3ULL,
+    0x748f82ee5defb2fcULL, 0x78a5636f43172f60ULL,
+    0x84c87814a1f0ab72ULL, 0x8cc702081a6439ecULL,
+    0x90befffa23631e28ULL, 0xa4506cebde82bde9ULL,
+    0xbef9a3f7b2c67915ULL, 0xc67178f2e372532bULL,
+    0xca273eceea26619cULL, 0xd186b8c721c0c207ULL,
+    0xeada7dd6cde0eb1eULL, 0xf57d4f7fee6ed178ULL,
+    0x06f067aa72176fbaULL, 0x0a637dc5a2c898a6ULL,
+    0x113f9804bef90daeULL, 0x1b710b35131c471bULL,
+    0x28db77f523047d84ULL, 0x32caab7b40c72493ULL,
+    0x3c9ebe0a15c9bebcULL, 0x431d67c49c100d4cULL,
+    0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL,
+    0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
+};
+
+private void sha512_block_data_order(SHA512_CTX *ctx, const void *in,
+    size_t num)
+{
+    const unsigned long long *W = (const unsigned long long*)in;
+    unsigned long long a, b, c, d, e, f, g, h, s0, s1, T1;
+    unsigned long long X[16];
+    int i;
+
+    while (num--) {
+        a = ctx->h[0];
+        b = ctx->h[1];
+        c = ctx->h[2];
+        d = ctx->h[3];
+        e = ctx->h[4];
+        f = ctx->h[5];
+        g = ctx->h[6];
+        h = ctx->h[7];
+
+        T1 = X[0] = ((((unsigned long long)(*(((const unsigned char *)(&W[0])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[0])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[0])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[0])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[0])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[0])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[0])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[0])) + 7))) << ((7 - 7) * 8)));
+        { T1 += h + (((((e)) >> 14) | ((e)) << (64 - 14)) ^ ((((e)) >> 18) | ((e)) << (64 - 18)) ^ ((((e)) >> 41) | ((e)) << (64 - 41))) + (((e) & (f)) ^ ((~(e)) & (g))) + K512[0]; h = (((((a)) >> 28) | ((a)) << (64 - 28)) ^ ((((a)) >> 34) | ((a)) << (64 - 34)) ^ ((((a)) >> 39) | ((a)) << (64 - 39))) + (((a) & (b)) ^ ((a) & (c)) ^ ((b) & (c))); d += T1; h += T1; }
+        T1 = X[1] = ((((unsigned long long)(*(((const unsigned char *)(&W[1])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[1])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[1])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[1])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[1])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[1])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[1])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[1])) + 7))) << ((7 - 7) * 8)));
+        { T1 += g + (((((d)) >> 14) | ((d)) << (64 - 14)) ^ ((((d)) >> 18) | ((d)) << (64 - 18)) ^ ((((d)) >> 41) | ((d)) << (64 - 41))) + (((d) & (e)) ^ ((~(d)) & (f))) + K512[1]; g = (((((h)) >> 28) | ((h)) << (64 - 28)) ^ ((((h)) >> 34) | ((h)) << (64 - 34)) ^ ((((h)) >> 39) | ((h)) << (64 - 39))) + (((h) & (a)) ^ ((h) & (b)) ^ ((a) & (b))); c += T1; g += T1; }
+        T1 = X[2] = ((((unsigned long long)(*(((const unsigned char *)(&W[2])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[2])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[2])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[2])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[2])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[2])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[2])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[2])) + 7))) << ((7 - 7) * 8)));
+        { T1 += f + (((((c)) >> 14) | ((c)) << (64 - 14)) ^ ((((c)) >> 18) | ((c)) << (64 - 18)) ^ ((((c)) >> 41) | ((c)) << (64 - 41))) + (((c) & (d)) ^ ((~(c)) & (e))) + K512[2]; f = (((((g)) >> 28) | ((g)) << (64 - 28)) ^ ((((g)) >> 34) | ((g)) << (64 - 34)) ^ ((((g)) >> 39) | ((g)) << (64 - 39))) + (((g) & (h)) ^ ((g) & (a)) ^ ((h) & (a))); b += T1; f += T1; }
+        T1 = X[3] = ((((unsigned long long)(*(((const unsigned char *)(&W[3])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[3])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[3])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[3])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[3])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[3])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[3])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[3])) + 7))) << ((7 - 7) * 8)));
+        { T1 += e + (((((b)) >> 14) | ((b)) << (64 - 14)) ^ ((((b)) >> 18) | ((b)) << (64 - 18)) ^ ((((b)) >> 41) | ((b)) << (64 - 41))) + (((b) & (c)) ^ ((~(b)) & (d))) + K512[3]; e = (((((f)) >> 28) | ((f)) << (64 - 28)) ^ ((((f)) >> 34) | ((f)) << (64 - 34)) ^ ((((f)) >> 39) | ((f)) << (64 - 39))) + (((f) & (g)) ^ ((f) & (h)) ^ ((g) & (h))); a += T1; e += T1; }
+        T1 = X[4] = ((((unsigned long long)(*(((const unsigned char *)(&W[4])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[4])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[4])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[4])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[4])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[4])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[4])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[4])) + 7))) << ((7 - 7) * 8)));
+        { T1 += d + (((((a)) >> 14) | ((a)) << (64 - 14)) ^ ((((a)) >> 18) | ((a)) << (64 - 18)) ^ ((((a)) >> 41) | ((a)) << (64 - 41))) + (((a) & (b)) ^ ((~(a)) & (c))) + K512[4]; d = (((((e)) >> 28) | ((e)) << (64 - 28)) ^ ((((e)) >> 34) | ((e)) << (64 - 34)) ^ ((((e)) >> 39) | ((e)) << (64 - 39))) + (((e) & (f)) ^ ((e) & (g)) ^ ((f) & (g))); h += T1; d += T1; }
+        T1 = X[5] = ((((unsigned long long)(*(((const unsigned char *)(&W[5])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[5])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[5])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[5])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[5])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[5])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[5])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[5])) + 7))) << ((7 - 7) * 8)));
+        { T1 += c + (((((h)) >> 14) | ((h)) << (64 - 14)) ^ ((((h)) >> 18) | ((h)) << (64 - 18)) ^ ((((h)) >> 41) | ((h)) << (64 - 41))) + (((h) & (a)) ^ ((~(h)) & (b))) + K512[5]; c = (((((d)) >> 28) | ((d)) << (64 - 28)) ^ ((((d)) >> 34) | ((d)) << (64 - 34)) ^ ((((d)) >> 39) | ((d)) << (64 - 39))) + (((d) & (e)) ^ ((d) & (f)) ^ ((e) & (f))); g += T1; c += T1; }
+        T1 = X[6] = ((((unsigned long long)(*(((const unsigned char *)(&W[6])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[6])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[6])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[6])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[6])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[6])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[6])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[6])) + 7))) << ((7 - 7) * 8)));
+        { T1 += b + (((((g)) >> 14) | ((g)) << (64 - 14)) ^ ((((g)) >> 18) | ((g)) << (64 - 18)) ^ ((((g)) >> 41) | ((g)) << (64 - 41))) + (((g) & (h)) ^ ((~(g)) & (a))) + K512[6]; b = (((((c)) >> 28) | ((c)) << (64 - 28)) ^ ((((c)) >> 34) | ((c)) << (64 - 34)) ^ ((((c)) >> 39) | ((c)) << (64 - 39))) + (((c) & (d)) ^ ((c) & (e)) ^ ((d) & (e))); f += T1; b += T1; }
+        T1 = X[7] = ((((unsigned long long)(*(((const unsigned char *)(&W[7])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[7])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[7])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[7])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[7])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[7])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[7])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[7])) + 7))) << ((7 - 7) * 8)));
+        { T1 += a + (((((f)) >> 14) | ((f)) << (64 - 14)) ^ ((((f)) >> 18) | ((f)) << (64 - 18)) ^ ((((f)) >> 41) | ((f)) << (64 - 41))) + (((f) & (g)) ^ ((~(f)) & (h))) + K512[7]; a = (((((b)) >> 28) | ((b)) << (64 - 28)) ^ ((((b)) >> 34) | ((b)) << (64 - 34)) ^ ((((b)) >> 39) | ((b)) << (64 - 39))) + (((b) & (c)) ^ ((b) & (d)) ^ ((c) & (d))); e += T1; a += T1; }
+        T1 = X[8] = ((((unsigned long long)(*(((const unsigned char *)(&W[8])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[8])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[8])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[8])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[8])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[8])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[8])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[8])) + 7))) << ((7 - 7) * 8)));
+        { T1 += h + (((((e)) >> 14) | ((e)) << (64 - 14)) ^ ((((e)) >> 18) | ((e)) << (64 - 18)) ^ ((((e)) >> 41) | ((e)) << (64 - 41))) + (((e) & (f)) ^ ((~(e)) & (g))) + K512[8]; h = (((((a)) >> 28) | ((a)) << (64 - 28)) ^ ((((a)) >> 34) | ((a)) << (64 - 34)) ^ ((((a)) >> 39) | ((a)) << (64 - 39))) + (((a) & (b)) ^ ((a) & (c)) ^ ((b) & (c))); d += T1; h += T1; }
+        T1 = X[9] = ((((unsigned long long)(*(((const unsigned char *)(&W[9])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[9])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[9])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[9])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[9])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[9])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[9])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[9])) + 7))) << ((7 - 7) * 8)));
+        { T1 += g + (((((d)) >> 14) | ((d)) << (64 - 14)) ^ ((((d)) >> 18) | ((d)) << (64 - 18)) ^ ((((d)) >> 41) | ((d)) << (64 - 41))) + (((d) & (e)) ^ ((~(d)) & (f))) + K512[9]; g = (((((h)) >> 28) | ((h)) << (64 - 28)) ^ ((((h)) >> 34) | ((h)) << (64 - 34)) ^ ((((h)) >> 39) | ((h)) << (64 - 39))) + (((h) & (a)) ^ ((h) & (b)) ^ ((a) & (b))); c += T1; g += T1; }
+        T1 = X[10] = ((((unsigned long long)(*(((const unsigned char *)(&W[10])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[10])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[10])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[10])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[10])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[10])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[10])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[10])) + 7))) << ((7 - 7) * 8)));
+        { T1 += f + (((((c)) >> 14) | ((c)) << (64 - 14)) ^ ((((c)) >> 18) | ((c)) << (64 - 18)) ^ ((((c)) >> 41) | ((c)) << (64 - 41))) + (((c) & (d)) ^ ((~(c)) & (e))) + K512[10]; f = (((((g)) >> 28) | ((g)) << (64 - 28)) ^ ((((g)) >> 34) | ((g)) << (64 - 34)) ^ ((((g)) >> 39) | ((g)) << (64 - 39))) + (((g) & (h)) ^ ((g) & (a)) ^ ((h) & (a))); b += T1; f += T1; }
+        T1 = X[11] = ((((unsigned long long)(*(((const unsigned char *)(&W[11])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[11])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[11])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[11])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[11])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[11])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[11])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[11])) + 7))) << ((7 - 7) * 8)));
+        { T1 += e + (((((b)) >> 14) | ((b)) << (64 - 14)) ^ ((((b)) >> 18) | ((b)) << (64 - 18)) ^ ((((b)) >> 41) | ((b)) << (64 - 41))) + (((b) & (c)) ^ ((~(b)) & (d))) + K512[11]; e = (((((f)) >> 28) | ((f)) << (64 - 28)) ^ ((((f)) >> 34) | ((f)) << (64 - 34)) ^ ((((f)) >> 39) | ((f)) << (64 - 39))) + (((f) & (g)) ^ ((f) & (h)) ^ ((g) & (h))); a += T1; e += T1; }
+        T1 = X[12] = ((((unsigned long long)(*(((const unsigned char *)(&W[12])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[12])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[12])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[12])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[12])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[12])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[12])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[12])) + 7))) << ((7 - 7) * 8)));
+        { T1 += d + (((((a)) >> 14) | ((a)) << (64 - 14)) ^ ((((a)) >> 18) | ((a)) << (64 - 18)) ^ ((((a)) >> 41) | ((a)) << (64 - 41))) + (((a) & (b)) ^ ((~(a)) & (c))) + K512[12]; d = (((((e)) >> 28) | ((e)) << (64 - 28)) ^ ((((e)) >> 34) | ((e)) << (64 - 34)) ^ ((((e)) >> 39) | ((e)) << (64 - 39))) + (((e) & (f)) ^ ((e) & (g)) ^ ((f) & (g))); h += T1; d += T1; }
+        T1 = X[13] = ((((unsigned long long)(*(((const unsigned char *)(&W[13])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[13])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[13])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[13])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[13])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[13])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[13])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[13])) + 7))) << ((7 - 7) * 8)));
+        { T1 += c + (((((h)) >> 14) | ((h)) << (64 - 14)) ^ ((((h)) >> 18) | ((h)) << (64 - 18)) ^ ((((h)) >> 41) | ((h)) << (64 - 41))) + (((h) & (a)) ^ ((~(h)) & (b))) + K512[13]; c = (((((d)) >> 28) | ((d)) << (64 - 28)) ^ ((((d)) >> 34) | ((d)) << (64 - 34)) ^ ((((d)) >> 39) | ((d)) << (64 - 39))) + (((d) & (e)) ^ ((d) & (f)) ^ ((e) & (f))); g += T1; c += T1; }
+        T1 = X[14] = ((((unsigned long long)(*(((const unsigned char *)(&W[14])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[14])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[14])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[14])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[14])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[14])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[14])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[14])) + 7))) << ((7 - 7) * 8)));
+        { T1 += b + (((((g)) >> 14) | ((g)) << (64 - 14)) ^ ((((g)) >> 18) | ((g)) << (64 - 18)) ^ ((((g)) >> 41) | ((g)) << (64 - 41))) + (((g) & (h)) ^ ((~(g)) & (a))) + K512[14]; b = (((((c)) >> 28) | ((c)) << (64 - 28)) ^ ((((c)) >> 34) | ((c)) << (64 - 34)) ^ ((((c)) >> 39) | ((c)) << (64 - 39))) + (((c) & (d)) ^ ((c) & (e)) ^ ((d) & (e))); f += T1; b += T1; }
+        T1 = X[15] = ((((unsigned long long)(*(((const unsigned char *)(&W[15])) + 0))) << ((7 - 0) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[15])) + 1))) << ((7 - 1) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[15])) + 2))) << ((7 - 2) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[15])) + 3))) << ((7 - 3) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[15])) + 4))) << ((7 - 4) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[15])) + 5))) << ((7 - 5) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[15])) + 6))) << ((7 - 6) * 8)) | (((unsigned long long)(*(((const unsigned char *)(&W[15])) + 7))) << ((7 - 7) * 8)));
+        { T1 += a + (((((f)) >> 14) | ((f)) << (64 - 14)) ^ ((((f)) >> 18) | ((f)) << (64 - 18)) ^ ((((f)) >> 41) | ((f)) << (64 - 41))) + (((f) & (g)) ^ ((~(f)) & (h))) + K512[15]; a = (((((b)) >> 28) | ((b)) << (64 - 28)) ^ ((((b)) >> 34) | ((b)) << (64 - 34)) ^ ((((b)) >> 39) | ((b)) << (64 - 39))) + (((b) & (c)) ^ ((b) & (d)) ^ ((c) & (d))); e += T1; a += T1; }
+
+        for (i = 16; i < 80; i += 16) {
+            { s0 = X[(0 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(0 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(0) & 0x0f] += s0 + s1 + X[(0 + 9) & 0x0f]; do { T1 += h + (((((e)) >> 14) | ((e)) << (64 - 14)) ^ ((((e)) >> 18) | ((e)) << (64 - 18)) ^ ((((e)) >> 41) | ((e)) << (64 - 41))) + (((e) & (f)) ^ ((~(e)) & (g))) + K512[i + 0]; h = (((((a)) >> 28) | ((a)) << (64 - 28)) ^ ((((a)) >> 34) | ((a)) << (64 - 34)) ^ ((((a)) >> 39) | ((a)) << (64 - 39))) + (((a) & (b)) ^ ((a) & (c)) ^ ((b) & (c))); d += T1; h += T1; } while (0); }
+            { s0 = X[(1 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(1 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(1) & 0x0f] += s0 + s1 + X[(1 + 9) & 0x0f]; do { T1 += g + (((((d)) >> 14) | ((d)) << (64 - 14)) ^ ((((d)) >> 18) | ((d)) << (64 - 18)) ^ ((((d)) >> 41) | ((d)) << (64 - 41))) + (((d) & (e)) ^ ((~(d)) & (f))) + K512[i + 1]; g = (((((h)) >> 28) | ((h)) << (64 - 28)) ^ ((((h)) >> 34) | ((h)) << (64 - 34)) ^ ((((h)) >> 39) | ((h)) << (64 - 39))) + (((h) & (a)) ^ ((h) & (b)) ^ ((a) & (b))); c += T1; g += T1; } while (0); }
+            { s0 = X[(2 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(2 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(2) & 0x0f] += s0 + s1 + X[(2 + 9) & 0x0f]; do { T1 += f + (((((c)) >> 14) | ((c)) << (64 - 14)) ^ ((((c)) >> 18) | ((c)) << (64 - 18)) ^ ((((c)) >> 41) | ((c)) << (64 - 41))) + (((c) & (d)) ^ ((~(c)) & (e))) + K512[i + 2]; f = (((((g)) >> 28) | ((g)) << (64 - 28)) ^ ((((g)) >> 34) | ((g)) << (64 - 34)) ^ ((((g)) >> 39) | ((g)) << (64 - 39))) + (((g) & (h)) ^ ((g) & (a)) ^ ((h) & (a))); b += T1; f += T1; } while (0); }
+            { s0 = X[(3 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(3 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(3) & 0x0f] += s0 + s1 + X[(3 + 9) & 0x0f]; do { T1 += e + (((((b)) >> 14) | ((b)) << (64 - 14)) ^ ((((b)) >> 18) | ((b)) << (64 - 18)) ^ ((((b)) >> 41) | ((b)) << (64 - 41))) + (((b) & (c)) ^ ((~(b)) & (d))) + K512[i + 3]; e = (((((f)) >> 28) | ((f)) << (64 - 28)) ^ ((((f)) >> 34) | ((f)) << (64 - 34)) ^ ((((f)) >> 39) | ((f)) << (64 - 39))) + (((f) & (g)) ^ ((f) & (h)) ^ ((g) & (h))); a += T1; e += T1; } while (0); }
+            { s0 = X[(4 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(4 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(4) & 0x0f] += s0 + s1 + X[(4 + 9) & 0x0f]; do { T1 += d + (((((a)) >> 14) | ((a)) << (64 - 14)) ^ ((((a)) >> 18) | ((a)) << (64 - 18)) ^ ((((a)) >> 41) | ((a)) << (64 - 41))) + (((a) & (b)) ^ ((~(a)) & (c))) + K512[i + 4]; d = (((((e)) >> 28) | ((e)) << (64 - 28)) ^ ((((e)) >> 34) | ((e)) << (64 - 34)) ^ ((((e)) >> 39) | ((e)) << (64 - 39))) + (((e) & (f)) ^ ((e) & (g)) ^ ((f) & (g))); h += T1; d += T1; } while (0); }
+            { s0 = X[(5 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(5 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(5) & 0x0f] += s0 + s1 + X[(5 + 9) & 0x0f]; do { T1 += c + (((((h)) >> 14) | ((h)) << (64 - 14)) ^ ((((h)) >> 18) | ((h)) << (64 - 18)) ^ ((((h)) >> 41) | ((h)) << (64 - 41))) + (((h) & (a)) ^ ((~(h)) & (b))) + K512[i + 5]; c = (((((d)) >> 28) | ((d)) << (64 - 28)) ^ ((((d)) >> 34) | ((d)) << (64 - 34)) ^ ((((d)) >> 39) | ((d)) << (64 - 39))) + (((d) & (e)) ^ ((d) & (f)) ^ ((e) & (f))); g += T1; c += T1; } while (0); }
+            { s0 = X[(6 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(6 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(6) & 0x0f] += s0 + s1 + X[(6 + 9) & 0x0f]; do { T1 += b + (((((g)) >> 14) | ((g)) << (64 - 14)) ^ ((((g)) >> 18) | ((g)) << (64 - 18)) ^ ((((g)) >> 41) | ((g)) << (64 - 41))) + (((g) & (h)) ^ ((~(g)) & (a))) + K512[i + 6]; b = (((((c)) >> 28) | ((c)) << (64 - 28)) ^ ((((c)) >> 34) | ((c)) << (64 - 34)) ^ ((((c)) >> 39) | ((c)) << (64 - 39))) + (((c) & (d)) ^ ((c) & (e)) ^ ((d) & (e))); f += T1; b += T1; } while (0); }
+            { s0 = X[(7 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(7 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(7) & 0x0f] += s0 + s1 + X[(7 + 9) & 0x0f]; do { T1 += a + (((((f)) >> 14) | ((f)) << (64 - 14)) ^ ((((f)) >> 18) | ((f)) << (64 - 18)) ^ ((((f)) >> 41) | ((f)) << (64 - 41))) + (((f) & (g)) ^ ((~(f)) & (h))) + K512[i + 7]; a = (((((b)) >> 28) | ((b)) << (64 - 28)) ^ ((((b)) >> 34) | ((b)) << (64 - 34)) ^ ((((b)) >> 39) | ((b)) << (64 - 39))) + (((b) & (c)) ^ ((b) & (d)) ^ ((c) & (d))); e += T1; a += T1; } while (0); }
+            { s0 = X[(8 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(8 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(8) & 0x0f] += s0 + s1 + X[(8 + 9) & 0x0f]; do { T1 += h + (((((e)) >> 14) | ((e)) << (64 - 14)) ^ ((((e)) >> 18) | ((e)) << (64 - 18)) ^ ((((e)) >> 41) | ((e)) << (64 - 41))) + (((e) & (f)) ^ ((~(e)) & (g))) + K512[i + 8]; h = (((((a)) >> 28) | ((a)) << (64 - 28)) ^ ((((a)) >> 34) | ((a)) << (64 - 34)) ^ ((((a)) >> 39) | ((a)) << (64 - 39))) + (((a) & (b)) ^ ((a) & (c)) ^ ((b) & (c))); d += T1; h += T1; } while (0); }
+            { s0 = X[(9 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(9 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(9) & 0x0f] += s0 + s1 + X[(9 + 9) & 0x0f]; do { T1 += g + (((((d)) >> 14) | ((d)) << (64 - 14)) ^ ((((d)) >> 18) | ((d)) << (64 - 18)) ^ ((((d)) >> 41) | ((d)) << (64 - 41))) + (((d) & (e)) ^ ((~(d)) & (f))) + K512[i + 9]; g = (((((h)) >> 28) | ((h)) << (64 - 28)) ^ ((((h)) >> 34) | ((h)) << (64 - 34)) ^ ((((h)) >> 39) | ((h)) << (64 - 39))) + (((h) & (a)) ^ ((h) & (b)) ^ ((a) & (b))); c += T1; g += T1; } while (0); }
+            { s0 = X[(10 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(10 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(10) & 0x0f] += s0 + s1 + X[(10 + 9) & 0x0f]; do { T1 += f + (((((c)) >> 14) | ((c)) << (64 - 14)) ^ ((((c)) >> 18) | ((c)) << (64 - 18)) ^ ((((c)) >> 41) | ((c)) << (64 - 41))) + (((c) & (d)) ^ ((~(c)) & (e))) + K512[i + 10]; f = (((((g)) >> 28) | ((g)) << (64 - 28)) ^ ((((g)) >> 34) | ((g)) << (64 - 34)) ^ ((((g)) >> 39) | ((g)) << (64 - 39))) + (((g) & (h)) ^ ((g) & (a)) ^ ((h) & (a))); b += T1; f += T1; } while (0); }
+            { s0 = X[(11 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(11 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(11) & 0x0f] += s0 + s1 + X[(11 + 9) & 0x0f]; do { T1 += e + (((((b)) >> 14) | ((b)) << (64 - 14)) ^ ((((b)) >> 18) | ((b)) << (64 - 18)) ^ ((((b)) >> 41) | ((b)) << (64 - 41))) + (((b) & (c)) ^ ((~(b)) & (d))) + K512[i + 11]; e = (((((f)) >> 28) | ((f)) << (64 - 28)) ^ ((((f)) >> 34) | ((f)) << (64 - 34)) ^ ((((f)) >> 39) | ((f)) << (64 - 39))) + (((f) & (g)) ^ ((f) & (h)) ^ ((g) & (h))); a += T1; e += T1; } while (0); }
+            { s0 = X[(12 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(12 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(12) & 0x0f] += s0 + s1 + X[(12 + 9) & 0x0f]; do { T1 += d + (((((a)) >> 14) | ((a)) << (64 - 14)) ^ ((((a)) >> 18) | ((a)) << (64 - 18)) ^ ((((a)) >> 41) | ((a)) << (64 - 41))) + (((a) & (b)) ^ ((~(a)) & (c))) + K512[i + 12]; d = (((((e)) >> 28) | ((e)) << (64 - 28)) ^ ((((e)) >> 34) | ((e)) << (64 - 34)) ^ ((((e)) >> 39) | ((e)) << (64 - 39))) + (((e) & (f)) ^ ((e) & (g)) ^ ((f) & (g))); h += T1; d += T1; } while (0); }
+            { s0 = X[(13 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(13 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(13) & 0x0f] += s0 + s1 + X[(13 + 9) & 0x0f]; do { T1 += c + (((((h)) >> 14) | ((h)) << (64 - 14)) ^ ((((h)) >> 18) | ((h)) << (64 - 18)) ^ ((((h)) >> 41) | ((h)) << (64 - 41))) + (((h) & (a)) ^ ((~(h)) & (b))) + K512[i + 13]; c = (((((d)) >> 28) | ((d)) << (64 - 28)) ^ ((((d)) >> 34) | ((d)) << (64 - 34)) ^ ((((d)) >> 39) | ((d)) << (64 - 39))) + (((d) & (e)) ^ ((d) & (f)) ^ ((e) & (f))); g += T1; c += T1; } while (0); }
+            { s0 = X[(14 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(14 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(14) & 0x0f] += s0 + s1 + X[(14 + 9) & 0x0f]; do { T1 += b + (((((g)) >> 14) | ((g)) << (64 - 14)) ^ ((((g)) >> 18) | ((g)) << (64 - 18)) ^ ((((g)) >> 41) | ((g)) << (64 - 41))) + (((g) & (h)) ^ ((~(g)) & (a))) + K512[i + 14]; b = (((((c)) >> 28) | ((c)) << (64 - 28)) ^ ((((c)) >> 34) | ((c)) << (64 - 34)) ^ ((((c)) >> 39) | ((c)) << (64 - 39))) + (((c) & (d)) ^ ((c) & (e)) ^ ((d) & (e))); f += T1; b += T1; } while (0); }
+            { s0 = X[(15 + 1) & 0x0f]; s0 = (((((s0)) >> 1) | ((s0)) << (64 - 1)) ^ ((((s0)) >> 8) | ((s0)) << (64 - 8)) ^ ((s0) >> 7)); s1 = X[(15 + 14) & 0x0f]; s1 = (((((s1)) >> 19) | ((s1)) << (64 - 19)) ^ ((((s1)) >> 61) | ((s1)) << (64 - 61)) ^ ((s1) >> 6)); T1 = X[(15) & 0x0f] += s0 + s1 + X[(15 + 9) & 0x0f]; do { T1 += a + (((((f)) >> 14) | ((f)) << (64 - 14)) ^ ((((f)) >> 18) | ((f)) << (64 - 18)) ^ ((((f)) >> 41) | ((f)) << (64 - 41))) + (((f) & (g)) ^ ((~(f)) & (h))) + K512[i + 15]; a = (((((b)) >> 28) | ((b)) << (64 - 28)) ^ ((((b)) >> 34) | ((b)) << (64 - 34)) ^ ((((b)) >> 39) | ((b)) << (64 - 39))) + (((b) & (c)) ^ ((b) & (d)) ^ ((c) & (d))); e += T1; a += T1; } while (0); }
+        }
+
+        ctx->h[0] += a;
+        ctx->h[1] += b;
+        ctx->h[2] += c;
+        ctx->h[3] += d;
+        ctx->h[4] += e;
+        ctx->h[5] += f;
+        ctx->h[6] += g;
+        ctx->h[7] += h;
+
+        W += 16;
+    }
+}

@@ -1,0 +1,533 @@
+/*
+ * Copyright 1999-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * HMAC low level APIs are deprecated for public use, but still ok for internal
+ * use.
+ */
+
+extern "C" int PKCS12_mac_present(const PKCS12 *p12)
+{
+    return p12->mac ? 1 : 0;
+}
+
+extern "C" void PKCS12_get0_mac(const ASN1_OCTET_STRING **pmac,
+    const X509_ALGOR **pmacalg,
+    const ASN1_OCTET_STRING **psalt,
+    const ASN1_INTEGER **piter,
+    const PKCS12 *p12)
+{
+    if (p12->mac) {
+        X509_SIG_get0(p12->mac->dinfo, pmacalg, pmac);
+        if (psalt)
+            *psalt = p12->mac->salt;
+        if (piter)
+            *piter = p12->mac->iter;
+    } else {
+        if (pmac)
+            *pmac = nullptr;
+        if (pmacalg)
+            *pmacalg = nullptr;
+        if (psalt)
+            *psalt = nullptr;
+        if (piter)
+            *piter = nullptr;
+    }
+}
+
+private const auto TK26_MAC_KEY_LEN = 32;
+
+private int pkcs12_gen_gost_mac_key(const char *pass, int passlen,
+    const unsigned char *salt, int saltlen,
+    int iter, int keylen, unsigned char *key,
+    const EVP_MD *digest)
+{
+    unsigned char out[96];
+
+    if (keylen != TK26_MAC_KEY_LEN) {
+        return 0;
+    }
+
+    if (!PKCS5_PBKDF2_HMAC(pass, passlen, salt, saltlen, iter,
+            digest, sizeof(out), out)) {
+        return 0;
+    }
+    memcpy(key, out + sizeof(out) - TK26_MAC_KEY_LEN, TK26_MAC_KEY_LEN);
+    OPENSSL_cleanse(out, sizeof(out));
+    return 1;
+}
+
+extern "C" PBKDF2PARAM *PBMAC1_get1_pbkdf2_param(const X509_ALGOR *macalg)
+{
+    PBMAC1PARAM *param = nullptr;
+    PBKDF2PARAM *pbkdf2_param = nullptr;
+    const ASN1_OBJECT *kdf_oid;
+
+    param = (PBMAC1PARAM*)ASN1_TYPE_unpack_sequence((PBMAC1PARAM_it()), macalg->parameter);
+    if (param == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 90, "PBMAC1_get1_pbkdf2_param"),          ERR_set_error)((35), ((262 | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    X509_ALGOR_get0(&kdf_oid, nullptr, nullptr, param->keyDerivationFunc);
+    if (OBJ_obj2nid(kdf_oid) != 69) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 96, "PBMAC1_get1_pbkdf2_param"),          ERR_set_error)((35), ((262 | (0x2 << 18L))), nullptr);
+        PBMAC1PARAM_free(param);
+        return nullptr;
+    }
+
+    pbkdf2_param = (PBKDF2PARAM*)ASN1_TYPE_unpack_sequence((PBKDF2PARAM_it()),
+        param->keyDerivationFunc->parameter);
+    PBMAC1PARAM_free(param);
+
+    return pbkdf2_param;
+}
+
+private int PBMAC1_PBKDF2_HMAC(OSSL_LIB_CTX *ctx, const char *propq,
+    const char *pass, int passlen,
+    const X509_ALGOR *macalg, unsigned char *key)
+{
+    PBKDF2PARAM *pbkdf2_param = nullptr;
+    const ASN1_OBJECT *kdf_hmac_oid;
+    int kdf_hmac_nid;
+    int ret = -1;
+    int keylen = 0;
+    EVP_MD *kdf_md = nullptr;
+    const ASN1_OCTET_STRING *pbkdf2_salt = nullptr;
+
+    pbkdf2_param = PBMAC1_get1_pbkdf2_param(macalg);
+    if (pbkdf2_param == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 122, "PBMAC1_PBKDF2_HMAC"),          ERR_set_error)((35), ((268 | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (pbkdf2_param->prf == nullptr) {
+        kdf_hmac_nid = 163;
+    } else {
+        X509_ALGOR_get0(&kdf_hmac_oid, nullptr, nullptr, pbkdf2_param->prf);
+        kdf_hmac_nid = OBJ_obj2nid(kdf_hmac_oid);
+    }
+
+    kdf_md = EVP_MD_fetch(ctx, OBJ_nid2sn(ossl_hmac2mdnid(kdf_hmac_nid)), propq);
+    if (kdf_md == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 135, "PBMAC1_PBKDF2_HMAC"),          ERR_set_error)((35), ((269 | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    /* Validate salt is an OCTET STRING choice */
+    if (pbkdf2_param->salt == nullptr
+        || pbkdf2_param->salt->type != 4) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 142, "PBMAC1_PBKDF2_HMAC"),          ERR_set_error)((35), (114), nullptr);
+        goto err;
+    }
+    pbkdf2_salt = pbkdf2_param->salt->value.octet_string;
+
+    /* RFC 9879 specifies missing key length as invalid */
+    if (pbkdf2_param->keylength != nullptr)
+        keylen = ASN1_INTEGER_get(pbkdf2_param->keylength);
+    /* RFC 9879 specifies too short key length as untrustworthy too */
+    if (keylen < 20 || keylen > 64) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 152, "PBMAC1_PBKDF2_HMAC"),          ERR_set_error)(35, 114,
+            "Invalid Key length (%d is not in the range 20..64)", keylen);
+        goto err;
+    }
+
+    if (PKCS5_PBKDF2_HMAC(pass, passlen, pbkdf2_salt->data, pbkdf2_salt->length,
+            ASN1_INTEGER_get(pbkdf2_param->iter), kdf_md, keylen, key)
+        <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 160, "PBMAC1_PBKDF2_HMAC"),          ERR_set_error)((35), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+    ret = keylen;
+
+err:
+    EVP_MD_free(kdf_md);
+    PBKDF2PARAM_free(pbkdf2_param);
+
+    return ret;
+}
+
+/* Generate a MAC, also used for verification */
+private int pkcs12_gen_mac(PKCS12 *p12, const char *pass, int passlen,
+    unsigned char *mac, unsigned int *maclen,
+    int pbmac1_md_nid, int pbmac1_kdf_nid,
+    int (*pkcs12_key_gen)(const char *pass, int passlen,
+        unsigned char *salt, int slen,
+        int id, int iter, int n,
+        unsigned char *out,
+        const EVP_MD *md_type))
+{
+    int ret = 0;
+    const EVP_MD *md;
+    EVP_MD *md_fetch;
+    HMAC_CTX *hmac = nullptr;
+    unsigned char key[64], *salt;
+    int saltlen, iter;
+    char md_name[80];
+    int keylen = 0;
+    int md_nid = 0;
+    const X509_ALGOR *macalg;
+    const ASN1_OBJECT *macoid;
+
+    if (!(OBJ_obj2nid((p12->authsafes)->type) == 21)) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 195, "pkcs12_gen_mac"),          ERR_set_error)((35), (121), nullptr);
+        return 0;
+    }
+
+    if (p12->authsafes->d.data == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 200, "pkcs12_gen_mac"),          ERR_set_error)((35), (101), nullptr);
+        return 0;
+    }
+
+    salt = p12->mac->salt->data;
+    saltlen = p12->mac->salt->length;
+    if (p12->mac->iter == nullptr)
+        iter = 1;
+    else
+        iter = ASN1_INTEGER_get(p12->mac->iter);
+    X509_SIG_get0(p12->mac->dinfo, &macalg, nullptr);
+    X509_ALGOR_get0(&macoid, nullptr, nullptr, macalg);
+    if (OBJ_obj2nid(macoid) == 162) {
+        if (OBJ_obj2txt(md_name, sizeof(md_name), OBJ_nid2obj(pbmac1_md_nid), 0) < 0)
+            return 0;
+    } else {
+        if (OBJ_obj2txt(md_name, sizeof(md_name), macoid, 0) < 0)
+            return 0;
+    }
+    (void)ERR_set_mark();
+    md = md_fetch = EVP_MD_fetch(p12->authsafes->ctx.libctx, md_name,
+        p12->authsafes->ctx.propq);
+    if (md == nullptr)
+        md = EVP_get_digestbyname(OBJ_nid2sn(OBJ_obj2nid(macoid)));
+
+    if (md == nullptr) {
+        (void)ERR_clear_last_mark();
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 227, "pkcs12_gen_mac"),          ERR_set_error)((35), (118), nullptr);
+        return 0;
+    }
+    (void)ERR_pop_to_mark();
+
+    keylen = EVP_MD_get_size(md);
+    md_nid = EVP_MD_get_type(md);
+    if (keylen <= 0)
+        goto err;
+
+    /* For PBMAC1 we use a special keygen callback if not provided (e.g. on verification) */
+    if (pbmac1_md_nid != 0 && pkcs12_key_gen == nullptr) {
+        keylen = PBMAC1_PBKDF2_HMAC(p12->authsafes->ctx.libctx, p12->authsafes->ctx.propq,
+            pass, passlen, macalg, key);
+        if (keylen < 0)
+            goto err;
+    } else if ((md_nid == 809
+                   || md_nid == 982
+                   || md_nid == 983)
+        && ossl_safe_getenv("LEGACY_GOST_PKCS12") == nullptr) {
+        keylen = TK26_MAC_KEY_LEN;
+        if (!pkcs12_gen_gost_mac_key(pass, passlen, salt, saltlen, iter,
+                keylen, key, md)) {
+            (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 250, "pkcs12_gen_mac"),          ERR_set_error)((35), (107), nullptr);
+            goto err;
+        }
+    } else {
+        EVP_MD *hmac_md = (EVP_MD *)md;
+        int fetched = 0;
+
+        if (pbmac1_kdf_nid != 0) {
+            char hmac_md_name[128];
+
+            if (OBJ_obj2txt(hmac_md_name, sizeof(hmac_md_name), OBJ_nid2obj(pbmac1_kdf_nid), 0) < 0)
+                goto err;
+            hmac_md = EVP_MD_fetch(nullptr, hmac_md_name, nullptr);
+            if (hmac_md == nullptr)
+                goto err;
+            fetched = 1;
+        }
+        if (pkcs12_key_gen != nullptr) {
+            int res = (*pkcs12_key_gen)(pass, passlen, salt, saltlen, 3,
+                iter, keylen, key, hmac_md);
+
+            if (fetched)
+                EVP_MD_free(hmac_md);
+            if (res != 1) {
+                (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 274, "pkcs12_gen_mac"),          ERR_set_error)((35), (107), nullptr);
+                goto err;
+            }
+        } else {
+            if (fetched)
+                EVP_MD_free(hmac_md);
+            /* Default to UTF-8 password */
+            if (!PKCS12_key_gen_utf8_ex(pass, passlen, salt, saltlen, 3,
+                    iter, keylen, key, md,
+                    p12->authsafes->ctx.libctx, p12->authsafes->ctx.propq)) {
+                (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 284, "pkcs12_gen_mac"),          ERR_set_error)((35), (107), nullptr);
+                goto err;
+            }
+        }
+    }
+    if ((hmac = HMAC_CTX_new()) == nullptr
+        || !HMAC_Init_ex(hmac, key, keylen, md, nullptr)
+        || !HMAC_Update(hmac, p12->authsafes->d.data->data,
+            p12->authsafes->d.data->length)
+        || !HMAC_Final(hmac, mac, maclen)) {
+        goto err;
+    }
+    ret = 1;
+
+err:
+    OPENSSL_cleanse(key, sizeof(key));
+    HMAC_CTX_free(hmac);
+    EVP_MD_free(md_fetch);
+    return ret;
+}
+
+extern "C" int PKCS12_gen_mac(PKCS12 *p12, const char *pass, int passlen,
+               unsigned char *mac, unsigned int *maclen)
+{
+    return pkcs12_gen_mac(p12, pass, passlen, mac, maclen, 0, 0, nullptr);
+}
+
+/* Verify the mac */
+extern "C" int PKCS12_verify_mac(PKCS12 *p12, const char *pass, int passlen)
+{
+    unsigned char mac[64];
+    unsigned int maclen;
+    const ASN1_OCTET_STRING *macoct;
+    const X509_ALGOR *macalg;
+    const ASN1_OBJECT *macoid;
+
+    if (p12->mac == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 321, "PKCS12_verify_mac"),          ERR_set_error)((35), (108), nullptr);
+        return 0;
+    }
+
+    X509_SIG_get0(p12->mac->dinfo, &macalg, nullptr);
+    X509_ALGOR_get0(&macoid, nullptr, nullptr, macalg);
+    if (OBJ_obj2nid(macoid) == 162) {
+        PBMAC1PARAM *param = nullptr;
+        const ASN1_OBJECT *hmac_oid;
+        int md_nid = 0;
+
+        param = (PBMAC1PARAM*)ASN1_TYPE_unpack_sequence((PBMAC1PARAM_it()), macalg->parameter);
+        if (param == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 334, "PKCS12_verify_mac"),          ERR_set_error)((35), ((268 | (0x2 << 18L))), nullptr);
+            return 0;
+        }
+        X509_ALGOR_get0(&hmac_oid, nullptr, nullptr, param->messageAuthScheme);
+        md_nid = ossl_hmac2mdnid(OBJ_obj2nid(hmac_oid));
+
+        if (!pkcs12_gen_mac(p12, pass, passlen, mac, &maclen, md_nid, 0, nullptr)) {
+            (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 341, "PKCS12_verify_mac"),          ERR_set_error)((35), (109), nullptr);
+            PBMAC1PARAM_free(param);
+            return 0;
+        }
+        PBMAC1PARAM_free(param);
+    } else {
+        if (!pkcs12_gen_mac(p12, pass, passlen, mac, &maclen, 0, 0, nullptr)) {
+            (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 348, "PKCS12_verify_mac"),          ERR_set_error)((35), (109), nullptr);
+            return 0;
+        }
+    }
+    X509_SIG_get0(p12->mac->dinfo, nullptr, &macoct);
+    if ((maclen != (unsigned int)ASN1_STRING_length(macoct))
+        || CRYPTO_memcmp(mac, ASN1_STRING_get0_data(macoct), maclen) != 0)
+        return 0;
+
+    return 1;
+}
+
+/* Set a mac */
+extern "C" int PKCS12_set_mac(PKCS12 *p12, const char *pass, int passlen,
+               unsigned char *salt, int saltlen, int iter,
+               const EVP_MD *md_type)
+{
+    unsigned char mac[64];
+    unsigned int maclen;
+    ASN1_OCTET_STRING *macoct;
+
+    if (md_type == nullptr)
+        /* No need to do a fetch as the md_type is used only to get a NID */
+        md_type = EVP_sha256();
+    if (!iter)
+        iter = 2048;
+    if (PKCS12_setup_mac(p12, iter, salt, saltlen, md_type) == 0) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 375, "PKCS12_set_mac"),          ERR_set_error)((35), (110), nullptr);
+        return 0;
+    }
+    /*
+     * Note that output mac is forced to UTF-8...
+     */
+    if (!pkcs12_gen_mac(p12, pass, passlen, mac, &maclen, 0, 0, nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 382, "PKCS12_set_mac"),          ERR_set_error)((35), (109), nullptr);
+        return 0;
+    }
+    X509_SIG_getm(p12->mac->dinfo, nullptr, &macoct);
+    if (!ASN1_OCTET_STRING_set(macoct, mac, maclen)) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 387, "PKCS12_set_mac"),          ERR_set_error)((35), (111), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+private int pkcs12_pbmac1_pbkdf2_key_gen(const char *pass, int passlen,
+    unsigned char *salt, int saltlen,
+    [[maybe_unused]] int id, int iter, int keylen,
+    unsigned char *out,
+    const EVP_MD *md_type)
+{
+    return PKCS5_PBKDF2_HMAC(pass, passlen, salt, saltlen, iter,
+        md_type, keylen, out);
+}
+
+private int pkcs12_setup_mac(PKCS12 *p12, int iter, unsigned char *salt, int saltlen,
+    int nid)
+{
+    X509_ALGOR *macalg;
+
+    PKCS12_MAC_DATA_free(p12->mac);
+    p12->mac = nullptr;
+
+    if ((p12->mac = PKCS12_MAC_DATA_new()) == nullptr)
+        return 0;
+    if (iter > 1) {
+        if ((p12->mac->iter = ASN1_INTEGER_new()) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 415, "pkcs12_setup_mac"),          ERR_set_error)((35), ((13          | (0x2 << 18L))), nullptr);
+            return 0;
+        }
+        if (!ASN1_INTEGER_set(p12->mac->iter, iter)) {
+            (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 419, "pkcs12_setup_mac"),          ERR_set_error)((35), ((13          | (0x2 << 18L))), nullptr);
+            return 0;
+        }
+    }
+    if (saltlen == 0)
+        saltlen = 8;
+    else if (saltlen < 0)
+        return 0;
+    if ((p12->mac->salt->data = (unsigned char*)CRYPTO_malloc(saltlen, "p12_mutl.c", 427)) == nullptr)
+        return 0;
+    p12->mac->salt->length = saltlen;
+    if (salt == nullptr) {
+        if (RAND_bytes_ex(p12->authsafes->ctx.libctx, p12->mac->salt->data,
+                (size_t)saltlen, 0)
+            <= 0)
+            return 0;
+    } else {
+        memcpy(p12->mac->salt->data, salt, saltlen);
+    }
+    X509_SIG_getm(p12->mac->dinfo, &macalg, nullptr);
+    if (!X509_ALGOR_set0(macalg, OBJ_nid2obj(nid), 5, nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 440, "pkcs12_setup_mac"),          ERR_set_error)((35), ((13          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    return 1;
+}
+
+/* Set up a mac structure */
+extern "C" int PKCS12_setup_mac(PKCS12 *p12, int iter, unsigned char *salt, int saltlen,
+               const EVP_MD *md_type) { return pkcs12_setup_mac(p12, iter, salt, saltlen, EVP_MD_get_type(md_type)); }
+
+extern "C" int PKCS12_set_pbmac1_pbkdf2(PKCS12 *p12, const char *pass, int passlen,
+               unsigned char *salt, int saltlen, int iter,
+               const EVP_MD *md_type, const char *prf_md_name)
+{
+    unsigned char mac[64];
+    unsigned int maclen;
+    ASN1_OCTET_STRING *macoct;
+    X509_ALGOR *alg = nullptr;
+    int ret = 0;
+    int prf_md_nid = 0, prf_nid = 0, hmac_nid;
+    unsigned char *known_salt = nullptr;
+    int keylen = 0;
+    PBMAC1PARAM *param = nullptr;
+    X509_ALGOR *hmac_alg = nullptr, *macalg = nullptr;
+
+    if (md_type == nullptr)
+        /* No need to do a fetch as the md_type is used only to get a NID */
+        md_type = EVP_sha256();
+
+    if (prf_md_name == nullptr)
+        prf_md_nid = EVP_MD_get_type(md_type);
+    else
+        prf_md_nid = OBJ_txt2nid(prf_md_name);
+
+    if (iter == 0)
+        iter = 2048;
+
+    keylen = EVP_MD_get_size(md_type);
+
+    prf_nid = ossl_md2hmacnid(prf_md_nid);
+    hmac_nid = ossl_md2hmacnid(EVP_MD_get_type(md_type));
+
+    if (prf_nid == 0 || hmac_nid == 0) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 487, "PKCS12_set_pbmac1_pbkdf2"),          ERR_set_error)((35), (118), nullptr);
+        goto err;
+    }
+
+    if (salt == nullptr) {
+        known_salt = (unsigned char*)CRYPTO_malloc(saltlen, "p12_mutl.c", 492);
+        if (known_salt == nullptr)
+            goto err;
+
+        if (RAND_bytes_ex(nullptr, known_salt, saltlen, 0) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 497, "PKCS12_set_pbmac1_pbkdf2"),          ERR_set_error)((35), ((36          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    }
+
+    param = PBMAC1PARAM_new();
+    hmac_alg = X509_ALGOR_new();
+    alg = PKCS5_pbkdf2_set(iter, salt ? salt : known_salt, saltlen, prf_nid, keylen);
+    if (param == nullptr || hmac_alg == nullptr || alg == nullptr)
+        goto err;
+
+    if (pkcs12_setup_mac(p12, iter, salt ? salt : known_salt, saltlen,
+            162)
+        == 0) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 511, "PKCS12_set_pbmac1_pbkdf2"),          ERR_set_error)((35), (110), nullptr);
+        goto err;
+    }
+
+    if (!X509_ALGOR_set0(hmac_alg, OBJ_nid2obj(hmac_nid), 5, nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 516, "PKCS12_set_pbmac1_pbkdf2"),          ERR_set_error)((35), (110), nullptr);
+        goto err;
+    }
+
+    X509_ALGOR_free(param->keyDerivationFunc);
+    X509_ALGOR_free(param->messageAuthScheme);
+    param->keyDerivationFunc = alg;
+    param->messageAuthScheme = hmac_alg;
+    alg = nullptr;
+    hmac_alg = nullptr;
+
+    X509_SIG_getm(p12->mac->dinfo, &macalg, &macoct);
+    if (!ASN1_TYPE_pack_sequence((PBMAC1PARAM_it()), param, &macalg->parameter))
+        goto err;
+
+    /*
+     * Note that output mac is forced to UTF-8...
+     */
+    if (!pkcs12_gen_mac(p12, pass, passlen, mac, &maclen,
+            EVP_MD_get_type(md_type), prf_md_nid,
+            pkcs12_pbmac1_pbkdf2_key_gen)) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 537, "PKCS12_set_pbmac1_pbkdf2"),          ERR_set_error)((35), (109), nullptr);
+        goto err;
+    }
+    if (!ASN1_OCTET_STRING_set(macoct, mac, maclen)) {
+        (ERR_new(),                                                           ERR_set_debug("p12_mutl.c", 541, "PKCS12_set_pbmac1_pbkdf2"),          ERR_set_error)((35), (111), nullptr);
+        goto err;
+    }
+    ret = 1;
+
+err:
+    X509_ALGOR_free(alg);
+    X509_ALGOR_free(hmac_alg);
+    PBMAC1PARAM_free(param);
+    CRYPTO_free(known_salt, "p12_mutl.c", 550);
+    return ret;
+}

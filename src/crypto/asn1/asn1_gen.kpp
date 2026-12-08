@@ -1,0 +1,738 @@
+/*
+ * Copyright 2002-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const auto ASN1_GEN_FLAG = 0x10000;
+private const auto ASN1_GEN_FLAG_IMP = (ASN1_GEN_FLAG | 1);
+private const auto ASN1_GEN_FLAG_EXP = (ASN1_GEN_FLAG | 2);
+private const auto ASN1_GEN_FLAG_TAG = (ASN1_GEN_FLAG | 3);
+private const auto ASN1_GEN_FLAG_BITWRAP = (ASN1_GEN_FLAG | 4);
+private const auto ASN1_GEN_FLAG_OCTWRAP = (ASN1_GEN_FLAG | 5);
+private const auto ASN1_GEN_FLAG_SEQWRAP = (ASN1_GEN_FLAG | 6);
+private const auto ASN1_GEN_FLAG_SETWRAP = (ASN1_GEN_FLAG | 7);
+private const auto ASN1_GEN_FLAG_FORMAT = (ASN1_GEN_FLAG | 8);
+
+private const auto ASN1_FLAG_EXP_MAX = 20;
+/* Maximum number of nested sequences */
+private const auto ASN1_GEN_SEQ_MAX_DEPTH = 50;
+
+/* Input formats */
+
+/* ASCII: default */
+private const auto ASN1_GEN_FORMAT_ASCII = 1;
+/* UTF8 */
+private const auto ASN1_GEN_FORMAT_UTF8 = 2;
+/* Hex */
+private const auto ASN1_GEN_FORMAT_HEX = 3;
+/* List of bits */
+private const auto ASN1_GEN_FORMAT_BITLIST = 4;
+
+private struct tag_name_st {
+    const char *strnam;
+    int len;
+    int tag;
+};
+
+private typedef struct {
+    int exp_tag;
+    int exp_class;
+    int exp_constructed;
+    int exp_pad;
+    long exp_len;
+} tag_exp_type;
+
+private typedef struct {
+    int imp_tag;
+    int imp_class;
+    int utype;
+    int format;
+    const char *str;
+    tag_exp_type exp_list[ASN1_FLAG_EXP_MAX];
+    int exp_count;
+} tag_exp_arg;
+
+extern "C" ASN1_TYPE *ASN1_generate_nconf(const char *str, CONF *nconf)
+{
+    X509V3_CTX cnf;
+
+    if (!nconf)
+        return ASN1_generate_v3(str, nullptr);
+
+    X509V3_set_nconf(&cnf, nconf);
+    return ASN1_generate_v3(str, &cnf);
+}
+
+extern "C" ASN1_TYPE *ASN1_generate_v3(const char *str, X509V3_CTX *cnf)
+{
+    int err = 0;
+    ASN1_TYPE *ret = generate_v3(str, cnf, 0, &err);
+    if (err)
+        (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 95, "ASN1_generate_v3"),          ERR_set_error)((13), (err), nullptr);
+    return ret;
+}
+
+private ASN1_TYPE *generate_v3(const char *str, X509V3_CTX *cnf, int depth,
+    int *perr)
+{
+    ASN1_TYPE *ret;
+    tag_exp_arg asn1_tags;
+    tag_exp_type *etmp;
+
+    int i, len;
+
+    unsigned char *orig_der = nullptr, *new_der = nullptr;
+    const unsigned char *cpy_start;
+    unsigned char *p;
+    const unsigned char *cp;
+    int cpy_len;
+    long hdr_len = 0;
+    int hdr_constructed = 0, hdr_tag, hdr_class;
+    int r;
+
+    asn1_tags.imp_tag = -1;
+    asn1_tags.imp_class = -1;
+    asn1_tags.format = ASN1_GEN_FORMAT_ASCII;
+    asn1_tags.exp_count = 0;
+    if (CONF_parse_list(str, ',', 1, asn1_cb, &asn1_tags) != 0) {
+        *perr = 194;
+        return nullptr;
+    }
+
+    if ((asn1_tags.utype == 16)
+        || (asn1_tags.utype == 17)) {
+        if (!cnf) {
+            *perr = 192;
+            return nullptr;
+        }
+        if (depth >= ASN1_GEN_SEQ_MAX_DEPTH) {
+            *perr = 181;
+            return nullptr;
+        }
+        ret = asn1_multi(asn1_tags.utype, asn1_tags.str, cnf, depth, perr);
+    } else {
+        ret = asn1_str2type(asn1_tags.str, asn1_tags.format, asn1_tags.utype);
+    }
+
+    if (!ret)
+        return nullptr;
+
+    /* If no tagging return base type */
+    if ((asn1_tags.imp_tag == -1) && (asn1_tags.exp_count == 0))
+        return ret;
+
+    /* Generate the encoding */
+    cpy_len = i2d_ASN1_TYPE(ret, &orig_der);
+    ASN1_TYPE_free(ret);
+    ret = nullptr;
+    if (orig_der == nullptr)
+        return nullptr;
+    /* Set point to start copying for modified encoding */
+    cpy_start = orig_der;
+
+    /* Do we need IMPLICIT tagging? */
+    if (asn1_tags.imp_tag != -1) {
+        /* If IMPLICIT we will replace the underlying tag */
+        /* Skip existing tag+len */
+        r = ASN1_get_object(&cpy_start, &hdr_len, &hdr_tag, &hdr_class,
+            cpy_len);
+        if (r & 0x80)
+            goto err;
+        /* Update copy length */
+        cpy_len -= cpy_start - orig_der;
+        /*
+         * For IMPLICIT tagging the length should match the original length
+         * and constructed flag should be consistent.
+         */
+        if (r & 0x1) {
+            /* Indefinite length constructed */
+            hdr_constructed = 2;
+            hdr_len = 0;
+        } else {
+            /* Just retain constructed flag */
+            hdr_constructed = r & 0x20;
+        }
+        /*
+         * Work out new length with IMPLICIT tag: ignore constructed because
+         * it will mess up if indefinite length
+         */
+        len = ASN1_object_size(0, hdr_len, asn1_tags.imp_tag);
+        if (len == -1)
+            goto err;
+    } else {
+        len = cpy_len;
+    }
+
+    /* Work out length in any EXPLICIT, starting from end */
+
+    for (i = 0, etmp = asn1_tags.exp_list + asn1_tags.exp_count - 1;
+        i < asn1_tags.exp_count; i++, etmp--) {
+        /* Content length: number of content octets + any padding */
+        len += etmp->exp_pad;
+        etmp->exp_len = len;
+        /* Total object length: length including new header */
+        len = ASN1_object_size(0, len, etmp->exp_tag);
+        if (len == -1)
+            goto err;
+    }
+
+    /* Allocate buffer for new encoding */
+
+    new_der = (unsigned char*)CRYPTO_malloc(len, "asn1_gen.c", 205);
+    if (new_der == nullptr)
+        goto err;
+
+    /* Generate tagged encoding */
+
+    p = new_der;
+
+    /* Output explicit tags first */
+
+    for (i = 0, etmp = asn1_tags.exp_list; i < asn1_tags.exp_count;
+        i++, etmp++) {
+        ASN1_put_object(&p, etmp->exp_constructed, etmp->exp_len,
+            etmp->exp_tag, etmp->exp_class);
+        if (etmp->exp_pad)
+            *p++ = 0;
+    }
+
+    /* If IMPLICIT, output tag */
+
+    if (asn1_tags.imp_tag != -1) {
+        if (asn1_tags.imp_class == 0x00
+            && (asn1_tags.imp_tag == 16
+                || asn1_tags.imp_tag == 17))
+            hdr_constructed = 0x20;
+        ASN1_put_object(&p, hdr_constructed, hdr_len,
+            asn1_tags.imp_tag, asn1_tags.imp_class);
+    }
+
+    /* Copy across original encoding */
+    memcpy(p, cpy_start, cpy_len);
+
+    cp = new_der;
+
+    /* Obtain new ASN1_TYPE structure */
+    ret = d2i_ASN1_TYPE(nullptr, &cp, len);
+
+err:
+    CRYPTO_free(orig_der, "asn1_gen.c", 243);
+    CRYPTO_free(new_der, "asn1_gen.c", 244);
+
+    return ret;
+}
+
+private int asn1_cb(const char *elem, int len, void *bitstr)
+{
+    tag_exp_arg *arg = (tag_exp_arg*)bitstr;
+    int i;
+    int utype;
+    int vlen = 0;
+    const char *p, *vstart = nullptr;
+
+    int tmp_tag, tmp_class;
+
+    if (elem == nullptr)
+        return -1;
+
+    for (i = 0, p = elem; i < len; p++, i++) {
+        /* Look for the ':' in name value pairs */
+        if (*p == ':') {
+            vstart = p + 1;
+            vlen = len - (vstart - elem);
+            len = p - elem;
+            break;
+        }
+    }
+
+    utype = asn1_str2tag(elem, len);
+
+    if (utype == -1) {
+        (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 275, "asn1_cb"),          ERR_set_error)(13, 194, "tag=%s", elem);
+        return -1;
+    }
+
+    /* If this is not a modifier mark end of string and exit */
+    if (!(utype & ASN1_GEN_FLAG)) {
+        arg->utype = utype;
+        arg->str = vstart;
+        /* If no value and not end of string, error */
+        if (!vstart && elem[len]) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 285, "asn1_cb"),          ERR_set_error)((13), (189), nullptr);
+            return -1;
+        }
+        return 0;
+    }
+
+    switch (utype) {
+    case ASN1_GEN_FLAG_IMP:
+        /* Check for illegal multiple IMPLICIT tagging */
+        if (arg->imp_tag != -1) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 296, "asn1_cb"),          ERR_set_error)((13), (181), nullptr);
+            return -1;
+        }
+        if (!parse_tagging(vstart, vlen, &arg->imp_tag, &arg->imp_class))
+            return -1;
+
+    case ASN1_GEN_FLAG_EXP:
+
+        if (!parse_tagging(vstart, vlen, &tmp_tag, &tmp_class))
+            return -1;
+        if (!append_exp(arg, tmp_tag, tmp_class, 1, 0, 0))
+            return -1;
+
+    case ASN1_GEN_FLAG_SEQWRAP:
+        if (!append_exp(arg, 16, 0x00, 1, 0, 1))
+            return -1;
+
+    case ASN1_GEN_FLAG_SETWRAP:
+        if (!append_exp(arg, 17, 0x00, 1, 0, 1))
+            return -1;
+
+    case ASN1_GEN_FLAG_BITWRAP:
+        if (!append_exp(arg, 3, 0x00, 0, 1, 1))
+            return -1;
+
+    case ASN1_GEN_FLAG_OCTWRAP:
+        if (!append_exp(arg, 4, 0x00, 0, 0, 1))
+            return -1;
+
+    case ASN1_GEN_FLAG_FORMAT:
+        if (!vstart) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 333, "asn1_cb"),          ERR_set_error)((13), (160), nullptr);
+            return -1;
+        }
+        if ((strncmp(vstart, "ASCII" "", sizeof("ASCII") - 1) == 0))
+            arg->format = ASN1_GEN_FORMAT_ASCII;
+        else if ((strncmp(vstart, "UTF8" "", sizeof("UTF8") - 1) == 0))
+            arg->format = ASN1_GEN_FORMAT_UTF8;
+        else if ((strncmp(vstart, "HEX" "", sizeof("HEX") - 1) == 0))
+            arg->format = ASN1_GEN_FORMAT_HEX;
+        else if ((strncmp(vstart, "BITLIST" "", sizeof("BITLIST") - 1) == 0))
+            arg->format = ASN1_GEN_FORMAT_BITLIST;
+        else {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 345, "asn1_cb"),          ERR_set_error)((13), (160), nullptr);
+            return -1;
+        }
+    }
+
+    return 1;
+}
+
+private int parse_tagging(const char *vstart, int vlen, int *ptag, int *pclass)
+{
+    long tag_num;
+    char *eptr;
+    if (!vstart)
+        return 0;
+    tag_num = strtoul(vstart, &eptr, 10);
+    /* Check we haven't gone past max length: should be impossible */
+    if (eptr && *eptr && (eptr > vstart + vlen))
+        return 0;
+    if (tag_num < 0) {
+        (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 365, "parse_tagging"),          ERR_set_error)((13), (187), nullptr);
+        return 0;
+    }
+    *ptag = tag_num;
+    /* If we have non numeric characters, parse them */
+    if (eptr)
+        vlen -= eptr - vstart;
+    else
+        vlen = 0;
+    if (vlen) {
+        switch (*eptr) {
+        case 'U':
+            *pclass = 0x00;
+
+        case 'A':
+            *pclass = 0x40;
+
+        case 'P':
+            *pclass = 0xc0;
+
+        case 'C':
+            *pclass = 0x80;
+
+        default:
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 394, "parse_tagging"),          ERR_set_error)(13, 186,
+                "Char=%c", *eptr);
+            return 0;
+        }
+    } else
+        *pclass = 0x80;
+
+    return 1;
+}
+
+/* Handle multiple types: SET and SEQUENCE */
+
+private ASN1_TYPE *asn1_multi(int utype, const char *section, X509V3_CTX *cnf,
+    int depth, int *perr)
+{
+    ASN1_TYPE *ret = nullptr;
+    struct stack_st_ASN1_TYPE *sk = nullptr;
+    struct stack_st_CONF_VALUE *sect = nullptr;
+    unsigned char *der = nullptr;
+    int derlen;
+    int i;
+    sk = ((struct stack_st_ASN1_TYPE *)OPENSSL_sk_new_null());
+    if (!sk)
+        goto bad;
+    if (section) {
+        if (!cnf)
+            goto bad;
+        sect = X509V3_get_section(cnf, (char *)section);
+        if (!sect)
+            goto bad;
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(sect)); i++) {
+            ASN1_TYPE *typ = generate_v3(((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(sect), (i)))->value, cnf,
+                depth + 1, perr);
+            if (!typ)
+                goto bad;
+
+            if (!OPENSSL_sk_push(ossl_check_ASN1_TYPE_sk_type(sk), ossl_check_ASN1_TYPE_type(typ))) {
+                ASN1_TYPE_free(typ);
+                goto bad;
+            }
+        }
+    }
+
+    /*
+     * Now we has a STACK of the components, convert to the correct form
+     */
+
+    if (utype == 17)
+        derlen = i2d_ASN1_SET_ANY(sk, &der);
+    else
+        derlen = i2d_ASN1_SEQUENCE_ANY(sk, &der);
+
+    if (derlen < 0)
+        goto bad;
+    if ((ret = ASN1_TYPE_new()) == nullptr)
+        goto bad;
+    if ((ret->value.asn1_string = ASN1_STRING_type_new(utype)) == nullptr)
+        goto bad;
+
+    ret->type = utype;
+    ret->value.asn1_string->data = der;
+    ret->value.asn1_string->length = derlen;
+
+    der = nullptr;
+
+bad:
+
+    CRYPTO_free(der, "asn1_gen.c", 461);
+
+    OPENSSL_sk_pop_free(ossl_check_ASN1_TYPE_sk_type(sk),ossl_check_ASN1_TYPE_freefunc_type(ASN1_TYPE_free));
+    X509V3_section_free(cnf, sect);
+
+    return ret;
+}
+
+private int append_exp(tag_exp_arg *arg, int exp_tag, int exp_class,
+    int exp_constructed, int exp_pad, int imp_ok)
+{
+    tag_exp_type *exp_tmp;
+    /* Can only have IMPLICIT if permitted */
+    if ((arg->imp_tag != -1) && !imp_ok) {
+        (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 475, "append_exp"),          ERR_set_error)((13), (179), nullptr);
+        return 0;
+    }
+
+    if (arg->exp_count == ASN1_FLAG_EXP_MAX) {
+        (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 480, "append_exp"),          ERR_set_error)((13), (174), nullptr);
+        return 0;
+    }
+
+    exp_tmp = &arg->exp_list[arg->exp_count++];
+
+    /*
+     * If IMPLICIT set tag to implicit value then reset implicit tag since it
+     * has been used.
+     */
+    if (arg->imp_tag != -1) {
+        exp_tmp->exp_tag = arg->imp_tag;
+        exp_tmp->exp_class = arg->imp_class;
+        arg->imp_tag = -1;
+        arg->imp_class = -1;
+    } else {
+        exp_tmp->exp_tag = exp_tag;
+        exp_tmp->exp_class = exp_class;
+    }
+    exp_tmp->exp_constructed = exp_constructed;
+    exp_tmp->exp_pad = exp_pad;
+
+    return 1;
+}
+
+private int asn1_str2tag(const char *tagstr, int len)
+{
+    unsigned int i;
+    const struct tag_name_st *tntmp;
+    static const struct tag_name_st tnst[] = {
+        { "BOOL", sizeof("BOOL") - 1, 1 },
+        { "BOOLEAN", sizeof("BOOLEAN") - 1, 1 },
+        { "NULL", sizeof("NULL") - 1, 5 },
+        { "INT", sizeof("INT") - 1, 2 },
+        { "INTEGER", sizeof("INTEGER") - 1, 2 },
+        { "ENUM", sizeof("ENUM") - 1, 10 },
+        { "ENUMERATED", sizeof("ENUMERATED") - 1, 10 },
+        { "OID", sizeof("OID") - 1, 6 },
+        { "OBJECT", sizeof("OBJECT") - 1, 6 },
+        { "UTCTIME", sizeof("UTCTIME") - 1, 23 },
+        { "UTC", sizeof("UTC") - 1, 23 },
+        { "GENERALIZEDTIME", sizeof("GENERALIZEDTIME") - 1, 24 },
+        { "GENTIME", sizeof("GENTIME") - 1, 24 },
+        { "OCT", sizeof("OCT") - 1, 4 },
+        { "OCTETSTRING", sizeof("OCTETSTRING") - 1, 4 },
+        { "BITSTR", sizeof("BITSTR") - 1, 3 },
+        { "BITSTRING", sizeof("BITSTRING") - 1, 3 },
+        { "UNIVERSALSTRING", sizeof("UNIVERSALSTRING") - 1, 28 },
+        { "UNIV", sizeof("UNIV") - 1, 28 },
+        { "IA5", sizeof("IA5") - 1, 22 },
+        { "IA5STRING", sizeof("IA5STRING") - 1, 22 },
+        { "UTF8", sizeof("UTF8") - 1, 12 },
+        { "UTF8String", sizeof("UTF8String") - 1, 12 },
+        { "BMP", sizeof("BMP") - 1, 30 },
+        { "BMPSTRING", sizeof("BMPSTRING") - 1, 30 },
+        { "VISIBLESTRING", sizeof("VISIBLESTRING") - 1, 26 },
+        { "VISIBLE", sizeof("VISIBLE") - 1, 26 },
+        { "PRINTABLESTRING", sizeof("PRINTABLESTRING") - 1, 19 },
+        { "PRINTABLE", sizeof("PRINTABLE") - 1, 19 },
+        { "T61", sizeof("T61") - 1, 20 },
+        { "T61STRING", sizeof("T61STRING") - 1, 20 },
+        { "TELETEXSTRING", sizeof("TELETEXSTRING") - 1, 20 },
+        { "GeneralString", sizeof("GeneralString") - 1, 27 },
+        { "GENSTR", sizeof("GENSTR") - 1, 27 },
+        { "NUMERIC", sizeof("NUMERIC") - 1, 18 },
+        { "NUMERICSTRING", sizeof("NUMERICSTRING") - 1, 18 },
+
+        /* Special cases */
+        { "SEQUENCE", sizeof("SEQUENCE") - 1, 16 },
+        { "SEQ", sizeof("SEQ") - 1, 16 },
+        { "SET", sizeof("SET") - 1, 17 },
+        /* type modifiers */
+        /* Explicit tag */
+        { "EXP", sizeof("EXP") - 1, ASN1_GEN_FLAG_EXP },
+        { "EXPLICIT", sizeof("EXPLICIT") - 1, ASN1_GEN_FLAG_EXP },
+        /* Implicit tag */
+        { "IMP", sizeof("IMP") - 1, ASN1_GEN_FLAG_IMP },
+        { "IMPLICIT", sizeof("IMPLICIT") - 1, ASN1_GEN_FLAG_IMP },
+        /* OCTET STRING wrapper */
+        { "OCTWRAP", sizeof("OCTWRAP") - 1, ASN1_GEN_FLAG_OCTWRAP },
+        /* SEQUENCE wrapper */
+        { "SEQWRAP", sizeof("SEQWRAP") - 1, ASN1_GEN_FLAG_SEQWRAP },
+        /* SET wrapper */
+        { "SETWRAP", sizeof("SETWRAP") - 1, ASN1_GEN_FLAG_SETWRAP },
+        /* BIT STRING wrapper */
+        { "BITWRAP", sizeof("BITWRAP") - 1, ASN1_GEN_FLAG_BITWRAP },
+        { "FORM", sizeof("FORM") - 1, ASN1_GEN_FLAG_FORMAT },
+        { "FORMAT", sizeof("FORMAT") - 1, ASN1_GEN_FLAG_FORMAT },
+    };
+
+    if (len == -1)
+        len = strlen(tagstr);
+
+    tntmp = tnst;
+    for (i = 0; i < (sizeof(tnst) / sizeof((tnst)[0])); i++, tntmp++) {
+        if ((len == tntmp->len)
+            && (OPENSSL_strncasecmp(tntmp->strnam, tagstr, len) == 0))
+            return tntmp->tag;
+    }
+
+    return -1;
+}
+
+private ASN1_TYPE *asn1_str2type(const char *str, int format, int utype)
+{
+    ASN1_TYPE *atmp = nullptr;
+    CONF_VALUE vtmp;
+    unsigned char *rdata;
+    long rdlen;
+    int no_unused = 1;
+
+    if ((atmp = ASN1_TYPE_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 592, "asn1_str2type"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    if (!str)
+        str = "";
+
+    switch (utype) {
+    case 5:
+        if (str && *str) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 603, "asn1_str2type"),          ERR_set_error)((13), (182), nullptr);
+            goto bad_form;
+        }
+
+    case 1:
+        if (format != ASN1_GEN_FORMAT_ASCII) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 610, "asn1_str2type"),          ERR_set_error)((13), (190), nullptr);
+            goto bad_form;
+        }
+        vtmp.name = nullptr;
+        vtmp.section = nullptr;
+        vtmp.value = (char *)str;
+        if (!X509V3_get_value_bool(&vtmp, &atmp->value.boolean)) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 617, "asn1_str2type"),          ERR_set_error)((13), (176), nullptr);
+            goto bad_str;
+        }
+
+    case 2, 10:
+        if (format != ASN1_GEN_FORMAT_ASCII) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 625, "asn1_str2type"),          ERR_set_error)((13), (185), nullptr);
+            goto bad_form;
+        }
+        if ((atmp->value.integer
+                = s2i_ASN1_INTEGER(nullptr, str))
+            == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 631, "asn1_str2type"),          ERR_set_error)((13), (180), nullptr);
+            goto bad_str;
+        }
+
+    case 6:
+        if (format != ASN1_GEN_FORMAT_ASCII) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 638, "asn1_str2type"),          ERR_set_error)((13), (191), nullptr);
+            goto bad_form;
+        }
+        if ((atmp->value.object = OBJ_txt2obj(str, 0)) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 642, "asn1_str2type"),          ERR_set_error)((13), (183), nullptr);
+            goto bad_str;
+        }
+
+    case 23, 24:
+        if (format != ASN1_GEN_FORMAT_ASCII) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 650, "asn1_str2type"),          ERR_set_error)((13), (193), nullptr);
+            goto bad_form;
+        }
+        if ((atmp->value.asn1_string = ASN1_STRING_new()) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 654, "asn1_str2type"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+            goto bad_str;
+        }
+        if (!ASN1_STRING_set(atmp->value.asn1_string, str, -1)) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 658, "asn1_str2type"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+            goto bad_str;
+        }
+        atmp->value.asn1_string->type = utype;
+        if (!ASN1_TIME_check(atmp->value.asn1_string)) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 663, "asn1_str2type"),          ERR_set_error)((13), (184), nullptr);
+            goto bad_str;
+        }
+
+    case 30, 19, 22, 20, 12, 26, 28, 27, 18:
+        if (format == ASN1_GEN_FORMAT_ASCII)
+            format = (0x1000 | 1);
+        else if (format == ASN1_GEN_FORMAT_UTF8)
+            format = (0x1000);
+        else {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 683, "asn1_str2type"),          ERR_set_error)((13), (177), nullptr);
+            goto bad_form;
+        }
+
+        if (ASN1_mbstring_copy(&atmp->value.asn1_string, (unsigned char *)str,
+                -1, format, ASN1_tag2bit(utype))
+            <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 690, "asn1_str2type"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+            goto bad_str;
+        }
+
+    case 3, 4:
+        if ((atmp->value.asn1_string = ASN1_STRING_new()) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 699, "asn1_str2type"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+            goto bad_form;
+        }
+
+        if (format == ASN1_GEN_FORMAT_HEX) {
+            if ((rdata = OPENSSL_hexstr2buf(str, &rdlen)) == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 705, "asn1_str2type"),          ERR_set_error)((13), (178), nullptr);
+                goto bad_str;
+            }
+            atmp->value.asn1_string->data = rdata;
+            atmp->value.asn1_string->length = rdlen;
+            atmp->value.asn1_string->type = utype;
+        } else if (format == ASN1_GEN_FORMAT_ASCII) {
+            if (!ASN1_STRING_set(atmp->value.asn1_string, str, -1)) {
+                (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 713, "asn1_str2type"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+                goto bad_str;
+            }
+        } else if ((format == ASN1_GEN_FORMAT_BITLIST)
+            && (utype == 3)) {
+            if (!CONF_parse_list(str, ',', 1, bitstr_cb, atmp->value.bit_string)) {
+                (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 719, "asn1_str2type"),          ERR_set_error)((13), (188), nullptr);
+                goto bad_str;
+            }
+            no_unused = 0;
+        } else {
+            (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 725, "asn1_str2type"),          ERR_set_error)((13), (175), nullptr);
+            goto bad_form;
+        }
+
+        if ((utype == 3) && no_unused)
+            ossl_asn1_string_set_bits_left(atmp->value.asn1_string, 0);
+
+    default:
+        (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 735, "asn1_str2type"),          ERR_set_error)((13), (196), nullptr);
+        goto bad_str;
+    }
+
+    atmp->type = utype;
+    return atmp;
+
+bad_str:
+    ERR_add_error_data(2, "string=", str);
+bad_form:
+
+    ASN1_TYPE_free(atmp);
+    return nullptr;
+}
+
+private int bitstr_cb(const char *elem, int len, void *bitstr)
+{
+    long bitnum;
+    char *eptr;
+    if (!elem)
+        return 0;
+    bitnum = strtoul(elem, &eptr, 10);
+    if (eptr && *eptr && (eptr != elem + len))
+        return 0;
+    if (bitnum < 0) {
+        (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 760, "bitstr_cb"),          ERR_set_error)((13), (187), nullptr);
+        return 0;
+    }
+    if (!ASN1_BIT_STRING_set_bit((ASN1_BIT_STRING*)bitstr, bitnum, 1)) {
+        (ERR_new(),                                                           ERR_set_debug("asn1_gen.c", 764, "bitstr_cb"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+private int mask_cb(const char *elem, int len, void *arg)
+{
+    unsigned long *pmask = (unsigned long*)arg, tmpmask;
+    int tag;
+    if (elem == nullptr)
+        return 0;
+    if (len == 3 && (strncmp(elem, "DIR" "", sizeof("DIR") - 1) == 0)) {
+        *pmask |= 0x0002 | 0x0004 | 0x0800 | 0x0100 | 0x2000;
+        return 1;
+    }
+    tag = asn1_str2tag(elem, len);
+    if (!tag || (tag & ASN1_GEN_FLAG))
+        return 0;
+    tmpmask = ASN1_tag2bit(tag);
+    if (!tmpmask)
+        return 0;
+    *pmask |= tmpmask;
+    return 1;
+}
+
+extern "C" int ASN1_str2mask(const char *str, unsigned long *pmask)
+{
+    *pmask = 0;
+    return CONF_parse_list(str, '|', 1, mask_cb, pmask);
+}

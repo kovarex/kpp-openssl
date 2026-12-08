@@ -1,0 +1,345 @@
+/*
+ * Copyright 2022-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+// macro written out at its uses: OSSL_QUIC_CHANNEL_H
+
+/*
+ * QUIC Channel
+ * ============
+ *
+ * A QUIC channel (QUIC_CHANNEL) is an object which binds together all of the
+ * various pieces of QUIC into a single top-level object, and handles connection
+ * state which is not specific to the client or server roles. In particular, it
+ * is strictly separated from the libssl front end I/O API personality layer,
+ * and is not an SSL object.
+ *
+ * The name QUIC_CHANNEL is chosen because QUIC_CONNECTION is already in use,
+ * but functionally these relate to the same thing (a QUIC connection). The use
+ * of two separate objects ensures clean separation between the API personality
+ * layer and common code for handling connections, and between the functionality
+ * which is specific to clients and which is specific to servers, and the
+ * functionality which is common to both.
+ *
+ * The API personality layer provides SSL objects (e.g. a QUIC_CONNECTION) which
+ * consume a QUIC channel and implement a specific public API. Things which are
+ * handled by the API personality layer include emulation of blocking semantics,
+ * handling of SSL object mode flags like non-partial write mode, etc.
+ *
+ * Where the QUIC_CHANNEL is used in a server role, there is one QUIC_CHANNEL
+ * per connection. In the future a QUIC Channel Manager will probably be defined
+ * to handle ownership of resources which are shared between connections (e.g.
+ * demuxers). Since we only use server-side functionality for dummy test servers
+ * for now, which only need to handle one connection at a time, this is not
+ * currently modelled.
+ *
+ * Synchronisation
+ * ---------------
+ *
+ * To support thread assisted mode, QUIC_CHANNEL can be used by multiple
+ * threads. **It is the caller's responsibility to ensure that the QUIC_CHANNEL
+ * is only accessed (whether via its methods or via direct access to its state)
+ * while the channel mutex is held**, except for methods explicitly marked as
+ * not requiring prior locking. This is an unchecked precondition.
+ *
+ * The instantiator of the channel is responsible for providing a suitable
+ * mutex which then serves as the channel mutex; see QUIC_CHANNEL_ARGS.
+ */
+
+/*
+ * The function does not acquire the channel mutex and assumes it is already
+ * held by the calling thread.
+ *
+ * Any function tagged with this has the following precondition:
+ *
+ *   Precondition: must hold channel mutex (unchecked)
+ */
+// macro written out at its uses: QUIC_NEEDS_LOCK
+
+/*
+ * The function acquires the channel mutex and releases it before returning in
+ * all circumstances.
+ *
+ * Any function tagged with this has the following precondition and
+ * postcondition:
+ *
+ *   Precondition: must not hold channel mutex (unchecked)
+ *   Postcondition: channel mutex is not held (by calling thread)
+ */
+// macro written out at its uses: QUIC_TAKES_LOCK
+
+/*
+ * The function acquires the channel mutex and leaves it acquired
+ * when returning success.
+ *
+ * Any function tagged with this has the following precondition and
+ * postcondition:
+ *
+ *   Precondition: must not hold channel mutex (unchecked)
+ *   Postcondition: channel mutex is held by calling thread
+ *      or function returned failure
+ */
+// macro written out at its uses: QUIC_ACQUIRES_LOCK
+
+// macro written out at its uses: QUIC_TODO_LOCK
+
+typedef struct quic_channel_args_st {
+    /*
+     * The QUIC_PORT which the channel is to belong to. The lifetime of the
+     * QUIC_PORT must exceed that of the created channel.
+     */
+    QUIC_PORT *port;
+    /* LCIDM to register LCIDs with. */
+    QUIC_LCIDM *lcidm;
+    /* SRTM to register SRTs with. */
+    QUIC_SRTM *srtm;
+    OSSL_QRX *qrx;
+
+    int is_server;
+    SSL *tls;
+
+    /* Whether to use qlog. */
+    int use_qlog;
+
+    int is_tserver_ch;
+
+    /* Title to use for the qlog session, or NULL. */
+    const char *qlog_title;
+} QUIC_CHANNEL_ARGS;
+
+/* Represents the cause for a connection's termination. */
+typedef struct quic_terminate_cause_st {
+    /*
+     * If we are in a TERMINATING or TERMINATED state, this is the error code
+     * associated with the error. This field is valid iff we are in the
+     * TERMINATING or TERMINATED states.
+     */
+    uint64_t error_code;
+
+    /*
+     * If terminate_app is set and this is nonzero, this is the frame type which
+     * caused the connection to be terminated.
+     */
+    uint64_t frame_type;
+
+    /*
+     * Optional reason string. When calling ossl_quic_channel_local_close, if a
+     * reason string pointer is passed, it is copied and stored inside
+     * QUIC_CHANNEL for the remainder of the lifetime of the channel object.
+     * Thus the string pointed to by this value, if non-NULL, is valid for the
+     * lifetime of the QUIC_CHANNEL object.
+     */
+    const char *reason;
+
+    /*
+     * Length of reason in bytes. The reason is supposed to contain a UTF-8
+     * string but may be arbitrary data if the reason came from the network.
+     */
+    size_t reason_len;
+
+    /* Is this error code in the transport (0) or application (1) space? */
+    unsigned int app : 1;
+
+    /*
+     * If set, the cause of the termination is a received CONNECTION_CLOSE
+     * frame. Otherwise, we decided to terminate ourselves and sent a
+     * CONNECTION_CLOSE frame (regardless of whether the peer later also sends
+     * one).
+     */
+    unsigned int remote : 1;
+} QUIC_TERMINATE_CAUSE;
+
+/*
+ * Create a new QUIC channel using the given arguments. The argument structure
+ * does not need to remain allocated. Returns NULL on failure.
+ *
+ * Only QUIC_PORT should use this function.
+ */
+
+/* No-op if ch is NULL. */
+
+/* Set mutator callbacks for test framework support */
+
+/*
+ * Connection Lifecycle Events
+ * ===========================
+ *
+ * Various events that can be raised on the channel by other parts of the QUIC
+ * implementation. Some of these are suitable for general use by any part of the
+ * code (e.g. ossl_quic_channel_raise_protocol_error), others are for very
+ * specific use by particular components only (e.g.
+ * ossl_quic_channel_on_handshake_confirmed).
+ */
+
+/*
+ * To be used by a QUIC connection. Starts the channel. For a client-mode
+ * channel, this starts sending the first handshake layer message, etc. Can only
+ * be called in the idle state; successive calls are ignored.
+ */
+
+/* Start a locally initiated connection shutdown. */
+
+/**
+ * @brief schedules a NEW_TOKEN frame for sending on the channel
+ */
+
+/*
+ * Called when the handshake is confirmed.
+ */
+
+/*
+ * Raises a protocol error. This is intended to be the universal call suitable
+ * for handling of all peer-triggered protocol violations or errors detected by
+ * us. We specify a QUIC transport-scope error code and optional frame type
+ * which was responsible. If a frame type is not applicable, specify zero. The
+ * reason string is not currently handled, but should be a string of static
+ * storage duration. If the connection has already terminated due to a previous
+ * protocol error, this is a no-op; first error wins.
+ *
+ * Usually the ossl_quic_channel_raise_protocol_error() function should be used.
+ * The ossl_quic_channel_raise_protocol_error_loc() function can be used
+ * directly for passing through existing call site information from an existing
+ * error.
+ */
+
+/*
+ * Returns 1 if permanent net error was detected on the QUIC_CHANNEL,
+ * 0 otherwise.
+ */
+
+/* Restore saved error state (best effort) */
+
+/* For RXDP use. */
+
+/* Temporarily exposed during QUIC_PORT transition. */
+
+/* For use by QUIC_PORT. You should not need to call this directly. */
+
+/* For use by QUIC_PORT only. */
+
+/* For use by QUIC_PORT only. */
+
+/*
+ * Queries and Accessors
+ * =====================
+ */
+
+/* Gets the reactor which can be used to tick/poll on the channel. */
+
+/* Gets the QSM used with the channel. */
+
+/* Gets the statistics manager used with the channel. */
+
+/* Gets the TLS handshake layer used with the channel. */
+
+/* Gets the channels short header connection id length */
+
+/*
+ * Gets/sets the current peer address. Generally this should be used before
+ * starting a channel in client mode.
+ */
+
+/*
+ * Returns an existing stream by stream ID. Returns NULL if the stream does not
+ * exist.
+ */
+
+/* Returns 1 if channel is terminating or terminated. */
+
+/*
+ * Retrieves a pointer to the channel mutex which was provided at the time the
+ * channel was instantiated. In order to allow locks to be acquired and released
+ * with the correct granularity, it is the caller's responsibility to ensure
+ * this lock is held for write while calling any QUIC_CHANNEL method, except for
+ * methods explicitly designed otherwise.
+ *
+ * This method is thread safe and does not require prior locking. It can also be
+ * called while the lock is already held. Note that this is simply a convenience
+ * function to access the mutex which was passed to the channel at instantiation
+ * time; it does not belong to the channel but rather is presumed to belong to
+ * the owner of the channel.
+ */
+
+/*
+ * Creates a new locally-initiated stream in the stream mapper, choosing an
+ * appropriate stream ID. If is_uni is 1, creates a unidirectional stream, else
+ * creates a bidirectional stream. Returns NULL on failure.
+ */
+
+/*
+ * Creates a new remotely-initiated stream in the stream mapper. The stream ID
+ * is used to confirm the initiator and determine the stream type. The stream is
+ * automatically added to the QSM's accept queue. A pointer to the stream is
+ * also returned. Returns NULL on failure.
+ */
+
+/*
+ * Configures incoming stream auto-reject. If enabled, incoming streams have
+ * both their sending and receiving parts automatically rejected using
+ * STOP_SENDING and STREAM_RESET frames. aec is the application error
+ * code to be used for those frames.
+ */
+
+/*
+ * Causes the channel to reject the sending and receiving parts of a stream,
+ * as though autorejected. Can be used if a stream has already been
+ * accepted.
+ */
+
+/* Replace local connection ID in TXP and DEMUX for testing purposes. */
+
+/* Setters for the msg_callback and msg_callback_arg */
+
+/* Testing use only - sets a TXKU threshold packet count override value. */
+
+/* Testing use only - gets current 1-RTT key epochs for QTX and QRX. */
+
+/* Artificially trigger a spontaneous TXKU if possible. */
+
+/* Force transmission of an ACK-eliciting packet. */
+
+/*
+ * These queries exist for diagnostic purposes only. They may roll over.
+ * Do not rely on them for non-testing purposes.
+ */
+
+/*
+ * Diagnostic use only. Gets the current local CID.
+ */
+
+/*
+ * Returns 1 if stream count flow control allows us to create a new
+ * locally-initiated stream.
+ */
+
+/*
+ * Returns the number of additional streams that can currently be created based
+ * on flow control.
+ */
+
+/*
+ * Returns 1 if we have generated our local transport parameters yet.
+ */
+
+/* Configures the idle timeout to request from peer (milliseconds, 0=no timeout). */
+/* Get the configured idle timeout to request from peer. */
+/* Get the idle timeout requested by the peer. */
+/* Get the idle timeout actually negotiated. */
+
+/**
+ * ossl_quic_channel_get_on_new_conn_id_handled() is just for testing purposes
+ * @param ch pointer to channel
+ * @returns number of NEW_CONNECTION_ID frames handled. Handling means
+ * how many RETIRE_CONN_ID frames we dispatched on behalf of reception
+ * of NEW_CONNECTION_ID.
+ */
+/**
+ * ossl_quic_channel_get_init_dcid() is just for testing purposes
+ * @param ch pointer to channel which initial connection id is to be retrieved
+ * @returns pointer to initial destination connection id used by connect()
+ */

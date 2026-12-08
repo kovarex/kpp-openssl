@@ -1,0 +1,176 @@
+/*
+ * Copyright 1999-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * X509_CERT_AUX routines. These are used to encode additional user
+ * modifiable data about a certificate. This data is appended to the X509
+ * encoding when the *_X509_AUX routines are used. This means that the
+ * "traditional" X509 routines will simply ignore the extra data.
+ */
+
+private const ASN1_TEMPLATE X509_CERT_AUX_seq_tt[] = {
+    { ((0x2 << 1) | (0x1)), (0), offsetof(X509_CERT_AUX, trust), "trust", (ASN1_OBJECT_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x2 << 1) | (0x1))), (0), offsetof(X509_CERT_AUX, reject), "reject", (ASN1_OBJECT_it) },
+    { ((0x1)), (0), offsetof(X509_CERT_AUX, alias), "alias", (ASN1_UTF8STRING_it) },
+    { ((0x1)), (0), offsetof(X509_CERT_AUX, keyid), "keyid", (ASN1_OCTET_STRING_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x2 << 1) | (0x1))), (1), offsetof(X509_CERT_AUX, other), "other", (X509_ALGOR_it) }
+} ; extern "C" const ASN1_ITEM *X509_CERT_AUX_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, X509_CERT_AUX_seq_tt, sizeof(X509_CERT_AUX_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(X509_CERT_AUX), "X509_CERT_AUX" } ; return &local_it; }
+
+extern "C" X509_CERT_AUX *d2i_X509_CERT_AUX(X509_CERT_AUX **a, const unsigned char **in, long len)
+{
+  return (X509_CERT_AUX *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (X509_CERT_AUX_it()));
+}
+
+extern "C" int i2d_X509_CERT_AUX(const X509_CERT_AUX *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (X509_CERT_AUX_it()));
+}
+
+extern "C" X509_CERT_AUX *X509_CERT_AUX_new(void) { return (X509_CERT_AUX *)ASN1_item_new((X509_CERT_AUX_it())); }
+extern "C" void X509_CERT_AUX_free(X509_CERT_AUX *a) { ASN1_item_free((ASN1_VALUE *)a, (X509_CERT_AUX_it())); }
+
+extern "C" int X509_trusted(const X509 *x)
+{
+    return x->aux ? 1 : 0;
+}
+
+private X509_CERT_AUX *aux_get(X509 *x)
+{
+    if (x == nullptr)
+        return nullptr;
+    if (x->aux == nullptr && (x->aux = X509_CERT_AUX_new()) == nullptr)
+        return nullptr;
+    return x->aux;
+}
+
+extern "C" int X509_alias_set1(X509 *x, const unsigned char *name, int len)
+{
+    X509_CERT_AUX *aux;
+    if (!name) {
+        if (!x || !x->aux || !x->aux->alias)
+            return 1;
+        ASN1_UTF8STRING_free(x->aux->alias);
+        x->aux->alias = nullptr;
+        return 1;
+    }
+    if ((aux = aux_get(x)) == nullptr)
+        return 0;
+    if (aux->alias == nullptr && (aux->alias = ASN1_UTF8STRING_new()) == nullptr)
+        return 0;
+    return ASN1_STRING_set(aux->alias, name, len);
+}
+
+extern "C" int X509_keyid_set1(X509 *x, const unsigned char *id, int len)
+{
+    X509_CERT_AUX *aux;
+    if (!id) {
+        if (!x || !x->aux || !x->aux->keyid)
+            return 1;
+        ASN1_OCTET_STRING_free(x->aux->keyid);
+        x->aux->keyid = nullptr;
+        return 1;
+    }
+    if ((aux = aux_get(x)) == nullptr)
+        return 0;
+    if (aux->keyid == nullptr
+        && (aux->keyid = ASN1_OCTET_STRING_new()) == nullptr)
+        return 0;
+    return ASN1_STRING_set(aux->keyid, id, len);
+}
+
+extern "C" unsigned char *X509_alias_get0(X509 *x, int *len)
+{
+    if (!x->aux || !x->aux->alias)
+        return nullptr;
+    if (len)
+        *len = x->aux->alias->length;
+    return x->aux->alias->data;
+}
+
+extern "C" unsigned char *X509_keyid_get0(X509 *x, int *len)
+{
+    if (!x->aux || !x->aux->keyid)
+        return nullptr;
+    if (len)
+        *len = x->aux->keyid->length;
+    return x->aux->keyid->data;
+}
+
+extern "C" int X509_add1_trust_object(X509 *x, const ASN1_OBJECT *obj)
+{
+    X509_CERT_AUX *aux;
+    ASN1_OBJECT *objtmp = nullptr;
+    if (obj) {
+        objtmp = OBJ_dup(obj);
+        if (!objtmp)
+            return 0;
+    }
+    if ((aux = aux_get(x)) == nullptr)
+        goto err;
+    if (aux->trust == nullptr
+        && (aux->trust = ((struct stack_st_ASN1_OBJECT *)OPENSSL_sk_new_null())) == nullptr)
+        goto err;
+    if (!objtmp || OPENSSL_sk_push(ossl_check_ASN1_OBJECT_sk_type(aux->trust), ossl_check_ASN1_OBJECT_type(objtmp)))
+        return 1;
+err:
+    ASN1_OBJECT_free(objtmp);
+    return 0;
+}
+
+extern "C" int X509_add1_reject_object(X509 *x, const ASN1_OBJECT *obj)
+{
+    X509_CERT_AUX *aux;
+    ASN1_OBJECT *objtmp;
+    int res = 0;
+
+    if ((objtmp = OBJ_dup(obj)) == nullptr)
+        return 0;
+    if ((aux = aux_get(x)) == nullptr)
+        goto err;
+    if (aux->reject == nullptr
+        && (aux->reject = ((struct stack_st_ASN1_OBJECT *)OPENSSL_sk_new_null())) == nullptr)
+        goto err;
+    if (OPENSSL_sk_push(ossl_check_ASN1_OBJECT_sk_type(aux->reject), ossl_check_ASN1_OBJECT_type(objtmp)) > 0)
+        res = 1;
+
+err:
+    if (!res)
+        ASN1_OBJECT_free(objtmp);
+    return res;
+}
+
+extern "C" void X509_trust_clear(X509 *x)
+{
+    if (x->aux) {
+        OPENSSL_sk_pop_free(ossl_check_ASN1_OBJECT_sk_type(x->aux->trust),ossl_check_ASN1_OBJECT_freefunc_type(ASN1_OBJECT_free));
+        x->aux->trust = nullptr;
+    }
+}
+
+extern "C" void X509_reject_clear(X509 *x)
+{
+    if (x->aux) {
+        OPENSSL_sk_pop_free(ossl_check_ASN1_OBJECT_sk_type(x->aux->reject),ossl_check_ASN1_OBJECT_freefunc_type(ASN1_OBJECT_free));
+        x->aux->reject = nullptr;
+    }
+}
+
+extern "C" struct stack_st_ASN1_OBJECT *X509_get0_trust_objects(X509 *x)
+{
+    if (x->aux != nullptr)
+        return x->aux->trust;
+    return nullptr;
+}
+
+extern "C" struct stack_st_ASN1_OBJECT *X509_get0_reject_objects(X509 *x)
+{
+    if (x->aux != nullptr)
+        return x->aux->reject;
+    return nullptr;
+}

@@ -1,0 +1,192 @@
+/*
+ * Copyright 1995-2016 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * DO EXAMINE COMMENTS IN crypto/md5/md5_local.h & crypto/md5/md5_dgst.c
+ * FOR EXPLANATIONS ON FOLLOWING "CODE."
+ */
+
+// macro written out at its uses: DATA_ORDER_IS_LITTLE_ENDIAN
+
+// md32_common.h, written here as the preprocessor reads it (in-place-includes.txt)
+/*
+ * Copyright 1999-2022 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*-
+ * This is a generic 32 bit "collector" for message digest algorithms.
+ * Whenever needed it collects input character stream into chunks of
+ * 32 bit values and invokes a block function that performs actual hash
+ * calculations.
+ *
+ * Porting guide.
+ *
+ * Obligatory macros:
+ *
+ * DATA_ORDER_IS_BIG_ENDIAN or DATA_ORDER_IS_LITTLE_ENDIAN
+ *      this macro defines byte order of input stream.
+ * HASH_CBLOCK
+ *      size of a unit chunk HASH_BLOCK operates on.
+ * HASH_LONG
+ *      has to be at least 32 bit wide.
+ * HASH_CTX
+ *      context structure that at least contains following
+ *      members:
+ *              typedef struct {
+ *                      ...
+ *                      HASH_LONG       Nl,Nh;
+ *                      either {
+ *                      HASH_LONG       data[HASH_LBLOCK];
+ *                      unsigned char   data[HASH_CBLOCK];
+ *                      };
+ *                      unsigned int    num;
+ *                      ...
+ *                      } HASH_CTX;
+ *      data[] vector is expected to be zeroed upon first call to
+ *      HASH_UPDATE.
+ * HASH_UPDATE
+ *      name of "Update" function, implemented here.
+ * HASH_TRANSFORM
+ *      name of "Transform" function, implemented here.
+ * HASH_FINAL
+ *      name of "Final" function, implemented here.
+ * HASH_BLOCK_DATA_ORDER
+ *      name of "block" function capable of treating *unaligned* input
+ *      message in original (data) byte order, implemented externally.
+ * HASH_MAKE_STRING
+ *      macro converting context variables to an ASCII hash string.
+ *
+ * MD5 example:
+ *
+ *      #define DATA_ORDER_IS_LITTLE_ENDIAN
+ *
+ *      #define HASH_LONG               MD5_LONG
+ *      #define HASH_CTX                MD5_CTX
+ *      #define HASH_CBLOCK             MD5_CBLOCK
+ *      #define HASH_UPDATE             MD5_Update
+ *      #define HASH_TRANSFORM          MD5_Transform
+ *      #define HASH_FINAL              MD5_Final
+ *      #define HASH_BLOCK_DATA_ORDER   md5_block_data_order
+ */
+
+// macro written out at its uses: OSSL_CRYPTO_MD32_COMMON_H
+
+/*
+ * Time for some action :-)
+ */
+
+extern "C" int RIPEMD160_Update(RIPEMD160_CTX *c, const void *data_, size_t len)
+{
+    const unsigned char *data = (const unsigned char*)data_;
+    unsigned char *p;
+    unsigned int l;
+    size_t n;
+
+    if (len == 0)
+        return 1;
+
+    l = (c->Nl + (((unsigned int)len) << 3)) & 0xffffffffUL;
+    if (l < c->Nl) /* overflow */
+        c->Nh++;
+    c->Nh += (unsigned int)(len >> 29); /* might cause compiler warning on
+                                      * 16-bit */
+    c->Nl = l;
+
+    n = c->num;
+    if (n != 0) {
+        p = (unsigned char *)c->data;
+
+        if (len >= 64 || len + n >= 64) {
+            memcpy(p + n, data, 64 - n);
+            ripemd160_block_data_order(c, p, 1);
+            n = 64 - n;
+            data += n;
+            len -= n;
+            c->num = 0;
+            /*
+             * We use memset rather than OPENSSL_cleanse() here deliberately.
+             * Using OPENSSL_cleanse() here could be a performance issue. It
+             * will get properly cleansed on finalisation so this isn't a
+             * security problem.
+             */
+            memset(p, 0, 64); /* keep it zeroed */
+        } else {
+            memcpy(p + n, data, len);
+            c->num += (unsigned int)len;
+            return 1;
+        }
+    }
+
+    n = len / 64;
+    if (n > 0) {
+        ripemd160_block_data_order(c, data, n);
+        n *= 64;
+        data += n;
+        len -= n;
+    }
+
+    if (len != 0) {
+        p = (unsigned char *)c->data;
+        c->num = (unsigned int)len;
+        memcpy(p, data, len);
+    }
+    return 1;
+}
+
+extern "C" void RIPEMD160_Transform(RIPEMD160_CTX *c, const unsigned char *data)
+{
+    ripemd160_block_data_order(c, data, 1);
+}
+
+extern "C" int RIPEMD160_Final(unsigned char *md, RIPEMD160_CTX *c)
+{
+    unsigned char *p = (unsigned char *)c->data;
+    size_t n = c->num;
+
+    p[n] = 0x80; /* there is always room for one */
+    n++;
+
+    if (n > (64 - 8)) {
+        memset(p + n, 0, 64 - n);
+        n = 0;
+        ripemd160_block_data_order(c, p, 1);
+    }
+    memset(p + n, 0, 64 - 8 - n);
+
+    p += 64 - 8;
+    (void)(*((p)++) = (unsigned char)(((c->Nl)) & 0xff), *((p)++) = (unsigned char)(((c->Nl) >> 8) & 0xff), *((p)++) = (unsigned char)(((c->Nl) >> 16) & 0xff), *((p)++) = (unsigned char)(((c->Nl) >> 24) & 0xff), c->Nl);
+    (void)(*((p)++) = (unsigned char)(((c->Nh)) & 0xff), *((p)++) = (unsigned char)(((c->Nh) >> 8) & 0xff), *((p)++) = (unsigned char)(((c->Nh) >> 16) & 0xff), *((p)++) = (unsigned char)(((c->Nh) >> 24) & 0xff), c->Nh);
+    p -= 64;
+    ripemd160_block_data_order(c, p, 1);
+    c->num = 0;
+    OPENSSL_cleanse(p, 64);
+
+    { unsigned long ll; ll = (c)->A; (void)(*(((md))++) = (unsigned char)(((ll)) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 8) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 16) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 24) & 0xff), ll); ll = (c)->B; (void)(*(((md))++) = (unsigned char)(((ll)) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 8) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 16) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 24) & 0xff), ll); ll = (c)->C; (void)(*(((md))++) = (unsigned char)(((ll)) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 8) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 16) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 24) & 0xff), ll); ll = (c)->D; (void)(*(((md))++) = (unsigned char)(((ll)) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 8) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 16) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 24) & 0xff), ll); ll = (c)->E; (void)(*(((md))++) = (unsigned char)(((ll)) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 8) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 16) & 0xff), *(((md))++) = (unsigned char)(((ll) >> 24) & 0xff), ll); }
+
+    return 1;
+}
+
+/*
+ * Above is not absolute and there are LP64 compilers that
+ * generate better code if MD32_REG_T is defined int. The above
+ * pre-processor condition reflects the circumstances under which
+ * the conclusion was made and is subject to further extension.
+ */
+// macro written out at its uses: MD32_REG_T
+
+// (the end of md32_common.h)
+
+/*
+ * Transformed F2 and F4 are courtesy of Wei Dai
+ */

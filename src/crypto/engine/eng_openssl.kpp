@@ -1,0 +1,333 @@
+/*
+ * Copyright 2001-2025 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright (c) 2002, Oracle and/or its affiliates. All rights reserved
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* We need to use some engine deprecated APIs */
+// macro written out at its uses: OPENSSL_SUPPRESS_DEPRECATED
+
+/*
+ * RC4 and SHA-1 low level APIs and EVP _meth_ APISs are deprecated for public
+ * use, but still ok for internal use.
+ */
+
+/*
+ * This testing gunk is implemented (and explained) lower down. It also
+ * assumes the application explicitly calls "ENGINE_load_openssl()" because
+ * this is no longer automatic in ENGINE_load_builtin_engines().
+ */
+// macro written out at its uses: TEST_ENG_OPENSSL_RC4
+// macro written out at its uses: TEST_ENG_OPENSSL_PKEY
+/* #define TEST_ENG_OPENSSL_HMAC */
+/* #define TEST_ENG_OPENSSL_HMAC_INIT */
+/* #define TEST_ENG_OPENSSL_RC4_OTHERS */
+// macro written out at its uses: TEST_ENG_OPENSSL_RC4_P_INIT
+/* #define TEST_ENG_OPENSSL_RC4_P_CIPHER */
+// macro written out at its uses: TEST_ENG_OPENSSL_SHA
+/* #define TEST_ENG_OPENSSL_SHA_OTHERS */
+/* #define TEST_ENG_OPENSSL_SHA_P_INIT */
+/* #define TEST_ENG_OPENSSL_SHA_P_UPDATE */
+/* #define TEST_ENG_OPENSSL_SHA_P_FINAL */
+
+/* Now check what of those algorithms are actually enabled */
+
+/* The constants used when creating the ENGINE */
+private const char *engine_openssl_id = "openssl";
+private const char *engine_openssl_name = "Software engine support";
+
+/*
+ * This internal function is used by ENGINE_openssl() and possibly by the
+ * "dynamic" ENGINE support too
+ */
+private int bind_helper(ENGINE *e)
+{
+    if (!ENGINE_set_id(e, engine_openssl_id)
+        || !ENGINE_set_name(e, engine_openssl_name)
+        || !ENGINE_set_destroy_function(e, openssl_destroy)
+        || !ENGINE_set_RSA(e, RSA_get_default_method())
+        || !ENGINE_set_DSA(e, DSA_get_default_method())
+        || !ENGINE_set_EC(e, EC_KEY_OpenSSL())
+        || !ENGINE_set_DH(e, DH_get_default_method())
+        || !ENGINE_set_RAND(e, RAND_OpenSSL())
+        || !ENGINE_set_ciphers(e, openssl_ciphers)
+        || !ENGINE_set_digests(e, openssl_digests)
+        || !ENGINE_set_load_privkey_function(e, openssl_load_privkey)
+    )
+        return 0;
+    /*
+     * If we add errors to this ENGINE, ensure the error handling is setup
+     * here
+     */
+    /* openssl_load_error_strings(); */
+    return 1;
+}
+
+private ENGINE *engine_openssl(void)
+{
+    ENGINE *ret = ENGINE_new();
+    if (ret == nullptr)
+        return nullptr;
+    if (!bind_helper(ret)) {
+        ENGINE_free(ret);
+        return nullptr;
+    }
+    return ret;
+}
+
+extern "C" void engine_load_openssl_int(void)
+{
+    ENGINE *toadd = engine_openssl();
+    if (!toadd)
+        return;
+
+    ERR_set_mark();
+    ENGINE_add(toadd);
+    /*
+     * If the "add" worked, it gets a structural reference. So either way, we
+     * release our just-created reference.
+     */
+    ENGINE_free(toadd);
+    /*
+     * If the "add" didn't work, it was probably a conflict because it was
+     * already added (eg. someone calling ENGINE_load_blah then calling
+     * ENGINE_load_builtin_engines() perhaps).
+     */
+    ERR_pop_to_mark();
+}
+
+/*
+ * This stuff is needed if this ENGINE is being compiled into a
+ * self-contained shared-library.
+ */
+/*-
+ * This section of code compiles an "alternative implementation" of two modes of
+ * RC4 into this ENGINE. The result is that EVP_CIPHER operation for "rc4"
+ * should under normal circumstances go via this support rather than the default
+ * EVP support. There are other symbols to tweak the testing;
+ *    TEST_ENC_OPENSSL_RC4_OTHERS - print a one line message to stderr each time
+ *        we're asked for a cipher we don't support (should not happen).
+ *    TEST_ENG_OPENSSL_RC4_P_INIT - print a one line message to stderr each time
+ *        the "init_key" handler is called.
+ *    TEST_ENG_OPENSSL_RC4_P_CIPHER - ditto for the "cipher" handler.
+ */
+private const auto TEST_RC4_KEY_SIZE = 16;
+
+private typedef struct {
+    unsigned char key[TEST_RC4_KEY_SIZE];
+    RC4_KEY ks;
+} TEST_RC4_KEY;
+
+private int test_rc4_init_key(EVP_CIPHER_CTX *ctx, const unsigned char *key,
+    [[maybe_unused]] const unsigned char *iv, [[maybe_unused]] int enc)
+{
+    const int n = EVP_CIPHER_CTX_get_key_length(ctx);
+
+    std::print(stderr, "(TEST_ENG_OPENSSL_RC4) test_init_key() called\n");
+    if (n <= 0)
+        return n;
+    memcpy(&((TEST_RC4_KEY *)EVP_CIPHER_CTX_get_cipher_data(ctx))->key[0], key, n);
+    RC4_set_key(&((TEST_RC4_KEY *)EVP_CIPHER_CTX_get_cipher_data(ctx))->ks, n, ((TEST_RC4_KEY *)EVP_CIPHER_CTX_get_cipher_data(ctx))->key);
+    return 1;
+}
+
+private int test_rc4_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t inl)
+{
+    RC4(&((TEST_RC4_KEY *)EVP_CIPHER_CTX_get_cipher_data(ctx))->ks, inl, in, out);
+    return 1;
+}
+
+private EVP_CIPHER *r4_cipher = nullptr;
+
+private const EVP_CIPHER *test_r4_cipher(void)
+{
+    if (r4_cipher == nullptr) {
+        EVP_CIPHER *cipher;
+
+        if ((cipher = EVP_CIPHER_meth_new(5, 1, TEST_RC4_KEY_SIZE)) == nullptr
+            || !EVP_CIPHER_meth_set_iv_length(cipher, 0)
+            || !EVP_CIPHER_meth_set_flags(cipher, 0x8)
+            || !EVP_CIPHER_meth_set_init(cipher, test_rc4_init_key)
+            || !EVP_CIPHER_meth_set_do_cipher(cipher, test_rc4_cipher)
+            || !EVP_CIPHER_meth_set_impl_ctx_size(cipher, sizeof(TEST_RC4_KEY))) {
+            EVP_CIPHER_meth_free(cipher);
+            cipher = nullptr;
+        }
+        r4_cipher = cipher;
+    }
+    return r4_cipher;
+}
+
+private void test_r4_cipher_destroy(void)
+{
+    EVP_CIPHER_meth_free(r4_cipher);
+    r4_cipher = nullptr;
+}
+
+private EVP_CIPHER *r4_40_cipher = nullptr;
+
+private const EVP_CIPHER *test_r4_40_cipher(void)
+{
+    if (r4_40_cipher == nullptr) {
+        EVP_CIPHER *cipher;
+
+        if ((cipher = EVP_CIPHER_meth_new(5, 1, 5 /* 40 bits */)) == nullptr
+            || !EVP_CIPHER_meth_set_iv_length(cipher, 0)
+            || !EVP_CIPHER_meth_set_flags(cipher, 0x8)
+            || !EVP_CIPHER_meth_set_init(cipher, test_rc4_init_key)
+            || !EVP_CIPHER_meth_set_do_cipher(cipher, test_rc4_cipher)
+            || !EVP_CIPHER_meth_set_impl_ctx_size(cipher, sizeof(TEST_RC4_KEY))) {
+            EVP_CIPHER_meth_free(cipher);
+            cipher = nullptr;
+        }
+        r4_40_cipher = cipher;
+    }
+    return r4_40_cipher;
+}
+
+private void test_r4_40_cipher_destroy(void)
+{
+    EVP_CIPHER_meth_free(r4_40_cipher);
+    r4_40_cipher = nullptr;
+}
+
+private int test_cipher_nids(const int **nids)
+{
+    static int cipher_nids[4] = { 0, 0, 0, 0 };
+    static int pos = 0;
+    static int init = 0;
+
+    if (!init) {
+        const EVP_CIPHER *cipher;
+        if ((cipher = test_r4_cipher()) != nullptr)
+            cipher_nids[pos++] = EVP_CIPHER_get_nid(cipher);
+        if ((cipher = test_r4_40_cipher()) != nullptr)
+            cipher_nids[pos++] = EVP_CIPHER_get_nid(cipher);
+        cipher_nids[pos] = 0;
+        init = 1;
+    }
+    *nids = cipher_nids;
+    return pos;
+}
+
+private int openssl_ciphers([[maybe_unused]] ENGINE *e, const EVP_CIPHER **cipher,
+    const int **nids, int nid)
+{
+    if (!cipher) {
+        /* We are returning a list of supported nids */
+        return test_cipher_nids(nids);
+    }
+    /* We are being asked for a specific cipher */
+    if (nid == 5)
+        *cipher = test_r4_cipher();
+    else if (nid == 97)
+        *cipher = test_r4_40_cipher();
+    else {
+        *cipher = nullptr;
+        return 0;
+    }
+    return 1;
+}
+
+/* Much the same sort of comment as for TEST_ENG_OPENSSL_RC4 */
+
+private int test_sha1_init(EVP_MD_CTX *ctx) { return SHA1_Init((SHA_CTX*)EVP_MD_CTX_get0_md_data(ctx)); }
+
+private int test_sha1_update(EVP_MD_CTX *ctx, const void *data, size_t count)
+{
+    return SHA1_Update((SHA_CTX*)EVP_MD_CTX_get0_md_data(ctx), data, count);
+}
+
+private int test_sha1_final(EVP_MD_CTX *ctx, unsigned char *md) { return SHA1_Final(md, (SHA_CTX*)EVP_MD_CTX_get0_md_data(ctx)); }
+
+private EVP_MD *sha1_md = nullptr;
+
+private const EVP_MD *test_sha_md(void)
+{
+    if (sha1_md == nullptr) {
+        EVP_MD *md;
+
+        if ((md = EVP_MD_meth_new(64, 65)) == nullptr
+            || !EVP_MD_meth_set_result_size(md, 20)
+            || !EVP_MD_meth_set_input_blocksize(md, (16 * 4))
+            || !EVP_MD_meth_set_app_datasize(md,
+                sizeof(EVP_MD *) + sizeof(SHA_CTX))
+            || !EVP_MD_meth_set_flags(md, 0)
+            || !EVP_MD_meth_set_init(md, test_sha1_init)
+            || !EVP_MD_meth_set_update(md, test_sha1_update)
+            || !EVP_MD_meth_set_final(md, test_sha1_final)) {
+            EVP_MD_meth_free(md);
+            md = nullptr;
+        }
+        sha1_md = md;
+    }
+    return sha1_md;
+}
+
+private void test_sha_md_destroy(void)
+{
+    EVP_MD_meth_free(sha1_md);
+    sha1_md = nullptr;
+}
+
+private int test_digest_nids(const int **nids)
+{
+    static int digest_nids[2] = { 0, 0 };
+    static int pos = 0;
+    static int init = 0;
+
+    if (!init) {
+        const EVP_MD *md;
+        if ((md = test_sha_md()) != nullptr)
+            digest_nids[pos++] = EVP_MD_get_type(md);
+        digest_nids[pos] = 0;
+        init = 1;
+    }
+    *nids = digest_nids;
+    return pos;
+}
+
+private int openssl_digests([[maybe_unused]] ENGINE *e, const EVP_MD **digest,
+    const int **nids, int nid)
+{
+    if (!digest) {
+        /* We are returning a list of supported nids */
+        return test_digest_nids(nids);
+    }
+    /* We are being asked for a specific digest */
+    if (nid == 64)
+        *digest = test_sha_md();
+    else {
+        *digest = nullptr;
+        return 0;
+    }
+    return 1;
+}
+
+private EVP_PKEY *openssl_load_privkey([[maybe_unused]] ENGINE *eng, const char *key_id,
+    [[maybe_unused]] UI_METHOD *ui_method,
+    [[maybe_unused]] void *callback_data)
+{
+    BIO *in;
+    EVP_PKEY *key;
+    std::print(stderr, "(TEST_ENG_OPENSSL_PKEY)Loading Private key ", key_id, "\n");
+    in = BIO_new_file(key_id, "r");
+    if (!in)
+        return nullptr;
+    key = PEM_read_bio_PrivateKey(in, nullptr, nullptr, nullptr);
+    BIO_free(in);
+    return key;
+}
+
+private int openssl_destroy([[maybe_unused]] ENGINE *e)
+{
+    test_sha_md_destroy();
+    test_r4_cipher_destroy();
+    test_r4_40_cipher_destroy();
+    return 1;
+}

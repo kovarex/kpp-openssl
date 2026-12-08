@@ -1,0 +1,657 @@
+/*
+ * Copyright 2022-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * The following implementation is part of RFC 9180 related to DHKEM using
+ * ECX keys (i.e. X25519 and X448)
+ * References to Sections in the comments below refer to RFC 9180.
+ */
+
+private const auto MAX_ECX_KEYLEN = 56;
+
+/* KEM identifiers from Section 7.1 "Table 2 KEM IDs" */
+private const auto KEMID_X25519_HKDF_SHA256 = 0x20;
+private const auto KEMID_X448_HKDF_SHA512 = 0x21;
+
+/* ASCII: "KEM", in hex for EBCDIC compatibility */
+private const char LABEL_KEM[] = "\x4b\x45\x4d";
+
+private typedef struct {
+    ECX_KEY *recipient_key;
+    ECX_KEY *sender_authkey;
+    OSSL_LIB_CTX *libctx;
+    char *propq;
+    unsigned int mode;
+    unsigned int op;
+    unsigned char *ikm;
+    size_t ikmlen;
+    const char *kdfname;
+    const OSSL_HPKE_KEM_INFO *info;
+} PROV_ECX_CTX;
+
+/*
+ * Set KEM values as specified in Section 7.1 "Table 2 KEM IDs"
+ * There is only one set of values for X25519 and X448.
+ * Additional values could be set via set_params if required.
+ */
+private const OSSL_HPKE_KEM_INFO *get_kem_info(ECX_KEY *ecx)
+{
+    const char *name = nullptr;
+
+    if (ecx->type == ECX_KEY_TYPE_X25519)
+        name = "X25519";
+    else
+        name = "X448";
+    return ossl_HPKE_KEM_INFO_find_curve(name);
+}
+
+/*
+ * Set the recipient key, and free any existing key.
+ * ecx can be NULL. The ecx key may have only a private or public component.
+ */
+private int recipient_key_set(PROV_ECX_CTX *ctx, ECX_KEY *ecx)
+{
+    ossl_ecx_key_free(ctx->recipient_key);
+    ctx->recipient_key = nullptr;
+    if (ecx != nullptr) {
+        ctx->info = get_kem_info(ecx);
+        if (ctx->info == nullptr)
+            return -2;
+        ctx->kdfname = "HKDF";
+        if (!ossl_ecx_key_up_ref(ecx))
+            return 0;
+        ctx->recipient_key = ecx;
+    }
+    return 1;
+}
+
+/*
+ * Set the senders auth key, and free any existing auth key.
+ * ecx can be NULL.
+ */
+private int sender_authkey_set(PROV_ECX_CTX *ctx, ECX_KEY *ecx)
+{
+    ossl_ecx_key_free(ctx->sender_authkey);
+    ctx->sender_authkey = nullptr;
+
+    if (ecx != nullptr) {
+        if (!ossl_ecx_key_up_ref(ecx))
+            return 0;
+        ctx->sender_authkey = ecx;
+    }
+    return 1;
+}
+
+/*
+ * Serialize a public key from byte array's for the encoded public keys.
+ * ctx is used to access the key type.
+ * Returns: The created ECX_KEY or NULL on error.
+ */
+private ECX_KEY *ecxkey_pubfromdata(PROV_ECX_CTX *ctx,
+    const unsigned char *pubbuf, size_t pubbuflen)
+{
+    ECX_KEY *ecx = nullptr;
+    OSSL_PARAM params[2], *p = params;
+
+    *p++ = OSSL_PARAM_construct_octet_string("pub",
+        (char *)pubbuf, pubbuflen);
+    *p = OSSL_PARAM_construct_end();
+
+    ecx = ossl_ecx_key_new(ctx->libctx, ctx->recipient_key->type, 1, ctx->propq);
+    if (ecx == nullptr)
+        return nullptr;
+    if (ossl_ecx_key_fromdata(ecx, params, 0) <= 0) {
+        ossl_ecx_key_free(ecx);
+        ecx = nullptr;
+    }
+    return ecx;
+}
+
+private unsigned char *ecx_pubkey(ECX_KEY *ecx)
+{
+    if (ecx == nullptr || !ecx->haspubkey) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_kem.c", 152, "ecx_pubkey"),          ERR_set_error)((57), (220), nullptr);
+        return nullptr;
+    }
+    return ecx->pubkey;
+}
+
+private void *ecxkem_newctx(void *provctx)
+{
+    PROV_ECX_CTX *ctx = (PROV_ECX_CTX*)CRYPTO_zalloc(sizeof(PROV_ECX_CTX), "ecx_kem.c", 160);
+
+    if (ctx == nullptr)
+        return nullptr;
+    ctx->libctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+    ctx->mode = 1;
+
+    return ctx;
+}
+
+private void ecxkem_freectx(void *vectx)
+{
+    PROV_ECX_CTX *ctx = (PROV_ECX_CTX *)vectx;
+
+    CRYPTO_clear_free(ctx->ikm, ctx->ikmlen, "ecx_kem.c", 174);
+    recipient_key_set(ctx, nullptr);
+    sender_authkey_set(ctx, nullptr);
+    CRYPTO_free(ctx, "ecx_kem.c", 177);
+}
+
+private int ecx_match_params(const ECX_KEY *key1, const ECX_KEY *key2)
+{
+    return (key1->type == key2->type && key1->keylen == key2->keylen);
+}
+
+private int ecx_key_check(const ECX_KEY *ecx, int requires_privatekey)
+{
+    if (ecx->privkey == nullptr)
+        return (requires_privatekey == 0);
+    return 1;
+}
+
+private int ecxkem_init(void *vecxctx, int operation, void *vecx, void *vauth,
+     const OSSL_PARAM *params)
+{
+    int rv;
+    PROV_ECX_CTX *ctx = (PROV_ECX_CTX *)vecxctx;
+    ECX_KEY *ecx = (ECX_KEY*)vecx;
+    ECX_KEY *auth = (ECX_KEY*)vauth;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (!ecx_key_check(ecx, operation == (1 << 13)))
+        return 0;
+    rv = recipient_key_set(ctx, ecx);
+    if (rv <= 0)
+        return rv;
+
+    if (auth != nullptr) {
+        if (!ecx_match_params(auth, ctx->recipient_key)
+            || !ecx_key_check(auth, operation == (1 << 12))
+            || !sender_authkey_set(ctx, auth))
+            return 0;
+    }
+
+    ctx->op = operation;
+    return ecxkem_set_ctx_params(vecxctx, params);
+}
+
+private int ecxkem_encapsulate_init(void *vecxctx, void *vecx,
+    const OSSL_PARAM *params) { return ecxkem_init(vecxctx, (1 << 12), vecx, nullptr, params); }
+
+private int ecxkem_decapsulate_init(void *vecxctx, void *vecx,
+    const OSSL_PARAM *params) { return ecxkem_init(vecxctx, (1 << 13), vecx, nullptr, params); }
+
+private int ecxkem_auth_encapsulate_init(void *vctx, void *vecx, void *vauthpriv,
+    const OSSL_PARAM *params) { return ecxkem_init(vctx, (1 << 12), vecx, vauthpriv, params); }
+
+private int ecxkem_auth_decapsulate_init(void *vctx, void *vecx, void *vauthpub,
+    const OSSL_PARAM *params) { return ecxkem_init(vctx, (1 << 13), vecx, vauthpub, params); }
+
+private int ecxkem_set_ctx_params(void *vctx, const OSSL_PARAM *params)
+{
+    PROV_ECX_CTX *ctx = (PROV_ECX_CTX *)vctx;
+    const OSSL_PARAM *p;
+    int mode;
+
+    if (ctx == nullptr)
+        return 0;
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    p = OSSL_PARAM_locate_const(params, "ikme");
+    if (p != nullptr) {
+        void *tmp = nullptr;
+        size_t tmplen = 0;
+
+        if (p->data != nullptr && p->data_size != 0) {
+            if (!OSSL_PARAM_get_octet_string(p, &tmp, 0, &tmplen))
+                return 0;
+        }
+        CRYPTO_clear_free(ctx->ikm, ctx->ikmlen, "ecx_kem.c", 264);
+        ctx->ikm = (unsigned char*)tmp;
+        ctx->ikmlen = tmplen;
+    }
+    p = OSSL_PARAM_locate_const(params, "operation");
+    if (p != nullptr) {
+        if (p->data_type != 4)
+            return 0;
+        mode = ossl_eckem_modename2id((const char*)p->data);
+        if (mode == 0)
+            return 0;
+        ctx->mode = mode;
+    }
+    return 1;
+}
+
+private const OSSL_PARAM known_settable_ecxkem_ctx_params[] = {
+    { (("operation")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("ikme")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *ecxkem_settable_ctx_params( [[maybe_unused]] void *vctx,
+     [[maybe_unused]] void *provctx) { return known_settable_ecxkem_ctx_params; }
+
+/*
+ * See Section 4.1 DH-Based KEM (DHKEM) ExtractAndExpand
+ */
+private int dhkem_extract_and_expand(EVP_KDF_CTX *kctx,
+    unsigned char *okm, size_t okmlen,
+    uint16_t kemid,
+    const unsigned char *dhkm, size_t dhkmlen,
+    const unsigned char *kemctx,
+    size_t kemctxlen)
+{
+    uint8_t suiteid[2];
+    uint8_t prk[64];
+    size_t prklen = okmlen; /* Nh */
+    int ret;
+
+    if (prklen > sizeof(prk))
+        return 0;
+
+    suiteid[0] = (kemid >> 8) & 0xff;
+    suiteid[1] = kemid & 0xff;
+
+    ret = ossl_hpke_labeled_extract(kctx, prk, prklen,
+              nullptr, 0, LABEL_KEM, suiteid, sizeof(suiteid),
+              "\x65\x61\x65\x5F\x70\x72\x6B", dhkm, dhkmlen)
+        && ossl_hpke_labeled_expand(kctx, okm, okmlen, prk, prklen,
+            LABEL_KEM, suiteid, sizeof(suiteid),
+            "\x73\x68\x61\x72\x65\x64\x5F\x73\x65\x63\x72\x65\x74",
+            kemctx, kemctxlen);
+    OPENSSL_cleanse(prk, prklen);
+    return ret;
+}
+
+/*
+ * See Section 7.1.3 DeriveKeyPair.
+ *
+ * This function is used by ecx keygen.
+ * (For this reason it does not use any of the state stored in PROV_ECX_CTX).
+ *
+ * Params:
+ *     ecx An initialized ecx key.
+ *     privout The buffer to store the generated private key into (it is assumed
+ *             this is of length ecx->keylen).
+ *     ikm buffer containing the input key material (seed). This must be non NULL.
+ *     ikmlen size of the ikm buffer in bytes
+ * Returns:
+ *     1 if successful or 0 otherwise.
+ */
+extern "C" int ossl_ecx_dhkem_derive_private(ECX_KEY *ecx, unsigned char *privout,
+               const unsigned char *ikm, size_t ikmlen)
+{
+    int ret = 0;
+    EVP_KDF_CTX *kdfctx = nullptr;
+    unsigned char prk[64];
+    uint8_t suiteid[2];
+    const OSSL_HPKE_KEM_INFO *info = get_kem_info(ecx);
+
+    /* ikmlen should have a length of at least Nsk */
+    if (ikmlen < info->Nsk) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_kem.c", 350, "ossl_ecx_dhkem_derive_private"),          ERR_set_error)(57, 230,
+            "ikm length is :%zu, should be at least %zu",
+            ikmlen, info->Nsk);
+        goto err;
+    }
+
+    kdfctx = ossl_kdf_ctx_create("HKDF", info->mdname, ecx->libctx, ecx->propq);
+    if (kdfctx == nullptr)
+        return 0;
+
+    suiteid[0] = info->kem_id / 256;
+    suiteid[1] = info->kem_id % 256;
+
+    if (!ossl_hpke_labeled_extract(kdfctx, prk, info->Nsecret,
+            nullptr, 0, LABEL_KEM, suiteid, sizeof(suiteid),
+            "\x64\x6B\x70\x5F\x70\x72\x6B", ikm, ikmlen))
+        goto err;
+
+    if (!ossl_hpke_labeled_expand(kdfctx, privout, info->Nsk, prk, info->Nsecret,
+            LABEL_KEM, suiteid, sizeof(suiteid),
+            "\x73\x6B", nullptr, 0))
+        goto err;
+    ret = 1;
+err:
+    OPENSSL_cleanse(prk, sizeof(prk));
+    EVP_KDF_CTX_free(kdfctx);
+    return ret;
+}
+
+/*
+ * Do a keygen operation without having to use EVP_PKEY.
+ * Params:
+ *     ctx Context object
+ *     ikm The seed material - if this is NULL, then a random seed is used.
+ * Returns:
+ *     The generated ECX key, or NULL on failure.
+ */
+private ECX_KEY *derivekey(PROV_ECX_CTX *ctx,
+    const unsigned char *ikm, size_t ikmlen)
+{
+    int ok = 0;
+    ECX_KEY *key;
+    unsigned char *privkey;
+    unsigned char *seed = (unsigned char *)ikm;
+    size_t seedlen = ikmlen;
+    unsigned char tmpbuf[66];
+    const OSSL_HPKE_KEM_INFO *info = ctx->info;
+
+    key = ossl_ecx_key_new(ctx->libctx, ctx->recipient_key->type, 0, ctx->propq);
+    if (key == nullptr)
+        return nullptr;
+    privkey = ossl_ecx_key_allocate_privkey(key);
+    if (privkey == nullptr)
+        goto err;
+
+    /* Generate a random seed if there is no input ikm */
+    if (seed == nullptr || seedlen == 0) {
+        if (info->Nsk > sizeof(tmpbuf))
+            goto err;
+        if (RAND_priv_bytes_ex(ctx->libctx, tmpbuf, info->Nsk, 0) <= 0)
+            goto err;
+        seed = tmpbuf;
+        seedlen = info->Nsk;
+    }
+    if (!ossl_ecx_dhkem_derive_private(key, privkey, seed, seedlen))
+        goto err;
+    if (!ossl_ecx_public_from_private(key))
+        goto err;
+    key->haspubkey = 1;
+    ok = 1;
+err:
+    if (!ok) {
+        ossl_ecx_key_free(key);
+        key = nullptr;
+    }
+    if (seed != ikm)
+        OPENSSL_cleanse(seed, seedlen);
+    return key;
+}
+
+/*
+ * Do an ecxdh key exchange.
+ * dhkm = DH(sender, peer)
+ *
+ * NOTE: Instead of using EVP_PKEY_derive() API's, we use ECX_KEY operations
+ *       to avoid messy conversions back to EVP_PKEY.
+ *
+ * Returns the size of the secret if successful, or 0 otherwise,
+ */
+private int generate_ecxdhkm(const ECX_KEY *sender, const ECX_KEY *peer,
+    unsigned char *out, size_t maxout,
+    [[maybe_unused]] unsigned int secretsz)
+{
+    size_t len = 0;
+
+    /* NOTE: ossl_ecx_compute_key checks for shared secret being all zeros */
+    return ossl_ecx_compute_key((ECX_KEY *)peer, (ECX_KEY *)sender,
+        sender->keylen, out, &len, maxout);
+}
+
+/*
+ * Derive a secret using ECXDH (code is shared by the encap and decap)
+ *
+ * dhkm = Concat(ecxdh(privkey1, peerkey1), ecdh(privkey2, peerkey2)
+ * kemctx = Concat(sender_pub, recipient_pub, ctx->sender_authkey)
+ * secret = dhkem_extract_and_expand(kemid, dhkm, kemctx);
+ *
+ * Params:
+ *     ctx Object that contains algorithm state and constants.
+ *     secret The returned secret (with a length ctx->alg->secretlen bytes).
+ *     privkey1 A private key used for ECXDH key derivation.
+ *     peerkey1 A public key used for ECXDH key derivation with privkey1
+ *     privkey2 A optional private key used for a second ECXDH key derivation.
+ *              It can be NULL.
+ *     peerkey2 A optional public key used for a second ECXDH key derivation
+ *              with privkey2,. It can be NULL.
+ *     sender_pub The senders public key in encoded form.
+ *     recipient_pub The recipients public key in encoded form.
+ * Notes:
+ *     The second ecdh() is only used for the HPKE auth modes when both privkey2
+ *     and peerkey2 are non NULL (i.e. ctx->sender_authkey is not NULL).
+ */
+private int derive_secret(PROV_ECX_CTX *ctx, unsigned char *secret,
+    const ECX_KEY *privkey1, const ECX_KEY *peerkey1,
+    const ECX_KEY *privkey2, const ECX_KEY *peerkey2,
+    const unsigned char *sender_pub,
+    const unsigned char *recipient_pub)
+{
+    int ret = 0;
+    EVP_KDF_CTX *kdfctx = nullptr;
+    unsigned char *sender_authpub = nullptr;
+    unsigned char dhkm[MAX_ECX_KEYLEN * 2];
+    unsigned char kemctx[MAX_ECX_KEYLEN * 3];
+    size_t kemctxlen = 0, dhkmlen = 0;
+    const OSSL_HPKE_KEM_INFO *info = ctx->info;
+    int auth = ctx->sender_authkey != nullptr;
+    size_t encodedkeylen = info->Npk;
+
+    if (!generate_ecxdhkm(privkey1, peerkey1, dhkm, sizeof(dhkm), encodedkeylen))
+        goto err;
+    dhkmlen = encodedkeylen;
+
+    /* Concat the optional second ECXDH (used for Auth) */
+    if (auth) {
+        if (!generate_ecxdhkm(privkey2, peerkey2,
+                dhkm + dhkmlen, sizeof(dhkm) - dhkmlen,
+                encodedkeylen))
+            goto err;
+        /* Get the public key of the auth sender in encoded form */
+        sender_authpub = ecx_pubkey(ctx->sender_authkey);
+        if (sender_authpub == nullptr)
+            goto err;
+        dhkmlen += encodedkeylen;
+    }
+    kemctxlen = encodedkeylen + dhkmlen;
+    if (kemctxlen > sizeof(kemctx))
+        goto err;
+
+    /* kemctx is the concat of both sides encoded public key */
+    memcpy(kemctx, sender_pub, encodedkeylen);
+    memcpy(kemctx + encodedkeylen, recipient_pub, encodedkeylen);
+    if (auth)
+        memcpy(kemctx + 2 * encodedkeylen, sender_authpub, encodedkeylen);
+    kdfctx = ossl_kdf_ctx_create(ctx->kdfname, info->mdname,
+        ctx->libctx, ctx->propq);
+    if (kdfctx == nullptr)
+        goto err;
+    if (!dhkem_extract_and_expand(kdfctx, secret, info->Nsecret,
+            info->kem_id, dhkm, dhkmlen,
+            kemctx, kemctxlen))
+        goto err;
+    ret = 1;
+err:
+    OPENSSL_cleanse(dhkm, dhkmlen);
+    EVP_KDF_CTX_free(kdfctx);
+    return ret;
+}
+
+/*
+ * Do a DHKEM encapsulate operation.
+ *
+ * See Section 4.1 Encap() and AuthEncap()
+ *
+ * Params:
+ *     ctx A context object holding the recipients public key and the
+ *         optional senders auth private key.
+ *     enc A buffer to return the senders ephemeral public key.
+ *         Setting this to NULL allows the enclen and secretlen to return
+ *         values, without calculating the secret.
+ *     enclen Passes in the max size of the enc buffer and returns the
+ *            encoded public key length.
+ *     secret A buffer to return the calculated shared secret.
+ *     secretlen Passes in the max size of the secret buffer and returns the
+ *               secret length.
+ * Returns: 1 on success or 0 otherwise.
+ */
+private int dhkem_encap(PROV_ECX_CTX *ctx,
+    unsigned char *enc, size_t *enclen,
+    unsigned char *secret, size_t *secretlen)
+{
+    int ret = 0;
+    ECX_KEY *sender_ephemkey = nullptr;
+    unsigned char *sender_ephempub, *recipient_pub;
+    const OSSL_HPKE_KEM_INFO *info = ctx->info;
+
+    if (enc == nullptr) {
+        if (enclen == nullptr && secretlen == nullptr)
+            return 0;
+        if (enclen != nullptr)
+            *enclen = info->Nenc;
+        if (secretlen != nullptr)
+            *secretlen = info->Nsecret;
+        return 1;
+    }
+
+    if (*secretlen < info->Nsecret) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_kem.c", 566, "dhkem_encap"),          ERR_set_error)(57, 142, "*secretlen too small");
+        return 0;
+    }
+    if (*enclen < info->Nenc) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_kem.c", 570, "dhkem_encap"),          ERR_set_error)(57, 142, "*enclen too small");
+        return 0;
+    }
+
+    /* Create an ephemeral key */
+    sender_ephemkey = derivekey(ctx, ctx->ikm, ctx->ikmlen);
+
+    sender_ephempub = ecx_pubkey(sender_ephemkey);
+    recipient_pub = ecx_pubkey(ctx->recipient_key);
+    if (sender_ephempub == nullptr || recipient_pub == nullptr)
+        goto err;
+
+    if (!derive_secret(ctx, secret,
+            sender_ephemkey, ctx->recipient_key,
+            ctx->sender_authkey, ctx->recipient_key,
+            sender_ephempub, recipient_pub))
+        goto err;
+
+    /* Return the public part of the ephemeral key */
+    memcpy(enc, sender_ephempub, info->Nenc);
+    *enclen = info->Nenc;
+    *secretlen = info->Nsecret;
+    ret = 1;
+err:
+    ossl_ecx_key_free(sender_ephemkey);
+    return ret;
+}
+
+/*
+ * Do a DHKEM decapsulate operation.
+ * See Section 4.1 Decap() and Auth Decap()
+ *
+ * Params:
+ *     ctx A context object holding the recipients private key and the
+ *         optional senders auth public key.
+ *     secret A buffer to return the calculated shared secret. Setting this to
+ *            NULL can be used to return the secretlen.
+ *     secretlen Passes in the max size of the secret buffer and returns the
+ *               secret length.
+ *     enc A buffer containing the senders ephemeral public key that was returned
+ *         from dhkem_encap().
+ *     enclen The length in bytes of enc.
+ * Returns: 1 If the shared secret is returned or 0 on error.
+ */
+private int dhkem_decap(PROV_ECX_CTX *ctx,
+    unsigned char *secret, size_t *secretlen,
+    const unsigned char *enc, size_t enclen)
+{
+    int ret = 0;
+    ECX_KEY *recipient_privkey = ctx->recipient_key;
+    ECX_KEY *sender_ephempubkey = nullptr;
+    const OSSL_HPKE_KEM_INFO *info = ctx->info;
+    unsigned char *recipient_pub;
+
+    if (secret == nullptr) {
+        *secretlen = info->Nsecret;
+        return 1;
+    }
+    if (*secretlen < info->Nsecret) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_kem.c", 629, "dhkem_decap"),          ERR_set_error)(57, 142, "*secretlen too small");
+        return 0;
+    }
+    if (enclen != info->Nenc) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_kem.c", 633, "dhkem_decap"),          ERR_set_error)(57, 158, "Invalid enc public key");
+        return 0;
+    }
+
+    /* Get the public part of the ephemeral key created by encap */
+    sender_ephempubkey = ecxkey_pubfromdata(ctx, enc, enclen);
+    if (sender_ephempubkey == nullptr)
+        goto err;
+
+    recipient_pub = ecx_pubkey(recipient_privkey);
+    if (recipient_pub == nullptr)
+        goto err;
+
+    if (!derive_secret(ctx, secret,
+            ctx->recipient_key, sender_ephempubkey,
+            ctx->recipient_key, ctx->sender_authkey,
+            enc, recipient_pub))
+        goto err;
+
+    *secretlen = info->Nsecret;
+    ret = 1;
+err:
+    ossl_ecx_key_free(sender_ephempubkey);
+    return ret;
+}
+
+private int ecxkem_encapsulate(void *vctx, unsigned char *out, size_t *outlen,
+    unsigned char *secret, size_t *secretlen)
+{
+    PROV_ECX_CTX *ctx = (PROV_ECX_CTX *)vctx;
+
+    switch (ctx->mode) {
+    case 1:
+        return dhkem_encap(ctx, out, outlen, secret, secretlen);
+    default:
+        (ERR_new(),                                                           ERR_set_debug("ecx_kem.c", 668, "ecxkem_encapsulate"),          ERR_set_error)((57), (125), nullptr);
+        return -2;
+    }
+}
+
+private int ecxkem_decapsulate(void *vctx, unsigned char *out, size_t *outlen,
+    const unsigned char *in, size_t inlen)
+{
+    PROV_ECX_CTX *ctx = (PROV_ECX_CTX *)vctx;
+
+    switch (ctx->mode) {
+    case 1:
+        return dhkem_decap((PROV_ECX_CTX*)vctx, out, outlen, in, inlen);
+    default:
+        (ERR_new(),                                                           ERR_set_debug("ecx_kem.c", 682, "ecxkem_decapsulate"),          ERR_set_error)((57), (125), nullptr);
+        return -2;
+    }
+}
+
+extern "C" const OSSL_DISPATCH ossl_ecx_asym_kem_functions[] = {
+    { 1, (void (*)(void))ecxkem_newctx },
+    { 2,
+        (void (*)(void))ecxkem_encapsulate_init },
+    { 3, (void (*)(void))ecxkem_encapsulate },
+    { 4,
+        (void (*)(void))ecxkem_decapsulate_init },
+    { 5, (void (*)(void))ecxkem_decapsulate },
+    { 6, (void (*)(void))ecxkem_freectx },
+    { 10,
+        (void (*)(void))ecxkem_set_ctx_params },
+    { 11,
+        (void (*)(void))ecxkem_settable_ctx_params },
+    { 12,
+        (void (*)(void))ecxkem_auth_encapsulate_init },
+    { 13,
+        (void (*)(void))ecxkem_auth_decapsulate_init },
+    { 0, nullptr }
+           };

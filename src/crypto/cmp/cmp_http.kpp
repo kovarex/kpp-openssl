@@ -1,0 +1,103 @@
+/*
+ * Copyright 2007-2025 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright Nokia 2007-2019
+ * Copyright Siemens AG 2015-2019
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* explicit #includes not strictly needed since implied by the above: */
+
+private int keep_alive(int keep_alive, int body_type, BIO **bios)
+{
+    if (keep_alive != 0 && bios == nullptr
+        /*
+         * Ask for persistent connection only if may need more round trips.
+         * Do so even with disableConfirm because polling might be needed.
+         */
+        && body_type != 0
+        && body_type != 2
+        && body_type != 4
+        && body_type != 7
+        && body_type != 25)
+        keep_alive = 0;
+    return keep_alive;
+}
+
+/*
+ * Send the PKIMessage req and on success return the response, else NULL.
+ */
+extern "C" OSSL_CMP_MSG *OSSL_CMP_MSG_http_perform(OSSL_CMP_CTX *ctx,
+    const OSSL_CMP_MSG *req)
+{
+    char server_port[32] = { '\0' };
+    struct stack_st_CONF_VALUE *headers = nullptr;
+    const char content_type_pkix[] = "application/pkixcmp";
+    int tls_used;
+    const ASN1_ITEM *it = (OSSL_CMP_MSG_it());
+    BIO *req_mem, *rsp;
+    BIO **bios; /* optionally used as bio and rbio */
+    OSSL_CMP_MSG *res = nullptr;
+
+    if (ctx == nullptr || req == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_http.c", 61, "OSSL_CMP_MSG_http_perform"),          ERR_set_error)((58), (103), nullptr);
+        return nullptr;
+    }
+
+    if (!X509V3_add_value("Pragma", "no-cache", &headers))
+        return nullptr;
+    if ((req_mem = ASN1_item_i2d_mem_bio(it, (const ASN1_VALUE *)req)) == nullptr)
+        goto err;
+
+    bios = (BIO**)OSSL_CMP_CTX_get_transfer_cb_arg(ctx);
+    if (ctx->serverPort != 0)
+        BIO_snprintf(server_port, sizeof(server_port), "%d", ctx->serverPort);
+    tls_used = ctx->tls_used >= 0 ? ctx->tls_used != 0
+                                  : OSSL_CMP_CTX_get_http_cb_arg(ctx) != nullptr; /* backward compat */
+    if (ctx->http_ctx == nullptr) { /* using existing connection or yet not set up own connection */
+        const char *path = ctx->serverPath;
+
+        if (path == nullptr)
+            path = "";
+        if (*path == '/')
+            path++;
+        if (bios == nullptr)
+            ossl_cmp_print_log(7, ctx, "OSSL_CMP_MSG_http_perform", "cmp_http.c", 83, "DEBUG", "connecting to CMP server via http%s://%s:%s/%s", tls_used ? "s" : "", ctx->server, server_port, path);
+        else
+            ossl_cmp_print_log(7, ctx, "OSSL_CMP_MSG_http_perform", "cmp_http.c", 87, "DEBUG", "using existing connection with CMP server %s:%s and HTTP path /%s", ctx->server, server_port, path);
+    }
+
+    rsp = OSSL_HTTP_transfer(&ctx->http_ctx, ctx->server, server_port,
+        ctx->serverPath, tls_used,
+        ctx->proxy, ctx->no_proxy,
+        bios == nullptr ? nullptr : bios[0] /* bio */,
+        bios == nullptr ? nullptr : bios[1] /* rbio */,
+        ctx->http_cb, OSSL_CMP_CTX_get_http_cb_arg(ctx),
+        0 /* buf_size */, headers,
+        content_type_pkix, req_mem,
+        content_type_pkix, 1 /* expect_asn1 */,
+        (100 * 1024),
+        ctx->msg_timeout,
+        keep_alive(ctx->keep_alive, req->body->type, bios));
+    BIO_free(req_mem);
+    res = (OSSL_CMP_MSG *)ASN1_item_d2i_bio(it, rsp, nullptr);
+    BIO_free(rsp);
+
+    if (ctx->http_ctx == nullptr)
+        ossl_cmp_print_log(7, ctx, "OSSL_CMP_MSG_http_perform", "cmp_http.c", 109, "DEBUG", "%s", "disconnected from CMP server");
+    /*
+     * Note that on normal successful end of the transaction the
+     * HTTP connection is not closed at this level if keep_alive(...) != 0.
+     * It should be closed by the CMP client application
+     * using OSSL_CMP_CTX_free() or OSSL_CMP_CTX_reinit().
+     * Any pre-existing bio (== ctx->transfer_cb_arg) is not freed.
+     */
+    if (res != nullptr)
+        ossl_cmp_print_log(7, ctx, "OSSL_CMP_MSG_http_perform", "cmp_http.c", 118, "DEBUG", "%s", "finished reading response from CMP server");
+err:
+    OPENSSL_sk_pop_free(ossl_check_CONF_VALUE_sk_type(headers),ossl_check_CONF_VALUE_freefunc_type(X509V3_conf_free));
+    return res;
+}

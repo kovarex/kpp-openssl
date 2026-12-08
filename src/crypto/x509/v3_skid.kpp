@@ -1,0 +1,97 @@
+/*
+ * Copyright 1999-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" const X509V3_EXT_METHOD ossl_v3_skey_id = {
+    82, 0, (ASN1_OCTET_STRING_it),
+    nullptr, nullptr, nullptr, nullptr,
+    (X509V3_EXT_I2S)i2s_ASN1_OCTET_STRING,
+    (X509V3_EXT_S2I)s2i_skey_id,
+    nullptr, nullptr, nullptr, nullptr,
+    nullptr
+           };
+
+extern "C" char *i2s_ASN1_OCTET_STRING([[maybe_unused]] X509V3_EXT_METHOD *method,
+    const ASN1_OCTET_STRING *oct) { return OPENSSL_buf2hexstr(oct->data, oct->length); }
+
+extern "C" ASN1_OCTET_STRING *s2i_ASN1_OCTET_STRING([[maybe_unused]] X509V3_EXT_METHOD *method,
+    [[maybe_unused]] X509V3_CTX *ctx, const char *str)
+{
+    ASN1_OCTET_STRING *oct;
+    long length;
+
+    if ((oct = ASN1_OCTET_STRING_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_skid.c", 40, "s2i_ASN1_OCTET_STRING"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    if ((oct->data = OPENSSL_hexstr2buf(str, &length)) == nullptr) {
+        ASN1_OCTET_STRING_free(oct);
+        return nullptr;
+    }
+
+    oct->length = length;
+
+    return oct;
+}
+
+extern "C" ASN1_OCTET_STRING *ossl_x509_pubkey_hash(X509_PUBKEY *pubkey)
+{
+    ASN1_OCTET_STRING *oct;
+    const unsigned char *pk;
+    int pklen;
+    unsigned char pkey_dig[64];
+    unsigned int diglen;
+    const char *propq;
+    OSSL_LIB_CTX *libctx;
+    EVP_MD *md;
+
+    if (pubkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_skid.c", 66, "ossl_x509_pubkey_hash"),          ERR_set_error)((34), (114), nullptr);
+        return nullptr;
+    }
+    if (!ossl_x509_PUBKEY_get0_libctx(&libctx, &propq, pubkey))
+        return nullptr;
+    if ((md = EVP_MD_fetch(libctx, "SHA1", propq)) == nullptr)
+        return nullptr;
+    if ((oct = ASN1_OCTET_STRING_new()) == nullptr) {
+        EVP_MD_free(md);
+        return nullptr;
+    }
+
+    X509_PUBKEY_get0_param(nullptr, &pk, &pklen, nullptr, pubkey);
+    if (EVP_Digest(pk, pklen, pkey_dig, &diglen, md, nullptr)
+        && ASN1_OCTET_STRING_set(oct, pkey_dig, diglen)) {
+        EVP_MD_free(md);
+        return oct;
+    }
+
+    EVP_MD_free(md);
+    ASN1_OCTET_STRING_free(oct);
+    return nullptr;
+}
+
+private ASN1_OCTET_STRING *s2i_skey_id(X509V3_EXT_METHOD *method,
+    X509V3_CTX *ctx, char *str)
+{
+    if (strcmp(str, "none") == 0)
+        return ASN1_OCTET_STRING_new(); /* dummy */
+
+    if (strcmp(str, "hash") != 0)
+        return s2i_ASN1_OCTET_STRING(method, ctx /* not used */, str);
+
+    if (ctx != nullptr && (ctx->flags & 0x1) != 0)
+        return ASN1_OCTET_STRING_new();
+    if (ctx == nullptr
+        || (ctx->subject_cert == nullptr && ctx->subject_req == nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("v3_skid.c", 103, "s2i_skey_id"),          ERR_set_error)((34), (125), nullptr);
+        return nullptr;
+    }
+
+    return ossl_x509_pubkey_hash(ctx->subject_cert != nullptr ? ctx->subject_cert->cert_info.key : ctx->subject_req->req_info.pubkey);
+}

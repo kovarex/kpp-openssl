@@ -1,0 +1,213 @@
+/*
+ * Copyright 1999-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private struct stack_st_ASN1_STRING_TABLE *stable = nullptr;
+
+/*
+ * This is the global mask for the mbstring functions: this is use to mask
+ * out certain types (such as BMPString and UTF8String) because certain
+ * software (e.g. Netscape) has problems with them.
+ */
+
+private unsigned long global_mask = 0x2000;
+
+extern "C" void ASN1_STRING_set_default_mask(unsigned long mask)
+{
+    global_mask = mask;
+}
+
+extern "C" unsigned long ASN1_STRING_get_default_mask(void)
+{
+    return global_mask;
+}
+
+/*-
+ * This function sets the default to various "flavours" of configuration.
+ * based on an ASCII string. Currently this is:
+ * MASK:XXXX : a numerical mask value.
+ * default   : use Printable, IA5, T61, BMP, and UTF8 string types
+ * nombstr   : any string type except variable-sized BMPStrings or UTF8Strings
+ * pkix      : PKIX recommendation in RFC2459
+ * utf8only  : this is the default, use UTF8Strings
+ */
+
+extern "C" int ASN1_STRING_set_default_mask_asc(const char *p)
+{
+    unsigned long mask;
+    char *end;
+
+    if (((strncmp(p, "MASK:" "", sizeof("MASK:") - 1) == 0) ? ((p) += sizeof("MASK:") - 1, 1) : 0)) {
+        if (*p == '\0')
+            return 0;
+        mask = strtoul(p, &end, 0);
+        if (*end)
+            return 0;
+    } else if (strcmp(p, "nombstr") == 0)
+        mask = ~((unsigned long)(0x0800 | 0x2000));
+    else if (strcmp(p, "pkix") == 0)
+        mask = ~((unsigned long)0x0004);
+    else if (strcmp(p, "utf8only") == 0)
+        mask = 0x2000;
+    else if (strcmp(p, "default") == 0)
+        mask = 0xFFFFFFFFL;
+    else
+        return 0;
+    ASN1_STRING_set_default_mask(mask);
+    return 1;
+}
+
+/*
+ * The following function generates an ASN1_STRING based on limits in a
+ * table. Frequently the types and length of an ASN1_STRING are restricted by
+ * a corresponding OID. For example certificates and certificate requests.
+ */
+
+extern "C" ASN1_STRING *ASN1_STRING_set_by_NID(ASN1_STRING **out,
+    const unsigned char *in, int inlen,
+    int inform, int nid)
+{
+    ASN1_STRING_TABLE *tbl;
+    ASN1_STRING *str = nullptr;
+    unsigned long mask;
+    int ret;
+
+    if (out == nullptr)
+        out = &str;
+    tbl = ASN1_STRING_TABLE_get(nid);
+    if (tbl != nullptr) {
+        mask = tbl->mask;
+        if (!(tbl->flags & 0x02))
+            mask &= global_mask;
+        ret = ASN1_mbstring_ncopy(out, in, inlen, inform, mask,
+            tbl->minsize, tbl->maxsize);
+    } else {
+        ret = ASN1_mbstring_copy(out, in, inlen, inform,
+            (0x0002 | 0x0004 | 0x0800 | 0x2000) & global_mask);
+    }
+    if (ret <= 0)
+        return nullptr;
+    return *out;
+}
+
+/*
+ * Now the tables and helper functions for the string table:
+ */
+
+private int sk_table_cmp(const ASN1_STRING_TABLE *const *a,
+    const ASN1_STRING_TABLE *const *b) { return (*a)->nid - (*b)->nid; }
+private int table_cmp(const ASN1_STRING_TABLE *a, const ASN1_STRING_TABLE *b) { return a->nid - b->nid; }
+
+private int table_cmp_BSEARCH_CMP_FN(const void *a_, const void *b_)
+{
+  const ASN1_STRING_TABLE *a = (const ASN1_STRING_TABLE*)a_;
+  const ASN1_STRING_TABLE *b = (const ASN1_STRING_TABLE*)b_;
+  return table_cmp(a, b);
+}
+
+private ASN1_STRING_TABLE *OBJ_bsearch_table(ASN1_STRING_TABLE *key, const ASN1_STRING_TABLE *base, int num)
+{
+  return (ASN1_STRING_TABLE *)OBJ_bsearch_(key, base, num, sizeof(ASN1_STRING_TABLE), table_cmp_BSEARCH_CMP_FN);
+}
+
+extern "C" ASN1_STRING_TABLE *ASN1_STRING_TABLE_get(int nid)
+{
+    int idx;
+    ASN1_STRING_TABLE fnd;
+
+    /* "stable" can be impacted by config, so load the config file first */
+    OPENSSL_init_crypto(0x00000040L, nullptr);
+
+    fnd.nid = nid;
+    if (stable != nullptr) {
+        /* Ideally, this would be done under lock */
+        OPENSSL_sk_sort(ossl_check_ASN1_STRING_TABLE_sk_type(stable));
+        idx = OPENSSL_sk_find(ossl_check_ASN1_STRING_TABLE_sk_type(stable), ossl_check_ASN1_STRING_TABLE_type(&fnd));
+        if (idx >= 0)
+            return ((ASN1_STRING_TABLE *)OPENSSL_sk_value(ossl_check_const_ASN1_STRING_TABLE_sk_type(stable), (idx)));
+    }
+    return OBJ_bsearch_table(&fnd, tbl_standard, (sizeof(tbl_standard) / sizeof((tbl_standard)[0])));
+}
+
+/*
+ * Return a string table pointer which can be modified: either directly from
+ * table or a copy of an internal value added to the table.
+ */
+
+private ASN1_STRING_TABLE *stable_get(int nid)
+{
+    ASN1_STRING_TABLE *tmp, *rv;
+
+    /* Always need a string table so allocate one if NULL */
+    if (stable == nullptr) {
+        stable = ((struct stack_st_ASN1_STRING_TABLE *)OPENSSL_sk_new(ossl_check_ASN1_STRING_TABLE_compfunc_type(sk_table_cmp)));
+        if (stable == nullptr)
+            return nullptr;
+    }
+    tmp = ASN1_STRING_TABLE_get(nid);
+    if (tmp != nullptr && tmp->flags & 0x01)
+        return tmp;
+    if ((rv = (ASN1_STRING_TABLE*)CRYPTO_zalloc(sizeof(*rv), "a_strnid.c", 166)) == nullptr)
+        return nullptr;
+    if (!OPENSSL_sk_push(ossl_check_ASN1_STRING_TABLE_sk_type(stable), ossl_check_ASN1_STRING_TABLE_type(rv))) {
+        CRYPTO_free(rv, "a_strnid.c", 169);
+        return nullptr;
+    }
+    if (tmp != nullptr) {
+        rv->nid = tmp->nid;
+        rv->minsize = tmp->minsize;
+        rv->maxsize = tmp->maxsize;
+        rv->mask = tmp->mask;
+        rv->flags = tmp->flags | 0x01;
+    } else {
+        rv->nid = nid;
+        rv->minsize = -1;
+        rv->maxsize = -1;
+        rv->flags = 0x01;
+    }
+    return rv;
+}
+
+extern "C" int ASN1_STRING_TABLE_add(int nid,
+               long minsize, long maxsize, unsigned long mask,
+               unsigned long flags)
+{
+    ASN1_STRING_TABLE *tmp;
+
+    tmp = stable_get(nid);
+    if (tmp == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("a_strnid.c", 195, "ASN1_STRING_TABLE_add"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    if (minsize >= 0)
+        tmp->minsize = minsize;
+    if (maxsize >= 0)
+        tmp->maxsize = maxsize;
+    if (mask)
+        tmp->mask = mask;
+    if (flags)
+        tmp->flags = 0x01 | flags;
+    return 1;
+}
+
+extern "C" void ASN1_STRING_TABLE_cleanup(void)
+{
+    struct stack_st_ASN1_STRING_TABLE *tmp;
+
+    tmp = stable;
+    if (tmp == nullptr)
+        return;
+    stable = nullptr;
+    OPENSSL_sk_pop_free(ossl_check_ASN1_STRING_TABLE_sk_type(tmp),ossl_check_ASN1_STRING_TABLE_freefunc_type(st_free));
+}
+
+private void st_free(ASN1_STRING_TABLE *tbl)
+{
+    if (tbl->flags & 0x01)
+        CRYPTO_free(tbl, "a_strnid.c", 223);
+}

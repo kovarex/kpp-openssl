@@ -1,0 +1,946 @@
+/*
+ * Copyright 2011-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Support framework for NIST SP 800-90A DRBG
+ *
+ * See manual page PROV_DRBG(7) for a general overview.
+ *
+ * The OpenSSL model is to have new and free functions, and that new
+ * does all initialization.  That is not the NIST model, which has
+ * instantiation and un-instantiate, and reuse within a new/free
+ * lifecycle.  (No doubt this comes from the desire to support hardware
+ * DRBG, where allocation of resources on something like an HSM is
+ * a much bigger deal than just re-setting an allocated resource.)
+ */
+
+/* NIST SP 800-90A DRBG recommends the use of a personalization string. */
+private const char ossl_pers_string[] = "\x4f\x70\x65\x6e\x53\x53\x4c\x20\x4e\x49\x53\x54\x20\x53\x50\x20\x38\x30\x30\x2d\x39\x30\x41\x20\x44\x52\x42\x47";
+
+/*
+ * We interpret a call to this function as a hint only and ignore it. This
+ * occurs when the EVP layer thinks we should do some locking. In practice
+ * however we manage for ourselves when we take a lock or not on the basis
+ * of whether drbg->lock is present or not.
+ */
+extern "C" int ossl_drbg_lock([[maybe_unused]] void *vctx)
+{
+    return 1;
+}
+
+/* Interpreted as a hint only and ignored as for ossl_drbg_lock() */
+extern "C" void ossl_drbg_unlock(void *vctx)
+{
+}
+
+private int ossl_drbg_lock_parent(PROV_DRBG *drbg)
+{
+    void *parent = drbg->parent;
+
+    if (parent != nullptr
+        && drbg->parent_lock != nullptr
+        && !drbg->parent_lock(parent)) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 70, "ossl_drbg_lock_parent"),          ERR_set_error)((57), (182), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+private void ossl_drbg_unlock_parent(PROV_DRBG *drbg)
+{
+    void *parent = drbg->parent;
+
+    if (parent != nullptr && drbg->parent_unlock != nullptr)
+        drbg->parent_unlock(parent);
+}
+
+private int get_parent_strength(PROV_DRBG *drbg, unsigned int *str)
+{
+    OSSL_PARAM params[2] = { { nullptr, 0, nullptr, 0, 0 }, { nullptr, 0, nullptr, 0, 0 } };
+    void *parent = drbg->parent;
+    int res;
+
+    if (drbg->parent_get_ctx_params == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 91, "get_parent_strength"),          ERR_set_error)((57), (199), nullptr);
+        return 0;
+    }
+
+    *params = OSSL_PARAM_construct_uint("strength", str);
+    if (!ossl_drbg_lock_parent(drbg)) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 97, "get_parent_strength"),          ERR_set_error)((57), (201), nullptr);
+        return 0;
+    }
+    res = drbg->parent_get_ctx_params(parent, params);
+    ossl_drbg_unlock_parent(drbg);
+    if (!res) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 103, "get_parent_strength"),          ERR_set_error)((57), (199), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+private unsigned int get_parent_reseed_count(PROV_DRBG *drbg)
+{
+    OSSL_PARAM params[2] = { { nullptr, 0, nullptr, 0, 0 }, { nullptr, 0, nullptr, 0, 0 } };
+    void *parent = drbg->parent;
+    unsigned int r = 0;
+
+    *params = OSSL_PARAM_construct_uint("reseed_counter", &r);
+    if (!ossl_drbg_lock_parent(drbg)) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 117, "get_parent_reseed_count"),          ERR_set_error)((57), (201), nullptr);
+        goto err;
+    }
+    if (!drbg->parent_get_ctx_params(parent, params))
+        r = 0;
+    ossl_drbg_unlock_parent(drbg);
+    return r;
+
+err:
+    r = __atomic_load_n((&drbg->reseed_counter), __ATOMIC_RELAXED) - 2;
+    if (r == 0)
+        r = UINT_MAX;
+    return r;
+}
+
+/*
+ * Implements the get_entropy() callback
+ *
+ * If the DRBG has a parent, then the required amount of entropy input
+ * is fetched using the parent's ossl_prov_drbg_generate().
+ *
+ * Otherwise, the entropy is polled from the system entropy sources
+ * using ossl_pool_acquire_entropy().
+ *
+ * If a random pool has been added to the DRBG using RAND_add(), then
+ * its entropy will be used up first.
+ */
+extern "C" size_t ossl_drbg_get_seed(void *vdrbg, unsigned char **pout,
+    int entropy, size_t min_len,
+    size_t max_len, int prediction_resistance,
+    [[maybe_unused]] const unsigned char *adin, [[maybe_unused]] size_t adin_len)
+{
+    PROV_DRBG *drbg = (PROV_DRBG *)vdrbg;
+    size_t bytes_needed;
+    unsigned char *buffer;
+
+    /* Figure out how many bytes we need */
+    bytes_needed = entropy >= 0 ? (entropy + 7) / 8 : 0;
+    if (bytes_needed < min_len)
+        bytes_needed = min_len;
+    if (bytes_needed > max_len)
+        bytes_needed = max_len;
+
+    /* Allocate storage */
+    buffer = (unsigned char*)CRYPTO_secure_malloc(bytes_needed, "drbg.c", 161);
+    if (buffer == nullptr)
+        return 0;
+
+    /*
+     * Get random data.  Include our DRBG address as
+     * additional input, in order to provide a distinction between
+     * different DRBG child instances.
+     *
+     * Note: using the sizeof() operator on a pointer triggers
+     *       a warning in some static code analyzers, but it's
+     *       intentional and correct here.
+     */
+    if (!ossl_prov_drbg_generate(drbg, buffer, bytes_needed,
+            drbg->strength, prediction_resistance,
+            (unsigned char *)&drbg, sizeof(drbg))) {
+        CRYPTO_secure_clear_free(buffer, bytes_needed, "drbg.c", 177);
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 178, "ossl_drbg_get_seed"),          ERR_set_error)((57), (191), nullptr);
+        return 0;
+    }
+    *pout = buffer;
+    return bytes_needed;
+}
+
+/* Implements the cleanup_entropy() callback */
+extern "C" void ossl_drbg_clear_seed( [[maybe_unused]] void *vdrbg,
+    unsigned char *out, size_t outlen) { CRYPTO_secure_clear_free(out, outlen, "drbg.c", 189); }
+
+size_t get_entropy(PROV_DRBG *drbg, unsigned char **pout, int entropy,
+    size_t min_len, size_t max_len,
+    int prediction_resistance)
+{
+    size_t bytes;
+    unsigned int p_str;
+
+    if (drbg->parent == nullptr)
+        /*
+         * In normal use (i.e. OpenSSL's own uses), this is never called.
+         * This remains purely for legacy reasons.
+         */
+        return ossl_prov_get_entropy(drbg->provctx, pout, entropy, min_len,
+            max_len);
+
+    if (drbg->parent_get_seed == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 208, "get_entropy"),          ERR_set_error)((57), (187), nullptr);
+        return 0;
+    }
+    if (!get_parent_strength(drbg, &p_str))
+        return 0;
+    if (drbg->strength > p_str) {
+        /*
+         * We currently don't support the algorithm from NIST SP 800-90C
+         * 10.1.2 to use a weaker DRBG as source
+         */
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 218, "get_entropy"),          ERR_set_error)((57), (194), nullptr);
+        return 0;
+    }
+
+    /*
+     * Our lock is already held, but we need to lock our parent before
+     * generating bits from it.  Note: taking the lock will be a no-op
+     * if locking is not required (while drbg->parent->lock == NULL).
+     */
+    if (!ossl_drbg_lock_parent(drbg))
+        return 0;
+    /*
+     * Get random data from parent.  Include our DRBG address as
+     * additional input, in order to provide a distinction between
+     * different DRBG child instances.
+     *
+     * Note: using the sizeof() operator on a pointer triggers
+     *       a warning in some static code analyzers, but it's
+     *       intentional and correct here.
+     */
+    bytes = drbg->parent_get_seed(drbg->parent, pout,
+        entropy > 0 ? entropy : (int)drbg->strength,
+        min_len, max_len, prediction_resistance,
+        (unsigned char *)&drbg, sizeof(drbg));
+    ossl_drbg_unlock_parent(drbg);
+    return bytes;
+}
+
+void cleanup_entropy(PROV_DRBG *drbg, unsigned char *out, size_t outlen)
+{
+    if (drbg->parent == nullptr) {
+        ossl_prov_cleanup_entropy(drbg->provctx, out, outlen);
+    } else if (drbg->parent_clear_seed != nullptr) {
+        if (!ossl_drbg_lock_parent(drbg))
+            return;
+        drbg->parent_clear_seed(drbg->parent, out, outlen);
+        ossl_drbg_unlock_parent(drbg);
+    }
+}
+
+private typedef struct prov_drbg_nonce_global_st {
+    CRYPTO_RWLOCK *rand_nonce_lock;
+    int rand_nonce_count;
+} PROV_DRBG_NONCE_GLOBAL;
+
+/*
+ * drbg_ossl_ctx_new() calls drgb_setup() which calls rand_drbg_get_nonce()
+ * which needs to get the rand_nonce_lock out of the OSSL_LIB_CTX...but since
+ * drbg_ossl_ctx_new() hasn't finished running yet we need the rand_nonce_lock
+ * to be in a different global data object. Otherwise we will go into an
+ * infinite recursion loop.
+ */
+extern "C" void *ossl_prov_drbg_nonce_ctx_new([[maybe_unused]] OSSL_LIB_CTX *libctx)
+{
+    PROV_DRBG_NONCE_GLOBAL *dngbl = (PROV_DRBG_NONCE_GLOBAL*)CRYPTO_zalloc(sizeof(*dngbl), "drbg.c", 273);
+
+    if (dngbl == nullptr)
+        return nullptr;
+
+    dngbl->rand_nonce_lock = CRYPTO_THREAD_lock_new();
+    if (dngbl->rand_nonce_lock == nullptr) {
+        CRYPTO_free(dngbl, "drbg.c", 280);
+        return nullptr;
+    }
+
+    return dngbl;
+}
+
+extern "C" void ossl_prov_drbg_nonce_ctx_free(void *vdngbl)
+{
+    PROV_DRBG_NONCE_GLOBAL *dngbl = (PROV_DRBG_NONCE_GLOBAL*)vdngbl;
+
+    if (dngbl == nullptr)
+        return;
+
+    CRYPTO_THREAD_lock_free(dngbl->rand_nonce_lock);
+
+    CRYPTO_free(dngbl, "drbg.c", 296);
+}
+
+/* Get a nonce from the operating system */
+private size_t prov_drbg_get_nonce(PROV_DRBG *drbg, unsigned char **pout,
+    size_t min_len, size_t max_len)
+{
+    size_t ret = 0, n;
+    unsigned char *buf = nullptr;
+    OSSL_LIB_CTX *libctx = ossl_prov_ctx_get0_libctx(drbg->provctx);
+    PROV_DRBG_NONCE_GLOBAL *dngbl
+        = (PROV_DRBG_NONCE_GLOBAL*)ossl_lib_ctx_get_data(libctx, 6);
+    struct {
+        void *drbg;
+        int count;
+    } data;
+
+    if (dngbl == nullptr)
+        return 0;
+
+    if (drbg->parent != nullptr && drbg->parent_nonce != nullptr) {
+        n = drbg->parent_nonce(drbg->parent, nullptr, 0, drbg->min_noncelen,
+            drbg->max_noncelen);
+        if (n > 0 && (buf = (unsigned char*)CRYPTO_malloc(n, "drbg.c", 319)) != nullptr) {
+            ret = drbg->parent_nonce(drbg->parent, buf, 0,
+                drbg->min_noncelen, drbg->max_noncelen);
+            if (ret == n) {
+                *pout = buf;
+                return ret;
+            }
+            CRYPTO_free(buf, "drbg.c", 326);
+        }
+    }
+
+    /* Use the built in nonce source plus some of our specifics */
+    memset(&data, 0, sizeof(data));
+    data.drbg = drbg;
+    if (!CRYPTO_atomic_add(&dngbl->rand_nonce_count, 1, &data.count,
+            dngbl->rand_nonce_lock))
+        return 0;
+    return ossl_prov_get_nonce(drbg->provctx, pout, min_len, max_len,
+        &data, sizeof(data));
+}
+
+/*
+ * Instantiate |drbg|, after it has been initialized.  Use |pers| and
+ * |perslen| as prediction-resistance input.
+ *
+ * Requires that drbg->lock is already locked for write, if non-null.
+ *
+ * Returns 1 on success, 0 on failure.
+ */
+extern "C" int ossl_prov_drbg_instantiate(PROV_DRBG *drbg, unsigned int strength,
+               int prediction_resistance,
+               const unsigned char *pers, size_t perslen)
+{
+    unsigned char *nonce = nullptr, *entropy = nullptr;
+    size_t noncelen = 0, entropylen = 0;
+    size_t min_entropy, min_entropylen, max_entropylen;
+
+    if (strength > drbg->strength) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 358, "ossl_prov_drbg_instantiate"),          ERR_set_error)((57), (181), nullptr);
+        goto end;
+    }
+    min_entropy = drbg->strength;
+    min_entropylen = drbg->min_entropylen;
+    max_entropylen = drbg->max_entropylen;
+
+    if (pers == nullptr) {
+        pers = (const unsigned char *)ossl_pers_string;
+        perslen = sizeof(ossl_pers_string);
+    }
+    if (perslen > drbg->max_perslen) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 370, "ossl_prov_drbg_instantiate"),          ERR_set_error)((57), (195), nullptr);
+        goto end;
+    }
+
+    if (drbg->state != 0) {
+        if (drbg->state == 2)
+            (ERR_new(),                                                           ERR_set_debug("drbg.c", 376, "ossl_prov_drbg_instantiate"),          ERR_set_error)((57), (192), nullptr);
+        else
+            (ERR_new(),                                                           ERR_set_debug("drbg.c", 378, "ossl_prov_drbg_instantiate"),          ERR_set_error)((57), (185), nullptr);
+        goto end;
+    }
+
+    drbg->state = (DRBG_STATUS)2;
+
+    if (drbg->min_noncelen > 0) {
+        if (drbg->parent_nonce != nullptr) {
+            noncelen = drbg->parent_nonce(drbg->parent, nullptr, drbg->strength,
+                drbg->min_noncelen,
+                drbg->max_noncelen);
+            if (noncelen == 0) {
+                (ERR_new(),                                                           ERR_set_debug("drbg.c", 390, "ossl_prov_drbg_instantiate"),          ERR_set_error)((57), (190), nullptr);
+                goto end;
+            }
+            nonce = (unsigned char*)CRYPTO_malloc(noncelen, "drbg.c", 393);
+            if (nonce == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("drbg.c", 395, "ossl_prov_drbg_instantiate"),          ERR_set_error)((57), (190), nullptr);
+                goto end;
+            }
+            if (noncelen != drbg->parent_nonce(drbg->parent, nonce, drbg->strength, drbg->min_noncelen, drbg->max_noncelen)) {
+                (ERR_new(),                                                           ERR_set_debug("drbg.c", 399, "ossl_prov_drbg_instantiate"),          ERR_set_error)((57), (190), nullptr);
+                goto end;
+            }
+        } else if (drbg->parent != nullptr) {
+            /*
+             * NIST SP800-90Ar1 section 9.1 says you can combine getting
+             * the entropy and nonce in 1 call by increasing the entropy
+             * by 50% and increasing the minimum length to accommodate
+             * the length of the nonce. We do this in case a nonce is
+             * required and there is no parental nonce capability.
+             */
+            min_entropy += drbg->strength / 2;
+            min_entropylen += drbg->min_noncelen;
+            max_entropylen += drbg->max_noncelen;
+        }
+        else { /* parent == NULL */
+            noncelen = prov_drbg_get_nonce(drbg, &nonce, drbg->min_noncelen,
+                drbg->max_noncelen);
+            if (noncelen < drbg->min_noncelen
+                || noncelen > drbg->max_noncelen) {
+                (ERR_new(),                                                           ERR_set_debug("drbg.c", 422, "ossl_prov_drbg_instantiate"),          ERR_set_error)((57), (190), nullptr);
+                goto end;
+            }
+        }
+    }
+
+    drbg->reseed_next_counter = __atomic_load_n((&drbg->reseed_counter), __ATOMIC_RELAXED);
+    if (drbg->reseed_next_counter) {
+        drbg->reseed_next_counter++;
+        if (!drbg->reseed_next_counter)
+            drbg->reseed_next_counter = 1;
+    }
+
+    entropylen = get_entropy(drbg, &entropy, min_entropy,
+        min_entropylen, max_entropylen,
+        prediction_resistance);
+    if (entropylen < min_entropylen
+        || entropylen > max_entropylen) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 441, "ossl_prov_drbg_instantiate"),          ERR_set_error)((57), (189), nullptr);
+        goto end;
+    }
+
+    if (!drbg->instantiate(drbg, entropy, entropylen, nonce, noncelen,
+            pers, perslen)) {
+        cleanup_entropy(drbg, entropy, entropylen);
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 448, "ossl_prov_drbg_instantiate"),          ERR_set_error)((57), (188), nullptr);
+        goto end;
+    }
+    cleanup_entropy(drbg, entropy, entropylen);
+
+    drbg->state = (DRBG_STATUS)1;
+    drbg->generate_counter = 1;
+    drbg->reseed_time = time(nullptr);
+    __atomic_store_n((&drbg->reseed_counter), (drbg->reseed_next_counter), __ATOMIC_RELAXED);
+
+end:
+    if (nonce != nullptr)
+        ossl_prov_cleanup_nonce(drbg->provctx, nonce, noncelen);
+    if (drbg->state == 1)
+        return 1;
+    return 0;
+}
+
+/*
+ * Uninstantiate |drbg|. Must be instantiated before it can be used.
+ *
+ * Requires that drbg->lock is already locked for write, if non-null.
+ *
+ * Returns 1 on success, 0 on failure.
+ */
+extern "C" int ossl_prov_drbg_uninstantiate(PROV_DRBG *drbg)
+{
+    drbg->state = (DRBG_STATUS)0;
+    return 1;
+}
+
+private int ossl_prov_drbg_reseed_unlocked(PROV_DRBG *drbg,
+    int prediction_resistance,
+    const unsigned char *ent,
+    size_t ent_len,
+    const unsigned char *adin,
+    size_t adinlen)
+{
+    unsigned char *entropy = nullptr;
+    size_t entropylen = 0;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (drbg->state != 1) {
+        /* try to recover from previous errors */
+        rand_drbg_restart(drbg);
+
+        if (drbg->state == 2) {
+            (ERR_new(),                                                           ERR_set_debug("drbg.c", 497, "ossl_prov_drbg_reseed_unlocked"),          ERR_set_error)((57), (192), nullptr);
+            return 0;
+        }
+        if (drbg->state == 0) {
+            (ERR_new(),                                                           ERR_set_debug("drbg.c", 501, "ossl_prov_drbg_reseed_unlocked"),          ERR_set_error)((57), (193), nullptr);
+            return 0;
+        }
+    }
+
+    if (ent != nullptr) {
+        if (ent_len < drbg->min_entropylen) {
+            (ERR_new(),                                                           ERR_set_debug("drbg.c", 508, "ossl_prov_drbg_reseed_unlocked"),          ERR_set_error)((36), (124), nullptr);
+            drbg->state = (DRBG_STATUS)2;
+            return 0;
+        }
+        if (ent_len > drbg->max_entropylen) {
+            (ERR_new(),                                                           ERR_set_debug("drbg.c", 513, "ossl_prov_drbg_reseed_unlocked"),          ERR_set_error)((36), (106), nullptr);
+            drbg->state = (DRBG_STATUS)2;
+            return 0;
+        }
+    }
+
+    if (adin == nullptr) {
+        adinlen = 0;
+    } else if (adinlen > drbg->max_adinlen) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 522, "ossl_prov_drbg_reseed_unlocked"),          ERR_set_error)((57), (184), nullptr);
+        return 0;
+    }
+
+    drbg->state = (DRBG_STATUS)2;
+
+    drbg->reseed_next_counter = __atomic_load_n((&drbg->reseed_counter), __ATOMIC_RELAXED);
+    if (drbg->reseed_next_counter) {
+        drbg->reseed_next_counter++;
+        if (!drbg->reseed_next_counter)
+            drbg->reseed_next_counter = 1;
+    }
+
+    if (ent != nullptr) {
+        if (!drbg->reseed(drbg, ent, ent_len, adin, adinlen)) {
+            (ERR_new(),                                                           ERR_set_debug("drbg.c", 550, "ossl_prov_drbg_reseed_unlocked"),          ERR_set_error)((57), (204), nullptr);
+            return 0;
+        }
+        /* There isn't much point adding the same additional input twice */
+        adin = nullptr;
+        adinlen = 0;
+    }
+
+    /* Reseed using our sources in addition */
+    entropylen = get_entropy(drbg, &entropy, drbg->strength,
+        drbg->min_entropylen, drbg->max_entropylen,
+        prediction_resistance);
+    if (entropylen < drbg->min_entropylen
+        || entropylen > drbg->max_entropylen) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 565, "ossl_prov_drbg_reseed_unlocked"),          ERR_set_error)((57), (189), nullptr);
+        goto end;
+    }
+
+    if (!drbg->reseed(drbg, entropy, entropylen, adin, adinlen))
+        goto end;
+
+    drbg->state = (DRBG_STATUS)1;
+    drbg->generate_counter = 1;
+    drbg->reseed_time = time(nullptr);
+    __atomic_store_n((&drbg->reseed_counter), (drbg->reseed_next_counter), __ATOMIC_RELAXED);
+    if (drbg->parent != nullptr)
+        drbg->parent_reseed_counter = get_parent_reseed_count(drbg);
+
+end:
+    cleanup_entropy(drbg, entropy, entropylen);
+    if (drbg->state == 1)
+        return 1;
+    return 0;
+}
+
+/*
+ * Reseed |drbg|, mixing in the specified data
+ *
+ * Acquires the drbg->lock for writing, if non-null.
+ *
+ * Returns 1 on success, 0 on failure.
+ */
+extern "C" int ossl_prov_drbg_reseed(PROV_DRBG *drbg, int prediction_resistance,
+               const unsigned char *ent, size_t ent_len,
+               const unsigned char *adin, size_t adinlen)
+{
+    int ret;
+
+    if (drbg->lock != nullptr && !CRYPTO_THREAD_write_lock(drbg->lock))
+        return 0;
+
+    ret = ossl_prov_drbg_reseed_unlocked(drbg, prediction_resistance, ent,
+        ent_len, adin, adinlen);
+
+    if (drbg->lock != nullptr)
+        CRYPTO_THREAD_unlock(drbg->lock);
+
+    return ret;
+}
+
+/*
+ * Generate |outlen| bytes into the buffer at |out|.  Reseed if we need
+ * to or if |prediction_resistance| is set.  Additional input can be
+ * sent in |adin| and |adinlen|.
+ *
+ * Acquires the drbg->lock for writing if available
+ *
+ * Returns 1 on success, 0 on failure.
+ *
+ */
+extern "C" int ossl_prov_drbg_generate(PROV_DRBG *drbg, unsigned char *out, size_t outlen,
+               unsigned int strength, int prediction_resistance,
+               const unsigned char *adin, size_t adinlen)
+{
+    int fork_id;
+    int reseed_required = 0;
+    int ret = 0;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (drbg->lock != nullptr && !CRYPTO_THREAD_write_lock(drbg->lock))
+        return 0;
+
+    if (drbg->state != 1) {
+        /* try to recover from previous errors */
+        rand_drbg_restart(drbg);
+
+        if (drbg->state == 2) {
+            (ERR_new(),                                                           ERR_set_debug("drbg.c", 640, "ossl_prov_drbg_generate"),          ERR_set_error)((57), (192), nullptr);
+            goto err;
+        }
+        if (drbg->state == 0) {
+            (ERR_new(),                                                           ERR_set_debug("drbg.c", 644, "ossl_prov_drbg_generate"),          ERR_set_error)((57), (193), nullptr);
+            goto err;
+        }
+    }
+    if (strength > drbg->strength) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 649, "ossl_prov_drbg_generate"),          ERR_set_error)((57), (181), nullptr);
+        goto err;
+    }
+
+    if (outlen > drbg->max_request) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 654, "ossl_prov_drbg_generate"),          ERR_set_error)((57), (196), nullptr);
+        goto err;
+    }
+    if (adinlen > drbg->max_adinlen) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 658, "ossl_prov_drbg_generate"),          ERR_set_error)((57), (184), nullptr);
+        goto err;
+    }
+
+    fork_id = openssl_get_fork_id();
+
+    if (drbg->fork_id != fork_id) {
+        drbg->fork_id = fork_id;
+        reseed_required = 1;
+    }
+
+    if (drbg->reseed_interval > 0) {
+        if (drbg->generate_counter >= drbg->reseed_interval)
+            reseed_required = 1;
+    }
+    if (drbg->reseed_time_interval > 0) {
+        time_t now = time(nullptr);
+        if (now < drbg->reseed_time
+            || now - drbg->reseed_time >= drbg->reseed_time_interval)
+            reseed_required = 1;
+    }
+    if (drbg->parent != nullptr
+        && get_parent_reseed_count(drbg) != drbg->parent_reseed_counter)
+        reseed_required = 1;
+
+    if (reseed_required || prediction_resistance) {
+        if (!ossl_prov_drbg_reseed_unlocked(drbg, prediction_resistance, nullptr,
+                0, adin, adinlen)) {
+            (ERR_new(),                                                           ERR_set_debug("drbg.c", 686, "ossl_prov_drbg_generate"),          ERR_set_error)((57), (197), nullptr);
+            goto err;
+        }
+        adin = nullptr;
+        adinlen = 0;
+    }
+
+    if (!drbg->generate(drbg, out, outlen, adin, adinlen)) {
+        drbg->state = (DRBG_STATUS)2;
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 695, "ossl_prov_drbg_generate"),          ERR_set_error)((57), (191), nullptr);
+        goto err;
+    }
+
+    drbg->generate_counter++;
+
+    ret = 1;
+err:
+    if (drbg->lock != nullptr)
+        CRYPTO_THREAD_unlock(drbg->lock);
+
+    return ret;
+}
+
+/*
+ * Restart |drbg|, using the specified entropy or additional input
+ *
+ * Tries its best to get the drbg instantiated by all means,
+ * regardless of its current state.
+ *
+ * Optionally, a |buffer| of |len| random bytes can be passed,
+ * which is assumed to contain at least |entropy| bits of entropy.
+ *
+ * If |entropy| > 0, the buffer content is used as entropy input.
+ *
+ * If |entropy| == 0, the buffer content is used as additional input
+ *
+ * Returns 1 on success, 0 on failure.
+ *
+ * This function is used internally only.
+ */
+private int rand_drbg_restart(PROV_DRBG *drbg)
+{
+    /* repair error state */
+    if (drbg->state == 2)
+        drbg->uninstantiate(drbg);
+
+    /* repair uninitialized state */
+    if (drbg->state == 0)
+        /* reinstantiate drbg */
+        ossl_prov_drbg_instantiate(drbg, drbg->strength, 0, nullptr, 0);
+
+    return drbg->state == 1;
+}
+
+/* Provider support from here down */
+private const OSSL_DISPATCH *find_call(const OSSL_DISPATCH *dispatch,
+    int function)
+{
+    if (dispatch != nullptr)
+        while (dispatch->function_id != 0) {
+            if (dispatch->function_id == function)
+                return dispatch;
+            dispatch++;
+        }
+    return nullptr;
+}
+
+extern "C" int ossl_drbg_enable_locking(void *vctx)
+{
+    PROV_DRBG *drbg = (PROV_DRBG*)vctx;
+
+    if (drbg != nullptr && drbg->lock == nullptr) {
+        if (drbg->parent_enable_locking != nullptr)
+            if (!drbg->parent_enable_locking(drbg->parent)) {
+                (ERR_new(),                                                           ERR_set_debug("drbg.c", 760, "ossl_drbg_enable_locking"),          ERR_set_error)((57), (182), nullptr);
+                return 0;
+            }
+        drbg->lock = CRYPTO_THREAD_lock_new();
+        if (drbg->lock == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("drbg.c", 765, "ossl_drbg_enable_locking"),          ERR_set_error)((57), (180), nullptr);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * Allocate memory and initialize a new DRBG. The DRBG is allocated on
+ * the secure heap if |secure| is nonzero and the secure heap is enabled.
+ * The |parent|, if not NULL, will be used as random source for reseeding.
+ * This also requires the parent's provider context and the parent's lock.
+ *
+ * Returns a pointer to the new DRBG instance on success, NULL on failure.
+ */
+extern "C" PROV_DRBG *ossl_rand_drbg_new(void *provctx, void *parent, const OSSL_DISPATCH *p_dispatch,
+    int (*dnew)(PROV_DRBG *ctx),
+    void (*dfree)(void *vctx),
+    int (*instantiate)(PROV_DRBG *drbg,
+        const unsigned char *entropy, size_t entropylen,
+        const unsigned char *nonce, size_t noncelen,
+        const unsigned char *pers, size_t perslen),
+    int (*uninstantiate)(PROV_DRBG *ctx),
+    int (*reseed)(PROV_DRBG *drbg, const unsigned char *ent, size_t ent_len,
+        const unsigned char *adin, size_t adin_len),
+    int (*generate)(PROV_DRBG *, unsigned char *out, size_t outlen,
+        const unsigned char *adin, size_t adin_len))
+{
+    PROV_DRBG *drbg;
+    unsigned int p_str;
+    const OSSL_DISPATCH *pfunc;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    drbg = (PROV_DRBG*)CRYPTO_zalloc(sizeof(*drbg), "drbg.c", 800);
+    if (drbg == nullptr)
+        return nullptr;
+
+    drbg->provctx = (PROV_CTX*)provctx;
+    drbg->instantiate = instantiate;
+    drbg->uninstantiate = uninstantiate;
+    drbg->reseed = reseed;
+    drbg->generate = generate;
+    drbg->fork_id = openssl_get_fork_id();
+
+    /* Extract parent's functions */
+    drbg->parent = parent;
+    if ((pfunc = find_call(p_dispatch, 8)) != nullptr)
+        drbg->parent_enable_locking = OSSL_FUNC_rand_enable_locking(pfunc);
+    if ((pfunc = find_call(p_dispatch, 9)) != nullptr)
+        drbg->parent_lock = OSSL_FUNC_rand_lock(pfunc);
+    if ((pfunc = find_call(p_dispatch, 10)) != nullptr)
+        drbg->parent_unlock = OSSL_FUNC_rand_unlock(pfunc);
+    if ((pfunc = find_call(p_dispatch, 15)) != nullptr)
+        drbg->parent_get_ctx_params = OSSL_FUNC_rand_get_ctx_params(pfunc);
+    if ((pfunc = find_call(p_dispatch, 7)) != nullptr)
+        drbg->parent_nonce = OSSL_FUNC_rand_nonce(pfunc);
+    if ((pfunc = find_call(p_dispatch, 18)) != nullptr)
+        drbg->parent_get_seed = OSSL_FUNC_rand_get_seed(pfunc);
+    if ((pfunc = find_call(p_dispatch, 19)) != nullptr)
+        drbg->parent_clear_seed = OSSL_FUNC_rand_clear_seed(pfunc);
+
+    /* Set some default maximums up */
+    drbg->max_entropylen = INT32_MAX;
+    drbg->max_noncelen = INT32_MAX;
+    drbg->max_perslen = INT32_MAX;
+    drbg->max_adinlen = INT32_MAX;
+    drbg->generate_counter = 1;
+    drbg->reseed_counter = 1;
+    drbg->reseed_interval = (1 << 8);
+    drbg->reseed_time_interval = (60 * 60);
+
+    if (!dnew(drbg))
+        goto err;
+
+    if (parent != nullptr) {
+        if (!get_parent_strength(drbg, &p_str))
+            goto err;
+        if (drbg->strength > p_str) {
+            /*
+             * We currently don't support the algorithm from NIST SP 800-90C
+             * 10.1.2 to use a weaker DRBG as source
+             */
+            (ERR_new(),                                                           ERR_set_debug("drbg.c", 849, "ossl_rand_drbg_new"),          ERR_set_error)((57), (194), nullptr);
+            goto err;
+        }
+    }
+    return drbg;
+
+err:
+    dfree(drbg);
+    return nullptr;
+}
+
+extern "C" void ossl_rand_drbg_free(PROV_DRBG *drbg)
+{
+    if (drbg == nullptr)
+        return;
+
+    CRYPTO_THREAD_lock_free(drbg->lock);
+    CRYPTO_free(drbg, "drbg.c", 870);
+}
+
+/*
+ * Helper function called by internal DRBG implementations. Assumes that at
+ * least a read lock has been taken on drbg->lock
+ */
+extern "C" int ossl_drbg_get_ctx_params(PROV_DRBG *drbg, OSSL_PARAM *params)
+{
+    OSSL_PARAM *p;
+
+    p = OSSL_PARAM_locate(params, "state");
+    if (p != nullptr && !OSSL_PARAM_set_int(p, drbg->state))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "strength");
+    if (p != nullptr && !OSSL_PARAM_set_int(p, drbg->strength))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "min_entropylen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, drbg->min_entropylen))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "max_entropylen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, drbg->max_entropylen))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "min_noncelen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, drbg->min_noncelen))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "max_noncelen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, drbg->max_noncelen))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "max_perslen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, drbg->max_perslen))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "max_adinlen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, drbg->max_adinlen))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "reseed_requests");
+    if (p != nullptr && !OSSL_PARAM_set_uint(p, drbg->reseed_interval))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "reseed_time");
+    if (p != nullptr && !OSSL_PARAM_set_time_t(p, drbg->reseed_time))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "reseed_time_interval");
+    if (p != nullptr && !OSSL_PARAM_set_time_t(p, drbg->reseed_time_interval))
+        return 0;
+    if (!1)
+        return 0;
+    return 1;
+}
+
+/*
+ * Helper function to get certain params that require no lock to obtain. Sets
+ * *complete to 1 if all the params were processed, or 0 otherwise
+ */
+extern "C" int ossl_drbg_get_ctx_params_no_lock(PROV_DRBG *drbg, OSSL_PARAM *params,
+               int *complete)
+{
+    size_t cnt = 0;
+    OSSL_PARAM *p;
+
+    /* This value never changes once set */
+    p = OSSL_PARAM_locate(params, "max_request");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_set_size_t(p, drbg->max_request))
+            return 0;
+        cnt++;
+    }
+
+    /*
+     * Can be changed by multiple threads, but we tolerate inaccuracies in this
+     * value.
+     */
+    p = OSSL_PARAM_locate(params, "reseed_counter");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_set_uint(p, __atomic_load_n((&drbg->reseed_counter), __ATOMIC_RELAXED)))
+            return 0;
+        cnt++;
+    }
+
+    if (params[cnt].key == nullptr)
+        *complete = 1;
+    else
+        *complete = 0;
+
+    return 1;
+}
+
+extern "C" int ossl_drbg_set_ctx_params(PROV_DRBG *drbg, const OSSL_PARAM *params)
+{
+    const OSSL_PARAM *p;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    p = OSSL_PARAM_locate_const(params, "reseed_requests");
+    if (p != nullptr && !OSSL_PARAM_get_uint(p, &drbg->reseed_interval))
+        return 0;
+
+    p = OSSL_PARAM_locate_const(params, "reseed_time_interval");
+    if (p != nullptr && !OSSL_PARAM_get_time_t(p, &drbg->reseed_time_interval))
+        return 0;
+
+    return 1;
+}
+
+/* Confirm digest is allowed to be used with a DRBG */
+extern "C" int ossl_drbg_verify_digest([[maybe_unused]] PROV_DRBG *drbg, [[maybe_unused]] OSSL_LIB_CTX *libctx,
+               const EVP_MD *md)
+{
+    /* Outside of FIPS, any digests that are not XOF are allowed */
+    if (EVP_MD_xof(md)) {
+        (ERR_new(),                                                           ERR_set_debug("drbg.c", 1023, "ossl_drbg_verify_digest"),          ERR_set_error)((57), (183), nullptr);
+        return 0;
+    }
+    return 1;
+}

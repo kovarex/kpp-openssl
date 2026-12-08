@@ -1,0 +1,708 @@
+/*
+ * Copyright 2004-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * If the maximum number of nodes in the policy tree isn't defined, set it to
+ * a generous default of 1000 nodes.
+ *
+ * Defining this to be zero means unlimited policy tree growth which opens the
+ * door on CVE-2023-0464.
+ */
+private const auto OPENSSL_POLICY_TREE_NODES_MAX = 1000;
+
+private void expected_print(BIO *channel,
+    X509_POLICY_LEVEL *lev, X509_POLICY_NODE *node,
+    [[maybe_unused]] int indent)
+{
+    if ((lev->flags & 0x400)
+        || !(node->data->flags & 0x3))
+        BIO_puts(channel, "  Not Mapped\n");
+    else {
+        int i;
+
+        struct stack_st_ASN1_OBJECT *pset = node->data->expected_policy_set;
+        ASN1_OBJECT *oid;
+        BIO_puts(channel, "  Expected: ");
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_ASN1_OBJECT_sk_type(pset)); i++) {
+            oid = ((ASN1_OBJECT *)OPENSSL_sk_value(ossl_check_const_ASN1_OBJECT_sk_type(pset), (i)));
+            if (i)
+                BIO_puts(channel, ", ");
+            i2a_ASN1_OBJECT(channel, oid);
+        }
+        BIO_puts(channel, "\n");
+    }
+}
+
+private void tree_print(BIO *channel,
+    char *str, X509_POLICY_TREE *tree,
+    X509_POLICY_LEVEL *curr)
+{
+    X509_POLICY_LEVEL *plev;
+
+    if (!curr)
+        curr = tree->levels + tree->nlevel;
+    else
+        curr++;
+
+    BIO_printf(channel, "Level print after %s\n", str);
+    BIO_printf(channel, "Printing Up to Level %ld\n",
+        (long)(curr - tree->levels));
+    for (plev = tree->levels; plev != curr; plev++) {
+        int i;
+
+        BIO_printf(channel, "Level %ld, flags = %x\n",
+            (long)(plev - tree->levels), plev->flags);
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_POLICY_NODE_sk_type(plev->nodes)); i++) {
+            X509_POLICY_NODE *node = ((X509_POLICY_NODE *)OPENSSL_sk_value(ossl_check_const_X509_POLICY_NODE_sk_type(plev->nodes), (i)));
+
+            X509_POLICY_NODE_print(channel, node, 2);
+            expected_print(channel, plev, node, 2);
+            BIO_printf(channel, "  Flags: %x\n", node->data->flags);
+        }
+        if (plev->anyPolicy)
+            X509_POLICY_NODE_print(channel, plev->anyPolicy, 2);
+    }
+}
+
+/*-
+ * Return value: <= 0 on error, or positive bit mask:
+ *
+ * X509_PCY_TREE_VALID: valid tree
+ * X509_PCY_TREE_EMPTY: empty tree (including bare TA case)
+ * X509_PCY_TREE_EXPLICIT: explicit policy required
+ */
+private int tree_init(X509_POLICY_TREE **ptree, struct stack_st_X509 *certs,
+    unsigned int flags)
+{
+    X509_POLICY_TREE *tree;
+    X509_POLICY_LEVEL *level;
+    const X509_POLICY_CACHE *cache;
+    X509_POLICY_DATA *data = nullptr;
+    int ret = 1;
+    int n = OPENSSL_sk_num(ossl_check_const_X509_sk_type(certs)) - 1; /* RFC5280 paths omit the TA */
+    int explicit_policy = (flags & 0x100) ? 0 : n + 1;
+    int any_skip = (flags & 0x200) ? 0 : n + 1;
+    int map_skip = (flags & 0x400) ? 0 : n + 1;
+    int i;
+
+    *ptree = nullptr;
+
+    if (n < 0)
+        return 0;
+    /* Can't do anything with just a trust anchor */
+    if (n == 0)
+        return 2;
+
+    /*
+     * First setup the policy cache in all n non-TA certificates, this will be
+     * used in X509_verify_cert() which will invoke the verify callback for all
+     * certificates with invalid policy extensions.
+     */
+    for (i = n - 1; i >= 0; i--) {
+        X509 *x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(certs), (i)));
+
+        /* Call for side-effect of computing hash and caching extensions */
+        X509_check_purpose(x, -1, 0);
+
+        /* If cache is NULL, likely ENOMEM: return immediately */
+        if (ossl_policy_cache_set(x) == nullptr)
+            return 0;
+    }
+
+    /*
+     * At this point check for invalid policies and required explicit policy.
+     * Note that the explicit_policy counter is a count-down to zero, with the
+     * requirement kicking in if and once it does that.  The counter is
+     * decremented for every non-self-issued certificate in the path, but may
+     * be further reduced by policy constraints in a non-leaf certificate.
+     *
+     * The ultimate policy set is the intersection of all the policies along
+     * the path, if we hit a certificate with an empty policy set, and explicit
+     * policy is required we're done.
+     */
+    for (i = n - 1;
+        i >= 0 && (explicit_policy > 0 || (ret & 2) == 0);
+        i--) {
+        X509 *x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(certs), (i)));
+        uint32_t ex_flags = X509_get_extension_flags(x);
+
+        /* All the policies are already cached, we can return early */
+        if (ex_flags & 0x800)
+            return -1;
+
+        /* Access the cache which we now know exists */
+        cache = ossl_policy_cache_set(x);
+
+        if ((ret & 1) && cache->data == nullptr)
+            ret = 2;
+        if (explicit_policy > 0) {
+            if (!(ex_flags & 0x20))
+                explicit_policy--;
+            if ((cache->explicit_skip >= 0)
+                && (cache->explicit_skip < explicit_policy))
+                explicit_policy = cache->explicit_skip;
+        }
+    }
+
+    if (explicit_policy == 0)
+        ret |= 4;
+    if ((ret & 1) == 0)
+        return ret;
+
+    /* If we get this far initialize the tree */
+    if ((tree = (X509_POLICY_TREE*)CRYPTO_zalloc(sizeof(*tree), "pcy_tree.c", 177)) == nullptr)
+        return 0;
+
+    /* Limit the growth of the tree to mitigate CVE-2023-0464 */
+    tree->node_maximum = OPENSSL_POLICY_TREE_NODES_MAX;
+
+    /*
+     * http://tools.ietf.org/html/rfc5280#section-6.1.2, figure 3.
+     *
+     * The top level is implicitly for the trust anchor with valid expected
+     * policies of anyPolicy.  (RFC 5280 has the TA at depth 0 and the leaf at
+     * depth n, we have the leaf at depth 0 and the TA at depth n).
+     */
+    if ((tree->levels = (X509_POLICY_LEVEL*)CRYPTO_zalloc(sizeof(*tree->levels) * (n + 1), "pcy_tree.c", 190)) == nullptr) {
+        CRYPTO_free(tree, "pcy_tree.c", 191);
+        return 0;
+    }
+    tree->nlevel = n + 1;
+    level = tree->levels;
+    if ((data = ossl_policy_data_new(nullptr,
+             OBJ_nid2obj(746), 0))
+        == nullptr)
+        goto bad_tree;
+    if (ossl_policy_level_add_node(level, data, nullptr, tree, 1) == nullptr) {
+        ossl_policy_data_free(data);
+        goto bad_tree;
+    }
+
+    /*
+     * In this pass initialize all the tree levels and whether anyPolicy and
+     * policy mapping are inhibited at each level.
+     */
+    for (i = n - 1; i >= 0; i--) {
+        X509 *x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(certs), (i)));
+        uint32_t ex_flags = X509_get_extension_flags(x);
+
+        /* Access the cache which we now know exists */
+        cache = ossl_policy_cache_set(x);
+
+        if (!X509_up_ref(x))
+            goto bad_tree;
+
+        (++level)->cert = x;
+
+        if (!cache->anyPolicy)
+            level->flags |= 0x200;
+
+        /* Determine inhibit any and inhibit map flags */
+        if (any_skip == 0) {
+            /*
+             * Any matching allowed only if certificate is self issued and not
+             * the last in the chain.
+             */
+            if (!(ex_flags & 0x20) || (i == 0))
+                level->flags |= 0x200;
+        } else {
+            if (!(ex_flags & 0x20))
+                any_skip--;
+            if ((cache->any_skip >= 0) && (cache->any_skip < any_skip))
+                any_skip = cache->any_skip;
+        }
+
+        if (map_skip == 0)
+            level->flags |= 0x400;
+        else {
+            if (!(ex_flags & 0x20))
+                map_skip--;
+            if ((cache->map_skip >= 0) && (cache->map_skip < map_skip))
+                map_skip = cache->map_skip;
+        }
+    }
+
+    *ptree = tree;
+    return ret;
+
+bad_tree:
+    X509_policy_tree_free(tree);
+    return 0;
+}
+
+/*
+ * Return value: 1 on success, 0 otherwise
+ */
+private int tree_link_matching_nodes(X509_POLICY_LEVEL *curr,
+    X509_POLICY_DATA *data,
+    X509_POLICY_TREE *tree)
+{
+    X509_POLICY_LEVEL *last = curr - 1;
+    int i, matched = 0;
+
+    /* Iterate through all in nodes linking matches */
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_POLICY_NODE_sk_type(last->nodes)); i++) {
+        X509_POLICY_NODE *node = ((X509_POLICY_NODE *)OPENSSL_sk_value(ossl_check_const_X509_POLICY_NODE_sk_type(last->nodes), (i)));
+
+        if (ossl_policy_node_match(last, node, data->valid_policy)) {
+            if (ossl_policy_level_add_node(curr, data, node, tree, 0) == nullptr)
+                return 0;
+            matched = 1;
+        }
+    }
+    if (!matched && last->anyPolicy) {
+        if (ossl_policy_level_add_node(curr, data, last->anyPolicy, tree, 0) == nullptr)
+            return 0;
+    }
+    return 1;
+}
+
+/*
+ * This corresponds to RFC3280 6.1.3(d)(1): link any data from
+ * CertificatePolicies onto matching parent or anyPolicy if no match.
+ *
+ * Return value: 1 on success, 0 otherwise.
+ */
+private int tree_link_nodes(X509_POLICY_LEVEL *curr,
+    const X509_POLICY_CACHE *cache,
+    X509_POLICY_TREE *tree)
+{
+    int i;
+
+    for (i = 0; i < sk_X509_POLICY_DATA_num(cache->data); i++) {
+        X509_POLICY_DATA *data = sk_X509_POLICY_DATA_value(cache->data, i);
+
+        /* Look for matching nodes in previous level */
+        if (!tree_link_matching_nodes(curr, data, tree))
+            return 0;
+    }
+    return 1;
+}
+
+/*
+ * This corresponds to RFC3280 6.1.3(d)(2): Create new data for any unmatched
+ * policies in the parent and link to anyPolicy.
+ *
+ * Return value: 1 on success, 0 otherwise.
+ */
+private int tree_add_unmatched(X509_POLICY_LEVEL *curr,
+    const X509_POLICY_CACHE *cache,
+    const ASN1_OBJECT *id,
+    X509_POLICY_NODE *node, X509_POLICY_TREE *tree)
+{
+    X509_POLICY_DATA *data;
+
+    if (id == nullptr)
+        id = node->data->valid_policy;
+    /*
+     * Create a new node with qualifiers from anyPolicy and id from unmatched
+     * node.
+     */
+    if ((data = ossl_policy_data_new(nullptr, id, (node->data->flags & 0x10))) == nullptr)
+        return 0;
+
+    /* Curr may not have anyPolicy */
+    data->qualifier_set = cache->anyPolicy->qualifier_set;
+    data->flags |= 0x4;
+    if (ossl_policy_level_add_node(curr, data, node, tree, 1) == nullptr) {
+        ossl_policy_data_free(data);
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * Return value: 1 on success, 0 otherwise.
+ */
+private int tree_link_unmatched(X509_POLICY_LEVEL *curr,
+    const X509_POLICY_CACHE *cache,
+    X509_POLICY_NODE *node, X509_POLICY_TREE *tree)
+{
+    const X509_POLICY_LEVEL *last = curr - 1;
+    int i;
+
+    if ((last->flags & 0x400)
+        || !(node->data->flags & 0x1)) {
+        /* If no policy mapping: matched if one child present */
+        if (node->nchild)
+            return 1;
+        if (!tree_add_unmatched(curr, cache, nullptr, node, tree))
+            return 0;
+        /* Add it */
+    } else {
+        /* If mapping: matched if one child per expected policy set */
+        struct stack_st_ASN1_OBJECT *expset = node->data->expected_policy_set;
+        if (node->nchild == OPENSSL_sk_num(ossl_check_const_ASN1_OBJECT_sk_type(expset)))
+            return 1;
+        /* Locate unmatched nodes */
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_ASN1_OBJECT_sk_type(expset)); i++) {
+            ASN1_OBJECT *oid = ((ASN1_OBJECT *)OPENSSL_sk_value(ossl_check_const_ASN1_OBJECT_sk_type(expset), (i)));
+            if (ossl_policy_level_find_node(curr, node, oid))
+                continue;
+            if (!tree_add_unmatched(curr, cache, oid, node, tree))
+                return 0;
+        }
+    }
+    return 1;
+}
+
+/*
+ * Return value: 1 on success, 0 otherwise
+ */
+private int tree_link_any(X509_POLICY_LEVEL *curr,
+    const X509_POLICY_CACHE *cache,
+    X509_POLICY_TREE *tree)
+{
+    int i;
+    X509_POLICY_NODE *node;
+    X509_POLICY_LEVEL *last = curr - 1;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_POLICY_NODE_sk_type(last->nodes)); i++) {
+        node = ((X509_POLICY_NODE *)OPENSSL_sk_value(ossl_check_const_X509_POLICY_NODE_sk_type(last->nodes), (i)));
+
+        if (!tree_link_unmatched(curr, cache, node, tree))
+            return 0;
+    }
+    /* Finally add link to anyPolicy */
+    if (last->anyPolicy && ossl_policy_level_add_node(curr, cache->anyPolicy, last->anyPolicy, tree, 0) == nullptr)
+        return 0;
+    return 1;
+}
+
+/*-
+ * Prune the tree: delete any child mapped child data on the current level then
+ * proceed up the tree deleting any data with no children. If we ever have no
+ * data on a level we can halt because the tree will be empty.
+ *
+ * Return value: <= 0 error, otherwise one of:
+ *
+ * X509_PCY_TREE_VALID: valid tree
+ * X509_PCY_TREE_EMPTY: empty tree
+ */
+private int tree_prune(X509_POLICY_TREE *tree, X509_POLICY_LEVEL *curr)
+{
+    struct stack_st_X509_POLICY_NODE *nodes;
+    X509_POLICY_NODE *node;
+    int i;
+    nodes = curr->nodes;
+    if (curr->flags & 0x400) {
+        for (i = OPENSSL_sk_num(ossl_check_const_X509_POLICY_NODE_sk_type(nodes)) - 1; i >= 0; i--) {
+            node = ((X509_POLICY_NODE *)OPENSSL_sk_value(ossl_check_const_X509_POLICY_NODE_sk_type(nodes), (i)));
+            /* Delete any mapped data: see RFC3280 XXXX */
+            if (node->data->flags & 0x3) {
+                node->parent->nchild--;
+                CRYPTO_free(node, "pcy_tree.c", 418);
+                (void)((X509_POLICY_NODE *)OPENSSL_sk_delete(ossl_check_X509_POLICY_NODE_sk_type(nodes), (i)));
+            }
+        }
+    }
+
+    for (;;) {
+        --curr;
+        nodes = curr->nodes;
+        for (i = OPENSSL_sk_num(ossl_check_const_X509_POLICY_NODE_sk_type(nodes)) - 1; i >= 0; i--) {
+            node = ((X509_POLICY_NODE *)OPENSSL_sk_value(ossl_check_const_X509_POLICY_NODE_sk_type(nodes), (i)));
+            if (node->nchild == 0) {
+                node->parent->nchild--;
+                CRYPTO_free(node, "pcy_tree.c", 431);
+                (void)((X509_POLICY_NODE *)OPENSSL_sk_delete(ossl_check_X509_POLICY_NODE_sk_type(nodes), (i)));
+            }
+        }
+        if (curr->anyPolicy && !curr->anyPolicy->nchild) {
+            if (curr->anyPolicy->parent)
+                curr->anyPolicy->parent->nchild--;
+            CRYPTO_free(curr->anyPolicy, "pcy_tree.c", 438);
+            curr->anyPolicy = nullptr;
+        }
+        if (curr == tree->levels) {
+            /* If we zapped anyPolicy at top then tree is empty */
+            if (!curr->anyPolicy)
+                return 2;
+            break;
+        }
+    }
+    return 1;
+}
+
+/*
+ * Return value: 1 on success, 0 otherwise.
+ */
+private int tree_add_auth_node(struct stack_st_X509_POLICY_NODE **pnodes,
+    X509_POLICY_NODE *pcy)
+{
+    if (*pnodes == nullptr && (*pnodes = ossl_policy_node_cmp_new()) == nullptr)
+        return 0;
+    if (OPENSSL_sk_find(ossl_check_X509_POLICY_NODE_sk_type(*pnodes), ossl_check_X509_POLICY_NODE_type(pcy)) >= 0)
+        return 1;
+    return OPENSSL_sk_push(ossl_check_X509_POLICY_NODE_sk_type(*pnodes), ossl_check_X509_POLICY_NODE_type(pcy)) != 0;
+}
+
+private const auto TREE_CALC_FAILURE = 0;
+private const auto TREE_CALC_OK_NOFREE = 1;
+private const auto TREE_CALC_OK_DOFREE = 2;
+
+/*-
+ * Calculate the authority set based on policy tree. The 'pnodes' parameter is
+ * used as a store for the set of policy nodes used to calculate the user set.
+ * If the authority set is not anyPolicy then pnodes will just point to the
+ * authority set. If however the authority set is anyPolicy then the set of
+ * valid policies (other than anyPolicy) is store in pnodes.
+ *
+ * Return value:
+ *  TREE_CALC_FAILURE on failure,
+ *  TREE_CALC_OK_NOFREE on success and pnodes need not be freed,
+ *  TREE_CALC_OK_DOFREE on success and pnodes needs to be freed
+ */
+private int tree_calculate_authority_set(X509_POLICY_TREE *tree,
+    struct stack_st_X509_POLICY_NODE **pnodes)
+{
+    X509_POLICY_LEVEL *curr;
+    X509_POLICY_NODE *node, *anyptr;
+    struct stack_st_X509_POLICY_NODE **addnodes;
+    int i, j;
+    curr = tree->levels + tree->nlevel - 1;
+
+    /* If last level contains anyPolicy set is anyPolicy */
+    if (curr->anyPolicy) {
+        if (!tree_add_auth_node(&tree->auth_policies, curr->anyPolicy))
+            return TREE_CALC_FAILURE;
+        addnodes = pnodes;
+    } else
+        /* Add policies to authority set */
+        addnodes = &tree->auth_policies;
+
+    curr = tree->levels;
+    for (i = 1; i < tree->nlevel; i++) {
+        /*
+         * If no anyPolicy node on this level it can't appear on lower
+         * levels so end search.
+         */
+        if ((anyptr = curr->anyPolicy) == nullptr)
+            break;
+        curr++;
+        for (j = 0; j < OPENSSL_sk_num(ossl_check_const_X509_POLICY_NODE_sk_type(curr->nodes)); j++) {
+            node = ((X509_POLICY_NODE *)OPENSSL_sk_value(ossl_check_const_X509_POLICY_NODE_sk_type(curr->nodes), (j)));
+            if ((node->parent == anyptr)
+                && !tree_add_auth_node(addnodes, node)) {
+                if (addnodes == pnodes) {
+                    OPENSSL_sk_free(ossl_check_X509_POLICY_NODE_sk_type(*pnodes));
+                    *pnodes = nullptr;
+                }
+                return TREE_CALC_FAILURE;
+            }
+        }
+    }
+    if (addnodes == pnodes)
+        return TREE_CALC_OK_DOFREE;
+
+    *pnodes = tree->auth_policies;
+    return TREE_CALC_OK_NOFREE;
+}
+
+/*
+ * Return value: 1 on success, 0 otherwise.
+ */
+private int tree_calculate_user_set(X509_POLICY_TREE *tree,
+    struct stack_st_ASN1_OBJECT *policy_oids,
+    struct stack_st_X509_POLICY_NODE *auth_nodes)
+{
+    int i;
+    X509_POLICY_NODE *node;
+    ASN1_OBJECT *oid;
+    X509_POLICY_NODE *anyPolicy;
+    X509_POLICY_DATA *extra;
+
+    /*
+     * Check if anyPolicy present in authority constrained policy set: this
+     * will happen if it is a leaf node.
+     */
+    if (OPENSSL_sk_num(ossl_check_const_ASN1_OBJECT_sk_type(policy_oids)) <= 0)
+        return 1;
+
+    anyPolicy = tree->levels[tree->nlevel - 1].anyPolicy;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_ASN1_OBJECT_sk_type(policy_oids)); i++) {
+        oid = ((ASN1_OBJECT *)OPENSSL_sk_value(ossl_check_const_ASN1_OBJECT_sk_type(policy_oids), (i)));
+        if (OBJ_obj2nid(oid) == 746) {
+            tree->flags |= 0x2;
+            return 1;
+        }
+    }
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_ASN1_OBJECT_sk_type(policy_oids)); i++) {
+        oid = ((ASN1_OBJECT *)OPENSSL_sk_value(ossl_check_const_ASN1_OBJECT_sk_type(policy_oids), (i)));
+        node = ossl_policy_tree_find_sk(auth_nodes, oid);
+        if (!node) {
+            if (!anyPolicy)
+                continue;
+            /*
+             * Create a new node with policy ID from user set and qualifiers
+             * from anyPolicy.
+             */
+            extra = ossl_policy_data_new(nullptr, oid, (anyPolicy->data->flags & 0x10));
+            if (extra == nullptr)
+                return 0;
+            extra->qualifier_set = anyPolicy->data->qualifier_set;
+            extra->flags = 0x4
+                | 0x8;
+            node = ossl_policy_level_add_node(nullptr, extra, anyPolicy->parent,
+                tree, 1);
+            if (node == nullptr) {
+                ossl_policy_data_free(extra);
+                return 0;
+            }
+        }
+        if (!tree->user_policies) {
+            tree->user_policies = ((struct stack_st_X509_POLICY_NODE *)OPENSSL_sk_new_null());
+            if (!tree->user_policies) {
+                exnode_free(node);
+                return 0;
+            }
+        }
+        if (!OPENSSL_sk_push(ossl_check_X509_POLICY_NODE_sk_type(tree->user_policies), ossl_check_X509_POLICY_NODE_type(node))) {
+            exnode_free(node);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/*-
+ * Return value: <= 0 error, otherwise one of:
+ *  X509_PCY_TREE_VALID: valid tree
+ *  X509_PCY_TREE_EMPTY: empty tree
+ * (see tree_prune()).
+ */
+private int tree_evaluate(X509_POLICY_TREE *tree)
+{
+    int ret, i;
+    X509_POLICY_LEVEL *curr = tree->levels + 1;
+    const X509_POLICY_CACHE *cache;
+
+    for (i = 1; i < tree->nlevel; i++, curr++) {
+        cache = ossl_policy_cache_set(curr->cert);
+        if (!tree_link_nodes(curr, cache, tree))
+            return 0;
+
+        if (!(curr->flags & 0x200)
+            && !tree_link_any(curr, cache, tree))
+            return 0;
+        do { BIO *trc_out = nullptr; if (0) { tree_print(trc_out, (char*)"before tree_prune()", tree, curr); } } while (0);
+        ret = tree_prune(tree, curr);
+        if (ret != 1)
+            return ret;
+    }
+    return 1;
+}
+
+private void exnode_free(X509_POLICY_NODE *node)
+{
+    if (node->data && (node->data->flags & 0x8))
+        CRYPTO_free(node, "pcy_tree.c", 625);
+}
+
+extern "C" void X509_policy_tree_free(X509_POLICY_TREE *tree)
+{
+    X509_POLICY_LEVEL *curr;
+    int i;
+
+    if (!tree)
+        return;
+
+    OPENSSL_sk_free(ossl_check_X509_POLICY_NODE_sk_type(tree->auth_policies));
+    OPENSSL_sk_pop_free(ossl_check_X509_POLICY_NODE_sk_type(tree->user_policies),ossl_check_X509_POLICY_NODE_freefunc_type(exnode_free));
+
+    for (i = 0, curr = tree->levels; i < tree->nlevel; i++, curr++) {
+        X509_free(curr->cert);
+        OPENSSL_sk_pop_free(ossl_check_X509_POLICY_NODE_sk_type(curr->nodes),ossl_check_X509_POLICY_NODE_freefunc_type(ossl_policy_node_free));
+        ossl_policy_node_free(curr->anyPolicy);
+    }
+
+    sk_X509_POLICY_DATA_pop_free(tree->extra_data, ossl_policy_data_free);
+    CRYPTO_free(tree->levels, "pcy_tree.c", 646);
+    CRYPTO_free(tree, "pcy_tree.c", 647);
+}
+
+/*-
+ * Application policy checking function.
+ * Return codes:
+ *  X509_PCY_TREE_FAILURE:  Failure to satisfy explicit policy
+ *  X509_PCY_TREE_INVALID:  Inconsistent or invalid extensions
+ *  X509_PCY_TREE_INTERNAL: Internal error, most likely malloc
+ *  X509_PCY_TREE_VALID:    Success (null tree if empty or bare TA)
+ */
+extern "C" int X509_policy_check(X509_POLICY_TREE **ptree, int *pexplicit_policy,
+               struct stack_st_X509 *certs,
+               struct stack_st_ASN1_OBJECT *policy_oids, unsigned int flags)
+{
+    int init_ret;
+    int ret;
+    int calc_ret;
+    X509_POLICY_TREE *tree = nullptr;
+    struct stack_st_X509_POLICY_NODE *nodes, *auth_nodes = nullptr;
+
+    *ptree = nullptr;
+    *pexplicit_policy = 0;
+    init_ret = tree_init(&tree, certs, flags);
+
+    if (init_ret <= 0)
+        return init_ret;
+
+    if ((init_ret & 4) == 0) {
+        if (init_ret & 2) {
+            X509_policy_tree_free(tree);
+            return 1;
+        }
+    } else {
+        *pexplicit_policy = 1;
+        /* Tree empty and requireExplicit True: Error */
+        if (init_ret & 2) {
+            X509_policy_tree_free(tree);
+            return -2;
+        }
+    }
+
+    ret = tree_evaluate(tree);
+    do { BIO *trc_out = nullptr; if (0) { tree_print(trc_out, (char*)"before tree_prune()", tree, nullptr); } } while (0);
+    if (ret <= 0)
+        goto error;
+
+    if (ret == 2) {
+        X509_policy_tree_free(tree);
+        if (init_ret & 4)
+            return -2;
+        return 1;
+    }
+
+    /* Tree is not empty: continue */
+
+    if ((calc_ret = tree_calculate_authority_set(tree, &auth_nodes)) == 0)
+        goto error;
+    OPENSSL_sk_sort(ossl_check_X509_POLICY_NODE_sk_type(auth_nodes));
+    ret = tree_calculate_user_set(tree, policy_oids, auth_nodes);
+    if (calc_ret == TREE_CALC_OK_DOFREE)
+        OPENSSL_sk_free(ossl_check_X509_POLICY_NODE_sk_type(auth_nodes));
+    if (!ret)
+        goto error;
+
+    if (init_ret & 4) {
+        nodes = X509_policy_tree_get0_user_policies(tree);
+        if (OPENSSL_sk_num(ossl_check_const_X509_POLICY_NODE_sk_type(nodes)) <= 0) {
+            X509_policy_tree_free(tree);
+            return -2;
+        }
+    }
+
+    *ptree = tree;
+    return 1;
+
+error:
+    X509_policy_tree_free(tree);
+    return 0;
+}

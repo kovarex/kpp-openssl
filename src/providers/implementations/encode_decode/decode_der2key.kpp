@@ -1,0 +1,1700 @@
+/*
+ * Copyright 2020-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+private typedef struct {
+    ASN1_OBJECT *oid;
+} BARE_ALGOR;
+
+private typedef struct {
+    BARE_ALGOR algor;
+    ASN1_BIT_STRING *pubkey;
+} BARE_PUBKEY;
+
+private const ASN1_TEMPLATE BARE_ALGOR_seq_tt[] = {
+    { (0), (0), offsetof(BARE_ALGOR, oid), "oid", (ASN1_OBJECT_it) },
+} ; private const ASN1_ITEM *BARE_ALGOR_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, BARE_ALGOR_seq_tt, sizeof(BARE_ALGOR_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(BARE_ALGOR), "BARE_ALGOR" } ; return &local_it; }
+
+private const ASN1_TEMPLATE BARE_PUBKEY_seq_tt[] = {
+    { ((0x1 << 12)), (0), offsetof(BARE_PUBKEY, algor), "algor", (BARE_ALGOR_it) },
+    { (0), (0), offsetof(BARE_PUBKEY, pubkey), "pubkey", (ASN1_BIT_STRING_it) }
+} ; private const ASN1_ITEM *BARE_PUBKEY_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, BARE_PUBKEY_seq_tt, sizeof(BARE_PUBKEY_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(BARE_PUBKEY), "BARE_PUBKEY" } ; return &local_it; }
+
+ /* Forward declaration */
+using check_key_fnOfdecode_der2key = int (void *, struct der2key_ctx_st *ctx);
+using adjust_key_fnOfdecode_der2key = void (void *, struct der2key_ctx_st *ctx);
+using free_key_fnOfdecode_der2key = void (void *);
+using d2i_PKCS8_fn = void *(const unsigned char **, long,
+    struct der2key_ctx_st *);
+using d2i_PUBKEY_fn = void *(const unsigned char **, long,
+    struct der2key_ctx_st *);
+
+private struct keytype_desc_st {
+    const char *keytype_name;
+    const OSSL_DISPATCH *fns; /* Keymgmt (to pilfer functions from) */
+
+    /* The input structure name */
+    const char *structure_name;
+
+    /*
+     * The EVP_PKEY_xxx type macro.  Should be zero for type specific
+     * structures, non-zero when the outermost structure is PKCS#8 or
+     * SubjectPublicKeyInfo.  This determines which of the function
+     * pointers below will be used.
+     */
+    int evp_type;
+
+    /* The selection mask for OSSL_FUNC_decoder_does_selection() */
+    int selection_mask;
+
+    /* For type specific decoders, we use the corresponding d2i */
+    d2i_of_void *d2i_private_key; /* From type-specific DER */
+    d2i_of_void *d2i_public_key; /* From type-specific DER */
+    d2i_of_void *d2i_key_params; /* From type-specific DER */
+    d2i_PKCS8_fn *d2i_PKCS8; /* Wrapped in a PrivateKeyInfo */
+    d2i_PUBKEY_fn *d2i_PUBKEY; /* Wrapped in a SubjectPublicKeyInfo */
+
+    /*
+     * For any key, we may need to check that the key meets expectations.
+     * This is useful when the same functions can decode several variants
+     * of a key.
+     */
+    check_key_fnOfdecode_der2key *check_key;
+
+    /*
+     * For any key, we may need to make provider specific adjustments, such
+     * as ensure the key carries the correct library context.
+     */
+    adjust_key_fnOfdecode_der2key *adjust_key;
+    /* {type}_free() */
+    free_key_fnOfdecode_der2key *free_key;
+};
+
+/*
+ * Context used for DER to key decoding.
+ */
+private struct der2key_ctx_st {
+    PROV_CTX *provctx;
+    char propq[256];
+    const struct keytype_desc_st *desc;
+    /* The selection that is passed to der2key_decode() */
+    int selection;
+    /* Flag used to signal that a failure is fatal */
+    unsigned int flag_fatal : 1;
+};
+
+using key_from_pkcs8_t = void *(const PKCS8_PRIV_KEY_INFO *p8inf,
+    OSSL_LIB_CTX *libctx, const char *propq);
+
+private void *der2key_decode_p8(const unsigned char **input_der,
+    long input_der_len, struct der2key_ctx_st *ctx,
+    key_from_pkcs8_t *key_from_pkcs8)
+{
+    PKCS8_PRIV_KEY_INFO *p8inf = nullptr;
+    const X509_ALGOR *alg = nullptr;
+    void *key = nullptr;
+
+    if ((p8inf = d2i_PKCS8_PRIV_KEY_INFO(nullptr, input_der, input_der_len)) != nullptr
+        && PKCS8_pkey_get0(nullptr, nullptr, nullptr, &alg, p8inf)
+        && (OBJ_obj2nid(alg->algorithm) == ctx->desc->evp_type
+            /* Allow decoding sm2 private key with id_ecPublicKey */
+            || (OBJ_obj2nid(alg->algorithm) == 408
+                && ctx->desc->evp_type == 1172)))
+        key = key_from_pkcs8(p8inf, ossl_prov_ctx_get0_libctx((ctx->provctx)), ctx->propq);
+    PKCS8_PRIV_KEY_INFO_free(p8inf);
+
+    return key;
+}
+
+/* ---------------------------------------------------------------------- */
+
+private struct der2key_ctx_st *
+der2key_newctx(void *provctx, const struct keytype_desc_st *desc)
+{
+    struct der2key_ctx_st *ctx = (der2key_ctx_st*)CRYPTO_zalloc(sizeof(*ctx), "decode_der2key.c", 163);
+
+    if (ctx != nullptr) {
+        ctx->provctx = (PROV_CTX*)provctx;
+        ctx->desc = desc;
+    }
+    return ctx;
+}
+
+private const OSSL_PARAM *der2key_settable_ctx_params( [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM settables[] = {
+        { (("properties")), (4), ((nullptr)), (0), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+    return settables;
+}
+
+private int der2key_set_ctx_params(void *vctx, const OSSL_PARAM *params)
+{
+    struct der2key_ctx_st *ctx = (der2key_ctx_st*)vctx;
+    const OSSL_PARAM *p;
+    char *str = ctx->propq;
+
+    p = OSSL_PARAM_locate_const(params, "properties");
+    if (p != nullptr && !OSSL_PARAM_get_utf8_string(p, &str, sizeof(ctx->propq)))
+        return 0;
+
+    return 1;
+}
+
+private void der2key_freectx(void *vctx)
+{
+    struct der2key_ctx_st *ctx = (der2key_ctx_st*)vctx;
+
+    CRYPTO_free(ctx, "decode_der2key.c", 198);
+}
+
+private int der2key_check_selection(int selection,
+    const struct keytype_desc_st *desc)
+{
+    /*
+     * The selections are kinda sorta "levels", i.e. each selection given
+     * here is assumed to include those following.
+     */
+    int checks[] = {
+        0x01,
+        0x02,
+        (0x04          | 0x80)
+    };
+    size_t i;
+
+    /* The decoder implementations made here support guessing */
+    if (selection == 0)
+        return 1;
+
+    for (i = 0; i < (sizeof(checks) / sizeof((checks)[0])); i++) {
+        int check1 = (selection & checks[i]) != 0;
+        int check2 = (desc->selection_mask & checks[i]) != 0;
+
+        /*
+         * If the caller asked for the currently checked bit(s), return
+         * whether the decoder description says it's supported.
+         */
+        if (check1)
+            return check2;
+    }
+
+    /* This should be dead code, but just to be safe... */
+    return 0;
+}
+
+private int der2key_decode(void *vctx, OSSL_CORE_BIO *cin, int selection,
+    OSSL_CALLBACK *data_cb, void *data_cbarg,
+    [[maybe_unused]] OSSL_PASSPHRASE_CALLBACK *pw_cb, [[maybe_unused]] void *pw_cbarg)
+{
+    struct der2key_ctx_st *ctx = (der2key_ctx_st*)vctx;
+    unsigned char *der = nullptr;
+    const unsigned char *derp;
+    long der_len = 0;
+    void *key = nullptr;
+    int ok = 0;
+
+    ctx->selection = selection;
+    /*
+     * The caller is allowed to specify 0 as a selection mask, to have the
+     * structure and key type guessed.  For type-specific structures, this
+     * is not recommended, as some structures are very similar.
+     * Note that 0 isn't the same as OSSL_KEYMGMT_SELECT_ALL, as the latter
+     * signifies a private key structure, where everything else is assumed
+     * to be present as well.
+     */
+    if (selection == 0)
+        selection = ctx->desc->selection_mask;
+    if ((selection & ctx->desc->selection_mask) == 0) {
+        (ERR_new(),                                                           ERR_set_debug("decode_der2key.c", 258, "der2key_decode"),          ERR_set_error)((57), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    ok = ossl_read_der(ctx->provctx, cin, &der, &der_len);
+    if (!ok)
+        goto next;
+
+    ok = 0; /* Assume that we fail */
+
+    ERR_set_mark();
+    if ((selection & 0x01) != 0) {
+        derp = der;
+        if (ctx->desc->d2i_PKCS8 != nullptr) {
+            key = ctx->desc->d2i_PKCS8(&derp, der_len, ctx);
+            if (ctx->flag_fatal) {
+                ERR_clear_last_mark();
+                goto end;
+            }
+        } else if (ctx->desc->d2i_private_key != nullptr) {
+            key = ctx->desc->d2i_private_key(nullptr, &derp, der_len);
+        }
+        if (key == nullptr && ctx->selection != 0) {
+            ERR_clear_last_mark();
+            goto next;
+        }
+    }
+    if (key == nullptr && (selection & 0x02) != 0) {
+        derp = der;
+        if (ctx->desc->d2i_PUBKEY != nullptr)
+            key = ctx->desc->d2i_PUBKEY(&derp, der_len, ctx);
+        else if (ctx->desc->d2i_public_key != nullptr)
+            key = ctx->desc->d2i_public_key(nullptr, &derp, der_len);
+        if (key == nullptr && ctx->selection != 0) {
+            ERR_clear_last_mark();
+            goto next;
+        }
+    }
+    if (key == nullptr && (selection & (0x04          | 0x80)) != 0) {
+        derp = der;
+        if (ctx->desc->d2i_key_params != nullptr)
+            key = ctx->desc->d2i_key_params(nullptr, &derp, der_len);
+        if (key == nullptr && ctx->selection != 0) {
+            ERR_clear_last_mark();
+            goto next;
+        }
+    }
+    if (key == nullptr)
+        ERR_clear_last_mark();
+    else
+        ERR_pop_to_mark();
+
+    /*
+     * Last minute check to see if this was the correct type of key.  This
+     * should never lead to a fatal error, i.e. the decoding itself was
+     * correct, it was just an unexpected key type.  This is generally for
+     * classes of key types that have subtle variants, like RSA-PSS keys as
+     * opposed to plain RSA keys.
+     */
+    if (key != nullptr
+        && ctx->desc->check_key != nullptr
+        && !ctx->desc->check_key(key, ctx)) {
+        ctx->desc->free_key(key);
+        key = nullptr;
+    }
+
+    if (key != nullptr && ctx->desc->adjust_key != nullptr)
+        ctx->desc->adjust_key(key, ctx);
+
+next:
+    /*
+     * Indicated that we successfully decoded something, or not at all.
+     * Ending up "empty handed" is not an error.
+     */
+    ok = 1;
+
+    /*
+     * We free memory here so it's not held up during the callback, because
+     * we know the process is recursive and the allocated chunks of memory
+     * add up.
+     */
+    CRYPTO_free(der, "decode_der2key.c", 339);
+    der = nullptr;
+
+    if (key != nullptr) {
+        OSSL_PARAM params[4];
+        int object_type = 2;
+
+        params[0] = OSSL_PARAM_construct_int("type", &object_type);
+
+        if (strcmp(ctx->desc->keytype_name, "EC") == 0
+            && (EC_KEY_get_flags((const EC_KEY*)key) & 0x0004) != 0)
+            params[1] = OSSL_PARAM_construct_utf8_string("data-type",
+                (char*)"SM2", 0);
+        else
+            params[1] = OSSL_PARAM_construct_utf8_string("data-type",
+                (char *)ctx->desc->keytype_name,
+                0);
+        /* The address of the key becomes the octet string */
+        params[2] = OSSL_PARAM_construct_octet_string("reference",
+            &key, sizeof(key));
+        params[3] = OSSL_PARAM_construct_end();
+
+        ok = data_cb(params, data_cbarg);
+    }
+
+end:
+    ctx->desc->free_key(key);
+    CRYPTO_free(der, "decode_der2key.c", 368);
+
+    return ok;
+}
+
+private int der2key_export_object(void *vctx,
+    const void *reference, size_t reference_sz,
+    OSSL_CALLBACK *export_cb, void *export_cbarg)
+{
+    struct der2key_ctx_st *ctx = (der2key_ctx_st*)vctx;
+    OSSL_FUNC_keymgmt_export_fn *export_ = ossl_prov_get_keymgmt_export(ctx->desc->fns);
+    void *keydata;
+
+    if (reference_sz == sizeof(keydata) && export_ != nullptr) {
+        int selection = ctx->selection;
+
+        if (selection == 0)
+            selection = ((0x01 | 0x02) | (0x04          | 0x80));
+        /* The contents of the reference is the address to our object */
+        keydata = *(void **)reference;
+
+        return export_(keydata, selection, export_cb, export_cbarg);
+    }
+    return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+
+private const auto dh_evp_type = 28;
+// macro written out at its uses: dh_d2i_private_key
+// macro written out at its uses: dh_d2i_public_key
+// macro written out at its uses: dh_check
+
+private void *dh_d2i_PKCS8(const unsigned char **der, long der_len,
+    struct der2key_ctx_st *ctx)
+{
+    return der2key_decode_p8(der, der_len, ctx,
+        (key_from_pkcs8_t *)ossl_dh_key_from_pkcs8);
+}
+
+private void * dh_d2i_PUBKEY(const unsigned char **der, long der_len,  [[maybe_unused]] struct der2key_ctx_st *ctx) { return ossl_d2i_DH_PUBKEY(nullptr, der, der_len); }
+private void * dhx_d2i_PUBKEY(const unsigned char **der, long der_len,  [[maybe_unused]] struct der2key_ctx_st *ctx) { return ossl_d2i_DHx_PUBKEY(nullptr, der, der_len); }
+
+private void dh_adjust(void *key, struct der2key_ctx_st *ctx)
+{
+    ossl_dh_set0_libctx((DH*)key, ossl_prov_ctx_get0_libctx((ctx->provctx)));
+}
+
+private const auto dhx_evp_type = 920;
+// macro written out at its uses: dhx_d2i_private_key
+// macro written out at its uses: dhx_d2i_public_key
+// macro written out at its uses: dhx_d2i_PKCS8
+// macro written out at its uses: dhx_check
+// macro written out at its uses: dhx_adjust
+
+/* ---------------------------------------------------------------------- */
+
+private const auto dsa_evp_type = 116;
+// macro written out at its uses: dsa_check
+
+private void *dsa_d2i_PKCS8(const unsigned char **der, long der_len,
+    struct der2key_ctx_st *ctx)
+{
+    return der2key_decode_p8(der, der_len, ctx,
+        (key_from_pkcs8_t *)ossl_dsa_key_from_pkcs8);
+}
+
+private void * dsa_d2i_PUBKEY(const unsigned char **der, long der_len,  [[maybe_unused]] struct der2key_ctx_st *ctx) { return ossl_d2i_DSA_PUBKEY(nullptr, der, der_len); }
+
+private void dsa_adjust(void *key, struct der2key_ctx_st *ctx)
+{
+    ossl_dsa_set0_libctx((DSA*)key, ossl_prov_ctx_get0_libctx((ctx->provctx)));
+}
+
+/* ---------------------------------------------------------------------- */
+
+private const auto ec_evp_type = 408;
+// macro written out at its uses: ec_d2i_public_key
+
+private void *ec_d2i_PKCS8(const unsigned char **der, long der_len,
+    struct der2key_ctx_st *ctx)
+{
+    return der2key_decode_p8(der, der_len, ctx,
+        (key_from_pkcs8_t *)ossl_ec_key_from_pkcs8);
+}
+
+private void * ec_d2i_PUBKEY(const unsigned char **der, long der_len,  [[maybe_unused]] struct der2key_ctx_st *ctx) { return d2i_EC_PUBKEY(nullptr, der, der_len); }
+
+private int ec_check(void *key, struct der2key_ctx_st *ctx)
+{
+    /* We're trying to be clever by comparing two truths */
+    int ret = 0;
+    int sm2 = (EC_KEY_get_flags((const EC_KEY*)key) & 0x0004) != 0;
+
+    if (sm2)
+        ret = ctx->desc->evp_type == 1172
+            || ctx->desc->evp_type == 408;
+    else
+        ret = ctx->desc->evp_type != 1172;
+
+    return ret;
+}
+
+private void ec_adjust(void *key, struct der2key_ctx_st *ctx)
+{
+    ossl_ec_key_set0_libctx((EC_KEY*)key, ossl_prov_ctx_get0_libctx((ctx->provctx)));
+}
+
+/*
+ * ED25519, ED448, X25519, X448 only implement PKCS#8 and SubjectPublicKeyInfo,
+ * so no d2i functions to be had.
+ */
+
+private void *ecx_d2i_PKCS8(const unsigned char **der, long der_len,
+    struct der2key_ctx_st *ctx)
+{
+    return der2key_decode_p8(der, der_len, ctx,
+        (key_from_pkcs8_t *)ossl_ecx_key_from_pkcs8);
+}
+
+private void * ed25519_d2i_PUBKEY(const unsigned char **der, long der_len,  [[maybe_unused]] struct der2key_ctx_st *ctx) { return ossl_d2i_ED25519_PUBKEY(nullptr, der, der_len); }
+private void * ed448_d2i_PUBKEY(const unsigned char **der, long der_len,  [[maybe_unused]] struct der2key_ctx_st *ctx) { return ossl_d2i_ED448_PUBKEY(nullptr, der, der_len); }
+private void * x25519_d2i_PUBKEY(const unsigned char **der, long der_len,  [[maybe_unused]] struct der2key_ctx_st *ctx) { return ossl_d2i_X25519_PUBKEY(nullptr, der, der_len); }
+private void * x448_d2i_PUBKEY(const unsigned char **der, long der_len,  [[maybe_unused]] struct der2key_ctx_st *ctx) { return ossl_d2i_X448_PUBKEY(nullptr, der, der_len); }
+
+private void ecx_key_adjust(void *key, struct der2key_ctx_st *ctx)
+{
+    ossl_ecx_key_set0_libctx((ECX_KEY*)key, ossl_prov_ctx_get0_libctx((ctx->provctx)));
+}
+
+private const auto ed25519_evp_type = 1087;
+// macro written out at its uses: ed25519_d2i_private_key
+// macro written out at its uses: ed25519_d2i_public_key
+// macro written out at its uses: ed25519_d2i_key_params
+// macro written out at its uses: ed25519_d2i_PKCS8
+// macro written out at its uses: ed25519_check
+// macro written out at its uses: ed25519_adjust
+
+private const auto ed448_evp_type = 1088;
+// macro written out at its uses: ed448_d2i_private_key
+// macro written out at its uses: ed448_d2i_public_key
+// macro written out at its uses: ed448_d2i_key_params
+// macro written out at its uses: ed448_d2i_PKCS8
+// macro written out at its uses: ed448_check
+// macro written out at its uses: ed448_adjust
+
+private const auto x25519_evp_type = 1034;
+// macro written out at its uses: x25519_d2i_private_key
+// macro written out at its uses: x25519_d2i_public_key
+// macro written out at its uses: x25519_d2i_key_params
+// macro written out at its uses: x25519_d2i_PKCS8
+// macro written out at its uses: x25519_check
+// macro written out at its uses: x25519_adjust
+
+private const auto x448_evp_type = 1035;
+// macro written out at its uses: x448_d2i_private_key
+// macro written out at its uses: x448_d2i_public_key
+// macro written out at its uses: x448_d2i_key_params
+// macro written out at its uses: x448_d2i_PKCS8
+// macro written out at its uses: x448_check
+// macro written out at its uses: x448_adjust
+
+private const auto sm2_evp_type = 1172;
+// macro written out at its uses: sm2_d2i_public_key
+// macro written out at its uses: sm2_d2i_PUBKEY
+// macro written out at its uses: sm2_check
+// macro written out at its uses: sm2_adjust
+
+private void *sm2_d2i_PKCS8(const unsigned char **der, long der_len,
+    struct der2key_ctx_st *ctx)
+{
+    return der2key_decode_p8(der, der_len, ctx,
+        (key_from_pkcs8_t *)ossl_ec_key_from_pkcs8);
+}
+
+/* ---------------------------------------------------------------------- */
+
+private void *
+ml_kem_d2i_PKCS8(const uint8_t **der, long der_len, struct der2key_ctx_st *ctx)
+{
+    ML_KEM_KEY *key;
+
+    key = ossl_ml_kem_d2i_PKCS8(*der, der_len, ctx->desc->evp_type,
+        ctx->provctx, ctx->propq);
+    if (key != nullptr)
+        *der += der_len;
+    return key;
+}
+
+private inline void *
+ml_kem_d2i_PUBKEY(const uint8_t **der, long der_len,
+    struct der2key_ctx_st *ctx)
+{
+    ML_KEM_KEY *key;
+
+    key = ossl_ml_kem_d2i_PUBKEY(*der, der_len, ctx->desc->evp_type,
+        ctx->provctx, ctx->propq);
+    if (key != nullptr)
+        *der += der_len;
+    return key;
+}
+
+private const auto ml_kem_512_evp_type = 1454;
+// macro written out at its uses: ml_kem_512_d2i_private_key
+// macro written out at its uses: ml_kem_512_d2i_public_key
+// macro written out at its uses: ml_kem_512_d2i_key_params
+// macro written out at its uses: ml_kem_512_d2i_PUBKEY
+// macro written out at its uses: ml_kem_512_d2i_PKCS8
+// macro written out at its uses: ml_kem_512_check
+// macro written out at its uses: ml_kem_512_adjust
+
+private const auto ml_kem_768_evp_type = 1455;
+// macro written out at its uses: ml_kem_768_d2i_private_key
+// macro written out at its uses: ml_kem_768_d2i_public_key
+// macro written out at its uses: ml_kem_768_d2i_key_params
+// macro written out at its uses: ml_kem_768_d2i_PUBKEY
+// macro written out at its uses: ml_kem_768_d2i_PKCS8
+// macro written out at its uses: ml_kem_768_check
+// macro written out at its uses: ml_kem_768_adjust
+
+private const auto ml_kem_1024_evp_type = 1456;
+// macro written out at its uses: ml_kem_1024_d2i_private_key
+// macro written out at its uses: ml_kem_1024_d2i_public_key
+// macro written out at its uses: ml_kem_1024_d2i_PUBKEY
+// macro written out at its uses: ml_kem_1024_d2i_PKCS8
+// macro written out at its uses: ml_kem_1024_d2i_key_params
+// macro written out at its uses: ml_kem_1024_check
+// macro written out at its uses: ml_kem_1024_adjust
+
+private void *
+slh_dsa_d2i_PKCS8(const uint8_t **der, long der_len, struct der2key_ctx_st *ctx)
+{
+    SLH_DSA_KEY *key = nullptr, *ret = nullptr;
+    OSSL_LIB_CTX *libctx = ossl_prov_ctx_get0_libctx((ctx->provctx));
+    PKCS8_PRIV_KEY_INFO *p8inf = nullptr;
+    const unsigned char *p;
+    const X509_ALGOR *alg = nullptr;
+    int plen, ptype;
+
+    if ((p8inf = d2i_PKCS8_PRIV_KEY_INFO(nullptr, der, der_len)) == nullptr
+        || !PKCS8_pkey_get0(nullptr, &p, &plen, &alg, p8inf))
+        goto end;
+
+    /* Algorithm parameters must be absent. */
+    if ((X509_ALGOR_get0(nullptr, &ptype, nullptr, alg), ptype != -1)) {
+        (ERR_new(),                                                           ERR_set_debug("decode_der2key.c", 657, "slh_dsa_d2i_PKCS8"),          ERR_set_error)(57, 249,
+            "unexpected parameters with a PKCS#8 %s private key",
+            ctx->desc->keytype_name);
+        goto end;
+    }
+    if (OBJ_obj2nid(alg->algorithm) != ctx->desc->evp_type)
+        goto end;
+    if ((key = ossl_slh_dsa_key_new(libctx, ctx->propq,
+             ctx->desc->keytype_name))
+        == nullptr)
+        goto end;
+
+    if (!ossl_slh_dsa_set_priv(key, p, plen))
+        goto end;
+    ret = key;
+end:
+    PKCS8_PRIV_KEY_INFO_free(p8inf);
+    if (ret == nullptr)
+        ossl_slh_dsa_key_free(key);
+    return ret;
+}
+
+private inline void *slh_dsa_d2i_PUBKEY(const uint8_t **der, long der_len,
+    struct der2key_ctx_st *ctx)
+{
+    int ok = 0;
+    OSSL_LIB_CTX *libctx = ossl_prov_ctx_get0_libctx((ctx->provctx));
+    SLH_DSA_KEY *ret = nullptr;
+    BARE_PUBKEY *spki = nullptr;
+    const uint8_t *end = *der;
+    size_t len;
+
+    ret = ossl_slh_dsa_key_new(libctx, ctx->propq, ctx->desc->keytype_name);
+    if (ret == nullptr)
+        return nullptr;
+    len = ossl_slh_dsa_key_get_pub_len(ret);
+
+    /*-
+     * The DER ASN.1 encoding of SLH-DSA public keys prepends 18 bytes to the
+     * encoded public key (since the largest public key size is 64 bytes):
+     *
+     * - 2 byte outer sequence tag and length
+     * -  2 byte algorithm sequence tag and length
+     * -    2 byte algorithm OID tag and length
+     * -      9 byte algorithm OID
+     * -  2 byte bit string tag and length
+     * -    1 bitstring lead byte
+     *
+     * Check that we have the right OID, the bit string has no "bits left" and
+     * that we consume all the input exactly.
+     */
+    if (der_len != 18 + (long)len) {
+        (ERR_new(),                                                           ERR_set_debug("decode_der2key.c", 709, "slh_dsa_d2i_PUBKEY"),          ERR_set_error)(57, 141,
+            "unexpected %s public key length: %ld != %ld",
+            ctx->desc->keytype_name, der_len,
+            18 + (long)len);
+        goto err;
+    }
+
+    if ((spki = (BARE_PUBKEY*)CRYPTO_zalloc(sizeof(*spki), "decode_der2key.c", 716)) == nullptr)
+        goto err;
+
+    /* The spki storage is freed on error */
+    if (ASN1_item_d2i_ex((ASN1_VALUE **)&spki, &end, der_len,
+            (BARE_PUBKEY_it()), nullptr, nullptr)
+        == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("decode_der2key.c", 723, "slh_dsa_d2i_PUBKEY"),          ERR_set_error)(57, 141,
+            "malformed %s public key ASN.1 encoding",
+            ossl_slh_dsa_key_get_name(ret));
+        goto err;
+    }
+
+    /* The spki structure now owns some memory */
+    if ((spki->pubkey->flags & 0x7) != 0 || end != *der + der_len) {
+        (ERR_new(),                                                           ERR_set_debug("decode_der2key.c", 731, "slh_dsa_d2i_PUBKEY"),          ERR_set_error)(57, 141,
+            "malformed %s public key ASN.1 encoding",
+            ossl_slh_dsa_key_get_name(ret));
+        goto err;
+    }
+    if (OBJ_cmp(OBJ_nid2obj(ctx->desc->evp_type), spki->algor.oid) != 0) {
+        (ERR_new(),                                                           ERR_set_debug("decode_der2key.c", 737, "slh_dsa_d2i_PUBKEY"),          ERR_set_error)(57, 141,
+            "unexpected algorithm OID for an %s public key",
+            ossl_slh_dsa_key_get_name(ret));
+        goto err;
+    }
+
+    if (!ossl_slh_dsa_set_pub(ret, spki->pubkey->data, spki->pubkey->length)) {
+        (ERR_new(),                                                           ERR_set_debug("decode_der2key.c", 744, "slh_dsa_d2i_PUBKEY"),          ERR_set_error)(57, 141,
+            "failed to parse %s public key from the input data",
+            ossl_slh_dsa_key_get_name(ret));
+        goto err;
+    }
+    ok = 1;
+err:
+    if (spki != nullptr) {
+        ASN1_OBJECT_free(spki->algor.oid);
+        ASN1_BIT_STRING_free(spki->pubkey);
+        CRYPTO_free(spki, "decode_der2key.c", 754);
+    }
+    if (!ok) {
+        ossl_slh_dsa_key_free(ret);
+        ret = nullptr;
+    }
+    return ret;
+}
+
+private const auto slh_dsa_sha2_128s_evp_type = 1460;
+// macro written out at its uses: slh_dsa_sha2_128s_d2i_private_key
+// macro written out at its uses: slh_dsa_sha2_128s_d2i_public_key
+// macro written out at its uses: slh_dsa_sha2_128s_d2i_key_params
+// macro written out at its uses: slh_dsa_sha2_128s_d2i_PKCS8
+// macro written out at its uses: slh_dsa_sha2_128s_d2i_PUBKEY
+// macro written out at its uses: slh_dsa_sha2_128s_check
+// macro written out at its uses: slh_dsa_sha2_128s_adjust
+
+private const auto slh_dsa_sha2_128f_evp_type = 1461;
+// macro written out at its uses: slh_dsa_sha2_128f_d2i_private_key
+// macro written out at its uses: slh_dsa_sha2_128f_d2i_public_key
+// macro written out at its uses: slh_dsa_sha2_128f_d2i_key_params
+// macro written out at its uses: slh_dsa_sha2_128f_d2i_PKCS8
+// macro written out at its uses: slh_dsa_sha2_128f_d2i_PUBKEY
+// macro written out at its uses: slh_dsa_sha2_128f_check
+// macro written out at its uses: slh_dsa_sha2_128f_adjust
+
+private const auto slh_dsa_sha2_192s_evp_type = 1462;
+// macro written out at its uses: slh_dsa_sha2_192s_d2i_private_key
+// macro written out at its uses: slh_dsa_sha2_192s_d2i_public_key
+// macro written out at its uses: slh_dsa_sha2_192s_d2i_key_params
+// macro written out at its uses: slh_dsa_sha2_192s_d2i_PKCS8
+// macro written out at its uses: slh_dsa_sha2_192s_d2i_PUBKEY
+// macro written out at its uses: slh_dsa_sha2_192s_check
+// macro written out at its uses: slh_dsa_sha2_192s_adjust
+
+private const auto slh_dsa_sha2_192f_evp_type = 1463;
+// macro written out at its uses: slh_dsa_sha2_192f_d2i_private_key
+// macro written out at its uses: slh_dsa_sha2_192f_d2i_public_key
+// macro written out at its uses: slh_dsa_sha2_192f_d2i_key_params
+// macro written out at its uses: slh_dsa_sha2_192f_d2i_PKCS8
+// macro written out at its uses: slh_dsa_sha2_192f_d2i_PUBKEY
+// macro written out at its uses: slh_dsa_sha2_192f_check
+// macro written out at its uses: slh_dsa_sha2_192f_adjust
+
+private const auto slh_dsa_sha2_256s_evp_type = 1464;
+// macro written out at its uses: slh_dsa_sha2_256s_d2i_private_key
+// macro written out at its uses: slh_dsa_sha2_256s_d2i_public_key
+// macro written out at its uses: slh_dsa_sha2_256s_d2i_key_params
+// macro written out at its uses: slh_dsa_sha2_256s_d2i_PKCS8
+// macro written out at its uses: slh_dsa_sha2_256s_d2i_PUBKEY
+// macro written out at its uses: slh_dsa_sha2_256s_check
+// macro written out at its uses: slh_dsa_sha2_256s_adjust
+
+private const auto slh_dsa_sha2_256f_evp_type = 1465;
+// macro written out at its uses: slh_dsa_sha2_256f_d2i_private_key
+// macro written out at its uses: slh_dsa_sha2_256f_d2i_public_key
+// macro written out at its uses: slh_dsa_sha2_256f_d2i_key_params
+// macro written out at its uses: slh_dsa_sha2_256f_d2i_PKCS8
+// macro written out at its uses: slh_dsa_sha2_256f_d2i_PUBKEY
+// macro written out at its uses: slh_dsa_sha2_256f_check
+// macro written out at its uses: slh_dsa_sha2_256f_adjust
+
+private const auto slh_dsa_shake_128s_evp_type = 1466;
+// macro written out at its uses: slh_dsa_shake_128s_d2i_private_key
+// macro written out at its uses: slh_dsa_shake_128s_d2i_public_key
+// macro written out at its uses: slh_dsa_shake_128s_d2i_key_params
+// macro written out at its uses: slh_dsa_shake_128s_d2i_PKCS8
+// macro written out at its uses: slh_dsa_shake_128s_d2i_PUBKEY
+// macro written out at its uses: slh_dsa_shake_128s_check
+// macro written out at its uses: slh_dsa_shake_128s_adjust
+
+private const auto slh_dsa_shake_128f_evp_type = 1467;
+// macro written out at its uses: slh_dsa_shake_128f_d2i_private_key
+// macro written out at its uses: slh_dsa_shake_128f_d2i_public_key
+// macro written out at its uses: slh_dsa_shake_128f_d2i_key_params
+// macro written out at its uses: slh_dsa_shake_128f_d2i_PKCS8
+// macro written out at its uses: slh_dsa_shake_128f_d2i_PUBKEY
+// macro written out at its uses: slh_dsa_shake_128f_check
+// macro written out at its uses: slh_dsa_shake_128f_adjust
+
+private const auto slh_dsa_shake_192s_evp_type = 1468;
+// macro written out at its uses: slh_dsa_shake_192s_d2i_private_key
+// macro written out at its uses: slh_dsa_shake_192s_d2i_public_key
+// macro written out at its uses: slh_dsa_shake_192s_d2i_key_params
+// macro written out at its uses: slh_dsa_shake_192s_d2i_PKCS8
+// macro written out at its uses: slh_dsa_shake_192s_d2i_PUBKEY
+// macro written out at its uses: slh_dsa_shake_192s_check
+// macro written out at its uses: slh_dsa_shake_192s_adjust
+
+private const auto slh_dsa_shake_192f_evp_type = 1469;
+// macro written out at its uses: slh_dsa_shake_192f_d2i_private_key
+// macro written out at its uses: slh_dsa_shake_192f_d2i_public_key
+// macro written out at its uses: slh_dsa_shake_192f_d2i_key_params
+// macro written out at its uses: slh_dsa_shake_192f_d2i_PKCS8
+// macro written out at its uses: slh_dsa_shake_192f_d2i_PUBKEY
+// macro written out at its uses: slh_dsa_shake_192f_check
+// macro written out at its uses: slh_dsa_shake_192f_adjust
+
+private const auto slh_dsa_shake_256s_evp_type = 1470;
+// macro written out at its uses: slh_dsa_shake_256s_d2i_private_key
+// macro written out at its uses: slh_dsa_shake_256s_d2i_public_key
+// macro written out at its uses: slh_dsa_shake_256s_d2i_key_params
+// macro written out at its uses: slh_dsa_shake_256s_d2i_PKCS8
+// macro written out at its uses: slh_dsa_shake_256s_d2i_PUBKEY
+// macro written out at its uses: slh_dsa_shake_256s_check
+// macro written out at its uses: slh_dsa_shake_256s_adjust
+
+private const auto slh_dsa_shake_256f_evp_type = 1471;
+// macro written out at its uses: slh_dsa_shake_256f_d2i_private_key
+// macro written out at its uses: slh_dsa_shake_256f_d2i_public_key
+// macro written out at its uses: slh_dsa_shake_256f_d2i_key_params
+// macro written out at its uses: slh_dsa_shake_256f_d2i_PKCS8
+// macro written out at its uses: slh_dsa_shake_256f_d2i_PUBKEY
+// macro written out at its uses: slh_dsa_shake_256f_check
+// macro written out at its uses: slh_dsa_shake_256f_adjust
+
+/* ---------------------------------------------------------------------- */
+
+private const auto rsa_evp_type = 6;
+// macro written out at its uses: rsa_d2i_key_params
+
+private void *rsa_d2i_PKCS8(const unsigned char **der, long der_len,
+    struct der2key_ctx_st *ctx)
+{
+    return der2key_decode_p8(der, der_len, ctx,
+        (key_from_pkcs8_t *)ossl_rsa_key_from_pkcs8);
+}
+
+private void *
+rsa_d2i_PUBKEY(const unsigned char **der, long der_len,
+     [[maybe_unused]] struct der2key_ctx_st *ctx) { return d2i_RSA_PUBKEY(nullptr, der, der_len); }
+
+private int rsa_check(void *key, struct der2key_ctx_st *ctx)
+{
+    int valid;
+
+    switch (RSA_test_flags((const RSA*)key, 0xF000)) {
+    case 0x0000:
+        valid = (ctx->desc->evp_type == 6);
+    case 0x1000:
+        valid = (ctx->desc->evp_type == 912);
+    default:
+        /* Currently unsupported RSA key type */
+        valid = 0;
+    }
+
+    valid = (valid && ossl_rsa_check_factors((RSA*)key));
+
+    return valid;
+}
+
+private void rsa_adjust(void *key, struct der2key_ctx_st *ctx)
+{
+    ossl_rsa_set0_libctx((RSA*)key, ossl_prov_ctx_get0_libctx((ctx->provctx)));
+}
+
+private const auto rsapss_evp_type = 912;
+// macro written out at its uses: rsapss_d2i_key_params
+// macro written out at its uses: rsapss_d2i_PKCS8
+// macro written out at its uses: rsapss_d2i_PUBKEY
+// macro written out at its uses: rsapss_check
+// macro written out at its uses: rsapss_adjust
+
+/* ---------------------------------------------------------------------- */
+
+private void *
+ml_dsa_d2i_PKCS8(const uint8_t **der, long der_len, struct der2key_ctx_st *ctx)
+{
+    ML_DSA_KEY *key;
+
+    key = ossl_ml_dsa_d2i_PKCS8(*der, der_len, ctx->desc->evp_type,
+        ctx->provctx, ctx->propq);
+    if (key != nullptr)
+        *der += der_len;
+    return key;
+}
+
+private inline void *ml_dsa_d2i_PUBKEY(const uint8_t **der, long der_len,
+    struct der2key_ctx_st *ctx)
+{
+    ML_DSA_KEY *key;
+
+    key = ossl_ml_dsa_d2i_PUBKEY(*der, der_len, ctx->desc->evp_type,
+        ctx->provctx, ctx->propq);
+    if (key != nullptr)
+        *der += der_len;
+    return key;
+}
+
+private const auto ml_dsa_44_evp_type = 1457;
+// macro written out at its uses: ml_dsa_44_d2i_private_key
+// macro written out at its uses: ml_dsa_44_d2i_public_key
+// macro written out at its uses: ml_dsa_44_d2i_key_params
+// macro written out at its uses: ml_dsa_44_d2i_PUBKEY
+// macro written out at its uses: ml_dsa_44_d2i_PKCS8
+// macro written out at its uses: ml_dsa_44_check
+// macro written out at its uses: ml_dsa_44_adjust
+
+private const auto ml_dsa_65_evp_type = 1458;
+// macro written out at its uses: ml_dsa_65_d2i_private_key
+// macro written out at its uses: ml_dsa_65_d2i_public_key
+// macro written out at its uses: ml_dsa_65_d2i_key_params
+// macro written out at its uses: ml_dsa_65_d2i_PUBKEY
+// macro written out at its uses: ml_dsa_65_d2i_PKCS8
+// macro written out at its uses: ml_dsa_65_check
+// macro written out at its uses: ml_dsa_65_adjust
+
+private const auto ml_dsa_87_evp_type = 1459;
+// macro written out at its uses: ml_dsa_87_d2i_private_key
+// macro written out at its uses: ml_dsa_87_d2i_public_key
+// macro written out at its uses: ml_dsa_87_d2i_PUBKEY
+// macro written out at its uses: ml_dsa_87_d2i_PKCS8
+// macro written out at its uses: ml_dsa_87_d2i_key_params
+// macro written out at its uses: ml_dsa_87_check
+// macro written out at its uses: ml_dsa_87_adjust
+
+/* ---------------------------------------------------------------------- */
+
+/*
+ * The DO_ macros help define the selection mask and the method functions
+ * for each kind of object we want to decode.
+ */
+
+/*
+ * MAKE_DECODER is the single driver for creating OSSL_DISPATCH tables.
+ * It takes the following arguments:
+ *
+ * keytype_name The implementation key type as a string.
+ * keytype      The implementation key type.  This must correspond exactly
+ *              to our existing keymgmt keytype names...  in other words,
+ *              there must exist an ossl_##keytype##_keymgmt_functions.
+ * type         The type name for the set of functions that implement the
+ *              decoder for the key type.  This isn't necessarily the same
+ *              as keytype.  For example, the key types ed25519, ed448,
+ *              x25519 and x448 are all handled by the same functions with
+ *              the common type name ecx.
+ * kind         The kind of support to implement.  This translates into
+ *              the DO_##kind macros above, to populate the keytype_desc_st
+ *              structure.
+ */
+
+private const struct keytype_desc_st PrivateKeyInfo_dh_desc = { "DH", ossl_dh_keymgmt_functions, "PrivateKeyInfo", dh_evp_type, (0x01), nullptr, nullptr, nullptr, dh_d2i_PKCS8, nullptr, nullptr, dh_adjust, (free_key_fnOfdecode_der2key *)DH_free };
+private void *PrivateKeyInfo_der2dh_newctx(void *provctx) { return der2key_newctx(provctx, &PrivateKeyInfo_dh_desc); }
+
+private int PrivateKeyInfo_der2dh_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_dh_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_dh_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2dh_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2dh_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_dh_desc = { "DH", ossl_dh_keymgmt_functions, "SubjectPublicKeyInfo", dh_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, dh_d2i_PUBKEY, nullptr, dh_adjust, (free_key_fnOfdecode_der2key *)DH_free };
+private void *SubjectPublicKeyInfo_der2dh_newctx(void *provctx) { return der2key_newctx(provctx, &SubjectPublicKeyInfo_dh_desc); }
+
+private int SubjectPublicKeyInfo_der2dh_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_dh_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_dh_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2dh_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2dh_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st type_specific_params_dh_desc = { "DH", ossl_dh_keymgmt_functions, "type-specific", dh_evp_type, ((0x04 | 0x80)), nullptr, nullptr, (d2i_of_void *)d2i_DHparams, nullptr, nullptr, nullptr, dh_adjust, (free_key_fnOfdecode_der2key *)DH_free };
+private void *type_specific_params_der2dh_newctx(void *provctx) { return der2key_newctx(provctx, &type_specific_params_dh_desc); }
+
+private int type_specific_params_der2dh_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &type_specific_params_dh_desc);
+}
+
+const OSSL_DISPATCH ossl_type_specific_params_der_to_dh_decoder_functions[] = { { 1, (void (*)(void))type_specific_params_der2dh_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))type_specific_params_der2dh_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st DH_dh_desc = { "DH", ossl_dh_keymgmt_functions, "DH", dh_evp_type, ((0x04 | 0x80)), nullptr, nullptr, (d2i_of_void *)d2i_DHparams, nullptr, nullptr, nullptr, dh_adjust, (free_key_fnOfdecode_der2key *)DH_free };
+private void *DH_der2dh_newctx(void *provctx) { return der2key_newctx(provctx, &DH_dh_desc); }
+private int DH_der2dh_does_selection([[maybe_unused]] void *provctx, int selection) { return der2key_check_selection(selection, &DH_dh_desc); }
+const OSSL_DISPATCH ossl_DH_der_to_dh_decoder_functions[] = { { 1, (void (*)(void))DH_der2dh_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))DH_der2dh_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_dhx_desc = { "DHX", ossl_dhx_keymgmt_functions, "PrivateKeyInfo", dhx_evp_type, (0x01), nullptr, nullptr, nullptr, dh_d2i_PKCS8, nullptr, nullptr, dh_adjust, (free_key_fnOfdecode_der2key *)DH_free };
+private void *PrivateKeyInfo_der2dhx_newctx(void *provctx) { return der2key_newctx(provctx, &PrivateKeyInfo_dhx_desc); }
+
+private int PrivateKeyInfo_der2dhx_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_dhx_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_dhx_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2dhx_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2dhx_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_dhx_desc = { "DHX", ossl_dhx_keymgmt_functions, "SubjectPublicKeyInfo", dhx_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, dhx_d2i_PUBKEY, nullptr, dh_adjust, (free_key_fnOfdecode_der2key *)DH_free };
+
+private void *SubjectPublicKeyInfo_der2dhx_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_dhx_desc);
+}
+
+private int SubjectPublicKeyInfo_der2dhx_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_dhx_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_dhx_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2dhx_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2dhx_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st type_specific_params_dhx_desc = { "DHX", ossl_dhx_keymgmt_functions, "type-specific", dhx_evp_type, ((0x04 | 0x80)), nullptr, nullptr, (d2i_of_void *)d2i_DHxparams, nullptr, nullptr, nullptr, dh_adjust, (free_key_fnOfdecode_der2key *)DH_free };
+
+private void *type_specific_params_der2dhx_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &type_specific_params_dhx_desc);
+}
+
+private int type_specific_params_der2dhx_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &type_specific_params_dhx_desc);
+}
+
+const OSSL_DISPATCH ossl_type_specific_params_der_to_dhx_decoder_functions[] = { { 1, (void (*)(void))type_specific_params_der2dhx_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))type_specific_params_der2dhx_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st DHX_dhx_desc = { "DHX", ossl_dhx_keymgmt_functions, "DHX", dhx_evp_type, ((0x04 | 0x80)), nullptr, nullptr, (d2i_of_void *)d2i_DHxparams, nullptr, nullptr, nullptr, dh_adjust, (free_key_fnOfdecode_der2key *)DH_free };
+private void *DHX_der2dhx_newctx(void *provctx) { return der2key_newctx(provctx, &DHX_dhx_desc); }
+private int DHX_der2dhx_does_selection([[maybe_unused]] void *provctx, int selection) { return der2key_check_selection(selection, &DHX_dhx_desc); }
+const OSSL_DISPATCH ossl_DHX_der_to_dhx_decoder_functions[] = { { 1, (void (*)(void))DHX_der2dhx_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))DHX_der2dhx_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_dsa_desc = { "DSA", ossl_dsa_keymgmt_functions, "PrivateKeyInfo", dsa_evp_type, (0x01), nullptr, nullptr, nullptr, dsa_d2i_PKCS8, nullptr, nullptr, dsa_adjust, (free_key_fnOfdecode_der2key *)DSA_free };
+private void *PrivateKeyInfo_der2dsa_newctx(void *provctx) { return der2key_newctx(provctx, &PrivateKeyInfo_dsa_desc); }
+
+private int PrivateKeyInfo_der2dsa_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_dsa_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_dsa_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2dsa_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2dsa_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_dsa_desc = { "DSA", ossl_dsa_keymgmt_functions, "SubjectPublicKeyInfo", dsa_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, dsa_d2i_PUBKEY, nullptr, dsa_adjust, (free_key_fnOfdecode_der2key *)DSA_free };
+
+private void *SubjectPublicKeyInfo_der2dsa_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_dsa_desc);
+}
+
+private int SubjectPublicKeyInfo_der2dsa_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_dsa_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_dsa_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2dsa_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2dsa_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st type_specific_dsa_desc = { "DSA", ossl_dsa_keymgmt_functions, "type-specific", dsa_evp_type, (((0x01 | 0x02) | (0x04 | 0x80))), (d2i_of_void *)d2i_DSAPrivateKey, (d2i_of_void *)d2i_DSAPublicKey, (d2i_of_void *)d2i_DSAparams, nullptr, nullptr, nullptr, dsa_adjust, (free_key_fnOfdecode_der2key *)DSA_free };
+private void *type_specific_der2dsa_newctx(void *provctx) { return der2key_newctx(provctx, &type_specific_dsa_desc); }
+
+private int type_specific_der2dsa_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &type_specific_dsa_desc);
+}
+
+const OSSL_DISPATCH ossl_type_specific_der_to_dsa_decoder_functions[] = { { 1, (void (*)(void))type_specific_der2dsa_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))type_specific_der2dsa_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st DSA_dsa_desc = { "DSA", ossl_dsa_keymgmt_functions, "DSA", dsa_evp_type, (((0x01 | 0x02) | (0x04 | 0x80))), (d2i_of_void *)d2i_DSAPrivateKey, (d2i_of_void *)d2i_DSAPublicKey, (d2i_of_void *)d2i_DSAparams, nullptr, nullptr, nullptr, dsa_adjust, (free_key_fnOfdecode_der2key *)DSA_free };
+private void *DSA_der2dsa_newctx(void *provctx) { return der2key_newctx(provctx, &DSA_dsa_desc); }
+private int DSA_der2dsa_does_selection([[maybe_unused]] void *provctx, int selection) { return der2key_check_selection(selection, &DSA_dsa_desc); }
+const OSSL_DISPATCH ossl_DSA_der_to_dsa_decoder_functions[] = { { 1, (void (*)(void))DSA_der2dsa_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))DSA_der2dsa_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_ec_desc = { "EC", ossl_ec_keymgmt_functions, "PrivateKeyInfo", ec_evp_type, (0x01), nullptr, nullptr, nullptr, ec_d2i_PKCS8, nullptr, ec_check, ec_adjust, (free_key_fnOfdecode_der2key *)EC_KEY_free };
+private void *PrivateKeyInfo_der2ec_newctx(void *provctx) { return der2key_newctx(provctx, &PrivateKeyInfo_ec_desc); }
+
+private int PrivateKeyInfo_der2ec_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_ec_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_ec_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2ec_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2ec_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_ec_desc = { "EC", ossl_ec_keymgmt_functions, "SubjectPublicKeyInfo", ec_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, ec_d2i_PUBKEY, ec_check, ec_adjust, (free_key_fnOfdecode_der2key *)EC_KEY_free };
+private void *SubjectPublicKeyInfo_der2ec_newctx(void *provctx) { return der2key_newctx(provctx, &SubjectPublicKeyInfo_ec_desc); }
+
+private int SubjectPublicKeyInfo_der2ec_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_ec_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_ec_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2ec_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2ec_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st type_specific_no_pub_ec_desc = { "EC", ossl_ec_keymgmt_functions, "type-specific", ec_evp_type, (0x01 | (0x04 | 0x80)), (d2i_of_void *)d2i_ECPrivateKey, nullptr, (d2i_of_void *)d2i_ECParameters, nullptr, nullptr, ec_check, ec_adjust, (free_key_fnOfdecode_der2key *)EC_KEY_free };
+private void *type_specific_no_pub_der2ec_newctx(void *provctx) { return der2key_newctx(provctx, &type_specific_no_pub_ec_desc); }
+
+private int type_specific_no_pub_der2ec_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &type_specific_no_pub_ec_desc);
+}
+
+const OSSL_DISPATCH ossl_type_specific_no_pub_der_to_ec_decoder_functions[] = { { 1, (void (*)(void))type_specific_no_pub_der2ec_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))type_specific_no_pub_der2ec_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st EC_ec_desc = { "EC", ossl_ec_keymgmt_functions, "EC", ec_evp_type, (0x01 | (0x04 | 0x80)), (d2i_of_void *)d2i_ECPrivateKey, nullptr, (d2i_of_void *)d2i_ECParameters, nullptr, nullptr, ec_check, ec_adjust, (free_key_fnOfdecode_der2key *)EC_KEY_free };
+private void *EC_der2ec_newctx(void *provctx) { return der2key_newctx(provctx, &EC_ec_desc); }
+private int EC_der2ec_does_selection([[maybe_unused]] void *provctx, int selection) { return der2key_check_selection(selection, &EC_ec_desc); }
+const OSSL_DISPATCH ossl_EC_der_to_ec_decoder_functions[] = { { 1, (void (*)(void))EC_der2ec_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))EC_der2ec_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_x25519_desc = { "X25519", ossl_x25519_keymgmt_functions, "PrivateKeyInfo", x25519_evp_type, (0x01), nullptr, nullptr, nullptr, ecx_d2i_PKCS8, nullptr, nullptr, ecx_key_adjust, (free_key_fnOfdecode_der2key *)ossl_ecx_key_free };
+private void *PrivateKeyInfo_der2x25519_newctx(void *provctx) { return der2key_newctx(provctx, &PrivateKeyInfo_x25519_desc); }
+
+private int PrivateKeyInfo_der2x25519_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_x25519_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_x25519_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2x25519_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2x25519_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_x25519_desc = { "X25519", ossl_x25519_keymgmt_functions, "SubjectPublicKeyInfo", x25519_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, x25519_d2i_PUBKEY, nullptr, ecx_key_adjust, (free_key_fnOfdecode_der2key *)ossl_ecx_key_free };
+
+private void *SubjectPublicKeyInfo_der2x25519_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_x25519_desc);
+}
+
+private int SubjectPublicKeyInfo_der2x25519_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_x25519_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_x25519_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2x25519_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2x25519_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_x448_desc = { "X448", ossl_x448_keymgmt_functions, "PrivateKeyInfo", x448_evp_type, (0x01), nullptr, nullptr, nullptr, ecx_d2i_PKCS8, nullptr, nullptr, ecx_key_adjust, (free_key_fnOfdecode_der2key *)ossl_ecx_key_free };
+private void *PrivateKeyInfo_der2x448_newctx(void *provctx) { return der2key_newctx(provctx, &PrivateKeyInfo_x448_desc); }
+
+private int PrivateKeyInfo_der2x448_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_x448_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_x448_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2x448_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2x448_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_x448_desc = { "X448", ossl_x448_keymgmt_functions, "SubjectPublicKeyInfo", x448_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, x448_d2i_PUBKEY, nullptr, ecx_key_adjust, (free_key_fnOfdecode_der2key *)ossl_ecx_key_free };
+
+private void *SubjectPublicKeyInfo_der2x448_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_x448_desc);
+}
+
+private int SubjectPublicKeyInfo_der2x448_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_x448_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_x448_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2x448_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2x448_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_ed25519_desc = { "ED25519", ossl_ed25519_keymgmt_functions, "PrivateKeyInfo", ed25519_evp_type, (0x01), nullptr, nullptr, nullptr, ecx_d2i_PKCS8, nullptr, nullptr, ecx_key_adjust, (free_key_fnOfdecode_der2key *)ossl_ecx_key_free };
+private void *PrivateKeyInfo_der2ed25519_newctx(void *provctx) { return der2key_newctx(provctx, &PrivateKeyInfo_ed25519_desc); }
+
+private int PrivateKeyInfo_der2ed25519_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_ed25519_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_ed25519_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2ed25519_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2ed25519_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_ed25519_desc = { "ED25519", ossl_ed25519_keymgmt_functions, "SubjectPublicKeyInfo", ed25519_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, ed25519_d2i_PUBKEY, nullptr, ecx_key_adjust, (free_key_fnOfdecode_der2key *)ossl_ecx_key_free };
+
+private void *SubjectPublicKeyInfo_der2ed25519_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_ed25519_desc);
+}
+
+private int SubjectPublicKeyInfo_der2ed25519_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_ed25519_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_ed25519_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2ed25519_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2ed25519_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_ed448_desc = { "ED448", ossl_ed448_keymgmt_functions, "PrivateKeyInfo", ed448_evp_type, (0x01), nullptr, nullptr, nullptr, ecx_d2i_PKCS8, nullptr, nullptr, ecx_key_adjust, (free_key_fnOfdecode_der2key *)ossl_ecx_key_free };
+private void *PrivateKeyInfo_der2ed448_newctx(void *provctx) { return der2key_newctx(provctx, &PrivateKeyInfo_ed448_desc); }
+
+private int PrivateKeyInfo_der2ed448_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_ed448_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_ed448_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2ed448_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2ed448_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_ed448_desc = { "ED448", ossl_ed448_keymgmt_functions, "SubjectPublicKeyInfo", ed448_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, ed448_d2i_PUBKEY, nullptr, ecx_key_adjust, (free_key_fnOfdecode_der2key *)ossl_ecx_key_free };
+
+private void *SubjectPublicKeyInfo_der2ed448_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_ed448_desc);
+}
+
+private int SubjectPublicKeyInfo_der2ed448_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_ed448_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_ed448_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2ed448_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2ed448_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_sm2_desc = { "SM2", ossl_sm2_keymgmt_functions, "PrivateKeyInfo", sm2_evp_type, (0x01), nullptr, nullptr, nullptr, sm2_d2i_PKCS8, nullptr, ec_check, ec_adjust, (free_key_fnOfdecode_der2key *)EC_KEY_free };
+private void *PrivateKeyInfo_der2sm2_newctx(void *provctx) { return der2key_newctx(provctx, &PrivateKeyInfo_sm2_desc); }
+
+private int PrivateKeyInfo_der2sm2_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_sm2_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_sm2_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2sm2_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2sm2_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_sm2_desc = { "SM2", ossl_sm2_keymgmt_functions, "SubjectPublicKeyInfo", sm2_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, ec_d2i_PUBKEY, ec_check, ec_adjust, (free_key_fnOfdecode_der2key *)EC_KEY_free };
+
+private void *SubjectPublicKeyInfo_der2sm2_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_sm2_desc);
+}
+
+private int SubjectPublicKeyInfo_der2sm2_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_sm2_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_sm2_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2sm2_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2sm2_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st type_specific_no_pub_sm2_desc = { "SM2", ossl_sm2_keymgmt_functions, "type-specific", sm2_evp_type, (0x01 | (0x04 | 0x80)), (d2i_of_void *)d2i_ECPrivateKey, nullptr, (d2i_of_void *)d2i_ECParameters, nullptr, nullptr, ec_check, ec_adjust, (free_key_fnOfdecode_der2key *)EC_KEY_free };
+
+private void *type_specific_no_pub_der2sm2_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &type_specific_no_pub_sm2_desc);
+}
+
+private int type_specific_no_pub_der2sm2_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &type_specific_no_pub_sm2_desc);
+}
+
+const OSSL_DISPATCH ossl_type_specific_no_pub_der_to_sm2_decoder_functions[] = { { 1, (void (*)(void))type_specific_no_pub_der2sm2_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))type_specific_no_pub_der2sm2_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_ml_kem_512_desc = { "ML-KEM-512", ossl_ml_kem_512_keymgmt_functions, "PrivateKeyInfo", ml_kem_512_evp_type, (0x01), nullptr, nullptr, nullptr, ml_kem_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_ml_kem_key_free };
+
+private void *PrivateKeyInfo_der2ml_kem_512_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_ml_kem_512_desc);
+}
+
+private int PrivateKeyInfo_der2ml_kem_512_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_ml_kem_512_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_ml_kem_512_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2ml_kem_512_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2ml_kem_512_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_ml_kem_512_desc = { "ML-KEM-512", ossl_ml_kem_512_keymgmt_functions, "SubjectPublicKeyInfo", ml_kem_512_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, ml_kem_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_ml_kem_key_free };
+
+private void *SubjectPublicKeyInfo_der2ml_kem_512_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_ml_kem_512_desc);
+}
+
+private int SubjectPublicKeyInfo_der2ml_kem_512_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_ml_kem_512_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_ml_kem_512_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2ml_kem_512_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2ml_kem_512_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_ml_kem_768_desc = { "ML-KEM-768", ossl_ml_kem_768_keymgmt_functions, "PrivateKeyInfo", ml_kem_768_evp_type, (0x01), nullptr, nullptr, nullptr, ml_kem_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_ml_kem_key_free };
+
+private void *PrivateKeyInfo_der2ml_kem_768_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_ml_kem_768_desc);
+}
+
+private int PrivateKeyInfo_der2ml_kem_768_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_ml_kem_768_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_ml_kem_768_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2ml_kem_768_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2ml_kem_768_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_ml_kem_768_desc = { "ML-KEM-768", ossl_ml_kem_768_keymgmt_functions, "SubjectPublicKeyInfo", ml_kem_768_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, ml_kem_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_ml_kem_key_free };
+
+private void *SubjectPublicKeyInfo_der2ml_kem_768_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_ml_kem_768_desc);
+}
+
+private int SubjectPublicKeyInfo_der2ml_kem_768_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_ml_kem_768_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_ml_kem_768_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2ml_kem_768_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2ml_kem_768_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_ml_kem_1024_desc = { "ML-KEM-1024", ossl_ml_kem_1024_keymgmt_functions, "PrivateKeyInfo", ml_kem_1024_evp_type, (0x01), nullptr, nullptr, nullptr, ml_kem_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_ml_kem_key_free };
+
+private void *PrivateKeyInfo_der2ml_kem_1024_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_ml_kem_1024_desc);
+}
+
+private int PrivateKeyInfo_der2ml_kem_1024_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_ml_kem_1024_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_ml_kem_1024_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2ml_kem_1024_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2ml_kem_1024_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_ml_kem_1024_desc = { "ML-KEM-1024", ossl_ml_kem_1024_keymgmt_functions, "SubjectPublicKeyInfo", ml_kem_1024_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, ml_kem_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_ml_kem_key_free };
+
+private void *SubjectPublicKeyInfo_der2ml_kem_1024_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_ml_kem_1024_desc);
+}
+
+private int SubjectPublicKeyInfo_der2ml_kem_1024_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_ml_kem_1024_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_ml_kem_1024_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2ml_kem_1024_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2ml_kem_1024_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_slh_dsa_sha2_128s_desc = { "SLH-DSA-SHA2-128s", ossl_slh_dsa_sha2_128s_keymgmt_functions, "PrivateKeyInfo", slh_dsa_sha2_128s_evp_type, (0x01), nullptr, nullptr, nullptr, slh_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *PrivateKeyInfo_der2slh_dsa_sha2_128s_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_slh_dsa_sha2_128s_desc);
+}
+
+private int PrivateKeyInfo_der2slh_dsa_sha2_128s_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_slh_dsa_sha2_128s_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_slh_dsa_sha2_128s_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2slh_dsa_sha2_128s_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2slh_dsa_sha2_128s_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_slh_dsa_sha2_128f_desc = { "SLH-DSA-SHA2-128f", ossl_slh_dsa_sha2_128f_keymgmt_functions, "PrivateKeyInfo", slh_dsa_sha2_128f_evp_type, (0x01), nullptr, nullptr, nullptr, slh_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *PrivateKeyInfo_der2slh_dsa_sha2_128f_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_slh_dsa_sha2_128f_desc);
+}
+
+private int PrivateKeyInfo_der2slh_dsa_sha2_128f_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_slh_dsa_sha2_128f_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_slh_dsa_sha2_128f_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2slh_dsa_sha2_128f_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2slh_dsa_sha2_128f_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_slh_dsa_sha2_192s_desc = { "SLH-DSA-SHA2-192s", ossl_slh_dsa_sha2_192s_keymgmt_functions, "PrivateKeyInfo", slh_dsa_sha2_192s_evp_type, (0x01), nullptr, nullptr, nullptr, slh_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *PrivateKeyInfo_der2slh_dsa_sha2_192s_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_slh_dsa_sha2_192s_desc);
+}
+
+private int PrivateKeyInfo_der2slh_dsa_sha2_192s_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_slh_dsa_sha2_192s_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_slh_dsa_sha2_192s_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2slh_dsa_sha2_192s_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2slh_dsa_sha2_192s_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_slh_dsa_sha2_192f_desc = { "SLH-DSA-SHA2-192f", ossl_slh_dsa_sha2_192f_keymgmt_functions, "PrivateKeyInfo", slh_dsa_sha2_192f_evp_type, (0x01), nullptr, nullptr, nullptr, slh_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *PrivateKeyInfo_der2slh_dsa_sha2_192f_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_slh_dsa_sha2_192f_desc);
+}
+
+private int PrivateKeyInfo_der2slh_dsa_sha2_192f_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_slh_dsa_sha2_192f_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_slh_dsa_sha2_192f_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2slh_dsa_sha2_192f_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2slh_dsa_sha2_192f_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_slh_dsa_sha2_256s_desc = { "SLH-DSA-SHA2-256s", ossl_slh_dsa_sha2_256s_keymgmt_functions, "PrivateKeyInfo", slh_dsa_sha2_256s_evp_type, (0x01), nullptr, nullptr, nullptr, slh_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *PrivateKeyInfo_der2slh_dsa_sha2_256s_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_slh_dsa_sha2_256s_desc);
+}
+
+private int PrivateKeyInfo_der2slh_dsa_sha2_256s_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_slh_dsa_sha2_256s_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_slh_dsa_sha2_256s_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2slh_dsa_sha2_256s_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2slh_dsa_sha2_256s_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_slh_dsa_sha2_256f_desc = { "SLH-DSA-SHA2-256f", ossl_slh_dsa_sha2_256f_keymgmt_functions, "PrivateKeyInfo", slh_dsa_sha2_256f_evp_type, (0x01), nullptr, nullptr, nullptr, slh_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *PrivateKeyInfo_der2slh_dsa_sha2_256f_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_slh_dsa_sha2_256f_desc);
+}
+
+private int PrivateKeyInfo_der2slh_dsa_sha2_256f_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_slh_dsa_sha2_256f_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_slh_dsa_sha2_256f_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2slh_dsa_sha2_256f_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2slh_dsa_sha2_256f_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_slh_dsa_shake_128s_desc = { "SLH-DSA-SHAKE-128s", ossl_slh_dsa_shake_128s_keymgmt_functions, "PrivateKeyInfo", slh_dsa_shake_128s_evp_type, (0x01), nullptr, nullptr, nullptr, slh_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *PrivateKeyInfo_der2slh_dsa_shake_128s_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_slh_dsa_shake_128s_desc);
+}
+
+private int PrivateKeyInfo_der2slh_dsa_shake_128s_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_slh_dsa_shake_128s_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_slh_dsa_shake_128s_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2slh_dsa_shake_128s_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2slh_dsa_shake_128s_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_slh_dsa_shake_128f_desc = { "SLH-DSA-SHAKE-128f", ossl_slh_dsa_shake_128f_keymgmt_functions, "PrivateKeyInfo", slh_dsa_shake_128f_evp_type, (0x01), nullptr, nullptr, nullptr, slh_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *PrivateKeyInfo_der2slh_dsa_shake_128f_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_slh_dsa_shake_128f_desc);
+}
+
+private int PrivateKeyInfo_der2slh_dsa_shake_128f_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_slh_dsa_shake_128f_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_slh_dsa_shake_128f_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2slh_dsa_shake_128f_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2slh_dsa_shake_128f_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_slh_dsa_shake_192s_desc = { "SLH-DSA-SHAKE-192s", ossl_slh_dsa_shake_192s_keymgmt_functions, "PrivateKeyInfo", slh_dsa_shake_192s_evp_type, (0x01), nullptr, nullptr, nullptr, slh_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *PrivateKeyInfo_der2slh_dsa_shake_192s_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_slh_dsa_shake_192s_desc);
+}
+
+private int PrivateKeyInfo_der2slh_dsa_shake_192s_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_slh_dsa_shake_192s_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_slh_dsa_shake_192s_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2slh_dsa_shake_192s_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2slh_dsa_shake_192s_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_slh_dsa_shake_192f_desc = { "SLH-DSA-SHAKE-192f", ossl_slh_dsa_shake_192f_keymgmt_functions, "PrivateKeyInfo", slh_dsa_shake_192f_evp_type, (0x01), nullptr, nullptr, nullptr, slh_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *PrivateKeyInfo_der2slh_dsa_shake_192f_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_slh_dsa_shake_192f_desc);
+}
+
+private int PrivateKeyInfo_der2slh_dsa_shake_192f_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_slh_dsa_shake_192f_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_slh_dsa_shake_192f_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2slh_dsa_shake_192f_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2slh_dsa_shake_192f_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_slh_dsa_shake_256s_desc = { "SLH-DSA-SHAKE-256s", ossl_slh_dsa_shake_256s_keymgmt_functions, "PrivateKeyInfo", slh_dsa_shake_256s_evp_type, (0x01), nullptr, nullptr, nullptr, slh_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *PrivateKeyInfo_der2slh_dsa_shake_256s_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_slh_dsa_shake_256s_desc);
+}
+
+private int PrivateKeyInfo_der2slh_dsa_shake_256s_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_slh_dsa_shake_256s_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_slh_dsa_shake_256s_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2slh_dsa_shake_256s_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2slh_dsa_shake_256s_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_slh_dsa_shake_256f_desc = { "SLH-DSA-SHAKE-256f", ossl_slh_dsa_shake_256f_keymgmt_functions, "PrivateKeyInfo", slh_dsa_shake_256f_evp_type, (0x01), nullptr, nullptr, nullptr, slh_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *PrivateKeyInfo_der2slh_dsa_shake_256f_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_slh_dsa_shake_256f_desc);
+}
+
+private int PrivateKeyInfo_der2slh_dsa_shake_256f_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_slh_dsa_shake_256f_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_slh_dsa_shake_256f_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2slh_dsa_shake_256f_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2slh_dsa_shake_256f_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+
+private const struct keytype_desc_st SubjectPublicKeyInfo_slh_dsa_sha2_128s_desc = { "SLH-DSA-SHA2-128s", ossl_slh_dsa_sha2_128s_keymgmt_functions, "SubjectPublicKeyInfo", slh_dsa_sha2_128s_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, slh_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2slh_dsa_sha2_128s_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_slh_dsa_sha2_128s_desc);
+}
+
+private int SubjectPublicKeyInfo_der2slh_dsa_sha2_128s_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_slh_dsa_sha2_128s_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_slh_dsa_sha2_128s_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_sha2_128s_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_sha2_128s_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_slh_dsa_sha2_128f_desc = { "SLH-DSA-SHA2-128f", ossl_slh_dsa_sha2_128f_keymgmt_functions, "SubjectPublicKeyInfo", slh_dsa_sha2_128f_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, slh_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2slh_dsa_sha2_128f_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_slh_dsa_sha2_128f_desc);
+}
+
+private int SubjectPublicKeyInfo_der2slh_dsa_sha2_128f_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_slh_dsa_sha2_128f_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_slh_dsa_sha2_128f_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_sha2_128f_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_sha2_128f_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_slh_dsa_sha2_192s_desc = { "SLH-DSA-SHA2-192s", ossl_slh_dsa_sha2_192s_keymgmt_functions, "SubjectPublicKeyInfo", slh_dsa_sha2_192s_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, slh_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2slh_dsa_sha2_192s_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_slh_dsa_sha2_192s_desc);
+}
+
+private int SubjectPublicKeyInfo_der2slh_dsa_sha2_192s_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_slh_dsa_sha2_192s_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_slh_dsa_sha2_192s_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_sha2_192s_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_sha2_192s_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_slh_dsa_sha2_192f_desc = { "SLH-DSA-SHA2-192f", ossl_slh_dsa_sha2_192f_keymgmt_functions, "SubjectPublicKeyInfo", slh_dsa_sha2_192f_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, slh_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2slh_dsa_sha2_192f_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_slh_dsa_sha2_192f_desc);
+}
+
+private int SubjectPublicKeyInfo_der2slh_dsa_sha2_192f_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_slh_dsa_sha2_192f_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_slh_dsa_sha2_192f_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_sha2_192f_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_sha2_192f_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_slh_dsa_sha2_256s_desc = { "SLH-DSA-SHA2-256s", ossl_slh_dsa_sha2_256s_keymgmt_functions, "SubjectPublicKeyInfo", slh_dsa_sha2_256s_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, slh_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2slh_dsa_sha2_256s_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_slh_dsa_sha2_256s_desc);
+}
+
+private int SubjectPublicKeyInfo_der2slh_dsa_sha2_256s_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_slh_dsa_sha2_256s_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_slh_dsa_sha2_256s_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_sha2_256s_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_sha2_256s_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_slh_dsa_sha2_256f_desc = { "SLH-DSA-SHA2-256f", ossl_slh_dsa_sha2_256f_keymgmt_functions, "SubjectPublicKeyInfo", slh_dsa_sha2_256f_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, slh_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2slh_dsa_sha2_256f_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_slh_dsa_sha2_256f_desc);
+}
+
+private int SubjectPublicKeyInfo_der2slh_dsa_sha2_256f_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_slh_dsa_sha2_256f_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_slh_dsa_sha2_256f_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_sha2_256f_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_sha2_256f_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_slh_dsa_shake_128s_desc = { "SLH-DSA-SHAKE-128s", ossl_slh_dsa_shake_128s_keymgmt_functions, "SubjectPublicKeyInfo", slh_dsa_shake_128s_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, slh_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2slh_dsa_shake_128s_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_slh_dsa_shake_128s_desc);
+}
+
+private int SubjectPublicKeyInfo_der2slh_dsa_shake_128s_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_slh_dsa_shake_128s_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_slh_dsa_shake_128s_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_shake_128s_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_shake_128s_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_slh_dsa_shake_128f_desc = { "SLH-DSA-SHAKE-128f", ossl_slh_dsa_shake_128f_keymgmt_functions, "SubjectPublicKeyInfo", slh_dsa_shake_128f_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, slh_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2slh_dsa_shake_128f_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_slh_dsa_shake_128f_desc);
+}
+
+private int SubjectPublicKeyInfo_der2slh_dsa_shake_128f_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_slh_dsa_shake_128f_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_slh_dsa_shake_128f_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_shake_128f_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_shake_128f_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_slh_dsa_shake_192s_desc = { "SLH-DSA-SHAKE-192s", ossl_slh_dsa_shake_192s_keymgmt_functions, "SubjectPublicKeyInfo", slh_dsa_shake_192s_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, slh_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2slh_dsa_shake_192s_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_slh_dsa_shake_192s_desc);
+}
+
+private int SubjectPublicKeyInfo_der2slh_dsa_shake_192s_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_slh_dsa_shake_192s_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_slh_dsa_shake_192s_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_shake_192s_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_shake_192s_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_slh_dsa_shake_192f_desc = { "SLH-DSA-SHAKE-192f", ossl_slh_dsa_shake_192f_keymgmt_functions, "SubjectPublicKeyInfo", slh_dsa_shake_192f_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, slh_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2slh_dsa_shake_192f_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_slh_dsa_shake_192f_desc);
+}
+
+private int SubjectPublicKeyInfo_der2slh_dsa_shake_192f_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_slh_dsa_shake_192f_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_slh_dsa_shake_192f_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_shake_192f_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_shake_192f_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_slh_dsa_shake_256s_desc = { "SLH-DSA-SHAKE-256s", ossl_slh_dsa_shake_256s_keymgmt_functions, "SubjectPublicKeyInfo", slh_dsa_shake_256s_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, slh_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2slh_dsa_shake_256s_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_slh_dsa_shake_256s_desc);
+}
+
+private int SubjectPublicKeyInfo_der2slh_dsa_shake_256s_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_slh_dsa_shake_256s_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_slh_dsa_shake_256s_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_shake_256s_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_shake_256s_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_slh_dsa_shake_256f_desc = { "SLH-DSA-SHAKE-256f", ossl_slh_dsa_shake_256f_keymgmt_functions, "SubjectPublicKeyInfo", slh_dsa_shake_256f_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, slh_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_slh_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2slh_dsa_shake_256f_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_slh_dsa_shake_256f_desc);
+}
+
+private int SubjectPublicKeyInfo_der2slh_dsa_shake_256f_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_slh_dsa_shake_256f_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_slh_dsa_shake_256f_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_shake_256f_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2slh_dsa_shake_256f_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_rsa_desc = { "RSA", ossl_rsa_keymgmt_functions, "PrivateKeyInfo", rsa_evp_type, (0x01), nullptr, nullptr, nullptr, rsa_d2i_PKCS8, nullptr, rsa_check, rsa_adjust, (free_key_fnOfdecode_der2key *)RSA_free };
+private void *PrivateKeyInfo_der2rsa_newctx(void *provctx) { return der2key_newctx(provctx, &PrivateKeyInfo_rsa_desc); }
+
+private int PrivateKeyInfo_der2rsa_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_rsa_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_rsa_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2rsa_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2rsa_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_rsa_desc = { "RSA", ossl_rsa_keymgmt_functions, "SubjectPublicKeyInfo", rsa_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, rsa_d2i_PUBKEY, rsa_check, rsa_adjust, (free_key_fnOfdecode_der2key *)RSA_free };
+
+private void *SubjectPublicKeyInfo_der2rsa_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_rsa_desc);
+}
+
+private int SubjectPublicKeyInfo_der2rsa_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_rsa_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_rsa_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2rsa_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2rsa_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st type_specific_keypair_rsa_desc = { "RSA", ossl_rsa_keymgmt_functions, "type-specific", rsa_evp_type, ((0x01 | 0x02)), (d2i_of_void *)d2i_RSAPrivateKey, (d2i_of_void *)d2i_RSAPublicKey, nullptr, nullptr, nullptr, rsa_check, rsa_adjust, (free_key_fnOfdecode_der2key *)RSA_free };
+
+private void *type_specific_keypair_der2rsa_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &type_specific_keypair_rsa_desc);
+}
+
+private int type_specific_keypair_der2rsa_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &type_specific_keypair_rsa_desc);
+}
+
+const OSSL_DISPATCH ossl_type_specific_keypair_der_to_rsa_decoder_functions[] = { { 1, (void (*)(void))type_specific_keypair_der2rsa_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))type_specific_keypair_der2rsa_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st RSA_rsa_desc = { "RSA", ossl_rsa_keymgmt_functions, "RSA", rsa_evp_type, ((0x01 | 0x02)), (d2i_of_void *)d2i_RSAPrivateKey, (d2i_of_void *)d2i_RSAPublicKey, nullptr, nullptr, nullptr, rsa_check, rsa_adjust, (free_key_fnOfdecode_der2key *)RSA_free };
+private void *RSA_der2rsa_newctx(void *provctx) { return der2key_newctx(provctx, &RSA_rsa_desc); }
+private int RSA_der2rsa_does_selection([[maybe_unused]] void *provctx, int selection) { return der2key_check_selection(selection, &RSA_rsa_desc); }
+const OSSL_DISPATCH ossl_RSA_der_to_rsa_decoder_functions[] = { { 1, (void (*)(void))RSA_der2rsa_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))RSA_der2rsa_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_rsapss_desc = { "RSA-PSS", ossl_rsapss_keymgmt_functions, "PrivateKeyInfo", rsapss_evp_type, (0x01), nullptr, nullptr, nullptr, rsa_d2i_PKCS8, nullptr, rsa_check, rsa_adjust, (free_key_fnOfdecode_der2key *)RSA_free };
+private void *PrivateKeyInfo_der2rsapss_newctx(void *provctx) { return der2key_newctx(provctx, &PrivateKeyInfo_rsapss_desc); }
+
+private int PrivateKeyInfo_der2rsapss_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_rsapss_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_rsapss_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2rsapss_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2rsapss_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_rsapss_desc = { "RSA-PSS", ossl_rsapss_keymgmt_functions, "SubjectPublicKeyInfo", rsapss_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, rsa_d2i_PUBKEY, rsa_check, rsa_adjust, (free_key_fnOfdecode_der2key *)RSA_free };
+
+private void *SubjectPublicKeyInfo_der2rsapss_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_rsapss_desc);
+}
+
+private int SubjectPublicKeyInfo_der2rsapss_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_rsapss_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_rsapss_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2rsapss_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2rsapss_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+
+private const struct keytype_desc_st PrivateKeyInfo_ml_dsa_44_desc = { "ML-DSA-44", ossl_ml_dsa_44_keymgmt_functions, "PrivateKeyInfo", ml_dsa_44_evp_type, (0x01), nullptr, nullptr, nullptr, ml_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_ml_dsa_key_free };
+
+private void *PrivateKeyInfo_der2ml_dsa_44_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_ml_dsa_44_desc);
+}
+
+private int PrivateKeyInfo_der2ml_dsa_44_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_ml_dsa_44_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_ml_dsa_44_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2ml_dsa_44_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2ml_dsa_44_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_ml_dsa_44_desc = { "ML-DSA-44", ossl_ml_dsa_44_keymgmt_functions, "SubjectPublicKeyInfo", ml_dsa_44_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, ml_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_ml_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2ml_dsa_44_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_ml_dsa_44_desc);
+}
+
+private int SubjectPublicKeyInfo_der2ml_dsa_44_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_ml_dsa_44_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_ml_dsa_44_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2ml_dsa_44_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2ml_dsa_44_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_ml_dsa_65_desc = { "ML-DSA-65", ossl_ml_dsa_65_keymgmt_functions, "PrivateKeyInfo", ml_dsa_65_evp_type, (0x01), nullptr, nullptr, nullptr, ml_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_ml_dsa_key_free };
+
+private void *PrivateKeyInfo_der2ml_dsa_65_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_ml_dsa_65_desc);
+}
+
+private int PrivateKeyInfo_der2ml_dsa_65_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_ml_dsa_65_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_ml_dsa_65_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2ml_dsa_65_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2ml_dsa_65_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_ml_dsa_65_desc = { "ML-DSA-65", ossl_ml_dsa_65_keymgmt_functions, "SubjectPublicKeyInfo", ml_dsa_65_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, ml_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_ml_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2ml_dsa_65_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_ml_dsa_65_desc);
+}
+
+private int SubjectPublicKeyInfo_der2ml_dsa_65_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_ml_dsa_65_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_ml_dsa_65_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2ml_dsa_65_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2ml_dsa_65_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st PrivateKeyInfo_ml_dsa_87_desc = { "ML-DSA-87", ossl_ml_dsa_87_keymgmt_functions, "PrivateKeyInfo", ml_dsa_87_evp_type, (0x01), nullptr, nullptr, nullptr, ml_dsa_d2i_PKCS8, nullptr, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_ml_dsa_key_free };
+
+private void *PrivateKeyInfo_der2ml_dsa_87_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &PrivateKeyInfo_ml_dsa_87_desc);
+}
+
+private int PrivateKeyInfo_der2ml_dsa_87_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &PrivateKeyInfo_ml_dsa_87_desc);
+}
+
+const OSSL_DISPATCH ossl_PrivateKeyInfo_der_to_ml_dsa_87_decoder_functions[] = { { 1, (void (*)(void))PrivateKeyInfo_der2ml_dsa_87_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))PrivateKeyInfo_der2ml_dsa_87_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };
+private const struct keytype_desc_st SubjectPublicKeyInfo_ml_dsa_87_desc = { "ML-DSA-87", ossl_ml_dsa_87_keymgmt_functions, "SubjectPublicKeyInfo", ml_dsa_87_evp_type, (0x02), nullptr, nullptr, nullptr, nullptr, ml_dsa_d2i_PUBKEY, nullptr, nullptr, (free_key_fnOfdecode_der2key *)ossl_ml_dsa_key_free };
+
+private void *SubjectPublicKeyInfo_der2ml_dsa_87_newctx(void *provctx)
+{
+  return der2key_newctx(provctx, &SubjectPublicKeyInfo_ml_dsa_87_desc);
+}
+
+private int SubjectPublicKeyInfo_der2ml_dsa_87_does_selection([[maybe_unused]] void *provctx, int selection)
+{
+  return der2key_check_selection(selection, &SubjectPublicKeyInfo_ml_dsa_87_desc);
+}
+
+const OSSL_DISPATCH ossl_SubjectPublicKeyInfo_der_to_ml_dsa_87_decoder_functions[] = { { 1, (void (*)(void))SubjectPublicKeyInfo_der2ml_dsa_87_newctx }, { 2, (void (*)(void))der2key_freectx }, { 10, (void (*)(void))SubjectPublicKeyInfo_der2ml_dsa_87_does_selection }, { 11, (void (*)(void))der2key_decode }, { 20, (void (*)(void))der2key_export_object }, { 6, (void (*)(void))der2key_settable_ctx_params }, { 5, (void (*)(void))der2key_set_ctx_params }, { 0, nullptr } };

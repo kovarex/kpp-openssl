@@ -1,0 +1,292 @@
+/*
+ * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * DSA low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+extern "C" struct stack_st_X509_INFO
+*PEM_X509_INFO_read_ex(FILE *fp, struct stack_st_X509_INFO *sk, pem_password_cb *cb,
+    void *u, OSSL_LIB_CTX *libctx, const char *propq)
+{
+    BIO *b;
+    struct stack_st_X509_INFO *ret;
+
+    if ((b = BIO_new(BIO_s_file())) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pem_info.c", 36, "PEM_X509_INFO_read_ex"),          ERR_set_error)((9), ((7         | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+    BIO_ctrl(b, 106, 0x00, (char *)(fp));
+    ret = PEM_X509_INFO_read_bio_ex(b, sk, cb, u, libctx, propq);
+    BIO_free(b);
+    return ret;
+}
+
+extern "C" struct stack_st_X509_INFO *PEM_X509_INFO_read(FILE *fp, struct stack_st_X509_INFO *sk,
+    pem_password_cb *cb, void *u) { return PEM_X509_INFO_read_ex(fp, sk, cb, u, nullptr, nullptr); }
+
+extern "C" struct stack_st_X509_INFO *PEM_X509_INFO_read_bio_ex(BIO *bp, struct stack_st_X509_INFO *sk,
+    pem_password_cb *cb, void *u,
+    OSSL_LIB_CTX *libctx,
+    const char *propq)
+{
+    X509_INFO *xi = nullptr;
+    char *name = nullptr, *header = nullptr, *str;
+    void *pp;
+    unsigned char *data = nullptr;
+    const unsigned char *p;
+    long len, error = 0;
+    int ok = 0, preserve_cnt = 0;
+    struct stack_st_X509_INFO *ret = nullptr;
+    unsigned int i, raw, ptype;
+    d2i_of_void *d2i = nullptr;
+
+    if (sk == nullptr) {
+        if ((ret = ((struct stack_st_X509_INFO *)OPENSSL_sk_new_null())) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pem_info.c", 70, "PEM_X509_INFO_read_bio_ex"),          ERR_set_error)((9), ((15          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    } else {
+        ret = sk;
+        preserve_cnt = OPENSSL_sk_num(ossl_check_const_X509_INFO_sk_type(sk));
+    }
+
+    if ((xi = X509_INFO_new()) == nullptr)
+        goto err;
+    for (;;) {
+        raw = 0;
+        ptype = 0;
+        ERR_set_mark();
+        i = PEM_read_bio(bp, &name, &header, &data, &len);
+        if (i == 0) {
+            error = ERR_GET_REASON(ERR_peek_last_error());
+            if (error == 108) {
+                ERR_pop_to_mark();
+                break;
+            }
+            ERR_clear_last_mark();
+            goto err;
+        }
+        ERR_clear_last_mark();
+    start:
+        if (strcmp(name, "CERTIFICATE") == 0
+            || strcmp(name, "X509 CERTIFICATE") == 0
+            || strcmp(name, "TRUSTED CERTIFICATE") == 0) {
+            if (xi->x509 != nullptr) {
+                if (!OPENSSL_sk_push(ossl_check_X509_INFO_sk_type(ret), ossl_check_X509_INFO_type(xi)))
+                    goto err;
+                if ((xi = X509_INFO_new()) == nullptr)
+                    goto err;
+                goto start;
+            }
+            if ((strcmp(name, "TRUSTED CERTIFICATE") == 0))
+                d2i = (void *(*)(void **, const unsigned char **, long))d2i_X509_AUX;
+            else
+                d2i = (void *(*)(void **, const unsigned char **, long))d2i_X509;
+            xi->x509 = X509_new_ex(libctx, propq);
+            if (xi->x509 == nullptr)
+                goto err;
+            pp = &(xi->x509);
+        } else if (strcmp(name, "X509 CRL") == 0) {
+            d2i = (void *(*)(void **, const unsigned char **, long))d2i_X509_CRL;
+            if (xi->crl != nullptr) {
+                if (!OPENSSL_sk_push(ossl_check_X509_INFO_sk_type(ret), ossl_check_X509_INFO_type(xi)))
+                    goto err;
+                if ((xi = X509_INFO_new()) == nullptr)
+                    goto err;
+                goto start;
+            }
+            pp = &(xi->crl);
+        } else if ((str = strstr(name, "PRIVATE KEY")) != nullptr) {
+            if (xi->x_pkey != nullptr) {
+                if (!OPENSSL_sk_push(ossl_check_X509_INFO_sk_type(ret), ossl_check_X509_INFO_type(xi)))
+                    goto err;
+                if ((xi = X509_INFO_new()) == nullptr)
+                    goto err;
+                goto start;
+            }
+            if (str == name || strcmp(name, "ENCRYPTED PRIVATE KEY") == 0) {
+                ptype = 0;
+            } else {
+                /* chop " PRIVATE KEY" */
+                *--str = '\0';
+                ptype = evp_pkey_name2type(name);
+            }
+            xi->enc_data = nullptr;
+            xi->enc_len = 0;
+
+            d2i = (void *(*)(void **, const unsigned char **, long))d2i_AutoPrivateKey;
+            xi->x_pkey = X509_PKEY_new();
+            if (xi->x_pkey == nullptr)
+                goto err;
+            pp = &xi->x_pkey->dec_pkey;
+            if ((int)strlen(header) > 10 /* assume encrypted */
+                || strcmp(name, "ENCRYPTED PRIVATE KEY") == 0)
+                raw = 1;
+        } else { /* unknown */
+            d2i = nullptr;
+            pp = nullptr;
+        }
+
+        if (d2i != nullptr) {
+            if (!raw) {
+                EVP_CIPHER_INFO cipher;
+
+                if (!PEM_get_EVP_CIPHER_INFO(header, &cipher))
+                    goto err;
+                if (!PEM_do_header(&cipher, data, &len, cb, u))
+                    goto err;
+                p = data;
+                if (ptype) {
+                    if (d2i_PrivateKey_ex(ptype, (EVP_PKEY**)pp, &p, len,
+                            libctx, propq)
+                        == nullptr) {
+                        (ERR_new(),                                                           ERR_set_debug("pem_info.c", 168, "PEM_X509_INFO_read_bio_ex"),          ERR_set_error)((9), ((13          | (0x2 << 18L))), nullptr);
+                        goto err;
+                    }
+                } else if (d2i((void**)pp, &p, len) == nullptr) {
+                    (ERR_new(),                                                           ERR_set_debug("pem_info.c", 172, "PEM_X509_INFO_read_bio_ex"),          ERR_set_error)((9), ((13          | (0x2 << 18L))), nullptr);
+                    goto err;
+                }
+            } else { /* encrypted key data */
+                if (!PEM_get_EVP_CIPHER_INFO(header, &xi->enc_cipher))
+                    goto err;
+                xi->enc_data = (char *)data;
+                xi->enc_len = (int)len;
+                data = nullptr;
+            }
+        }
+        CRYPTO_free(name, "pem_info.c", 183);
+        name = nullptr;
+        CRYPTO_free(header, "pem_info.c", 185);
+        header = nullptr;
+        CRYPTO_free(data, "pem_info.c", 187);
+        data = nullptr;
+    }
+
+    /*
+     * if the last one hasn't been pushed yet and there is anything in it
+     * then add it to the stack ...
+     */
+    if ((xi->x509 != nullptr) || (xi->crl != nullptr) || (xi->x_pkey != nullptr) || (xi->enc_data != nullptr)) {
+        if (!OPENSSL_sk_push(ossl_check_X509_INFO_sk_type(ret), ossl_check_X509_INFO_type(xi)))
+            goto err;
+        xi = nullptr;
+    }
+    ok = 1;
+err:
+    X509_INFO_free(xi);
+    if (!ok) {
+        while (OPENSSL_sk_num(ossl_check_const_X509_INFO_sk_type(ret)) > preserve_cnt)
+            X509_INFO_free(((X509_INFO *)OPENSSL_sk_pop(ossl_check_X509_INFO_sk_type(ret))));
+        if (ret != sk)
+            OPENSSL_sk_free(ossl_check_X509_INFO_sk_type(ret));
+        ret = nullptr;
+    }
+
+    CRYPTO_free(name, "pem_info.c", 211);
+    CRYPTO_free(header, "pem_info.c", 212);
+    CRYPTO_free(data, "pem_info.c", 213);
+    return ret;
+}
+
+extern "C" struct stack_st_X509_INFO *PEM_X509_INFO_read_bio(BIO *bp, struct stack_st_X509_INFO *sk,
+    pem_password_cb *cb, void *u) { return PEM_X509_INFO_read_bio_ex(bp, sk, cb, u, nullptr, nullptr); }
+
+/* A TJH addition */
+extern "C" int PEM_X509_INFO_write_bio(BIO *bp, const X509_INFO *xi, EVP_CIPHER *enc,
+               const unsigned char *kstr, int klen,
+               pem_password_cb *cb, void *u)
+{
+    int i, ret = 0;
+    unsigned char *data = nullptr;
+    const char *objstr = nullptr;
+    char buf[1024];
+    const unsigned char *iv = nullptr;
+
+    if (enc != nullptr) {
+        objstr = EVP_CIPHER_get0_name(enc);
+        if (objstr == nullptr
+            /*
+             * Check "Proc-Type: 4,Encrypted\nDEK-Info: objstr,hex-iv\n"
+             * fits into buf
+             */
+            || strlen(objstr) + 23 + 2 * EVP_CIPHER_get_iv_length(enc) + 13
+                > sizeof(buf)) {
+            (ERR_new(),                                                           ERR_set_debug("pem_info.c", 243, "PEM_X509_INFO_write_bio"),          ERR_set_error)((9), (113), nullptr);
+            goto err;
+        }
+    }
+
+    /*
+     * now for the fun part ... if we have a private key then we have to be
+     * able to handle a not-yet-decrypted key being written out correctly ...
+     * if it is decrypted or it is non-encrypted then we use the base code
+     */
+    if (xi->x_pkey != nullptr) {
+        if ((xi->enc_data != nullptr) && (xi->enc_len > 0)) {
+            if (enc == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("pem_info.c", 256, "PEM_X509_INFO_write_bio"),          ERR_set_error)((9), (127), nullptr);
+                goto err;
+            }
+
+            /* copy from weirdo names into more normal things */
+            iv = xi->enc_cipher.iv;
+            data = (unsigned char *)xi->enc_data;
+            i = xi->enc_len;
+
+            /*
+             * we take the encryption data from the internal stuff rather
+             * than what the user has passed us ... as we have to match
+             * exactly for some strange reason
+             */
+            objstr = EVP_CIPHER_get0_name(xi->enc_cipher.cipher);
+            if (objstr == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("pem_info.c", 272, "PEM_X509_INFO_write_bio"),          ERR_set_error)((9), (113), nullptr);
+                goto err;
+            }
+
+            /* Create the right magic header stuff */
+            buf[0] = '\0';
+            PEM_proc_type(buf, 10);
+            PEM_dek_info(buf, objstr, EVP_CIPHER_get_iv_length(enc),
+                (const char *)iv);
+
+            /* use the normal code to write things out */
+            i = PEM_write_bio(bp, "RSA PRIVATE KEY", buf, data, i);
+            if (i <= 0)
+                goto err;
+        } else {
+            /* Add DSA/DH */
+            /* normal optionally encrypted stuff */
+            if (PEM_write_bio_RSAPrivateKey(bp,
+                    EVP_PKEY_get0_RSA(xi->x_pkey->dec_pkey),
+                    enc, kstr, klen, cb, u)
+                <= 0)
+                goto err;
+        }
+    }
+
+    /* if we have a certificate then write it out now */
+    if ((xi->x509 != nullptr) && (PEM_write_bio_X509(bp, xi->x509) <= 0))
+        goto err;
+
+    /*
+     * we are ignoring anything else that is loaded into the X509_INFO
+     * structure for the moment ... as I don't need it so I'm not coding it
+     * here and Eric can do it when this makes it into the base library --tjh
+     */
+
+    ret = 1;
+
+err:
+    OPENSSL_cleanse(buf, 1024);
+    return ret;
+}

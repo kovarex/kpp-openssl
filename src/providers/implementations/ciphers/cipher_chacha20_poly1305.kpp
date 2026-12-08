@@ -1,0 +1,391 @@
+/*
+ * Copyright 2019-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Dispatch functions for chacha20_poly1305 cipher */
+
+typedef struct {
+    PROV_CIPHER_CTX base; /* must be first */
+    PROV_CHACHA20_CTX chacha;
+    POLY1305 poly1305;
+    unsigned int nonce[12 / 4];
+    unsigned char tag[16];
+    unsigned char tls_aad[16];
+
+    struct {
+        uint64_t aad, text;
+    } len;
+
+    unsigned int aad : 1;
+    unsigned int mac_inited : 1;
+    size_t tag_len;
+    size_t tls_payload_length;
+    size_t tls_aad_pad_sz;
+} PROV_CHACHA20_POLY1305_CTX;
+
+typedef struct prov_cipher_hw_chacha_aead_st {
+    PROV_CIPHER_HW base; /* must be first */
+    int (*aead_cipher)(PROV_CIPHER_CTX *dat, unsigned char *out, size_t *outl,
+        const unsigned char *in, size_t len);
+    int (*initiv)(PROV_CIPHER_CTX *ctx);
+    int (*tls_init)(PROV_CIPHER_CTX *ctx, unsigned char *aad, size_t alen);
+    int (*tls_iv_set_fixed)(PROV_CIPHER_CTX *ctx, unsigned char *fixed,
+        size_t flen);
+} PROV_CIPHER_HW_CHACHA20_POLY1305;
+
+/*
+ * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Dispatch functions for chacha20_poly1305 cipher */
+
+private const auto CHACHA20_POLY1305_KEYLEN = 32;
+private const auto CHACHA20_POLY1305_BLKLEN = 1;
+private const auto CHACHA20_POLY1305_MAX_IVLEN = 12;
+private const auto CHACHA20_POLY1305_MODE = 0;
+private const auto CHACHA20_POLY1305_FLAGS = (0x0001      | 0x0002);
+
+// macro written out at its uses: chacha20_poly1305_gettable_params
+
+private void *chacha20_poly1305_newctx([[maybe_unused]] void *provctx)
+{
+    PROV_CHACHA20_POLY1305_CTX *ctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    ctx = (PROV_CHACHA20_POLY1305_CTX*)CRYPTO_zalloc(sizeof(*ctx), "cipher_chacha20_poly1305.c", 46);
+    if (ctx != nullptr) {
+        ossl_cipher_generic_initkey(&ctx->base, CHACHA20_POLY1305_KEYLEN * 8,
+            CHACHA20_POLY1305_BLKLEN * 8,
+            12 * 8,
+            CHACHA20_POLY1305_MODE,
+            CHACHA20_POLY1305_FLAGS,
+            ossl_prov_cipher_hw_chacha20_poly1305(
+                CHACHA20_POLY1305_KEYLEN * 8),
+            nullptr);
+        ctx->tls_payload_length = ((size_t)-1);
+        ossl_chacha20_initctx(&ctx->chacha);
+    }
+    return ctx;
+}
+
+private void *chacha20_poly1305_dupctx(void *provctx)
+{
+    PROV_CHACHA20_POLY1305_CTX *ctx = (PROV_CHACHA20_POLY1305_CTX*)provctx;
+    PROV_CHACHA20_POLY1305_CTX *dctx = nullptr;
+
+    if (ctx == nullptr)
+        return nullptr;
+    dctx = (PROV_CHACHA20_POLY1305_CTX*)CRYPTO_memdup((ctx), sizeof(*ctx), "cipher_chacha20_poly1305.c", 69);
+    if (dctx != nullptr && dctx->base.tlsmac != nullptr && dctx->base.alloced) {
+        dctx->base.tlsmac = (unsigned char*)CRYPTO_memdup((dctx->base.tlsmac), dctx->base.tlsmacsize, "cipher_chacha20_poly1305.c", 71)
+;
+        if (dctx->base.tlsmac == nullptr) {
+            CRYPTO_free(dctx, "cipher_chacha20_poly1305.c", 74);
+            dctx = nullptr;
+        }
+    }
+    return dctx;
+}
+
+private void chacha20_poly1305_freectx(void *vctx)
+{
+    PROV_CHACHA20_POLY1305_CTX *ctx = (PROV_CHACHA20_POLY1305_CTX *)vctx;
+
+    if (ctx != nullptr) {
+        ossl_cipher_generic_reset_ctx((PROV_CIPHER_CTX *)vctx);
+        CRYPTO_clear_free(ctx, sizeof(*ctx), "cipher_chacha20_poly1305.c", 87);
+    }
+}
+
+private int chacha20_poly1305_get_params(OSSL_PARAM *params)
+{
+    return ossl_cipher_generic_get_params(params, 0, CHACHA20_POLY1305_FLAGS,
+        CHACHA20_POLY1305_KEYLEN * 8,
+        CHACHA20_POLY1305_BLKLEN * 8,
+        12 * 8);
+}
+
+private int chacha20_poly1305_get_ctx_params(void *vctx, OSSL_PARAM *params)
+{
+    PROV_CHACHA20_POLY1305_CTX *ctx = (PROV_CHACHA20_POLY1305_CTX *)vctx;
+    OSSL_PARAM *p;
+
+    p = OSSL_PARAM_locate(params, "ivlen");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_set_size_t(p, 12)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 107, "chacha20_poly1305_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+            return 0;
+        }
+    }
+    p = OSSL_PARAM_locate(params, "keylen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, CHACHA20_POLY1305_KEYLEN)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 113, "chacha20_poly1305_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+        return 0;
+    }
+    p = OSSL_PARAM_locate(params, "taglen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, ctx->tag_len)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 118, "chacha20_poly1305_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+        return 0;
+    }
+    p = OSSL_PARAM_locate(params, "tlsaadpad");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, ctx->tls_aad_pad_sz)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 123, "chacha20_poly1305_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+        return 0;
+    }
+
+    p = OSSL_PARAM_locate(params, "tag");
+    if (p != nullptr) {
+        if (p->data_type != 5) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 130, "chacha20_poly1305_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+            return 0;
+        }
+        if (!ctx->base.enc) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 134, "chacha20_poly1305_get_ctx_params"),          ERR_set_error)((57), (119), nullptr);
+            return 0;
+        }
+        if (p->data_size == 0 || p->data_size > 16) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 138, "chacha20_poly1305_get_ctx_params"),          ERR_set_error)((57), (118), nullptr);
+            return 0;
+        }
+        memcpy(p->data, ctx->tag, p->data_size);
+    }
+
+    return 1;
+}
+
+private const OSSL_PARAM chacha20_poly1305_known_gettable_ctx_params[] = {
+    { (("keylen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("ivlen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("taglen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("tag")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { (("tlsaadpad")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *chacha20_poly1305_gettable_ctx_params( [[maybe_unused]] void *cctx,  [[maybe_unused]] void *provctx)
+{
+    return chacha20_poly1305_known_gettable_ctx_params;
+}
+
+private const OSSL_PARAM chacha20_poly1305_known_settable_ctx_params[] = {
+    { (("keylen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("ivlen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("tag")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { (("tlsaad")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { (("tlsivfixed")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *chacha20_poly1305_settable_ctx_params(
+     [[maybe_unused]] void *cctx,  [[maybe_unused]] void *provctx) { return chacha20_poly1305_known_settable_ctx_params; }
+
+private int chacha20_poly1305_set_ctx_params(void *vctx,
+    const OSSL_PARAM *params)
+{
+    const OSSL_PARAM *p;
+    size_t len;
+    PROV_CHACHA20_POLY1305_CTX *ctx = (PROV_CHACHA20_POLY1305_CTX *)vctx;
+    PROV_CIPHER_HW_CHACHA20_POLY1305 *hw = (PROV_CIPHER_HW_CHACHA20_POLY1305 *)ctx->base.hw;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    p = OSSL_PARAM_locate_const(params, "keylen");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_get_size_t(p, &len)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 188, "chacha20_poly1305_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        if (len != CHACHA20_POLY1305_KEYLEN) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 192, "chacha20_poly1305_set_ctx_params"),          ERR_set_error)((57), (105), nullptr);
+            return 0;
+        }
+    }
+    p = OSSL_PARAM_locate_const(params, "ivlen");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_get_size_t(p, &len)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 199, "chacha20_poly1305_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        if (len != CHACHA20_POLY1305_MAX_IVLEN) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 203, "chacha20_poly1305_set_ctx_params"),          ERR_set_error)((57), (109), nullptr);
+            return 0;
+        }
+    }
+
+    p = OSSL_PARAM_locate_const(params, "tag");
+    if (p != nullptr) {
+        if (p->data_type != 5) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 211, "chacha20_poly1305_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        if (p->data_size == 0 || p->data_size > 16) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 215, "chacha20_poly1305_set_ctx_params"),          ERR_set_error)((57), (118), nullptr);
+            return 0;
+        }
+        if (p->data != nullptr) {
+            if (ctx->base.enc) {
+                (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 220, "chacha20_poly1305_set_ctx_params"),          ERR_set_error)((57), (120), nullptr);
+                return 0;
+            }
+            memcpy(ctx->tag, p->data, p->data_size);
+        }
+        ctx->tag_len = p->data_size;
+    }
+
+    p = OSSL_PARAM_locate_const(params, "tlsaad");
+    if (p != nullptr) {
+        if (p->data_type != 5) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 231, "chacha20_poly1305_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        len = hw->tls_init(&ctx->base, (unsigned char*)p->data, p->data_size);
+        if (len == 0) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 236, "chacha20_poly1305_set_ctx_params"),          ERR_set_error)((57), (115), nullptr);
+            return 0;
+        }
+        ctx->tls_aad_pad_sz = len;
+    }
+
+    p = OSSL_PARAM_locate_const(params, "tlsivfixed");
+    if (p != nullptr) {
+        if (p->data_type != 5) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 245, "chacha20_poly1305_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        if (hw->tls_iv_set_fixed(&ctx->base, (unsigned char*)p->data, p->data_size) == 0) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 249, "chacha20_poly1305_set_ctx_params"),          ERR_set_error)((57), (109), nullptr);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+private int chacha20_poly1305_einit(void *vctx, const unsigned char *key,
+    size_t keylen, const unsigned char *iv,
+    size_t ivlen, const OSSL_PARAM *params)
+{
+    int ret;
+
+    /* The generic function checks for ossl_prov_is_running() */
+    ret = ossl_cipher_generic_einit(vctx, key, keylen, iv, ivlen, nullptr);
+    if (ret && iv != nullptr) {
+        PROV_CIPHER_CTX *ctx = (PROV_CIPHER_CTX *)vctx;
+        PROV_CIPHER_HW_CHACHA20_POLY1305 *hw = (PROV_CIPHER_HW_CHACHA20_POLY1305 *)ctx->hw;
+
+        hw->initiv(ctx);
+    }
+    if (ret && !chacha20_poly1305_set_ctx_params(vctx, params))
+        ret = 0;
+    return ret;
+}
+
+private int chacha20_poly1305_dinit(void *vctx, const unsigned char *key,
+    size_t keylen, const unsigned char *iv,
+    size_t ivlen, const OSSL_PARAM *params)
+{
+    int ret;
+
+    /* The generic function checks for ossl_prov_is_running() */
+    ret = ossl_cipher_generic_dinit(vctx, key, keylen, iv, ivlen, nullptr);
+    if (ret && iv != nullptr) {
+        PROV_CIPHER_CTX *ctx = (PROV_CIPHER_CTX *)vctx;
+        PROV_CIPHER_HW_CHACHA20_POLY1305 *hw = (PROV_CIPHER_HW_CHACHA20_POLY1305 *)ctx->hw;
+
+        hw->initiv(ctx);
+    }
+    if (ret && !chacha20_poly1305_set_ctx_params(vctx, params))
+        ret = 0;
+    return ret;
+}
+
+private int chacha20_poly1305_cipher(void *vctx, unsigned char *out,
+    size_t *outl, size_t outsize,
+    const unsigned char *in, size_t inl)
+{
+    PROV_CIPHER_CTX *ctx = (PROV_CIPHER_CTX *)vctx;
+    PROV_CIPHER_HW_CHACHA20_POLY1305 *hw = (PROV_CIPHER_HW_CHACHA20_POLY1305 *)ctx->hw;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (outsize < inl) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_chacha20_poly1305.c", 305, "chacha20_poly1305_cipher"),          ERR_set_error)((57), (106), nullptr);
+        return 0;
+    }
+
+    if (!hw->aead_cipher(ctx, out, outl, in, inl))
+        return 0;
+
+    return 1;
+}
+
+private int chacha20_poly1305_update(void *vctx, unsigned char *out,
+    size_t *outl, size_t outsize,
+    const unsigned char *in, size_t inl)
+{
+    /*
+     * A zero-length update is a no-op. Only EVP_Cipher() and Final produce or
+     * check the authentication tag.
+     */
+    if (inl == 0) {
+        if (!ossl_prov_is_running())
+            return 0;
+        *outl = 0;
+        return 1;
+    }
+
+    return chacha20_poly1305_cipher(vctx, out, outl, outsize, in, inl);
+}
+
+private int chacha20_poly1305_final(void *vctx, unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize)
+{
+    PROV_CIPHER_CTX *ctx = (PROV_CIPHER_CTX *)vctx;
+    PROV_CIPHER_HW_CHACHA20_POLY1305 *hw = (PROV_CIPHER_HW_CHACHA20_POLY1305 *)ctx->hw;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (hw->aead_cipher(ctx, out, outl, nullptr, 0) <= 0)
+        return 0;
+
+    *outl = 0;
+    return 1;
+}
+
+/* ossl_chacha20_ossl_poly1305_functions */
+extern "C" const OSSL_DISPATCH ossl_chacha20_ossl_poly1305_functions[] = {
+    { 1, (void (*)(void))chacha20_poly1305_newctx },
+    { 7, (void (*)(void))chacha20_poly1305_freectx },
+    { 8, (void (*)(void))chacha20_poly1305_dupctx },
+    { 2, (void (*)(void))chacha20_poly1305_einit },
+    { 3, (void (*)(void))chacha20_poly1305_dinit },
+    { 4, (void (*)(void))chacha20_poly1305_update },
+    { 5, (void (*)(void))chacha20_poly1305_final },
+    { 6, (void (*)(void))chacha20_poly1305_cipher },
+    { 9,
+        (void (*)(void))chacha20_poly1305_get_params },
+    { 12,
+        (void (*)(void))ossl_cipher_generic_gettable_params },
+    { 10,
+        (void (*)(void))chacha20_poly1305_get_ctx_params },
+    { 13,
+        (void (*)(void))chacha20_poly1305_gettable_ctx_params },
+    { 11,
+        (void (*)(void))chacha20_poly1305_set_ctx_params },
+    { 14,
+        (void (*)(void))chacha20_poly1305_settable_ctx_params },
+    { 0, nullptr }
+           };

@@ -1,0 +1,569 @@
+/*
+ * Copyright 2019-2020 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+typedef struct prov_aes_ocb_ctx_st {
+    PROV_CIPHER_CTX base; /* Must be first */
+
+    union {
+        double align;                  ossl_uintmax_t align_int;      void *align_ptr;
+        AES_KEY ks;
+    } ksenc; /* AES key schedule to use for encryption/aad */
+
+    union {
+        double align;                  ossl_uintmax_t align_int;      void *align_ptr;
+        AES_KEY ks;
+    } ksdec; /* AES key schedule to use for decryption */
+
+    OCB128_CONTEXT ocb;
+    unsigned int iv_state; /* set to one of IV_STATE_XXX */
+    unsigned int key_set : 1;
+    size_t taglen;
+    size_t data_buf_len;
+    size_t aad_buf_len;
+    unsigned char tag[16];
+    unsigned char data_buf[16]; /* Store partial data blocks */
+    unsigned char aad_buf[16]; /* Store partial AAD blocks */
+} PROV_AES_OCB_CTX;
+
+/*
+ * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * AES low level APIs are deprecated for public use, but still ok for internal
+ * use where we're using them to implement the higher level EVP interface, as is
+ * the case here.
+ */
+
+private const auto AES_OCB_FLAGS = (0x0001 | 0x0002);
+
+private const auto OCB_DEFAULT_TAG_LEN = 16;
+private const auto OCB_DEFAULT_IV_LEN = 12;
+private const auto OCB_MIN_IV_LEN = 1;
+private const auto OCB_MAX_IV_LEN = 15;
+
+private typedef int(*OSSL_ocb_cipher_fn) (PROV_AES_OCB_CTX *ctx, const unsigned char *in, unsigned char *out, size_t nextblock);
+/* forward declarations */
+
+/*
+ * The following methods could be moved into PROV_AES_OCB_HW if
+ * multiple hardware implementations are ever needed.
+ */
+private inline int aes_generic_ocb_setiv(PROV_AES_OCB_CTX *ctx,
+    const unsigned char *iv,
+    size_t ivlen, size_t taglen) { return (CRYPTO_ocb128_setiv(&ctx->ocb, iv, ivlen, taglen) == 1); }
+
+private inline int aes_generic_ocb_setaad(PROV_AES_OCB_CTX *ctx,
+    const unsigned char *aad,
+    size_t alen) { return CRYPTO_ocb128_aad(&ctx->ocb, aad, alen) == 1; }
+
+private inline int aes_generic_ocb_gettag(PROV_AES_OCB_CTX *ctx,
+    unsigned char *tag, size_t tlen) { return CRYPTO_ocb128_tag(&ctx->ocb, tag, tlen) > 0; }
+
+private inline int aes_generic_ocb_final(PROV_AES_OCB_CTX *ctx)
+{
+    return (CRYPTO_ocb128_finish(&ctx->ocb, ctx->tag, ctx->taglen) == 0);
+}
+
+private inline void aes_generic_ocb_cleanup(PROV_AES_OCB_CTX *ctx) { CRYPTO_ocb128_cleanup(&ctx->ocb); }
+
+private inline int aes_generic_ocb_cipher(PROV_AES_OCB_CTX *ctx,
+    const unsigned char *in,
+    unsigned char *out, size_t len)
+{
+    if (ctx->base.enc) {
+        if (!CRYPTO_ocb128_encrypt(&ctx->ocb, in, out, len))
+            return 0;
+    } else {
+        if (!CRYPTO_ocb128_decrypt(&ctx->ocb, in, out, len))
+            return 0;
+    }
+    return 1;
+}
+
+private inline int aes_generic_ocb_copy_ctx(PROV_AES_OCB_CTX *dst,
+    PROV_AES_OCB_CTX *src)
+{
+    return CRYPTO_ocb128_copy_ctx(&dst->ocb, &src->ocb,
+        &dst->ksenc.ks, &dst->ksdec.ks);
+}
+
+/*-
+ * Provider dispatch functions
+ */
+private int aes_ocb_init(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params, int enc)
+{
+    PROV_AES_OCB_CTX *ctx = (PROV_AES_OCB_CTX *)vctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    ctx->aad_buf_len = 0;
+    ctx->data_buf_len = 0;
+    ctx->base.enc = enc;
+
+    if (iv != nullptr) {
+        if (ivlen != ctx->base.ivlen) {
+            /* IV len must be 1 to 15 */
+            if (ivlen < OCB_MIN_IV_LEN || ivlen > OCB_MAX_IV_LEN) {
+                (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 119, "aes_ocb_init"),          ERR_set_error)((57), (109), nullptr);
+                return 0;
+            }
+            ctx->base.ivlen = ivlen;
+        }
+        if (!ossl_cipher_generic_initiv(&ctx->base, iv, ivlen))
+            return 0;
+        ctx->iv_state = 1;
+    }
+    if (key != nullptr) {
+        if (keylen != ctx->base.keylen) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 130, "aes_ocb_init"),          ERR_set_error)((57), (105), nullptr);
+            return 0;
+        }
+        if (!ctx->base.hw->init(&ctx->base, key, keylen))
+            return 0;
+    }
+    return aes_ocb_set_ctx_params(ctx, params);
+}
+
+private int aes_ocb_einit(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params) { return aes_ocb_init(vctx, key, keylen, iv, ivlen, params, 1); }
+
+private int aes_ocb_dinit(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params) { return aes_ocb_init(vctx, key, keylen, iv, ivlen, params, 0); }
+
+/*
+ * Because of the way OCB works, both the AAD and data are buffered in the
+ * same way. Only the last block can be a partial block.
+ */
+private int aes_ocb_block_update_internal(PROV_AES_OCB_CTX *ctx,
+    unsigned char *buf, size_t *bufsz,
+    unsigned char *out, size_t *outl,
+    size_t outsize, const unsigned char *in,
+    size_t inl, OSSL_ocb_cipher_fn ciph)
+{
+    size_t nextblocks;
+    size_t outlint = 0;
+
+    if (*bufsz != 0)
+        nextblocks = ossl_cipher_fillblock(buf, bufsz, 16, &in, &inl);
+    else
+        nextblocks = inl & ~(16 - 1);
+
+    if (*bufsz == 16) {
+        if (outsize < 16) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 173, "aes_ocb_block_update_internal"),          ERR_set_error)((57), (106), nullptr);
+            return 0;
+        }
+        if (!ciph(ctx, buf, out, 16)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 177, "aes_ocb_block_update_internal"),          ERR_set_error)((57), (102), nullptr);
+            return 0;
+        }
+        *bufsz = 0;
+        outlint = 16;
+        if (out != nullptr)
+            out += 16;
+    }
+    if (nextblocks > 0) {
+        outlint += nextblocks;
+        if (outsize < outlint) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 188, "aes_ocb_block_update_internal"),          ERR_set_error)((57), (106), nullptr);
+            return 0;
+        }
+        if (!ciph(ctx, in, out, nextblocks)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 192, "aes_ocb_block_update_internal"),          ERR_set_error)((57), (102), nullptr);
+            return 0;
+        }
+        in += nextblocks;
+        inl -= nextblocks;
+    }
+    if (inl != 0
+        && !ossl_cipher_trailingdata(buf, bufsz, 16, &in, &inl)) {
+        /* PROVerr already called */
+        return 0;
+    }
+
+    *outl = outlint;
+    return inl == 0;
+}
+
+/* A wrapper function that has the same signature as cipher */
+private int cipher_updateaad(PROV_AES_OCB_CTX *ctx, const unsigned char *in,
+    [[maybe_unused]] unsigned char *out, size_t len) { return aes_generic_ocb_setaad(ctx, in, len); }
+
+private int update_iv(PROV_AES_OCB_CTX *ctx)
+{
+    if (ctx->iv_state == 3
+        || ctx->iv_state == 0)
+        return 0;
+    if (ctx->iv_state == 1) {
+        if (!aes_generic_ocb_setiv(ctx, ctx->base.iv, ctx->base.ivlen,
+                ctx->taglen))
+            return 0;
+        ctx->iv_state = 2;
+    }
+    return 1;
+}
+
+private int aes_ocb_block_update(void *vctx, unsigned char *out, size_t *outl,
+    size_t outsize, const unsigned char *in,
+    size_t inl)
+{
+    PROV_AES_OCB_CTX *ctx = (PROV_AES_OCB_CTX *)vctx;
+    unsigned char *buf;
+    size_t *buflen;
+    OSSL_ocb_cipher_fn fn;
+
+    if (!ctx->key_set || !update_iv(ctx))
+        return 0;
+
+    if (inl == 0) {
+        *outl = 0;
+        return 1;
+    }
+
+    /* Are we dealing with AAD or normal data here? */
+    if (out == nullptr) {
+        buf = ctx->aad_buf;
+        buflen = &ctx->aad_buf_len;
+        fn = cipher_updateaad;
+    } else {
+        buf = ctx->data_buf;
+        buflen = &ctx->data_buf_len;
+        fn = aes_generic_ocb_cipher;
+    }
+    return aes_ocb_block_update_internal(ctx, buf, buflen, out, outl, outsize,
+        in, inl, fn);
+}
+
+private int aes_ocb_block_final(void *vctx, unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize)
+{
+    PROV_AES_OCB_CTX *ctx = (PROV_AES_OCB_CTX *)vctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    /* If no block_update has run then the iv still needs to be set */
+    if (!ctx->key_set || !update_iv(ctx))
+        return 0;
+
+    /*
+     * Empty the buffer of any partial block that we might have been provided,
+     * both for data and AAD
+     */
+    *outl = 0;
+    if (ctx->data_buf_len > 0) {
+        if (!aes_generic_ocb_cipher(ctx, ctx->data_buf, out, ctx->data_buf_len))
+            return 0;
+        *outl = ctx->data_buf_len;
+        ctx->data_buf_len = 0;
+    }
+    if (ctx->aad_buf_len > 0) {
+        if (!aes_generic_ocb_setaad(ctx, ctx->aad_buf, ctx->aad_buf_len))
+            return 0;
+        ctx->aad_buf_len = 0;
+    }
+    if (ctx->base.enc) {
+        /* If encrypting then just get the tag */
+        if (!aes_generic_ocb_gettag(ctx, ctx->tag, ctx->taglen))
+            return 0;
+    } else {
+        /* If decrypting then verify */
+        if (ctx->taglen == 0)
+            return 0;
+        if (!aes_generic_ocb_final(ctx))
+            return 0;
+    }
+    /* Don't reuse the IV */
+    ctx->iv_state = 3;
+    return 1;
+}
+
+private void *aes_ocb_newctx([[maybe_unused]] void *provctx, size_t kbits, size_t blkbits,
+    size_t ivbits, unsigned int mode, uint64_t flags)
+{
+    PROV_AES_OCB_CTX *ctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    ctx = (PROV_AES_OCB_CTX*)CRYPTO_zalloc(sizeof(*ctx), "cipher_aes_ocb.c", 312);
+    if (ctx != nullptr) {
+        ossl_cipher_generic_initkey(ctx, kbits, blkbits, ivbits, mode, flags,
+            ossl_prov_cipher_hw_aes_ocb(kbits), nullptr);
+        ctx->taglen = OCB_DEFAULT_TAG_LEN;
+    }
+    return ctx;
+}
+
+private void aes_ocb_freectx(void *vctx)
+{
+    PROV_AES_OCB_CTX *ctx = (PROV_AES_OCB_CTX *)vctx;
+
+    if (ctx != nullptr) {
+        aes_generic_ocb_cleanup(ctx);
+        ossl_cipher_generic_reset_ctx((PROV_CIPHER_CTX *)vctx);
+        CRYPTO_clear_free(ctx, sizeof(*ctx), "cipher_aes_ocb.c", 328);
+    }
+}
+
+private void *aes_ocb_dupctx(void *vctx)
+{
+    PROV_AES_OCB_CTX *in = (PROV_AES_OCB_CTX *)vctx;
+    PROV_AES_OCB_CTX *ret;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    ret = (PROV_AES_OCB_CTX*)CRYPTO_malloc(sizeof(*ret), "cipher_aes_ocb.c", 340);
+    if (ret == nullptr)
+        return nullptr;
+    *ret = *in;
+    if (!aes_generic_ocb_copy_ctx(ret, in)) {
+        CRYPTO_free(ret, "cipher_aes_ocb.c", 345);
+        ret = nullptr;
+    }
+    return ret;
+}
+
+private int aes_ocb_set_ctx_params(void *vctx, const OSSL_PARAM *params)
+{
+    PROV_AES_OCB_CTX *ctx = (PROV_AES_OCB_CTX *)vctx;
+    const OSSL_PARAM *p;
+    size_t sz;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    p = OSSL_PARAM_locate_const(params, "tag");
+    if (p != nullptr) {
+        if (p->data_type != 5) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 363, "aes_ocb_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        if (p->data == nullptr) {
+            /* Tag len must be 0 to 16 */
+            if (p->data_size > 16) {
+                (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 369, "aes_ocb_set_ctx_params"),          ERR_set_error)((57), (118), nullptr);
+                return 0;
+            }
+            ctx->taglen = p->data_size;
+        } else {
+            if (ctx->base.enc) {
+                (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 375, "aes_ocb_set_ctx_params"),          ERR_set_error)((57), ((262 | (0x2 << 18L))), nullptr);
+                return 0;
+            }
+            if (p->data_size != ctx->taglen) {
+                (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 379, "aes_ocb_set_ctx_params"),          ERR_set_error)((57), (118), nullptr);
+                return 0;
+            }
+            memcpy(ctx->tag, p->data, p->data_size);
+        }
+    }
+    p = OSSL_PARAM_locate_const(params, "ivlen");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_get_size_t(p, &sz)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 388, "aes_ocb_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        /* IV len must be 1 to 15 */
+        if (sz < OCB_MIN_IV_LEN || sz > OCB_MAX_IV_LEN)
+            return 0;
+        if (ctx->base.ivlen != sz) {
+            ctx->base.ivlen = sz;
+            ctx->iv_state = 0;
+        }
+    }
+    p = OSSL_PARAM_locate_const(params, "keylen");
+    if (p != nullptr) {
+        size_t keylen;
+
+        if (!OSSL_PARAM_get_size_t(p, &keylen)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 404, "aes_ocb_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        if (ctx->base.keylen != keylen) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 408, "aes_ocb_set_ctx_params"),          ERR_set_error)((57), (105), nullptr);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+private int aes_ocb_get_ctx_params(void *vctx, OSSL_PARAM *params)
+{
+    PROV_AES_OCB_CTX *ctx = (PROV_AES_OCB_CTX *)vctx;
+    OSSL_PARAM *p;
+
+    p = OSSL_PARAM_locate(params, "ivlen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, ctx->base.ivlen)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 422, "aes_ocb_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+        return 0;
+    }
+    p = OSSL_PARAM_locate(params, "keylen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, ctx->base.keylen)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 427, "aes_ocb_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+        return 0;
+    }
+    p = OSSL_PARAM_locate(params, "taglen");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_set_size_t(p, ctx->taglen)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 433, "aes_ocb_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+            return 0;
+        }
+    }
+
+    p = OSSL_PARAM_locate(params, "iv");
+    if (p != nullptr) {
+        if (ctx->base.ivlen > p->data_size) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 441, "aes_ocb_get_ctx_params"),          ERR_set_error)((57), (109), nullptr);
+            return 0;
+        }
+        if (!OSSL_PARAM_set_octet_string(p, ctx->base.oiv, ctx->base.ivlen)
+            && !OSSL_PARAM_set_octet_ptr(p, &ctx->base.oiv, ctx->base.ivlen)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 446, "aes_ocb_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+            return 0;
+        }
+    }
+    p = OSSL_PARAM_locate(params, "updated-iv");
+    if (p != nullptr) {
+        if (ctx->base.ivlen > p->data_size) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 453, "aes_ocb_get_ctx_params"),          ERR_set_error)((57), (109), nullptr);
+            return 0;
+        }
+        if (!OSSL_PARAM_set_octet_string(p, ctx->base.iv, ctx->base.ivlen)
+            && !OSSL_PARAM_set_octet_ptr(p, &ctx->base.iv, ctx->base.ivlen)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 458, "aes_ocb_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+            return 0;
+        }
+    }
+    p = OSSL_PARAM_locate(params, "tag");
+    if (p != nullptr) {
+        if (p->data_type != 5) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 465, "aes_ocb_get_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        if (!ctx->base.enc || p->data_size != ctx->taglen) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 469, "aes_ocb_get_ctx_params"),          ERR_set_error)((57), (118), nullptr);
+            return 0;
+        }
+        memcpy(p->data, ctx->tag, ctx->taglen);
+    }
+    return 1;
+}
+
+private const OSSL_PARAM cipher_ocb_known_gettable_ctx_params[] = {
+    { (("keylen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("ivlen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("taglen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("iv")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { (("updated-iv")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { (("tag")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *cipher_ocb_gettable_ctx_params( [[maybe_unused]] void *cctx,
+     [[maybe_unused]] void *p_ctx) { return cipher_ocb_known_gettable_ctx_params; }
+
+private const OSSL_PARAM cipher_ocb_known_settable_ctx_params[] = {
+    { (("keylen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("ivlen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("tag")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *cipher_ocb_settable_ctx_params( [[maybe_unused]] void *cctx,
+     [[maybe_unused]] void *p_ctx) { return cipher_ocb_known_settable_ctx_params; }
+
+private int aes_ocb_cipher(void *vctx, unsigned char *out, size_t *outl,
+    size_t outsize, const unsigned char *in, size_t inl)
+{
+    PROV_AES_OCB_CTX *ctx = (PROV_AES_OCB_CTX *)vctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    /* NULL input indicates Final, which must generate or check the tag. */
+    if (in == nullptr)
+        return aes_ocb_block_final(vctx, out, outl, outsize);
+
+    /* A NULL output passes AAD, as with Update */
+    if (out == nullptr)
+        return aes_ocb_block_update(vctx, out, outl, outsize, in, inl);
+
+    if (outsize < inl) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 521, "aes_ocb_cipher"),          ERR_set_error)((57), (106), nullptr);
+        return 0;
+    }
+
+    /*
+     * Mirror the streaming handler: refuse if the key has not been set,
+     * and push the buffered IV into the OCB context before any data is
+     * processed.  Without this, CRYPTO_ocb128_encrypt/decrypt runs with
+     * Offset_0 = 0 regardless of the caller's IV -- catastrophic
+     * (key, nonce) reuse, and a subsequent EVP_*Final_ex() emits a tag
+     * that is a function of (key, iv) only.
+     */
+    if (!ctx->key_set || !update_iv(ctx)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 534, "aes_ocb_cipher"),          ERR_set_error)((57), (102), nullptr);
+        return 0;
+    }
+
+    if (!aes_generic_ocb_cipher(ctx, in, out, inl)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_ocb.c", 539, "aes_ocb_cipher"),          ERR_set_error)((57), (102), nullptr);
+        return 0;
+    }
+
+    *outl = inl;
+    return 1;
+}
+
+private int aes_256_ocb_get_params(OSSL_PARAM *params)
+{
+  return ossl_cipher_generic_get_params(params, 0x10003, AES_OCB_FLAGS, 256, 128, OCB_DEFAULT_IV_LEN * 8);
+}
+
+private void *aes_256_ocb_newctx(void *provctx)
+{
+  return aes_ocb_newctx(provctx, 256, 128, OCB_DEFAULT_IV_LEN * 8, 0x10003, AES_OCB_FLAGS);
+}
+
+extern "C" const OSSL_DISPATCH ossl_aes256ocb_functions[] = { { 1, (void (*)(void))aes_256_ocb_newctx }, { 2, (void (*)(void))aes_ocb_einit }, { 3, (void (*)(void))aes_ocb_dinit }, { 4, (void (*)(void))aes_ocb_block_update }, { 5, (void (*)(void))aes_ocb_block_final }, { 6, (void (*)(void))aes_ocb_cipher }, { 7, (void (*)(void))aes_ocb_freectx }, { 8, (void (*)(void))aes_ocb_dupctx }, { 9, (void (*)(void))aes_256_ocb_get_params }, { 10, (void (*)(void))aes_ocb_get_ctx_params }, { 11, (void (*)(void))aes_ocb_set_ctx_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 13, (void (*)(void))cipher_ocb_gettable_ctx_params }, { 14, (void (*)(void))cipher_ocb_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_192_ocb_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10003, AES_OCB_FLAGS, 192, 128, OCB_DEFAULT_IV_LEN * 8);
+ }
+
+ private void *aes_192_ocb_newctx(void *provctx)
+ {
+   return aes_ocb_newctx(provctx, 192, 128, OCB_DEFAULT_IV_LEN * 8, 0x10003, AES_OCB_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes192ocb_functions[] = { { 1, (void (*)(void))aes_192_ocb_newctx }, { 2, (void (*)(void))aes_ocb_einit }, { 3, (void (*)(void))aes_ocb_dinit }, { 4, (void (*)(void))aes_ocb_block_update }, { 5, (void (*)(void))aes_ocb_block_final }, { 6, (void (*)(void))aes_ocb_cipher }, { 7, (void (*)(void))aes_ocb_freectx }, { 8, (void (*)(void))aes_ocb_dupctx }, { 9, (void (*)(void))aes_192_ocb_get_params }, { 10, (void (*)(void))aes_ocb_get_ctx_params }, { 11, (void (*)(void))aes_ocb_set_ctx_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 13, (void (*)(void))cipher_ocb_gettable_ctx_params }, { 14, (void (*)(void))cipher_ocb_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_128_ocb_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10003, AES_OCB_FLAGS, 128, 128, OCB_DEFAULT_IV_LEN * 8);
+ }
+
+ private void *aes_128_ocb_newctx(void *provctx)
+ {
+   return aes_ocb_newctx(provctx, 128, 128, OCB_DEFAULT_IV_LEN * 8, 0x10003, AES_OCB_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes128ocb_functions[] = { { 1, (void (*)(void))aes_128_ocb_newctx }, { 2, (void (*)(void))aes_ocb_einit }, { 3, (void (*)(void))aes_ocb_dinit }, { 4, (void (*)(void))aes_ocb_block_update }, { 5, (void (*)(void))aes_ocb_block_final }, { 6, (void (*)(void))aes_ocb_cipher }, { 7, (void (*)(void))aes_ocb_freectx }, { 8, (void (*)(void))aes_ocb_dupctx }, { 9, (void (*)(void))aes_128_ocb_get_params }, { 10, (void (*)(void))aes_ocb_get_ctx_params }, { 11, (void (*)(void))aes_ocb_set_ctx_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 13, (void (*)(void))cipher_ocb_gettable_ctx_params }, { 14, (void (*)(void))cipher_ocb_settable_ctx_params }, { 0, nullptr } };

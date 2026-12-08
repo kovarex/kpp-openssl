@@ -1,0 +1,110 @@
+/*
+ * Copyright 1999-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Doesn't do anything now: Builtin PBE algorithms in static table.
+ */
+
+extern "C" void PKCS5_PBE_add(void)
+{
+}
+
+extern "C" int PKCS5_PBE_keyivgen_ex(EVP_CIPHER_CTX *cctx, const char *pass, int passlen,
+               ASN1_TYPE *param, const EVP_CIPHER *cipher,
+               const EVP_MD *md, int en_de, OSSL_LIB_CTX *libctx,
+               const char *propq)
+{
+    unsigned char md_tmp[64];
+    unsigned char key[64], iv[16];
+    int ivl, kl;
+    PBEPARAM *pbe = nullptr;
+    int saltlen, iter;
+    unsigned char *salt;
+    int mdsize;
+    int rv = 0;
+    EVP_KDF *kdf;
+    EVP_KDF_CTX *kctx = nullptr;
+    OSSL_PARAM params[5], *p = params;
+    const char *mdname = EVP_MD_get0_name(md);
+
+    /* Extract useful info from parameter */
+    if (param == nullptr || param->type != 16 || param->value.sequence == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt.c", 46, "PKCS5_PBE_keyivgen_ex"),          ERR_set_error)((6), (114), nullptr);
+        return 0;
+    }
+
+    pbe = (PBEPARAM*)ASN1_TYPE_unpack_sequence((PBEPARAM_it()), param);
+    if (pbe == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt.c", 52, "PKCS5_PBE_keyivgen_ex"),          ERR_set_error)((6), (114), nullptr);
+        return 0;
+    }
+
+    ivl = EVP_CIPHER_get_iv_length(cipher);
+    if (ivl < 0 || ivl > 16) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt.c", 58, "PKCS5_PBE_keyivgen_ex"),          ERR_set_error)((6), (194), nullptr);
+        goto err;
+    }
+    kl = EVP_CIPHER_get_key_length(cipher);
+    if (kl < 0 || kl > (int)sizeof(md_tmp)) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt.c", 63, "PKCS5_PBE_keyivgen_ex"),          ERR_set_error)((6), (130), nullptr);
+        goto err;
+    }
+
+    if (pbe->iter == nullptr)
+        iter = 1;
+    else
+        iter = ASN1_INTEGER_get(pbe->iter);
+    salt = pbe->salt->data;
+    saltlen = pbe->salt->length;
+
+    if (pass == nullptr)
+        passlen = 0;
+    else if (passlen == -1)
+        passlen = strlen(pass);
+
+    mdsize = EVP_MD_get_size(md);
+    if (mdsize <= 0)
+        goto err;
+
+    kdf = EVP_KDF_fetch(libctx, "PBKDF1", propq);
+    kctx = EVP_KDF_CTX_new(kdf);
+    EVP_KDF_free(kdf);
+    if (kctx == nullptr)
+        goto err;
+    *p++ = OSSL_PARAM_construct_octet_string("pass",
+        (char *)pass, (size_t)passlen);
+    *p++ = OSSL_PARAM_construct_octet_string("salt",
+        salt, saltlen);
+    *p++ = OSSL_PARAM_construct_int("iter", &iter);
+    *p++ = OSSL_PARAM_construct_utf8_string("digest",
+        (char *)mdname, 0);
+    *p = OSSL_PARAM_construct_end();
+    if (EVP_KDF_derive(kctx, md_tmp, mdsize, params) != 1)
+        goto err;
+    memcpy(key, md_tmp, kl);
+    memcpy(iv, md_tmp + (16 - ivl), ivl);
+    if (!EVP_CipherInit_ex(cctx, cipher, nullptr, key, iv, en_de))
+        goto err;
+    OPENSSL_cleanse(md_tmp, 64);
+    OPENSSL_cleanse(key, 64);
+    OPENSSL_cleanse(iv, 16);
+    rv = 1;
+err:
+    EVP_KDF_CTX_free(kctx);
+    PBEPARAM_free(pbe);
+    return rv;
+}
+
+extern "C" int PKCS5_PBE_keyivgen(EVP_CIPHER_CTX *cctx, const char *pass, int passlen,
+               ASN1_TYPE *param, const EVP_CIPHER *cipher,
+               const EVP_MD *md, int en_de)
+{
+    return PKCS5_PBE_keyivgen_ex(cctx, pass, passlen, param, cipher, md, en_de,
+        nullptr, nullptr);
+}

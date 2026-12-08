@@ -1,0 +1,194 @@
+/*
+ * Copyright 1995-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Following should not be needed, and we could have been stricter
+ * and demand S_IS*. But some systems just don't comply... Formally
+ * below macros are "anatomically incorrect", because normally they
+ * would look like ((m) & MASK == TYPE), but since MASK availability
+ * is as questionable, we settle for this poor-man fallback...
+ */
+
+private const auto RAND_BUF_SIZE = 1024;
+
+/*
+ * Note that these functions are intended for seed files only. Entropy
+ * devices and EGD sockets are handled in rand_unix.c  If |bytes| is
+ * -1 read the complete file; otherwise read the specified amount.
+ */
+extern "C" int RAND_load_file(const char *file, long bytes)
+{
+    /*
+     * The load buffer size exceeds the chunk size by the comfortable amount
+     * of 'RAND_DRBG_STRENGTH' bytes (not bits!). This is done on purpose
+     * to avoid calling RAND_add() with a small final chunk. Instead, such
+     * a small final chunk will be added together with the previous chunk
+     * (unless it's the only one).
+     */
+    unsigned char buf[(RAND_BUF_SIZE + 256)];
+
+    struct stat sb;
+    int i, n, ret = 0;
+    FILE *in;
+
+    if (bytes == 0)
+        return 0;
+
+    if ((in = openssl_fopen(file, "rb")) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("randfile.c", 106, "RAND_load_file"),          ERR_set_error)(36, 121,
+            "Filename=%s", file);
+        return -1;
+    }
+
+    if (fstat(fileno(in), &sb) < 0) {
+        (ERR_new(),                                                           ERR_set_debug("randfile.c", 113, "RAND_load_file"),          ERR_set_error)(36, 113,
+            "Filename=%s", file);
+        fclose(in);
+        return -1;
+    }
+
+    if (bytes < 0) {
+        if (((((sb.st_mode)) & __S_IFMT) == (__S_IFREG)))
+            bytes = sb.st_size;
+        else
+            bytes = 256;
+    }
+    /*
+     * On VMS, setbuf() will only take 32-bit pointers, and a compilation
+     * with /POINTER_SIZE=64 will give off a MAYLOSEDATA2 warning here.
+     * However, we trust that the C RTL will never give us a FILE pointer
+     * above the first 4 GB of memory, so we simply turn off the warning
+     * temporarily.
+     */
+    /*
+     * Don't buffer, because even if |file| is regular file, we have
+     * no control over the buffer, so why would we want a copy of its
+     * contents lying around?
+     */
+    setbuf(in, nullptr);
+
+    for (;;) {
+        if (bytes > 0)
+            n = (bytes <= (RAND_BUF_SIZE + 256)) ? (int)bytes : RAND_BUF_SIZE;
+        else
+            n = (RAND_BUF_SIZE + 256);
+        i = fread(buf, 1, n, in);
+        if (ferror(in) && (*std::platform::errnoLocation()) == EINTR) {
+            clearerr(in);
+            if (i == 0)
+                continue;
+        }
+        if (i == 0)
+            break;
+
+        RAND_add(buf, i, (double)i);
+        ret += i;
+
+        /* If given a bytecount, and we did it, break. */
+        if (bytes > 0 && (bytes -= i) <= 0)
+            break;
+
+        /* We can hit a signed integer overflow on the next iteration */
+        if (ret > INT_MAX - (RAND_BUF_SIZE + 256))
+            break;
+    }
+
+    OPENSSL_cleanse(buf, sizeof(buf));
+    fclose(in);
+    if (!RAND_status()) {
+        (ERR_new(),                                                           ERR_set_debug("randfile.c", 178, "RAND_load_file"),          ERR_set_error)(36, 118, "Filename=%s", file);
+        return -1;
+    }
+
+    return ret;
+}
+
+extern "C" int RAND_write_file(const char *file)
+{
+    unsigned char buf[RAND_BUF_SIZE];
+    int ret = -1;
+    FILE *out = nullptr;
+    struct stat sb;
+
+    if (stat(file, &sb) >= 0 && !((((sb.st_mode)) & __S_IFMT) == (__S_IFREG))) {
+        (ERR_new(),                                                           ERR_set_debug("randfile.c", 194, "RAND_write_file"),          ERR_set_error)(36, 122,
+            "Filename=%s", file);
+        return -1;
+    }
+
+    /* Collect enough random data. */
+    if (RAND_priv_bytes(buf, (int)sizeof(buf)) != 1)
+        return -1;
+
+    {
+        /*
+         * chmod(..., 0600) is too late to protect the file, permissions
+         * should be restrictive from the start
+         */
+        int fd = open(file, O_WRONLY | O_CREAT | 0, 0600);
+
+        if (fd != -1) {
+            out = fdopen(fd, "wb");
+            if (out == nullptr) {
+                close(fd);
+                (ERR_new(),                                                           ERR_set_debug("randfile.c", 219, "RAND_write_file"),          ERR_set_error)(36, 121,
+                    "Filename=%s", file);
+                return -1;
+            }
+        }
+    }
+
+    if (out == nullptr)
+        out = openssl_fopen(file, "wb");
+    if (out == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("randfile.c", 251, "RAND_write_file"),          ERR_set_error)(36, 121,
+            "Filename=%s", file);
+        return -1;
+    }
+
+    /*
+     * Yes it's late to do this (see above comment), but better than nothing.
+     */
+    chmod(file, 0600);
+
+    ret = fwrite(buf, 1, RAND_BUF_SIZE, out);
+    fclose(out);
+    OPENSSL_cleanse(buf, RAND_BUF_SIZE);
+    return ret;
+}
+
+extern "C" const char *RAND_file_name(char *buf, size_t size)
+{
+    char *s = nullptr;
+    size_t len;
+    int use_randfile = 1;
+
+    if ((s = ossl_safe_getenv("RANDFILE")) == nullptr || *s == '\0') {
+        use_randfile = 0;
+        s = ossl_safe_getenv("HOME");
+    }
+
+    if (s == nullptr || *s == '\0')
+        return nullptr;
+
+    len = strlen(s);
+    if (use_randfile) {
+        if (len + 1 >= size)
+            return nullptr;
+        strcpy(buf, s);
+    } else {
+        if (len + 1 + strlen(".rnd") + 1 >= size)
+            return nullptr;
+        strcpy(buf, s);
+        strcat(buf, "/");
+        strcat(buf, ".rnd");
+    }
+
+    return buf;
+}

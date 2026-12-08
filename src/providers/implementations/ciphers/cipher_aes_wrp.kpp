@@ -1,0 +1,409 @@
+/*
+ * Copyright 2019-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * This file uses the low level AES functions (which are deprecated for
+ * non-internal use) in order to implement provider AES ciphers.
+ */
+
+/* AES wrap with padding has IV length of 4, without padding 8 */
+private const auto AES_WRAP_PAD_IVLEN = 4;
+private const auto AES_WRAP_NOPAD_IVLEN = 8;
+
+private const auto WRAP_FLAGS = (0x0002);
+private const auto WRAP_FLAGS_INV = (WRAP_FLAGS | 0x0200);
+
+private typedef size_t (*aeswrap_fn)(void *key, const unsigned char *iv,
+    unsigned char *out, const unsigned char *in,
+    size_t inlen, block128_f block);
+
+private typedef struct prov_aes_wrap_ctx_st {
+    PROV_CIPHER_CTX base;
+
+    union {
+        double align;                  ossl_uintmax_t align_int;      void *align_ptr;
+        AES_KEY ks;
+    } ks;
+
+    aeswrap_fn wrapfn;
+} PROV_AES_WRAP_CTX;
+
+private void *aes_wrap_newctx(size_t kbits, size_t blkbits,
+    size_t ivbits, unsigned int mode, uint64_t flags)
+{
+    PROV_AES_WRAP_CTX *wctx;
+    PROV_CIPHER_CTX *ctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    wctx = (PROV_AES_WRAP_CTX*)CRYPTO_zalloc(sizeof(*wctx), "cipher_aes_wrp.c", 58);
+    ctx = (PROV_CIPHER_CTX *)wctx;
+    if (ctx != nullptr) {
+        ossl_cipher_generic_initkey(ctx, kbits, blkbits, ivbits, mode, flags,
+            nullptr, nullptr);
+        ctx->pad = (ctx->ivlen == AES_WRAP_PAD_IVLEN);
+    }
+    return wctx;
+}
+
+private void *aes_wrap_dupctx(void *wctx)
+{
+    PROV_AES_WRAP_CTX *ctx = (PROV_AES_WRAP_CTX*)wctx;
+    PROV_AES_WRAP_CTX *dctx = (PROV_AES_WRAP_CTX*)wctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    if (ctx == nullptr)
+        return nullptr;
+    dctx = (PROV_AES_WRAP_CTX*)CRYPTO_memdup((ctx), sizeof(*ctx), "cipher_aes_wrp.c", 78);
+
+    if (dctx != nullptr && dctx->base.tlsmac != nullptr && dctx->base.alloced) {
+        dctx->base.tlsmac = (unsigned char*)CRYPTO_memdup((dctx->base.tlsmac), dctx->base.tlsmacsize, "cipher_aes_wrp.c", 81)
+;
+        if (dctx->base.tlsmac == nullptr) {
+            CRYPTO_free(dctx, "cipher_aes_wrp.c", 84);
+            dctx = nullptr;
+        }
+    }
+    return dctx;
+}
+
+private void aes_wrap_freectx(void *vctx)
+{
+    PROV_AES_WRAP_CTX *wctx = (PROV_AES_WRAP_CTX *)vctx;
+
+    ossl_cipher_generic_reset_ctx((PROV_CIPHER_CTX *)vctx);
+    CRYPTO_clear_free(wctx, sizeof(*wctx), "cipher_aes_wrp.c", 96);
+}
+
+private int aes_wrap_init(void *vctx, const unsigned char *key,
+    size_t keylen, const unsigned char *iv,
+    size_t ivlen, const OSSL_PARAM *params, int enc)
+{
+    PROV_CIPHER_CTX *ctx = (PROV_CIPHER_CTX *)vctx;
+    PROV_AES_WRAP_CTX *wctx = (PROV_AES_WRAP_CTX *)vctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    ctx->enc = enc;
+    if (ctx->pad)
+        wctx->wrapfn = enc ? CRYPTO_128_wrap_pad : CRYPTO_128_unwrap_pad;
+    else
+        wctx->wrapfn = enc ? CRYPTO_128_wrap : CRYPTO_128_unwrap;
+
+    if (iv != nullptr) {
+        if (!ossl_cipher_generic_initiv(ctx, iv, ivlen))
+            return 0;
+    }
+    if (key != nullptr) {
+        int use_forward_transform;
+
+        if (keylen != ctx->keylen) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_wrp.c", 123, "aes_wrap_init"),          ERR_set_error)((57), (105), nullptr);
+            return 0;
+        }
+        /*
+         * See SP800-38F : Section 5.1
+         * The forward and inverse transformations for the AES block
+         * cipher—called “cipher” and “inverse  cipher” are informally known as
+         * the AES encryption and AES decryption functions, respectively.
+         * If the designated cipher function for a key-wrap algorithm is chosen
+         * to be the AES decryption function, then CIPH-1K will be the AES
+         * encryption function.
+         */
+        if (ctx->inverse_cipher == 0)
+            use_forward_transform = ctx->enc;
+        else
+            use_forward_transform = !ctx->enc;
+        if (use_forward_transform) {
+            AES_set_encrypt_key(key, keylen * 8, &wctx->ks.ks);
+            ctx->block = (block128_f)AES_encrypt;
+        } else {
+            AES_set_decrypt_key(key, keylen * 8, &wctx->ks.ks);
+            ctx->block = (block128_f)AES_decrypt;
+        }
+    }
+    return aes_wrap_set_ctx_params(ctx, params);
+}
+
+private int aes_wrap_einit(void *ctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params) { return aes_wrap_init(ctx, key, keylen, iv, ivlen, params, 1); }
+
+private int aes_wrap_dinit(void *ctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params) { return aes_wrap_init(ctx, key, keylen, iv, ivlen, params, 0); }
+
+private int aes_wrap_cipher_internal(void *vctx, unsigned char *out,
+    const unsigned char *in, size_t inlen)
+{
+    PROV_CIPHER_CTX *ctx = (PROV_CIPHER_CTX *)vctx;
+    PROV_AES_WRAP_CTX *wctx = (PROV_AES_WRAP_CTX *)vctx;
+    size_t rv;
+    int pad = ctx->pad;
+
+    /* No final operation so always return zero length */
+    if (in == nullptr)
+        return 0;
+
+    /* Input length must always be non-zero */
+    if (inlen == 0) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_wrp.c", 178, "aes_wrap_cipher_internal"),          ERR_set_error)((57), (230), nullptr);
+        return -1;
+    }
+
+    /* If decrypting need at least 16 bytes and multiple of 8 */
+    if (!ctx->enc && (inlen < 16 || inlen & 0x7)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_wrp.c", 184, "aes_wrap_cipher_internal"),          ERR_set_error)((57), (230), nullptr);
+        return -1;
+    }
+
+    /* If not padding input must be multiple of 8 */
+    if (!pad && inlen & 0x7) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_wrp.c", 190, "aes_wrap_cipher_internal"),          ERR_set_error)((57), (230), nullptr);
+        return -1;
+    }
+
+    if (out == nullptr) {
+        if (ctx->enc) {
+            /* If padding round up to multiple of 8 */
+            if (pad)
+                inlen = (inlen + 7) / 8 * 8;
+            /* 8 byte prefix */
+            return inlen + 8;
+        } else {
+            /*
+             * If not padding output will be exactly 8 bytes smaller than
+             * input. If padding it will be at least 8 bytes smaller but we
+             * don't know how much.
+             */
+            return inlen - 8;
+        }
+    }
+
+    rv = wctx->wrapfn(&wctx->ks.ks, ctx->iv_set ? ctx->iv : nullptr, out, in,
+        inlen, ctx->block);
+    if (!rv) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_wrp.c", 214, "aes_wrap_cipher_internal"),          ERR_set_error)((57), (102), nullptr);
+        return -1;
+    }
+    if (rv > INT_MAX) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_wrp.c", 218, "aes_wrap_cipher_internal"),          ERR_set_error)((57), (217), nullptr);
+        return -1;
+    }
+    return (int)rv;
+}
+
+private int aes_wrap_final([[maybe_unused]] void *vctx, [[maybe_unused]] unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize)
+{
+    if (!ossl_prov_is_running())
+        return 0;
+
+    *outl = 0;
+    return 1;
+}
+
+private int aes_wrap_cipher(void *vctx,
+    unsigned char *out, size_t *outl, size_t outsize,
+    const unsigned char *in, size_t inl)
+{
+    PROV_AES_WRAP_CTX *ctx = (PROV_AES_WRAP_CTX *)vctx;
+    size_t len;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (inl == 0) {
+        *outl = 0;
+        return 1;
+    }
+
+    if (outsize < inl) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_wrp.c", 250, "aes_wrap_cipher"),          ERR_set_error)((57), (106), nullptr);
+        return 0;
+    }
+
+    len = aes_wrap_cipher_internal(ctx, out, in, inl);
+    if (len <= 0)
+        return 0;
+
+    *outl = len;
+    return 1;
+}
+
+private int aes_wrap_set_ctx_params(void *vctx, const OSSL_PARAM *params)
+{
+    PROV_CIPHER_CTX *ctx = (PROV_CIPHER_CTX *)vctx;
+    const OSSL_PARAM *p;
+    size_t keylen = 0;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    p = OSSL_PARAM_locate_const(params, "keylen");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_get_size_t(p, &keylen)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_wrp.c", 274, "aes_wrap_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        if (ctx->keylen != keylen) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_wrp.c", 278, "aes_wrap_set_ctx_params"),          ERR_set_error)((57), (105), nullptr);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+private int aes_256_wrap_get_params(OSSL_PARAM *params)
+{
+  return ossl_cipher_generic_get_params(params, 0x10002, WRAP_FLAGS, 256, 64, AES_WRAP_NOPAD_IVLEN * 8);
+}
+
+private void *aes_256wrap_newctx([[maybe_unused]] void *provctx)
+{
+  return aes_wrap_newctx(256, 64, AES_WRAP_NOPAD_IVLEN * 8, 0x10002, WRAP_FLAGS);
+}
+
+extern "C" const OSSL_DISPATCH ossl_aes256wrap_functions[] = { { 1, (void (*)(void))aes_256wrap_newctx }, { 2, (void (*)(void))aes_wrap_einit }, { 3, (void (*)(void))aes_wrap_dinit }, { 4, (void (*)(void))aes_wrap_cipher }, { 5, (void (*)(void))aes_wrap_final }, { 7, (void (*)(void))aes_wrap_freectx }, { 8, (void (*)(void))aes_wrap_dupctx }, { 9, (void (*)(void))aes_256_wrap_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 11, (void (*)(void))aes_wrap_set_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_192_wrap_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10002, WRAP_FLAGS, 192, 64, AES_WRAP_NOPAD_IVLEN * 8);
+ }
+
+ private void *aes_192wrap_newctx([[maybe_unused]] void *provctx)
+ {
+   return aes_wrap_newctx(192, 64, AES_WRAP_NOPAD_IVLEN * 8, 0x10002, WRAP_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes192wrap_functions[] = { { 1, (void (*)(void))aes_192wrap_newctx }, { 2, (void (*)(void))aes_wrap_einit }, { 3, (void (*)(void))aes_wrap_dinit }, { 4, (void (*)(void))aes_wrap_cipher }, { 5, (void (*)(void))aes_wrap_final }, { 7, (void (*)(void))aes_wrap_freectx }, { 8, (void (*)(void))aes_wrap_dupctx }, { 9, (void (*)(void))aes_192_wrap_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 11, (void (*)(void))aes_wrap_set_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_128_wrap_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10002, WRAP_FLAGS, 128, 64, AES_WRAP_NOPAD_IVLEN * 8);
+ }
+
+ private void *aes_128wrap_newctx([[maybe_unused]] void *provctx)
+ {
+   return aes_wrap_newctx(128, 64, AES_WRAP_NOPAD_IVLEN * 8, 0x10002, WRAP_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes128wrap_functions[] = { { 1, (void (*)(void))aes_128wrap_newctx }, { 2, (void (*)(void))aes_wrap_einit }, { 3, (void (*)(void))aes_wrap_dinit }, { 4, (void (*)(void))aes_wrap_cipher }, { 5, (void (*)(void))aes_wrap_final }, { 7, (void (*)(void))aes_wrap_freectx }, { 8, (void (*)(void))aes_wrap_dupctx }, { 9, (void (*)(void))aes_128_wrap_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 11, (void (*)(void))aes_wrap_set_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_256_wrappad_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10002, WRAP_FLAGS, 256, 64, AES_WRAP_PAD_IVLEN * 8);
+ }
+
+ private void *aes_256wrappad_newctx([[maybe_unused]] void *provctx)
+ {
+   return aes_wrap_newctx(256, 64, AES_WRAP_PAD_IVLEN * 8, 0x10002, WRAP_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes256wrappad_functions[] = { { 1, (void (*)(void))aes_256wrappad_newctx }, { 2, (void (*)(void))aes_wrap_einit }, { 3, (void (*)(void))aes_wrap_dinit }, { 4, (void (*)(void))aes_wrap_cipher }, { 5, (void (*)(void))aes_wrap_final }, { 7, (void (*)(void))aes_wrap_freectx }, { 8, (void (*)(void))aes_wrap_dupctx }, { 9, (void (*)(void))aes_256_wrappad_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 11, (void (*)(void))aes_wrap_set_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_192_wrappad_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10002, WRAP_FLAGS, 192, 64, AES_WRAP_PAD_IVLEN * 8);
+ }
+
+ private void *aes_192wrappad_newctx([[maybe_unused]] void *provctx)
+ {
+   return aes_wrap_newctx(192, 64, AES_WRAP_PAD_IVLEN * 8, 0x10002, WRAP_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes192wrappad_functions[] = { { 1, (void (*)(void))aes_192wrappad_newctx }, { 2, (void (*)(void))aes_wrap_einit }, { 3, (void (*)(void))aes_wrap_dinit }, { 4, (void (*)(void))aes_wrap_cipher }, { 5, (void (*)(void))aes_wrap_final }, { 7, (void (*)(void))aes_wrap_freectx }, { 8, (void (*)(void))aes_wrap_dupctx }, { 9, (void (*)(void))aes_192_wrappad_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 11, (void (*)(void))aes_wrap_set_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_128_wrappad_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10002, WRAP_FLAGS, 128, 64, AES_WRAP_PAD_IVLEN * 8);
+ }
+
+ private void *aes_128wrappad_newctx([[maybe_unused]] void *provctx)
+ {
+   return aes_wrap_newctx(128, 64, AES_WRAP_PAD_IVLEN * 8, 0x10002, WRAP_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes128wrappad_functions[] = { { 1, (void (*)(void))aes_128wrappad_newctx }, { 2, (void (*)(void))aes_wrap_einit }, { 3, (void (*)(void))aes_wrap_dinit }, { 4, (void (*)(void))aes_wrap_cipher }, { 5, (void (*)(void))aes_wrap_final }, { 7, (void (*)(void))aes_wrap_freectx }, { 8, (void (*)(void))aes_wrap_dupctx }, { 9, (void (*)(void))aes_128_wrappad_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 11, (void (*)(void))aes_wrap_set_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_256_wrapinv_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10002, WRAP_FLAGS_INV, 256, 64, AES_WRAP_NOPAD_IVLEN * 8);
+ }
+
+ private void *aes_256wrapinv_newctx([[maybe_unused]] void *provctx)
+ {
+   return aes_wrap_newctx(256, 64, AES_WRAP_NOPAD_IVLEN * 8, 0x10002, WRAP_FLAGS_INV);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes256wrapinv_functions[] = { { 1, (void (*)(void))aes_256wrapinv_newctx }, { 2, (void (*)(void))aes_wrap_einit }, { 3, (void (*)(void))aes_wrap_dinit }, { 4, (void (*)(void))aes_wrap_cipher }, { 5, (void (*)(void))aes_wrap_final }, { 7, (void (*)(void))aes_wrap_freectx }, { 8, (void (*)(void))aes_wrap_dupctx }, { 9, (void (*)(void))aes_256_wrapinv_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 11, (void (*)(void))aes_wrap_set_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_192_wrapinv_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10002, WRAP_FLAGS_INV, 192, 64, AES_WRAP_NOPAD_IVLEN * 8);
+ }
+
+ private void *aes_192wrapinv_newctx([[maybe_unused]] void *provctx)
+ {
+   return aes_wrap_newctx(192, 64, AES_WRAP_NOPAD_IVLEN * 8, 0x10002, WRAP_FLAGS_INV);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes192wrapinv_functions[] = { { 1, (void (*)(void))aes_192wrapinv_newctx }, { 2, (void (*)(void))aes_wrap_einit }, { 3, (void (*)(void))aes_wrap_dinit }, { 4, (void (*)(void))aes_wrap_cipher }, { 5, (void (*)(void))aes_wrap_final }, { 7, (void (*)(void))aes_wrap_freectx }, { 8, (void (*)(void))aes_wrap_dupctx }, { 9, (void (*)(void))aes_192_wrapinv_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 11, (void (*)(void))aes_wrap_set_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_128_wrapinv_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10002, WRAP_FLAGS_INV, 128, 64, AES_WRAP_NOPAD_IVLEN * 8);
+ }
+
+ private void *aes_128wrapinv_newctx([[maybe_unused]] void *provctx)
+ {
+   return aes_wrap_newctx(128, 64, AES_WRAP_NOPAD_IVLEN * 8, 0x10002, WRAP_FLAGS_INV);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes128wrapinv_functions[] = { { 1, (void (*)(void))aes_128wrapinv_newctx }, { 2, (void (*)(void))aes_wrap_einit }, { 3, (void (*)(void))aes_wrap_dinit }, { 4, (void (*)(void))aes_wrap_cipher }, { 5, (void (*)(void))aes_wrap_final }, { 7, (void (*)(void))aes_wrap_freectx }, { 8, (void (*)(void))aes_wrap_dupctx }, { 9, (void (*)(void))aes_128_wrapinv_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 11, (void (*)(void))aes_wrap_set_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_256_wrappadinv_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10002, WRAP_FLAGS_INV, 256, 64, AES_WRAP_PAD_IVLEN * 8);
+ }
+
+ private void *aes_256wrappadinv_newctx([[maybe_unused]] void *provctx)
+ {
+   return aes_wrap_newctx(256, 64, AES_WRAP_PAD_IVLEN * 8, 0x10002, WRAP_FLAGS_INV);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes256wrappadinv_functions[] = { { 1, (void (*)(void))aes_256wrappadinv_newctx }, { 2, (void (*)(void))aes_wrap_einit }, { 3, (void (*)(void))aes_wrap_dinit }, { 4, (void (*)(void))aes_wrap_cipher }, { 5, (void (*)(void))aes_wrap_final }, { 7, (void (*)(void))aes_wrap_freectx }, { 8, (void (*)(void))aes_wrap_dupctx }, { 9, (void (*)(void))aes_256_wrappadinv_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 11, (void (*)(void))aes_wrap_set_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_192_wrappadinv_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10002, WRAP_FLAGS_INV, 192, 64, AES_WRAP_PAD_IVLEN * 8);
+ }
+
+ private void *aes_192wrappadinv_newctx([[maybe_unused]] void *provctx)
+ {
+   return aes_wrap_newctx(192, 64, AES_WRAP_PAD_IVLEN * 8, 0x10002, WRAP_FLAGS_INV);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes192wrappadinv_functions[] = { { 1, (void (*)(void))aes_192wrappadinv_newctx }, { 2, (void (*)(void))aes_wrap_einit }, { 3, (void (*)(void))aes_wrap_dinit }, { 4, (void (*)(void))aes_wrap_cipher }, { 5, (void (*)(void))aes_wrap_final }, { 7, (void (*)(void))aes_wrap_freectx }, { 8, (void (*)(void))aes_wrap_dupctx }, { 9, (void (*)(void))aes_192_wrappadinv_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 11, (void (*)(void))aes_wrap_set_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_128_wrappadinv_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10002, WRAP_FLAGS_INV, 128, 64, AES_WRAP_PAD_IVLEN * 8);
+ }
+
+ private void *aes_128wrappadinv_newctx([[maybe_unused]] void *provctx)
+ {
+   return aes_wrap_newctx(128, 64, AES_WRAP_PAD_IVLEN * 8, 0x10002, WRAP_FLAGS_INV);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes128wrappadinv_functions[] = { { 1, (void (*)(void))aes_128wrappadinv_newctx }, { 2, (void (*)(void))aes_wrap_einit }, { 3, (void (*)(void))aes_wrap_dinit }, { 4, (void (*)(void))aes_wrap_cipher }, { 5, (void (*)(void))aes_wrap_final }, { 7, (void (*)(void))aes_wrap_freectx }, { 8, (void (*)(void))aes_wrap_dupctx }, { 9, (void (*)(void))aes_128_wrappadinv_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 11, (void (*)(void))aes_wrap_set_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };

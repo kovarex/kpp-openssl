@@ -1,0 +1,97 @@
+/*
+ * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Sets a socket as close-on-exec, except that this is a no-op if we are certain
+ * we do not need to do this or the OS does not support the concept.
+ */
+private int set_cloexec([[maybe_unused]] int fd) { return 1; }
+
+extern "C" int ossl_rio_notifier_init(RIO_NOTIFIER *nfy)
+{
+    int fds[2], domain = AF_INET, type = SOCK_STREAM;
+
+    type |= SOCK_CLOEXEC;
+    type |= SOCK_NONBLOCK;
+
+    domain = AF_UNIX;
+
+    if (socketpair(domain, type, 0, fds) < 0) {
+        (ERR_new(),                                                           ERR_set_debug("rio_notifier.c", 294, "ossl_rio_notifier_init"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+            "calling socketpair()");
+        return 0;
+    }
+
+    if (!set_cloexec(fds[0]) || !set_cloexec(fds[1])) {
+        (ERR_new(),                                                           ERR_set_debug("rio_notifier.c", 300, "ossl_rio_notifier_init"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+            "calling set_cloexec()");
+        goto err;
+    }
+
+    if (domain == AF_INET && !BIO_set_tcp_ndelay(fds[1], 1)) {
+        (ERR_new(),                                                           ERR_set_debug("rio_notifier.c", 314, "ossl_rio_notifier_init"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+            "calling BIO_set_tcp_ndelay()");
+        goto err;
+    }
+
+    nfy->rfd = fds[0];
+    nfy->wfd = fds[1];
+    return 1;
+
+err:
+    BIO_closesocket(fds[1]);
+    BIO_closesocket(fds[0]);
+    return 0;
+}
+
+extern "C" void ossl_rio_notifier_cleanup(RIO_NOTIFIER *nfy)
+{
+    if (nfy->rfd < 0)
+        return;
+
+    BIO_closesocket(nfy->wfd);
+    BIO_closesocket(nfy->rfd);
+    nfy->rfd = nfy->wfd = -1;
+}
+
+extern "C" int ossl_rio_notifier_signal(RIO_NOTIFIER *nfy)
+{
+    static const unsigned char ch = 0;
+    ssize_t wr;
+
+    do
+        /*
+         * Note: If wr returns 0 the buffer is already full so we don't need to
+         * do anything.
+         */
+        wr = write((nfy->wfd), ((void *)&ch), (sizeof(ch)));
+    while (wr < 0 && ((*std::platform::errnoLocation()) == EINTR));
+
+    return 1;
+}
+
+extern "C" int ossl_rio_notifier_unsignal(RIO_NOTIFIER *nfy)
+{
+    unsigned char buf[16];
+    ssize_t rd;
+
+    /*
+     * signal() might have been called multiple times. Drain the buffer until
+     * it's empty.
+     */
+    do
+        rd = read((nfy->rfd), ((void *)buf), (sizeof(buf)));
+    while (rd == sizeof(buf)
+        || (rd < 0 && ((*std::platform::errnoLocation()) == EINTR)));
+
+    if (rd < 0 && !BIO_fd_non_fatal_error((*std::platform::errnoLocation())))
+        return 0;
+
+    return 1;
+}

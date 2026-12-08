@@ -1,0 +1,300 @@
+/*
+ * Copyright 2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" int EVP_SKEY_export(const EVP_SKEY *skey, int selection,
+               OSSL_CALLBACK *export_cb, void *export_cbarg)
+{
+    if (skey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("s_lib.c", 25, "EVP_SKEY_export"),          ERR_set_error)((6), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    return evp_skeymgmt_export(skey->skeymgmt, skey->keydata, selection, export_cb, export_cbarg);
+}
+
+private EVP_SKEY *evp_skey_alloc(EVP_SKEYMGMT *skeymgmt)
+{
+    EVP_SKEY *skey;
+
+    if (!__builtin_expect(!!((skeymgmt != nullptr) != 0), 1))
+        return nullptr;
+
+    if ((skey = (EVP_SKEY*)CRYPTO_zalloc(sizeof(*skey), "s_lib.c", 39)) == nullptr)
+        return nullptr;
+
+    if (!CRYPTO_NEW_REF(&skey->references, 1))
+        goto err;
+
+    skey->lock = CRYPTO_THREAD_lock_new();
+    if (skey->lock == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("s_lib.c", 47, "evp_skey_alloc"),          ERR_set_error)((6), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    skey->skeymgmt = skeymgmt;
+    return skey;
+
+err:
+    CRYPTO_FREE_REF(&skey->references);
+    CRYPTO_THREAD_lock_free(skey->lock);
+    CRYPTO_free(skey, "s_lib.c", 56);
+    return nullptr;
+}
+
+private EVP_SKEY *evp_skey_alloc_fetch(OSSL_LIB_CTX *libctx,
+    const char *skeymgmtname,
+    const char *propquery)
+{
+    EVP_SKEYMGMT *skeymgmt;
+    EVP_SKEY *skey;
+
+    skeymgmt = EVP_SKEYMGMT_fetch(libctx, skeymgmtname, propquery);
+    if (skeymgmt == nullptr) {
+        /*
+         * if the specific key_type is unknown, attempt to use the generic
+         * key management
+         */
+        skeymgmt = EVP_SKEYMGMT_fetch(libctx, "GENERIC-SECRET", propquery);
+        if (skeymgmt == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("s_lib.c", 75, "evp_skey_alloc_fetch"),          ERR_set_error)((6), ((269 | (0x2 << 18L))), nullptr);
+            return nullptr;
+        }
+    }
+
+    skey = evp_skey_alloc(skeymgmt);
+    if (skey == nullptr)
+        EVP_SKEYMGMT_free(skeymgmt);
+
+    return skey;
+}
+
+extern "C" EVP_SKEY *EVP_SKEY_import(OSSL_LIB_CTX *libctx, const char *skeymgmtname, const char *propquery,
+    int selection, const OSSL_PARAM *params)
+{
+    EVP_SKEY *skey = evp_skey_alloc_fetch(libctx, skeymgmtname, propquery);
+
+    if (skey == nullptr)
+        return nullptr;
+
+    skey->keydata = evp_skeymgmt_import(skey->skeymgmt, selection, params);
+    if (skey->keydata == nullptr)
+        goto err;
+
+    return skey;
+
+err:
+    EVP_SKEY_free(skey);
+    return nullptr;
+}
+
+extern "C" EVP_SKEY *EVP_SKEY_generate(OSSL_LIB_CTX *libctx, const char *skeymgmtname,
+    const char *propquery, const OSSL_PARAM *params)
+{
+    EVP_SKEY *skey = evp_skey_alloc_fetch(libctx, skeymgmtname, propquery);
+
+    if (skey == nullptr)
+        return nullptr;
+
+    skey->keydata = evp_skeymgmt_generate(skey->skeymgmt, params);
+    if (skey->keydata == nullptr)
+        goto err;
+
+    return skey;
+
+err:
+    EVP_SKEY_free(skey);
+    return nullptr;
+}
+
+private struct raw_key_details_st {
+    const void **key;
+    size_t *len;
+};
+
+private int get_secret_key(const OSSL_PARAM *params, void *arg)
+{
+    const OSSL_PARAM *p = nullptr;
+    struct raw_key_details_st *raw_key = (raw_key_details_st*)arg;
+
+    if ((p = OSSL_PARAM_locate_const(params, "raw-bytes")) != nullptr)
+        return OSSL_PARAM_get_octet_string_ptr(p, raw_key->key, raw_key->len);
+
+    return 0;
+}
+
+extern "C" int EVP_SKEY_get0_raw_key(const EVP_SKEY *skey, const unsigned char **key,
+               size_t *len)
+{
+    struct raw_key_details_st raw_key;
+
+    if (skey == nullptr || key == nullptr || len == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("s_lib.c", 147, "EVP_SKEY_get0_raw_key"),          ERR_set_error)((6), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    raw_key.key = (const void **)key;
+    raw_key.len = len;
+
+    return evp_skeymgmt_export(skey->skeymgmt, skey->keydata,
+        0x02,
+        get_secret_key, &raw_key);
+}
+
+extern "C" EVP_SKEY *EVP_SKEY_import_raw_key(OSSL_LIB_CTX *libctx, const char *skeymgmtname,
+    unsigned char *key, size_t keylen,
+    const char *propquery)
+{
+    OSSL_PARAM params[2];
+
+    params[0] = OSSL_PARAM_construct_octet_string("raw-bytes",
+        (void *)key, keylen);
+    params[1] = OSSL_PARAM_construct_end();
+
+    return EVP_SKEY_import(libctx, skeymgmtname, propquery,
+        0x02, params);
+}
+
+extern "C" int EVP_SKEY_up_ref(EVP_SKEY *skey)
+{
+    int i;
+
+    if (CRYPTO_UP_REF(&skey->references, &i) <= 0)
+        return 0;
+
+    ((void)0);;
+    return i > 1 ? 1 : 0;
+}
+
+extern "C" void EVP_SKEY_free(EVP_SKEY *skey)
+{
+    int i;
+
+    if (skey == nullptr)
+        return;
+
+    CRYPTO_DOWN_REF(&skey->references, &i);
+    ((void)0);;
+    if (i > 0)
+        return;
+    evp_skeymgmt_freedata(skey->skeymgmt, skey->keydata);
+
+    EVP_SKEYMGMT_free(skey->skeymgmt);
+
+    CRYPTO_THREAD_lock_free(skey->lock);
+    CRYPTO_FREE_REF(&skey->references);
+    CRYPTO_free(skey, "s_lib.c", 203);
+}
+
+extern "C" const char *EVP_SKEY_get0_key_id(const EVP_SKEY *skey)
+{
+    if (skey == nullptr)
+        return nullptr;
+
+    if (skey->skeymgmt->get_key_id)
+        return skey->skeymgmt->get_key_id(skey->keydata);
+
+    return nullptr;
+}
+
+extern "C" const char *EVP_SKEY_get0_skeymgmt_name(const EVP_SKEY *skey)
+{
+    if (skey == nullptr)
+        return nullptr;
+
+    return skey->skeymgmt->type_name;
+}
+
+extern "C" const char *EVP_SKEY_get0_provider_name(const EVP_SKEY *skey)
+{
+    if (skey == nullptr)
+        return nullptr;
+
+    return ossl_provider_name(skey->skeymgmt->prov);
+}
+
+extern "C" int EVP_SKEY_is_a(const EVP_SKEY *skey, const char *name)
+{
+    if (skey == nullptr)
+        return 0;
+
+    return EVP_SKEYMGMT_is_a(skey->skeymgmt, name);
+}
+
+private struct transfer_cb_ctx {
+    int selection;
+    EVP_SKEYMGMT *skeymgmt;
+    void *keydata;
+};
+
+private int transfer_cb(const OSSL_PARAM *params, void *arg)
+{
+    struct transfer_cb_ctx *ctx = (transfer_cb_ctx*)arg;
+
+    ctx->keydata = evp_skeymgmt_import(ctx->skeymgmt, ctx->selection, params);
+    return 1;
+}
+
+extern "C" EVP_SKEY *EVP_SKEY_to_provider(EVP_SKEY *skey, OSSL_LIB_CTX *libctx,
+    OSSL_PROVIDER *prov, const char *propquery)
+{
+    struct transfer_cb_ctx ctx = { 0 };
+    EVP_SKEYMGMT *skeymgmt = nullptr;
+    EVP_SKEY *ret = nullptr;
+
+    if (skey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("s_lib.c", 263, "EVP_SKEY_to_provider"),          ERR_set_error)((6), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+
+    if (prov != nullptr) {
+        if (skey->skeymgmt->prov == prov)
+            skeymgmt = skey->skeymgmt;
+        else
+            skeymgmt = evp_skeymgmt_fetch_from_prov(prov, skey->skeymgmt->type_name,
+                propquery);
+    } else {
+        /* If no provider, get the default skeymgmt */
+        skeymgmt = EVP_SKEYMGMT_fetch(libctx, skey->skeymgmt->type_name,
+            propquery);
+    }
+    if (skeymgmt == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("s_lib.c", 279, "EVP_SKEY_to_provider"),          ERR_set_error)((6), ((269 | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    /* Short-circuit if destination provider is the same as origin */
+    if (skey->skeymgmt->name_id == skeymgmt->name_id
+        && skey->skeymgmt->prov == skeymgmt->prov) {
+        if (!EVP_SKEY_up_ref(skey))
+            goto err;
+        EVP_SKEYMGMT_free(skeymgmt);
+        return skey;
+    }
+
+    ctx.selection = (0x01 | 0x02);
+    ctx.skeymgmt = skeymgmt;
+
+    if (!EVP_SKEY_export(skey, ctx.selection, transfer_cb, &ctx))
+        goto err;
+
+    if (ctx.keydata == nullptr)
+        goto err;
+
+    ret = evp_skey_alloc(skeymgmt);
+    if (ret == nullptr)
+        goto err;
+
+    ret->keydata = ctx.keydata;
+
+    return ret;
+
+err:
+    EVP_SKEYMGMT_free(skeymgmt);
+    EVP_SKEY_free(ret);
+    return nullptr;
+}

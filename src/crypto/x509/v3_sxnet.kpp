@@ -1,0 +1,255 @@
+/*
+ * Copyright 1999-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Support for Thawte strong extranet extension */
+
+// macro written out at its uses: SXNET_TEST
+
+extern "C" const X509V3_EXT_METHOD ossl_v3_sxnet = {
+    143, 0x4, (SXNET_it),
+    nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr,
+    nullptr,
+    (X509V3_EXT_V2I)sxnet_v2i,
+    (X509V3_EXT_I2R)sxnet_i2r,
+    nullptr,
+    nullptr
+           };
+
+private const ASN1_TEMPLATE SXNETID_seq_tt[] = {
+    { (0), (0), offsetof(SXNETID, zone), "zone", (ASN1_INTEGER_it) },
+    { (0), (0), offsetof(SXNETID, user), "user", (ASN1_OCTET_STRING_it) }
+} ; extern "C" const ASN1_ITEM *SXNETID_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, SXNETID_seq_tt, sizeof(SXNETID_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(SXNETID), "SXNETID" } ; return &local_it; }
+
+extern "C" SXNETID *d2i_SXNETID(SXNETID **a, const unsigned char **in, long len)
+{
+  return (SXNETID *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (SXNETID_it()));
+}
+
+extern "C" int i2d_SXNETID(const SXNETID *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (SXNETID_it()));
+}
+
+extern "C" SXNETID *SXNETID_new(void) { return (SXNETID *)ASN1_item_new((SXNETID_it())); }
+extern "C" void SXNETID_free(SXNETID *a) { ASN1_item_free((ASN1_VALUE *)a, (SXNETID_it())); }
+
+private const ASN1_TEMPLATE SXNET_seq_tt[] = {
+    { (0), (0), offsetof(SXNET, version), "version", (ASN1_INTEGER_it) },
+    { ((0x2 << 1)), (0), offsetof(SXNET, ids), "ids", (SXNETID_it) }
+} ; extern "C" const ASN1_ITEM *SXNET_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, SXNET_seq_tt, sizeof(SXNET_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(SXNET), "SXNET" } ; return &local_it; }
+
+extern "C" SXNET *d2i_SXNET(SXNET **a, const unsigned char **in, long len)
+{
+  return (SXNET *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (SXNET_it()));
+}
+
+extern "C" int i2d_SXNET(const SXNET *a, unsigned char **out) { return ASN1_item_i2d((const ASN1_VALUE *)a, out, (SXNET_it())); }
+extern "C" SXNET *SXNET_new(void) { return (SXNET *)ASN1_item_new((SXNET_it())); }
+extern "C" void SXNET_free(SXNET *a) { ASN1_item_free((ASN1_VALUE *)a, (SXNET_it())); }
+
+private int sxnet_i2r([[maybe_unused]] X509V3_EXT_METHOD *method, SXNET *sx, BIO *out,
+    int indent)
+{
+    int64_t v;
+    char *tmp;
+    SXNETID *id;
+    int i;
+
+    /*
+     * Since we add 1 to the version number to display it, we don't support
+     * LONG_MAX since that would cause on overflow.
+     */
+    if (!ASN1_INTEGER_get_int64(&v, sx->version)
+        || v >= LONG_MAX
+        || v < LONG_MIN) {
+        BIO_printf(out, "%*sVersion: <unsupported>", indent, "");
+    } else {
+        long vl = (long)v;
+
+        BIO_printf(out, "%*sVersion: %ld (0x%lX)", indent, "", vl + 1, vl);
+    }
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_SXNETID_sk_type(sx->ids)); i++) {
+        id = ((SXNETID *)OPENSSL_sk_value(ossl_check_const_SXNETID_sk_type(sx->ids), (i)));
+        tmp = i2s_ASN1_INTEGER(nullptr, id->zone);
+        if (tmp == nullptr)
+            return 0;
+        BIO_printf(out, "\n%*sZone: %s, User: ", indent, "", tmp);
+        CRYPTO_free(tmp, "v3_sxnet.c", 84);
+        ASN1_STRING_print(out, id->user);
+    }
+    return 1;
+}
+
+/*
+ * NBB: this is used for testing only. It should *not* be used for anything
+ * else because it will just take static IDs from the configuration file and
+ * they should really be separate values for each user.
+ */
+
+private SXNET *sxnet_v2i([[maybe_unused]] X509V3_EXT_METHOD *method, [[maybe_unused]] X509V3_CTX *ctx,
+    struct stack_st_CONF_VALUE *nval)
+{
+    CONF_VALUE *cnf;
+    SXNET *sx = nullptr;
+    int i;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(nval)); i++) {
+        cnf = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(nval), (i)));
+        if (!SXNET_add_id_asc(&sx, cnf->name, cnf->value, -1)) {
+            SXNET_free(sx);
+            return nullptr;
+        }
+    }
+    return sx;
+}
+
+/* Strong Extranet utility functions */
+
+/* Add an id given the zone as an ASCII number */
+
+extern "C" int SXNET_add_id_asc(SXNET **psx, const char *zone, const char *user, int userlen)
+{
+    ASN1_INTEGER *izone;
+
+    if ((izone = s2i_ASN1_INTEGER(nullptr, zone)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_sxnet.c", 125, "SXNET_add_id_asc"),          ERR_set_error)((34), (131), nullptr);
+        return 0;
+    }
+    if (!SXNET_add_id_INTEGER(psx, izone, user, userlen)) {
+        ASN1_INTEGER_free(izone);
+        return 0;
+    }
+    return 1;
+}
+
+/* Add an id given the zone as an unsigned long */
+
+extern "C" int SXNET_add_id_ulong(SXNET **psx, unsigned long lzone, const char *user,
+               int userlen)
+{
+    ASN1_INTEGER *izone;
+
+    if ((izone = ASN1_INTEGER_new()) == nullptr
+        || !ASN1_INTEGER_set(izone, lzone)) {
+        (ERR_new(),                                                           ERR_set_debug("v3_sxnet.c", 144, "SXNET_add_id_ulong"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+        ASN1_INTEGER_free(izone);
+        return 0;
+    }
+    if (!SXNET_add_id_INTEGER(psx, izone, user, userlen)) {
+        ASN1_INTEGER_free(izone);
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * Add an id given the zone as an ASN1_INTEGER. Note this version uses the
+ * passed integer and doesn't make a copy so don't free it up afterwards.
+ */
+
+extern "C" int SXNET_add_id_INTEGER(SXNET **psx, ASN1_INTEGER *zone, const char *user,
+               int userlen)
+{
+    SXNET *sx = nullptr;
+    SXNETID *id = nullptr;
+
+    if (psx == nullptr || zone == nullptr || user == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_sxnet.c", 167, "SXNET_add_id_INTEGER"),          ERR_set_error)((34), (107), nullptr);
+        return 0;
+    }
+    if (userlen == -1)
+        userlen = strlen(user);
+    if (userlen > 64) {
+        (ERR_new(),                                                           ERR_set_debug("v3_sxnet.c", 173, "SXNET_add_id_INTEGER"),          ERR_set_error)((34), (132), nullptr);
+        return 0;
+    }
+    if (*psx == nullptr) {
+        if ((sx = SXNET_new()) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("v3_sxnet.c", 178, "SXNET_add_id_INTEGER"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        if (!ASN1_INTEGER_set(sx->version, 0)) {
+            (ERR_new(),                                                           ERR_set_debug("v3_sxnet.c", 182, "SXNET_add_id_INTEGER"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    } else
+        sx = *psx;
+    if (SXNET_get_id_INTEGER(sx, zone)) {
+        (ERR_new(),                                                           ERR_set_debug("v3_sxnet.c", 188, "SXNET_add_id_INTEGER"),          ERR_set_error)((34), (133), nullptr);
+        if (*psx == nullptr)
+            SXNET_free(sx);
+        return 0;
+    }
+
+    if ((id = SXNETID_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_sxnet.c", 195, "SXNET_add_id_INTEGER"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (!ASN1_OCTET_STRING_set(id->user, (const unsigned char *)user, userlen)) {
+        (ERR_new(),                                                           ERR_set_debug("v3_sxnet.c", 200, "SXNET_add_id_INTEGER"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    if (!OPENSSL_sk_push(ossl_check_SXNETID_sk_type(sx->ids), ossl_check_SXNETID_type(id))) {
+        (ERR_new(),                                                           ERR_set_debug("v3_sxnet.c", 204, "SXNET_add_id_INTEGER"),          ERR_set_error)((34), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    ASN1_INTEGER_free(id->zone);
+    id->zone = zone;
+    *psx = sx;
+    return 1;
+
+err:
+    SXNETID_free(id);
+    if (*psx == nullptr)
+        SXNET_free(sx);
+    return 0;
+}
+
+extern "C" ASN1_OCTET_STRING *SXNET_get_id_asc(SXNET *sx, const char *zone)
+{
+    ASN1_INTEGER *izone;
+    ASN1_OCTET_STRING *oct;
+
+    if ((izone = s2i_ASN1_INTEGER(nullptr, zone)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_sxnet.c", 225, "SXNET_get_id_asc"),          ERR_set_error)((34), (131), nullptr);
+        return nullptr;
+    }
+    oct = SXNET_get_id_INTEGER(sx, izone);
+    ASN1_INTEGER_free(izone);
+    return oct;
+}
+
+extern "C" ASN1_OCTET_STRING *SXNET_get_id_ulong(SXNET *sx, unsigned long lzone)
+{
+    ASN1_INTEGER *izone;
+    ASN1_OCTET_STRING *oct;
+
+    if ((izone = ASN1_INTEGER_new()) == nullptr
+        || !ASN1_INTEGER_set(izone, lzone)) {
+        (ERR_new(),                                                           ERR_set_debug("v3_sxnet.c", 240, "SXNET_get_id_ulong"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+        ASN1_INTEGER_free(izone);
+        return nullptr;
+    }
+    oct = SXNET_get_id_INTEGER(sx, izone);
+    ASN1_INTEGER_free(izone);
+    return oct;
+}
+
+extern "C" ASN1_OCTET_STRING *SXNET_get_id_INTEGER(SXNET *sx, ASN1_INTEGER *zone)
+{
+    SXNETID *id;
+    int i;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_SXNETID_sk_type(sx->ids)); i++) {
+        id = ((SXNETID *)OPENSSL_sk_value(ossl_check_const_SXNETID_sk_type(sx->ids), (i)));
+        if (!ASN1_INTEGER_cmp(id->zone, zone))
+            return id->user;
+    }
+    return nullptr;
+}

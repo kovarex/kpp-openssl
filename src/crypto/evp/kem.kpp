@@ -1,0 +1,506 @@
+/*
+ * Copyright 2020-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private void evp_kem_free(void *data) { EVP_KEM_free((EVP_KEM*)data); }
+private int evp_kem_up_ref(void *data) { return EVP_KEM_up_ref((EVP_KEM*)data); }
+
+private int evp_kem_init(EVP_PKEY_CTX *ctx, int operation,
+    const OSSL_PARAM *params, EVP_PKEY *authkey)
+{
+    int ret = 0;
+    EVP_KEM *kem = nullptr;
+    EVP_KEYMGMT *tmp_keymgmt = nullptr;
+    const OSSL_PROVIDER *tmp_prov = nullptr;
+    void *provkey = nullptr, *provauthkey = nullptr;
+    const char *supported_kem = nullptr;
+    int iter;
+
+    if (ctx == nullptr || ctx->keytype == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 42, "evp_kem_init"),          ERR_set_error)((6), (134), nullptr);
+        return 0;
+    }
+
+    evp_pkey_ctx_free_old_ops(ctx);
+    ctx->operation = operation;
+
+    if (ctx->pkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 50, "evp_kem_init"),          ERR_set_error)((6), (154), nullptr);
+        goto err;
+    }
+    if (authkey != nullptr && authkey->type != ctx->pkey->type) {
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 54, "evp_kem_init"),          ERR_set_error)((6), (101), nullptr);
+        return 0;
+    }
+    /*
+     * Try to derive the supported kem from |ctx->keymgmt|.
+     */
+    if (!__builtin_expect(!!((ctx->pkey->keymgmt == nullptr
+            || ctx->pkey->keymgmt == ctx->keymgmt) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 62, "evp_kem_init"),          ERR_set_error)((6), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+    supported_kem = evp_keymgmt_util_query_operation_name(ctx->keymgmt,
+        14);
+    if (supported_kem == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 68, "evp_kem_init"),          ERR_set_error)((6), (134), nullptr);
+        goto err;
+    }
+
+    /*
+     * Because we cleared out old ops, we shouldn't need to worry about
+     * checking if kem is already there.
+     * We perform two iterations:
+     *
+     * 1.  Do the normal kem fetch, using the fetching data given by
+     *     the EVP_PKEY_CTX.
+     * 2.  Do the provider specific kem fetch, from the same provider
+     *     as |ctx->keymgmt|
+     *
+     * We then try to fetch the keymgmt from the same provider as the
+     * kem, and try to export |ctx->pkey| to that keymgmt (when this
+     * keymgmt happens to be the same as |ctx->keymgmt|, the export is
+     * a no-op, but we call it anyway to not complicate the code even
+     * more).
+     * If the export call succeeds (returns a non-NULL provider key pointer),
+     * we're done and can perform the operation itself.  If not, we perform
+     * the second iteration, or jump to legacy.
+     */
+    for (iter = 1, provkey = nullptr; iter < 3 && provkey == nullptr; iter++) {
+        EVP_KEYMGMT *tmp_keymgmt_tofree = nullptr;
+
+        /*
+         * If we're on the second iteration, free the results from the first.
+         * They are NULL on the first iteration, so no need to check what
+         * iteration we're on.
+         */
+        EVP_KEM_free(kem);
+        kem = nullptr;
+        EVP_KEYMGMT_free(tmp_keymgmt);
+        tmp_keymgmt = nullptr;
+
+        switch (iter) {
+        case 1:
+            kem = EVP_KEM_fetch(ctx->libctx, supported_kem, ctx->propquery);
+            if (kem != nullptr)
+                tmp_prov = EVP_KEM_get0_provider(kem);
+        case 2:
+            tmp_prov = EVP_KEYMGMT_get0_provider(ctx->keymgmt);
+            kem = evp_kem_fetch_from_prov((OSSL_PROVIDER *)tmp_prov,
+                supported_kem, ctx->propquery);
+
+            if (kem == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("kem.c", 116, "evp_kem_init"),          ERR_set_error)((6), (150), nullptr);
+                ret = -2;
+                goto err;
+            }
+        }
+        if (kem == nullptr)
+            continue;
+
+        /*
+         * Ensure that the key is provided, either natively, or as a cached
+         * export.  We start by fetching the keymgmt with the same name as
+         * |ctx->pkey|, but from the provider of the kem method, using the
+         * same property query as when fetching the kem method.
+         * With the keymgmt we found (if we did), we try to export |ctx->pkey|
+         * to it (evp_pkey_export_to_provider() is smart enough to only actually
+         * export it if |tmp_keymgmt| is different from |ctx->pkey|'s keymgmt)
+         */
+        tmp_keymgmt_tofree = tmp_keymgmt = evp_keymgmt_fetch_from_prov((OSSL_PROVIDER *)tmp_prov,
+            EVP_KEYMGMT_get0_name(ctx->keymgmt),
+            ctx->propquery);
+        if (tmp_keymgmt != nullptr) {
+            provkey = evp_pkey_export_to_provider(ctx->pkey, ctx->libctx,
+                &tmp_keymgmt, ctx->propquery);
+            if (provkey != nullptr && authkey != nullptr) {
+                provauthkey = evp_pkey_export_to_provider(authkey, ctx->libctx,
+                    &tmp_keymgmt,
+                    ctx->propquery);
+                if (provauthkey == nullptr) {
+                    EVP_KEM_free(kem);
+                    (ERR_new(),                                                           ERR_set_debug("kem.c", 146, "evp_kem_init"),          ERR_set_error)((6), (134), nullptr);
+                    goto err;
+                }
+            }
+        }
+        if (tmp_keymgmt == nullptr)
+            EVP_KEYMGMT_free(tmp_keymgmt_tofree);
+    }
+
+    if (provkey == nullptr) {
+        EVP_KEM_free(kem);
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 157, "evp_kem_init"),          ERR_set_error)((6), (134), nullptr);
+        goto err;
+    }
+
+    ctx->op.encap.kem = kem;
+    ctx->op.encap.algctx = kem->newctx(ossl_provider_ctx(kem->prov));
+    if (ctx->op.encap.algctx == nullptr) {
+        /* The provider key can stay in the cache */
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 165, "evp_kem_init"),          ERR_set_error)((6), (134), nullptr);
+        goto err;
+    }
+
+    switch (operation) {
+    case (1 << 12):
+        if (provauthkey != nullptr && kem->auth_encapsulate_init != nullptr) {
+            ret = kem->auth_encapsulate_init(ctx->op.encap.algctx, provkey,
+                provauthkey, params);
+        } else if (provauthkey == nullptr && kem->encapsulate_init != nullptr) {
+            ret = kem->encapsulate_init(ctx->op.encap.algctx, provkey, params);
+        } else {
+            (ERR_new(),                                                           ERR_set_debug("kem.c", 177, "evp_kem_init"),          ERR_set_error)((6), (150), nullptr);
+            ret = -2;
+            goto err;
+        }
+    case (1 << 13):
+        if (provauthkey != nullptr && kem->auth_decapsulate_init != nullptr) {
+            ret = kem->auth_decapsulate_init(ctx->op.encap.algctx, provkey,
+                provauthkey, params);
+        } else if (provauthkey == nullptr && kem->decapsulate_init != nullptr) {
+            ret = kem->decapsulate_init(ctx->op.encap.algctx, provkey, params);
+        } else {
+            (ERR_new(),                                                           ERR_set_debug("kem.c", 189, "evp_kem_init"),          ERR_set_error)((6), (150), nullptr);
+            ret = -2;
+            goto err;
+        }
+    default:
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 195, "evp_kem_init"),          ERR_set_error)((6), (134), nullptr);
+        goto err;
+    }
+
+    EVP_KEYMGMT_free(tmp_keymgmt);
+    tmp_keymgmt = nullptr;
+
+    if (ret > 0)
+        return 1;
+err:
+    if (ret <= 0) {
+        evp_pkey_ctx_free_old_ops(ctx);
+        ctx->operation = 0;
+    }
+    EVP_KEYMGMT_free(tmp_keymgmt);
+    return ret;
+}
+
+extern "C" int EVP_PKEY_auth_encapsulate_init(EVP_PKEY_CTX *ctx, EVP_PKEY *authpriv,
+               const OSSL_PARAM *params)
+{
+    if (authpriv == nullptr)
+        return 0;
+    return evp_kem_init(ctx, (1 << 12), params, authpriv);
+}
+
+extern "C" int EVP_PKEY_encapsulate_init(EVP_PKEY_CTX *ctx, const OSSL_PARAM *params)
+{
+    return evp_kem_init(ctx, (1 << 12), params, nullptr);
+}
+
+extern "C" int EVP_PKEY_encapsulate(EVP_PKEY_CTX *ctx,
+               unsigned char *out, size_t *outlen,
+               unsigned char *secret, size_t *secretlen)
+{
+    if (ctx == nullptr)
+        return 0;
+
+    if (ctx->operation != (1 << 12)) {
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 234, "EVP_PKEY_encapsulate"),          ERR_set_error)((6), (151), nullptr);
+        return -1;
+    }
+
+    if (ctx->op.encap.algctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 239, "EVP_PKEY_encapsulate"),          ERR_set_error)((6), (150), nullptr);
+        return -2;
+    }
+
+    if (out != nullptr && secret == nullptr)
+        return 0;
+
+    return ctx->op.encap.kem->encapsulate(ctx->op.encap.algctx,
+        out, outlen, secret, secretlen);
+}
+
+extern "C" int EVP_PKEY_decapsulate_init(EVP_PKEY_CTX *ctx, const OSSL_PARAM *params)
+{
+    return evp_kem_init(ctx, (1 << 13), params, nullptr);
+}
+
+extern "C" int EVP_PKEY_auth_decapsulate_init(EVP_PKEY_CTX *ctx, EVP_PKEY *authpub,
+               const OSSL_PARAM *params)
+{
+    if (authpub == nullptr)
+        return 0;
+    return evp_kem_init(ctx, (1 << 13), params, authpub);
+}
+
+extern "C" int EVP_PKEY_decapsulate(EVP_PKEY_CTX *ctx,
+               unsigned char *secret, size_t *secretlen,
+               const unsigned char *in, size_t inlen)
+{
+    if (ctx == nullptr
+        || (in == nullptr || inlen == 0)
+        || (secret == nullptr && secretlen == nullptr))
+        return 0;
+
+    if (ctx->operation != (1 << 13)) {
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 273, "EVP_PKEY_decapsulate"),          ERR_set_error)((6), (151), nullptr);
+        return -1;
+    }
+
+    if (ctx->op.encap.algctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 278, "EVP_PKEY_decapsulate"),          ERR_set_error)((6), (150), nullptr);
+        return -2;
+    }
+    return ctx->op.encap.kem->decapsulate(ctx->op.encap.algctx,
+        secret, secretlen, in, inlen);
+}
+
+private EVP_KEM *evp_kem_new(OSSL_PROVIDER *prov)
+{
+    EVP_KEM *kem = (EVP_KEM*)CRYPTO_zalloc(sizeof(EVP_KEM), "kem.c", 287);
+
+    if (kem == nullptr)
+        return nullptr;
+
+    if (!CRYPTO_NEW_REF(&kem->refcnt, 1)
+        || !ossl_provider_up_ref(prov)) {
+        CRYPTO_FREE_REF(&kem->refcnt);
+        CRYPTO_free(kem, "kem.c", 295);
+        return nullptr;
+    }
+    kem->prov = prov;
+
+    return kem;
+}
+
+private void *evp_kem_from_algorithm(int name_id, const OSSL_ALGORITHM *algodef,
+    OSSL_PROVIDER *prov)
+{
+    const OSSL_DISPATCH *fns = algodef->implementation;
+    EVP_KEM *kem = nullptr;
+    int ctxfncnt = 0, encfncnt = 0, decfncnt = 0;
+    int gparamfncnt = 0, sparamfncnt = 0;
+
+    if ((kem = evp_kem_new(prov)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 312, "evp_kem_from_algorithm"),          ERR_set_error)((6), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    kem->name_id = name_id;
+    if ((kem->type_name = ossl_algorithm_get1_first_name(algodef)) == nullptr)
+        goto err;
+    kem->description = algodef->algorithm_description;
+
+    for (; fns->function_id != 0; fns++) {
+        switch (fns->function_id) {
+        case 1:
+            if (kem->newctx != nullptr)
+                break;
+            kem->newctx = OSSL_FUNC_kem_newctx(fns);
+            ctxfncnt++;
+        case 2:
+            if (kem->encapsulate_init != nullptr)
+                break;
+            kem->encapsulate_init = OSSL_FUNC_kem_encapsulate_init(fns);
+            encfncnt++;
+        case 12:
+            if (kem->auth_encapsulate_init != nullptr)
+                break;
+            kem->auth_encapsulate_init = OSSL_FUNC_kem_auth_encapsulate_init(fns);
+            encfncnt++;
+        case 3:
+            if (kem->encapsulate != nullptr)
+                break;
+            kem->encapsulate = OSSL_FUNC_kem_encapsulate(fns);
+            encfncnt++;
+        case 4:
+            if (kem->decapsulate_init != nullptr)
+                break;
+            kem->decapsulate_init = OSSL_FUNC_kem_decapsulate_init(fns);
+            decfncnt++;
+        case 13:
+            if (kem->auth_decapsulate_init != nullptr)
+                break;
+            kem->auth_decapsulate_init = OSSL_FUNC_kem_auth_decapsulate_init(fns);
+            decfncnt++;
+        case 5:
+            if (kem->decapsulate != nullptr)
+                break;
+            kem->decapsulate = OSSL_FUNC_kem_decapsulate(fns);
+            decfncnt++;
+        case 6:
+            if (kem->freectx != nullptr)
+                break;
+            kem->freectx = OSSL_FUNC_kem_freectx(fns);
+            ctxfncnt++;
+        case 7:
+            if (kem->dupctx != nullptr)
+                break;
+            kem->dupctx = OSSL_FUNC_kem_dupctx(fns);
+        case 8:
+            if (kem->get_ctx_params != nullptr)
+                break;
+            kem->get_ctx_params
+                = OSSL_FUNC_kem_get_ctx_params(fns);
+            gparamfncnt++;
+        case 9:
+            if (kem->gettable_ctx_params != nullptr)
+                break;
+            kem->gettable_ctx_params
+                = OSSL_FUNC_kem_gettable_ctx_params(fns);
+            gparamfncnt++;
+        case 10:
+            if (kem->set_ctx_params != nullptr)
+                break;
+            kem->set_ctx_params
+                = OSSL_FUNC_kem_set_ctx_params(fns);
+            sparamfncnt++;
+        case 11:
+            if (kem->settable_ctx_params != nullptr)
+                break;
+            kem->settable_ctx_params
+                = OSSL_FUNC_kem_settable_ctx_params(fns);
+            sparamfncnt++;
+        }
+    }
+    if (ctxfncnt != 2
+        || (encfncnt != 0 && encfncnt != 2 && encfncnt != 3)
+        || (decfncnt != 0 && decfncnt != 2 && decfncnt != 3)
+        || (encfncnt != decfncnt)
+        || (gparamfncnt != 0 && gparamfncnt != 2)
+        || (sparamfncnt != 0 && sparamfncnt != 2)) {
+        /*
+         * In order to be a consistent set of functions we must have at least
+         * a set of context functions (newctx and freectx) as well as a pair
+         * (or triplet) of "kem" functions:
+         * (encapsulate_init, (and/or auth_encapsulate_init), encapsulate) or
+         * (decapsulate_init, (and/or auth_decapsulate_init), decapsulate).
+         * set_ctx_params and settable_ctx_params are optional, but if one of
+         * them is present then the other one must also be present. The same
+         * applies to get_ctx_params and gettable_ctx_params.
+         * The dupctx function is optional.
+         */
+        (ERR_new(),                                                           ERR_set_debug("kem.c", 423, "evp_kem_from_algorithm"),          ERR_set_error)((6), (193), nullptr);
+        goto err;
+    }
+
+    return kem;
+err:
+    EVP_KEM_free(kem);
+    return nullptr;
+}
+
+extern "C" void EVP_KEM_free(EVP_KEM *kem)
+{
+    int i;
+
+    if (kem == nullptr)
+        return;
+
+    CRYPTO_DOWN_REF(&kem->refcnt, &i);
+    if (i > 0)
+        return;
+    CRYPTO_free(kem->type_name, "kem.c", 443);
+    ossl_provider_free(kem->prov);
+    CRYPTO_FREE_REF(&kem->refcnt);
+    CRYPTO_free(kem, "kem.c", 446);
+}
+
+extern "C" int EVP_KEM_up_ref(EVP_KEM *kem)
+{
+    int ref = 0;
+
+    CRYPTO_UP_REF(&kem->refcnt, &ref);
+    return 1;
+}
+
+extern "C" OSSL_PROVIDER *EVP_KEM_get0_provider(const EVP_KEM *kem)
+{
+    return kem->prov;
+}
+
+extern "C" EVP_KEM *EVP_KEM_fetch(OSSL_LIB_CTX *ctx, const char *algorithm,
+    const char *properties)
+{
+    return (EVP_KEM*)evp_generic_fetch(ctx, 14, algorithm, properties,
+        evp_kem_from_algorithm,
+        evp_kem_up_ref,
+        evp_kem_free);
+}
+
+extern "C" EVP_KEM *evp_kem_fetch_from_prov(OSSL_PROVIDER *prov, const char *algorithm,
+    const char *properties)
+{
+    return (EVP_KEM*)evp_generic_fetch_from_prov(prov, 14, algorithm, properties,
+        evp_kem_from_algorithm,
+        evp_kem_up_ref,
+        evp_kem_free);
+}
+
+extern "C" int EVP_KEM_is_a(const EVP_KEM *kem, const char *name)
+{
+    return kem != nullptr && evp_is_a(kem->prov, kem->name_id, nullptr, name);
+}
+
+extern "C" int evp_kem_get_number(const EVP_KEM *kem)
+{
+    return kem->name_id;
+}
+
+extern "C" const char *EVP_KEM_get0_name(const EVP_KEM *kem)
+{
+    return kem->type_name;
+}
+
+extern "C" const char *EVP_KEM_get0_description(const EVP_KEM *kem)
+{
+    return kem->description;
+}
+
+extern "C" void EVP_KEM_do_all_provided(OSSL_LIB_CTX *libctx,
+    void (*fn)(EVP_KEM *kem, void *arg),
+    void *arg)
+{
+    evp_generic_do_all(libctx, 14, (void (*)(void *, void *))fn, arg,
+        evp_kem_from_algorithm,
+        evp_kem_up_ref,
+        evp_kem_free);
+}
+
+extern "C" int EVP_KEM_names_do_all(const EVP_KEM *kem,
+               void (*fn)(const char *name, void *data),
+               void *data)
+{
+    if (kem->prov != nullptr)
+        return evp_names_do_all(kem->prov, kem->name_id, fn, data);
+
+    return 1;
+}
+
+extern "C" const OSSL_PARAM *EVP_KEM_gettable_ctx_params(const EVP_KEM *kem)
+{
+    void *provctx;
+
+    if (kem == nullptr || kem->gettable_ctx_params == nullptr)
+        return nullptr;
+
+    provctx = ossl_provider_ctx(EVP_KEM_get0_provider(kem));
+    return kem->gettable_ctx_params(nullptr, provctx);
+}
+
+extern "C" const OSSL_PARAM *EVP_KEM_settable_ctx_params(const EVP_KEM *kem)
+{
+    void *provctx;
+
+    if (kem == nullptr || kem->settable_ctx_params == nullptr)
+        return nullptr;
+
+    provctx = ossl_provider_ctx(EVP_KEM_get0_provider(kem));
+    return kem->settable_ctx_params(nullptr, provctx);
+}

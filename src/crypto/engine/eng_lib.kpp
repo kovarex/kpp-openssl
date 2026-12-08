@@ -1,0 +1,307 @@
+/*
+ * Copyright 2001-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" CRYPTO_RWLOCK *global_engine_lock = {};
+
+extern "C" CRYPTO_ONCE engine_lock_init = PTHREAD_ONCE_INIT;
+
+/* The "new"/"free" stuff first */
+
+extern "C" int do_engine_lock_init_ossl_ret_ = 0;
+extern "C" void do_engine_lock_init_ossl_(void) { do_engine_lock_init_ossl_ret_ = do_engine_lock_init(); }
+
+private int do_engine_lock_init(void)
+{
+    global_engine_lock = CRYPTO_THREAD_lock_new();
+    return global_engine_lock != nullptr;
+}
+
+extern "C" ENGINE *ENGINE_new(void)
+{
+    ENGINE *ret;
+
+    if (!(CRYPTO_THREAD_run_once(&engine_lock_init, do_engine_lock_init_ossl_) ? do_engine_lock_init_ossl_ret_ : 0)) {
+        /* Maybe this should be raised in do_engine_lock_init() */
+        (ERR_new(),                                                           ERR_set_debug("eng_lib.c", 33, "ENGINE_new"),          ERR_set_error)((38), ((15          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+    if ((ret = (ENGINE*)CRYPTO_zalloc(sizeof(*ret), "eng_lib.c", 36)) == nullptr)
+        return nullptr;
+    if (!CRYPTO_NEW_REF(&ret->struct_ref, 1)) {
+        CRYPTO_free(ret, "eng_lib.c", 39);
+        return nullptr;
+    }
+    ((void)0);
+    if (!CRYPTO_new_ex_data(10, ret, &ret->ex_data)) {
+        CRYPTO_FREE_REF(&ret->struct_ref);
+        CRYPTO_free(ret, "eng_lib.c", 45);
+        return nullptr;
+    }
+    return ret;
+}
+
+/*
+ * Placed here (close proximity to ENGINE_new) so that modifications to the
+ * elements of the ENGINE structure are more likely to be caught and changed
+ * here.
+ */
+extern "C" void engine_set_all_null(ENGINE *e)
+{
+    e->id = nullptr;
+    e->name = nullptr;
+    e->rsa_meth = nullptr;
+    e->dsa_meth = nullptr;
+    e->dh_meth = nullptr;
+    e->rand_meth = nullptr;
+    e->ciphers = nullptr;
+    e->digests = nullptr;
+    e->destroy = nullptr;
+    e->init = nullptr;
+    e->finish = nullptr;
+    e->ctrl = nullptr;
+    e->load_privkey = nullptr;
+    e->load_pubkey = nullptr;
+    e->cmd_defns = nullptr;
+    e->flags = 0;
+    e->dynamic_id = nullptr;
+}
+
+extern "C" int engine_free_util(ENGINE *e, int not_locked)
+{
+    int i;
+
+    if (e == nullptr)
+        return 1;
+    CRYPTO_DOWN_REF(&e->struct_ref, &i);
+    ((void)0);
+    if (i > 0)
+        return 1;
+    /* Free up any dynamically allocated public key methods */
+    engine_pkey_meths_free(e);
+    engine_pkey_asn1_meths_free(e);
+    /*
+     * Give the ENGINE a chance to do any structural cleanup corresponding to
+     * allocation it did in its constructor (eg. unload error strings)
+     */
+    if (e->destroy)
+        e->destroy(e);
+    engine_remove_dynamic_id(e, not_locked);
+    CRYPTO_free_ex_data(10, e, &e->ex_data);
+    CRYPTO_FREE_REF(&e->struct_ref);
+    CRYPTO_free(e, "eng_lib.c", 100);
+    return 1;
+}
+
+extern "C" int ENGINE_free(ENGINE *e)
+{
+    return engine_free_util(e, 1);
+}
+
+/* Cleanup stuff */
+
+/*
+ * engine_cleanup_int() is coded such that anything that does work that will
+ * need cleanup can register a "cleanup" callback here. That way we don't get
+ * linker bloat by referring to all *possible* cleanups, but any linker bloat
+ * into code "X" will cause X's cleanup function to end up here.
+ */
+private struct stack_st_ENGINE_CLEANUP_ITEM *cleanup_stack = nullptr;
+
+private int int_cleanup_check(int create)
+{
+    if (cleanup_stack)
+        return 1;
+    if (!create)
+        return 0;
+    cleanup_stack = sk_ENGINE_CLEANUP_ITEM_new_null();
+    return (cleanup_stack ? 1 : 0);
+}
+
+private ENGINE_CLEANUP_ITEM *int_cleanup_item(ENGINE_CLEANUP_CB *cb)
+{
+    ENGINE_CLEANUP_ITEM *item;
+
+    if ((item = (ENGINE_CLEANUP_ITEM*)CRYPTO_malloc(sizeof(*item), "eng_lib.c", 132)) == nullptr)
+        return nullptr;
+    item->cb = cb;
+    return item;
+}
+
+extern "C" int engine_cleanup_add_first(ENGINE_CLEANUP_CB *cb)
+{
+    ENGINE_CLEANUP_ITEM *item;
+
+    if (!int_cleanup_check(1))
+        return 0;
+    item = int_cleanup_item(cb);
+    if (item != nullptr) {
+        if (sk_ENGINE_CLEANUP_ITEM_insert(cleanup_stack, item, 0))
+            return 1;
+        CRYPTO_free(item, "eng_lib.c", 148);
+    }
+    return 0;
+}
+
+extern "C" int engine_cleanup_add_last(ENGINE_CLEANUP_CB *cb)
+{
+    ENGINE_CLEANUP_ITEM *item;
+
+    if (!int_cleanup_check(1))
+        return 0;
+    item = int_cleanup_item(cb);
+    if (item != nullptr) {
+        if (sk_ENGINE_CLEANUP_ITEM_push(cleanup_stack, item) > 0)
+            return 1;
+        CRYPTO_free(item, "eng_lib.c", 163);
+    }
+    return 0;
+}
+
+/* The API function that performs all cleanup */
+private void engine_cleanup_cb_free(ENGINE_CLEANUP_ITEM *item)
+{
+    (*(item->cb))();
+    CRYPTO_free(item, "eng_lib.c", 172);
+}
+
+extern "C" void engine_cleanup_int(void)
+{
+    if (int_cleanup_check(0)) {
+        sk_ENGINE_CLEANUP_ITEM_pop_free(cleanup_stack,
+            engine_cleanup_cb_free);
+        cleanup_stack = nullptr;
+    }
+    CRYPTO_THREAD_lock_free(global_engine_lock);
+    global_engine_lock = nullptr;
+}
+
+/* Now the "ex_data" support */
+
+extern "C" int ENGINE_set_ex_data(ENGINE *e, int idx, void *arg)
+{
+    return CRYPTO_set_ex_data(&e->ex_data, idx, arg);
+}
+
+extern "C" void *ENGINE_get_ex_data(const ENGINE *e, int idx)
+{
+    return CRYPTO_get_ex_data(&e->ex_data, idx);
+}
+
+/*
+ * Functions to get/set an ENGINE's elements - mainly to avoid exposing the
+ * ENGINE structure itself.
+ */
+
+extern "C" int ENGINE_set_id(ENGINE *e, const char *id)
+{
+    if (id == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("eng_lib.c", 206, "ENGINE_set_id"),          ERR_set_error)((38), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    e->id = id;
+    return 1;
+}
+
+extern "C" int ENGINE_set_name(ENGINE *e, const char *name)
+{
+    if (name == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("eng_lib.c", 216, "ENGINE_set_name"),          ERR_set_error)((38), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    e->name = name;
+    return 1;
+}
+
+extern "C" int ENGINE_set_destroy_function(ENGINE *e, ENGINE_GEN_INT_FUNC_PTR destroy_f)
+{
+    e->destroy = destroy_f;
+    return 1;
+}
+
+extern "C" int ENGINE_set_init_function(ENGINE *e, ENGINE_GEN_INT_FUNC_PTR init_f)
+{
+    e->init = init_f;
+    return 1;
+}
+
+extern "C" int ENGINE_set_finish_function(ENGINE *e, ENGINE_GEN_INT_FUNC_PTR finish_f)
+{
+    e->finish = finish_f;
+    return 1;
+}
+
+extern "C" int ENGINE_set_ctrl_function(ENGINE *e, ENGINE_CTRL_FUNC_PTR ctrl_f)
+{
+    e->ctrl = ctrl_f;
+    return 1;
+}
+
+extern "C" int ENGINE_set_flags(ENGINE *e, int flags)
+{
+    e->flags = flags;
+    return 1;
+}
+
+extern "C" int ENGINE_set_cmd_defns(ENGINE *e, const ENGINE_CMD_DEFN *defns)
+{
+    e->cmd_defns = defns;
+    return 1;
+}
+
+extern "C" const char *ENGINE_get_id(const ENGINE *e)
+{
+    return e->id;
+}
+
+extern "C" const char *ENGINE_get_name(const ENGINE *e)
+{
+    return e->name;
+}
+
+extern "C" ENGINE_GEN_INT_FUNC_PTR ENGINE_get_destroy_function(const ENGINE *e)
+{
+    return e->destroy;
+}
+
+extern "C" ENGINE_GEN_INT_FUNC_PTR ENGINE_get_init_function(const ENGINE *e)
+{
+    return e->init;
+}
+
+extern "C" ENGINE_GEN_INT_FUNC_PTR ENGINE_get_finish_function(const ENGINE *e)
+{
+    return e->finish;
+}
+
+extern "C" ENGINE_CTRL_FUNC_PTR ENGINE_get_ctrl_function(const ENGINE *e)
+{
+    return e->ctrl;
+}
+
+extern "C" int ENGINE_get_flags(const ENGINE *e)
+{
+    return e->flags;
+}
+
+extern "C" const ENGINE_CMD_DEFN *ENGINE_get_cmd_defns(const ENGINE *e)
+{
+    return e->cmd_defns;
+}
+
+/*
+ * eng_lib.o is pretty much linked into anything that touches ENGINE already,
+ * so put the "static_state" hack here.
+ */
+
+private int internal_static_hack = 0;
+
+extern "C" void *ENGINE_get_static_state(void)
+{
+    return &internal_static_hack;
+}

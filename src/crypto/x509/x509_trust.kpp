@@ -1,0 +1,280 @@
+/*
+ * Copyright 1999-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private int (*default_trust)(int id, X509 *x, int flags) = obj_trust;
+
+/*
+ * WARNING: the following table should be kept in order of trust and without
+ * any gaps so we can just subtract the minimum trust value to get an index
+ * into the table
+ */
+
+private X509_TRUST trstandard[] = {
+    { 1, 0, trust_compat, (char*)"compatible", 0, nullptr },
+    { 2, 0, trust_1oidany, (char*)"SSL Client", 130,
+        nullptr },
+    { 3, 0, trust_1oidany, (char*)"SSL Server", 129,
+        nullptr },
+    { 4, 0, trust_1oidany, (char*)"S/MIME email", 132,
+        nullptr },
+    { 5, 0, trust_1oidany, (char*)"Object Signer", 131,
+        nullptr },
+    { 6, 0, trust_1oid, (char*)"OCSP responder", 180,
+        nullptr },
+    { 7, 0, trust_1oid, (char*)"OCSP request", 178,
+        nullptr },
+    { 8, 0, trust_1oidany, (char*)"TSA server", 133, nullptr }
+};
+
+private struct stack_st_X509_TRUST *trtable = nullptr;
+
+private int tr_cmp(const X509_TRUST *const *a, const X509_TRUST *const *b) { return (*a)->trust - (*b)->trust; }
+
+extern "C" int (*X509_TRUST_set_default(int (*trust)(int, X509 *, int)))(int, X509 *,
+               int)
+{
+    int (*oldtrust)(int, X509 *, int);
+    oldtrust = default_trust;
+    default_trust = trust;
+    return oldtrust;
+}
+
+/* Returns X509_TRUST_TRUSTED, X509_TRUST_REJECTED, or X509_TRUST_UNTRUSTED */
+extern "C" int X509_check_trust(X509 *x, int id, int flags)
+{
+    X509_TRUST *pt;
+    int idx;
+
+    /* We get this as a default value */
+    if (id == 0)
+        return obj_trust(910, x,
+            flags | (1U << 3));
+    idx = X509_TRUST_get_by_id(id);
+    if (idx < 0)
+        return default_trust(id, x, flags);
+    pt = X509_TRUST_get0(idx);
+    return pt->check_trust(pt, x, flags);
+}
+
+extern "C" int X509_TRUST_get_count(void)
+{
+    if (!trtable)
+        return (sizeof(trstandard) / sizeof((trstandard)[0]));
+    return OPENSSL_sk_num(ossl_check_const_X509_TRUST_sk_type(trtable)) + (sizeof(trstandard) / sizeof((trstandard)[0]));
+}
+
+extern "C" X509_TRUST *X509_TRUST_get0(int idx)
+{
+    if (idx < 0)
+        return nullptr;
+    if (idx < (int)(sizeof(trstandard) / sizeof((trstandard)[0])))
+        return trstandard + idx;
+    return ((X509_TRUST *)OPENSSL_sk_value(ossl_check_const_X509_TRUST_sk_type(trtable), (idx - (sizeof(trstandard) / sizeof((trstandard)[0])))));
+}
+
+extern "C" int X509_TRUST_get_by_id(int id)
+{
+    X509_TRUST tmp;
+    int idx;
+
+    if ((id >= 1) && (id <= 8))
+        return id - 1;
+    if (trtable == nullptr)
+        return -1;
+    tmp.trust = id;
+    /* Ideally, this would be done under lock */
+    OPENSSL_sk_sort(ossl_check_X509_TRUST_sk_type(trtable));
+    idx = OPENSSL_sk_find(ossl_check_X509_TRUST_sk_type(trtable), ossl_check_X509_TRUST_type(&tmp));
+    if (idx < 0)
+        return -1;
+    return idx + (sizeof(trstandard) / sizeof((trstandard)[0]));
+}
+
+extern "C" int X509_TRUST_set(int *t, int trust)
+{
+    if (X509_TRUST_get_by_id(trust) < 0) {
+        (ERR_new(),                                                           ERR_set_debug("x509_trust.c", 120, "X509_TRUST_set"),          ERR_set_error)((11), (123), nullptr);
+        return 0;
+    }
+    *t = trust;
+    return 1;
+}
+
+extern "C" int X509_TRUST_add(int id, int flags, int (*ck)(X509_TRUST *, X509 *, int),
+               const char *name, int arg1, void *arg2)
+{
+    int idx;
+    X509_TRUST *trtmp;
+    /*
+     * This is set according to what we change: application can't set it
+     */
+    flags &= ~(1U << 0);
+    /* This will always be set for application modified trust entries */
+    flags |= (1U << 1);
+    /* Get existing entry if any */
+    idx = X509_TRUST_get_by_id(id);
+    /* Need a new entry */
+    if (idx < 0) {
+        if ((trtmp = (X509_TRUST*)CRYPTO_malloc(sizeof(*trtmp), "x509_trust.c", 142)) == nullptr)
+            return 0;
+        trtmp->flags = (1U << 0);
+    } else
+        trtmp = X509_TRUST_get0(idx);
+
+    /* OPENSSL_free existing name if dynamic */
+    if (trtmp->flags & (1U << 1))
+        CRYPTO_free(trtmp->name, "x509_trust.c", 150);
+    /* dup supplied name */
+    if ((trtmp->name = CRYPTO_strdup(name, "x509_trust.c", 152)) == nullptr)
+        goto err;
+    /* Keep the dynamic flag of existing entry */
+    trtmp->flags &= (1U << 0);
+    /* Set all other flags */
+    trtmp->flags |= flags;
+
+    trtmp->trust = id;
+    trtmp->check_trust = ck;
+    trtmp->arg1 = arg1;
+    trtmp->arg2 = arg2;
+
+    /* If its a new entry manage the dynamic table */
+    if (idx < 0) {
+        if (trtable == nullptr
+            && (trtable = ((struct stack_st_X509_TRUST *)OPENSSL_sk_new(ossl_check_X509_TRUST_compfunc_type(tr_cmp)))) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("x509_trust.c", 168, "X509_TRUST_add"),          ERR_set_error)((11), ((15          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        if (!OPENSSL_sk_push(ossl_check_X509_TRUST_sk_type(trtable), ossl_check_X509_TRUST_type(trtmp))) {
+            (ERR_new(),                                                           ERR_set_debug("x509_trust.c", 172, "X509_TRUST_add"),          ERR_set_error)((11), ((15          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    }
+    return 1;
+err:
+    if (idx < 0) {
+        CRYPTO_free(trtmp->name, "x509_trust.c", 179);
+        CRYPTO_free(trtmp, "x509_trust.c", 180);
+    }
+    return 0;
+}
+
+private void trtable_free(X509_TRUST *p)
+{
+    if (p == nullptr)
+        return;
+    if (p->flags & (1U << 0)) {
+        if (p->flags & (1U << 1))
+            CRYPTO_free(p->name, "x509_trust.c", 191);
+        CRYPTO_free(p, "x509_trust.c", 192);
+    }
+}
+
+extern "C" void X509_TRUST_cleanup(void)
+{
+    OPENSSL_sk_pop_free(ossl_check_X509_TRUST_sk_type(trtable),ossl_check_X509_TRUST_freefunc_type(trtable_free));
+    trtable = nullptr;
+}
+
+extern "C" int X509_TRUST_get_flags(const X509_TRUST *xp)
+{
+    return xp->flags;
+}
+
+extern "C" char *X509_TRUST_get0_name(const X509_TRUST *xp)
+{
+    return xp->name;
+}
+
+extern "C" int X509_TRUST_get_trust(const X509_TRUST *xp)
+{
+    return xp->trust;
+}
+
+private int trust_1oidany(X509_TRUST *trust, X509 *x, int flags)
+{
+    /*
+     * Declare the chain verified if the desired trust OID is not rejected in
+     * any auxiliary trust info for this certificate, and the OID is either
+     * expressly trusted, or else either "anyEKU" is trusted, or the
+     * certificate is self-signed and X509_TRUST_NO_SS_COMPAT is not set.
+     */
+    flags |= (1U << 3) | (1U << 4);
+    return obj_trust(trust->arg1, x, flags);
+}
+
+private int trust_1oid(X509_TRUST *trust, X509 *x, int flags)
+{
+    /*
+     * Declare the chain verified only if the desired trust OID is not
+     * rejected and is expressly trusted.  Neither "anyEKU" nor "compat"
+     * trust in self-signed certificates apply.
+     */
+    flags &= ~((1U << 3) | (1U << 4));
+    return obj_trust(trust->arg1, x, flags);
+}
+
+private int trust_compat([[maybe_unused]] X509_TRUST *trust, X509 *x, int flags)
+{
+    /* Call for side-effect of setting EXFLAG_SS for self-signed-certs */
+    if (X509_check_purpose(x, -1, 0) != 1)
+        return 3;
+    if ((flags & (1U << 2)) == 0 && (x->ex_flags & 0x2000))
+        return 1;
+    else
+        return 3;
+}
+
+private int obj_trust(int id, X509 *x, int flags)
+{
+    X509_CERT_AUX *ax = x->aux;
+    int i;
+
+    if (ax != nullptr && ax->reject != nullptr) {
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_ASN1_OBJECT_sk_type(ax->reject)); i++) {
+            ASN1_OBJECT *obj = ((ASN1_OBJECT *)OPENSSL_sk_value(ossl_check_const_ASN1_OBJECT_sk_type(ax->reject), (i)));
+            int nid = OBJ_obj2nid(obj);
+
+            if (nid == id || (nid == 910 && (flags & (1U << 4))))
+                return 2;
+        }
+    }
+
+    if (ax != nullptr && ax->trust != nullptr) {
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_ASN1_OBJECT_sk_type(ax->trust)); i++) {
+            ASN1_OBJECT *obj = ((ASN1_OBJECT *)OPENSSL_sk_value(ossl_check_const_ASN1_OBJECT_sk_type(ax->trust), (i)));
+            int nid = OBJ_obj2nid(obj);
+
+            if (nid == id || (nid == 910 && (flags & (1U << 4))))
+                return 1;
+        }
+        /*
+         * Reject when explicit trust EKU are set and none match.
+         *
+         * Returning untrusted is enough for full chains that end in
+         * self-signed roots, because when explicit trust is specified it
+         * suppresses the default blanket trust of self-signed objects.
+         *
+         * But for partial chains, this is not enough, because absent a similar
+         * trust-self-signed policy, non matching EKUs are indistinguishable
+         * from lack of EKU constraints.
+         *
+         * Therefore, failure to match any trusted purpose must trigger an
+         * explicit reject.
+         */
+        return 2;
+    }
+
+    if ((flags & (1U << 3)) == 0)
+        return 3;
+
+    /*
+     * Not rejected, and there is no list of accepted uses, try compat.
+     */
+    return trust_compat(nullptr, x, flags);
+}

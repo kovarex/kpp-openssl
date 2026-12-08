@@ -1,0 +1,258 @@
+/*
+ * Copyright 2008-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* CMS EncryptedData Utilities */
+
+/* Return BIO based on EncryptedContentInfo and key */
+
+extern "C" BIO *ossl_cms_EncryptedContent_init_bio(CMS_EncryptedContentInfo *ec,
+               const CMS_CTX *cms_ctx, int auth)
+{
+    BIO *b;
+    EVP_CIPHER_CTX *ctx;
+    EVP_CIPHER *fetched_ciph = nullptr;
+    const EVP_CIPHER *cipher = nullptr;
+    X509_ALGOR *calg = ec->contentEncryptionAlgorithm;
+    evp_cipher_aead_asn1_params aparams;
+    unsigned char iv[16], *piv = nullptr;
+    unsigned char *tkey = nullptr;
+    int len;
+    int ivlen = 0;
+    size_t tkeylen = 0;
+    int ok = 0;
+    int enc, keep_key = 0;
+    OSSL_LIB_CTX *libctx = ossl_cms_ctx_get0_libctx(cms_ctx);
+    const char *propq = ossl_cms_ctx_get0_propq(cms_ctx);
+
+    enc = ec->cipher ? 1 : 0;
+
+    b = BIO_new(BIO_f_cipher());
+    if (b == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 48, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), ((32          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    BIO_ctrl(b, 129, 0, (&ctx));
+
+    (void)ERR_set_mark();
+    if (enc) {
+        cipher = ec->cipher;
+        /*
+         * If not keeping key set cipher to NULL so subsequent calls decrypt.
+         */
+        if (ec->key != nullptr)
+            ec->cipher = nullptr;
+    } else {
+        cipher = EVP_get_cipherbyname(OBJ_nid2sn(OBJ_obj2nid(calg->algorithm)));
+    }
+    if (cipher != nullptr) {
+        fetched_ciph = EVP_CIPHER_fetch(libctx, EVP_CIPHER_get0_name(cipher),
+            propq);
+        if (fetched_ciph != nullptr)
+            cipher = fetched_ciph;
+    }
+    if (cipher == nullptr) {
+        (void)ERR_clear_last_mark();
+        (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 73, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), (148), nullptr);
+        goto err;
+    }
+    (void)ERR_pop_to_mark();
+
+    if (EVP_CipherInit_ex(ctx, cipher, nullptr, nullptr, nullptr, enc) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 79, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), (101), nullptr);
+        goto err;
+    }
+
+    if (enc) {
+        calg->algorithm = OBJ_nid2obj(EVP_CIPHER_get_type(EVP_CIPHER_CTX_get0_cipher(ctx)));
+        if (calg->algorithm == nullptr || calg->algorithm->nid == 0) {
+            (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 86, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), (194), nullptr);
+            goto err;
+        }
+        /* Generate a random IV if we need one */
+        ivlen = EVP_CIPHER_CTX_get_iv_length(ctx);
+        if (ivlen < 0) {
+            (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 92, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), ((6         | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+
+        if (ivlen > 0) {
+            if (RAND_bytes_ex(libctx, iv, ivlen, 0) <= 0)
+                goto err;
+            piv = iv;
+        }
+    } else {
+        if (evp_cipher_asn1_to_param_ex(ctx, calg->parameter, &aparams) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 103, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), (102), nullptr);
+            goto err;
+        }
+        if ((EVP_CIPHER_get_flags(cipher) & 0x200000)) {
+            if (!auth) {
+                (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 108, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), (200), nullptr);
+                goto err;
+            }
+            piv = aparams.iv;
+
+            if (ec->taglen < 4 || ec->taglen > 16
+                || EVP_CIPHER_CTX_ctrl(ctx, 0x11, (int)ec->taglen, ec->tag) <= 0) {
+                (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 115, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), (184), nullptr);
+                goto err;
+            }
+        } else if (auth) {
+            (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 119, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), (194), nullptr);
+            goto err;
+        }
+    }
+    len = EVP_CIPHER_CTX_get_key_length(ctx);
+    if (len <= 0)
+        goto err;
+    tkeylen = (size_t)len;
+
+    /* Generate random session key */
+    if (!enc || !ec->key) {
+        tkey = (unsigned char*)CRYPTO_malloc(tkeylen, "cms_enc.c", 130);
+        if (tkey == nullptr)
+            goto err;
+        if (EVP_CIPHER_CTX_rand_key(ctx, tkey) <= 0)
+            goto err;
+    }
+
+    if (!ec->key) {
+        ec->key = tkey;
+        ec->keylen = tkeylen;
+        tkey = nullptr;
+        if (enc)
+            keep_key = 1;
+        else
+            ERR_clear_error();
+    }
+
+    if (ec->keylen != tkeylen) {
+        /* If necessary set key length */
+        if (EVP_CIPHER_CTX_set_key_length(ctx, ec->keylen) <= 0) {
+            /*
+             * Only reveal failure if debugging so we don't leak information
+             * which may be useful in MMA.
+             */
+            if (enc || ec->debug) {
+                (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 155, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), (118), nullptr);
+                goto err;
+            } else {
+                /* Use random key */
+                CRYPTO_clear_free(ec->key, ec->keylen, "cms_enc.c", 159);
+                ec->key = tkey;
+                ec->keylen = tkeylen;
+                tkey = nullptr;
+                ERR_clear_error();
+            }
+        }
+    }
+
+    if (EVP_CipherInit_ex(ctx, nullptr, nullptr, ec->key, piv, enc) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 169, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), (101), nullptr);
+        goto err;
+    }
+    if (enc) {
+        calg->parameter = ASN1_TYPE_new();
+        if (calg->parameter == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 175, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        if ((EVP_CIPHER_get_flags(cipher) & 0x200000)) {
+            memcpy(aparams.iv, piv, ivlen);
+            aparams.iv_len = ivlen;
+            aparams.tag_len = EVP_CIPHER_CTX_get_tag_length(ctx);
+            if (aparams.tag_len <= 0)
+                goto err;
+        }
+
+        if (evp_cipher_param_to_asn1_ex(ctx, calg->parameter, &aparams) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 187, "ossl_cms_EncryptedContent_init_bio"),          ERR_set_error)((46), (102), nullptr);
+            goto err;
+        }
+        /* If parameter type not set omit parameter */
+        if (calg->parameter->type == -1) {
+            ASN1_TYPE_free(calg->parameter);
+            calg->parameter = nullptr;
+        }
+    }
+    ok = 1;
+
+err:
+    EVP_CIPHER_free(fetched_ciph);
+    if (!keep_key || !ok) {
+        CRYPTO_clear_free(ec->key, ec->keylen, "cms_enc.c", 201);
+        ec->key = nullptr;
+    }
+    CRYPTO_clear_free(tkey, tkeylen, "cms_enc.c", 204);
+    if (ok)
+        return b;
+    BIO_free(b);
+    return nullptr;
+}
+
+extern "C" int ossl_cms_EncryptedContent_init(CMS_EncryptedContentInfo *ec,
+               const EVP_CIPHER *cipher,
+               const unsigned char *key, size_t keylen,
+               [[maybe_unused]] const CMS_CTX *cms_ctx)
+{
+    ec->cipher = cipher;
+    if (key) {
+        if ((ec->key = (unsigned char*)CRYPTO_malloc(keylen, "cms_enc.c", 218)) == nullptr)
+            return 0;
+        memcpy(ec->key, key, keylen);
+    }
+    ec->keylen = keylen;
+    if (cipher != nullptr)
+        ec->contentType = OBJ_nid2obj(21);
+    return 1;
+}
+
+extern "C" int CMS_EncryptedData_set1_key(CMS_ContentInfo *cms, const EVP_CIPHER *ciph,
+               const unsigned char *key, size_t keylen)
+{
+    CMS_EncryptedContentInfo *ec;
+
+    if (!key || !keylen) {
+        (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 234, "CMS_EncryptedData_set1_key"),          ERR_set_error)((46), (130), nullptr);
+        return 0;
+    }
+    if (ciph) {
+        if ((EVP_CIPHER_get_flags(ciph) & 0x200000) != 0) {
+            (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 239, "CMS_EncryptedData_set1_key"),          ERR_set_error)((46), (194), nullptr);
+            return 0;
+        }
+        if (cms->d.encryptedData != nullptr) {
+            ASN1_item_free((ASN1_VALUE*)((void *)(1 ? cms->d.encryptedData : (CMS_EncryptedData *)0)), (CMS_EncryptedData_it()));
+            cms->d.encryptedData = nullptr;
+        }
+        cms->d.encryptedData = (CMS_EncryptedData *)ASN1_item_new((CMS_EncryptedData_it()));
+        if (!cms->d.encryptedData) {
+            (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 248, "CMS_EncryptedData_set1_key"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+            return 0;
+        }
+        cms->contentType = OBJ_nid2obj(26);
+        cms->d.encryptedData->version = 0;
+    } else if (OBJ_obj2nid(cms->contentType) != 26) {
+        (ERR_new(),                                                           ERR_set_debug("cms_enc.c", 254, "CMS_EncryptedData_set1_key"),          ERR_set_error)((46), (122), nullptr);
+        return 0;
+    }
+    ec = cms->d.encryptedData->encryptedContentInfo;
+    return ossl_cms_EncryptedContent_init(ec, ciph, key, keylen,
+        ossl_cms_get0_cmsctx(cms));
+}
+
+extern "C" BIO *ossl_cms_EncryptedData_init_bio(const CMS_ContentInfo *cms)
+{
+    CMS_EncryptedData *enc = cms->d.encryptedData;
+    if (enc->encryptedContentInfo->cipher && enc->unprotectedAttrs)
+        enc->version = 2;
+    return ossl_cms_EncryptedContent_init_bio(enc->encryptedContentInfo,
+        ossl_cms_get0_cmsctx(cms), 0);
+}

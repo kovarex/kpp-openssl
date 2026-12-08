@@ -1,0 +1,255 @@
+/*
+ * Copyright 2007-2021 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright Nokia 2007-2019
+ * Copyright Siemens AG 2015-2019
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * use trace API for CMP-specific logging, prefixed by "CMP " and severity
+ */
+
+extern "C" int OSSL_CMP_log_open(void) /* is designed to be idempotent */
+{
+    return 1;
+}
+
+extern "C" void OSSL_CMP_log_close(void) /* is designed to be idempotent */
+{
+    (void)OSSL_trace_set_channel(13, nullptr);
+}
+
+/* return >= 0 if level contains logging level, possibly preceded by "CMP " */
+private const auto max_level_len = 5;
+
+private OSSL_CMP_severity parse_level(const char *level)
+{
+    const char *end_level = strchr(level, ':');
+    int len;
+    char level_copy[max_level_len + 1];
+
+    if (end_level == nullptr)
+        return -1;
+
+    if ((strncmp(level, "CMP " "", sizeof("CMP ") - 1) == 0))
+        level += strlen("CMP ");
+    len = end_level - level;
+    if (len > max_level_len)
+        return -1;
+    OPENSSL_strlcpy(level_copy, level, len + 1);
+    return strcmp(level_copy, "EMERG") == 0 ? 0 : strcmp(level_copy, "ALERT") == 0 ? 1
+        : strcmp(level_copy, "CRIT") == 0                                                           ? 2
+        : strcmp(level_copy, "ERROR") == 0                                                          ? 3
+        : strcmp(level_copy, "WARN") == 0                                                           ? 4
+        : strcmp(level_copy, "NOTE") == 0                                                           ? 5
+        : strcmp(level_copy, "INFO") == 0                                                           ? 6
+        : strcmp(level_copy, "DEBUG") == 0                                                          ? 7
+                                                                                                    : -1;
+}
+
+extern "C" const char *ossl_cmp_log_parse_metadata(const char *buf,
+    OSSL_CMP_severity *level,
+    char **func, char **file, int *line)
+{
+    const char *p_func = buf;
+    const char *p_file = buf == nullptr ? nullptr : strchr(buf, ':');
+    const char *p_level = buf;
+    const char *msg = buf;
+
+    *level = -1;
+    *func = nullptr;
+    *file = nullptr;
+    *line = 0;
+
+    if (p_file != nullptr) {
+        const char *p_line = strchr(++p_file, ':');
+
+        if ((*level = parse_level(buf)) < 0 && p_line != nullptr) {
+            /* check if buf contains location info and logging level */
+            char *p_level_tmp = (char *)p_level;
+            const long line_number = strtol(++p_line, &p_level_tmp, 10);
+
+            p_level = p_level_tmp;
+            if (p_level > p_line && *(p_level++) == ':') {
+                if ((*level = parse_level(p_level)) >= 0) {
+                    *func = CRYPTO_strndup(p_func, p_file - 1 - p_func, "cmp_util.c", 97);
+                    *file = CRYPTO_strndup(p_file, p_line - 1 - p_file, "cmp_util.c", 98);
+                    /* no real problem if OPENSSL_strndup() returns NULL */
+                    *line = (int)line_number;
+                    msg = strchr(p_level, ':');
+                    if (msg != nullptr && *++msg == ' ')
+                        msg++;
+                }
+            }
+        }
+    }
+    return msg;
+}
+
+/*
+ * substitute fallback if component/function name is NULL or empty or contains
+ * just pseudo-information "(unknown function)" due to -pedantic and macros.h
+ */
+private const char *improve_location_name(const char *func, const char *fallback)
+{
+    if (fallback == nullptr)
+        return func == nullptr ? "(unknown function)" : func;
+
+    return func == nullptr || *func == '\0' || strcmp(func, "(unknown function)") == 0
+        ? fallback
+        : func;
+}
+
+extern "C" int OSSL_CMP_print_to_bio(BIO *bio, [[maybe_unused]] const char *component, [[maybe_unused]] const char *file,
+               [[maybe_unused]] int line, OSSL_CMP_severity level, const char *msg)
+{
+    const char *level_string = level == 0 ? "EMERG" : level == 1 ? "ALERT"
+        : level == 2                                                               ? "CRIT"
+        : level == 3                                                                ? "error"
+        : level == 4                                                            ? "warning"
+        : level == 5                                                             ? "NOTE"
+        : level == 6                                                               ? "info"
+        : level == 7                                                              ? "DEBUG"
+                                                                                                   : "(unknown level)";
+
+    return BIO_printf(bio, "CMP " "%s: %s\n",
+               level_string, msg)
+        >= 0;
+}
+
+private const auto ERR_PRINT_BUF_SIZE = 4096;
+
+/* this is similar to ERR_print_errors_cb, but uses the CMP-specific cb type */
+extern "C" void OSSL_CMP_print_errors_cb(OSSL_CMP_log_cb_t log_fn)
+{
+    unsigned long err;
+    char msg[ERR_PRINT_BUF_SIZE];
+    const char *file = nullptr, *func = nullptr, *data = nullptr;
+    int line, flags;
+
+    while ((err = ERR_get_error_all(&file, &line, &func, &data, &flags)) != 0) {
+        const char *component = improve_location_name(func, ERR_lib_error_string(err));
+        unsigned long reason = ERR_GET_REASON(err);
+        const char *rs = nullptr;
+        char rsbuf[256];
+
+        if ((((err) & ((unsigned int)INT_MAX + 1)) != 0)) {
+            if (openssl_strerror_r(reason, rsbuf, sizeof(rsbuf)))
+                rs = rsbuf;
+        } else {
+            rs = ERR_reason_error_string(err);
+        }
+        if (rs == nullptr) {
+            BIO_snprintf(rsbuf, sizeof(rsbuf), "reason(%lu)", reason);
+            rs = rsbuf;
+        }
+        if (data != nullptr && (flags & 0x02) != 0)
+            BIO_snprintf(msg, sizeof(msg), "%s:%s", rs, data);
+        else
+            BIO_snprintf(msg, sizeof(msg), "%s", rs);
+
+        if (log_fn == nullptr) {
+            BIO *bio = BIO_new_fp(stderr, 0x00);
+
+            if (bio != nullptr) {
+                OSSL_CMP_print_to_bio(bio, component, file, line,
+                    3, msg);
+                BIO_free(bio);
+            }
+        } else {
+            if (log_fn(component, file, line, 3, msg) <= 0)
+                break; /* abort outputting the error report */
+        }
+    }
+}
+
+extern "C" int ossl_cmp_X509_STORE_add1_certs(X509_STORE *store, struct stack_st_X509 *certs,
+               int only_self_signed)
+{
+    int i;
+
+    if (store == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_util.c", 206, "ossl_cmp_X509_STORE_add1_certs"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+    if (certs == nullptr)
+        return 1;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(certs)); i++) {
+        X509 *cert = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(certs), (i)));
+
+        if (!only_self_signed || X509_self_signed(cert, 0) == 1)
+            if (!X509_STORE_add_cert(store, cert)) /* ups cert ref counter */
+                return 0;
+    }
+    return 1;
+}
+
+extern "C" int ossl_cmp_sk_ASN1_UTF8STRING_push_str(struct stack_st_ASN1_UTF8STRING *sk,
+               const char *text, int len)
+{
+    ASN1_UTF8STRING *utf8string;
+
+    if (!__builtin_expect(!!((sk != nullptr && text != nullptr) != 0), 1))
+        return 0;
+    if ((utf8string = ASN1_UTF8STRING_new()) == nullptr)
+        return 0;
+    if (!ASN1_STRING_set(utf8string, text, len))
+        goto err;
+    if (!OPENSSL_sk_push(ossl_check_ASN1_UTF8STRING_sk_type(sk), ossl_check_ASN1_UTF8STRING_type(utf8string)))
+        goto err;
+    return 1;
+
+err:
+    ASN1_UTF8STRING_free(utf8string);
+    return 0;
+}
+
+extern "C" int ossl_cmp_asn1_octet_string_set1(ASN1_OCTET_STRING **tgt,
+               const ASN1_OCTET_STRING *src)
+{
+    ASN1_OCTET_STRING *new_;
+
+    if (tgt == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_util.c", 247, "ossl_cmp_asn1_octet_string_set1"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+    if (*tgt == src) /* self-assignment */
+        return 1;
+
+    if (src != nullptr) {
+        if ((new_ = ASN1_OCTET_STRING_dup(src)) == nullptr)
+            return 0;
+    } else {
+        new_ = nullptr;
+    }
+
+    ASN1_OCTET_STRING_free(*tgt);
+    *tgt = new_;
+    return 1;
+}
+
+extern "C" int ossl_cmp_asn1_octet_string_set1_bytes(ASN1_OCTET_STRING **tgt,
+               const unsigned char *bytes, int len)
+{
+    ASN1_OCTET_STRING *new_ = nullptr;
+
+    if (tgt == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_util.c", 271, "ossl_cmp_asn1_octet_string_set1_bytes"),          ERR_set_error)((58), (103), nullptr);
+        return 0;
+    }
+    if (bytes != nullptr) {
+        if ((new_ = ASN1_OCTET_STRING_new()) == nullptr
+            || !(ASN1_OCTET_STRING_set(new_, bytes, len))) {
+            ASN1_OCTET_STRING_free(new_);
+            return 0;
+        }
+    }
+
+    ASN1_OCTET_STRING_free(*tgt);
+    *tgt = new_;
+    return 1;
+}

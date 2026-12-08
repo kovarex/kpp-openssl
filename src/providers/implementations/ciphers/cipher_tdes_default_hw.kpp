@@ -1,0 +1,139 @@
+/*
+ * Copyright 1995-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * DES low level APIs are deprecated for public use, but still ok for internal
+ * use.
+ */
+
+// TODO(kpp) macro: #define ks1 tks.ks[0]
+// TODO(kpp) macro: #define ks2 tks.ks[1]
+// TODO(kpp) macro: #define ks3 tks.ks[2]
+
+private int ossl_cipher_hw_tdes_ede2_initkey(PROV_CIPHER_CTX *ctx,
+    const unsigned char *key,
+    [[maybe_unused]] size_t keylen)
+{
+    PROV_TDES_CTX *tctx = (PROV_TDES_CTX *)ctx;
+    DES_cblock *deskey = (DES_cblock *)key;
+
+    tctx->tstream.cbc = nullptr;
+    DES_set_key_unchecked(&deskey[0], &tctx->tks.ks[0]);
+    DES_set_key_unchecked(&deskey[1], &tctx->tks.ks[1]);
+    memcpy(&tctx->tks.ks[2], &tctx->tks.ks[0], sizeof(tctx->tks.ks[0]));
+    return 1;
+}
+
+private int ossl_cipher_hw_tdes_ofb(PROV_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t inl)
+{
+    PROV_TDES_CTX *tctx = (PROV_TDES_CTX *)ctx;
+    int num = ctx->num;
+
+    while (inl >= ((size_t)1 << 30)) {
+        DES_ede3_ofb64_encrypt(in, out, (long)((size_t)1 << 30), &tctx->tks.ks[0], &tctx->tks.ks[1],
+            &tctx->tks.ks[2], (DES_cblock *)ctx->iv, &num);
+        inl -= ((size_t)1 << 30);
+        in += ((size_t)1 << 30);
+        out += ((size_t)1 << 30);
+    }
+    if (inl > 0) {
+        DES_ede3_ofb64_encrypt(in, out, (long)inl, &tctx->tks.ks[0], &tctx->tks.ks[1],
+            &tctx->tks.ks[2], (DES_cblock *)ctx->iv, &num);
+    }
+    ctx->num = num;
+    return 1;
+}
+
+private int ossl_cipher_hw_tdes_cfb(PROV_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t inl)
+{
+    PROV_TDES_CTX *tctx = (PROV_TDES_CTX *)ctx;
+    int num = ctx->num;
+
+    while (inl >= ((size_t)1 << 30)) {
+        DES_ede3_cfb64_encrypt(in, out, (long)((size_t)1 << 30),
+            &tctx->tks.ks[0], &tctx->tks.ks[1], &tctx->tks.ks[2],
+            (DES_cblock *)ctx->iv, &num, ctx->enc);
+        inl -= ((size_t)1 << 30);
+        in += ((size_t)1 << 30);
+        out += ((size_t)1 << 30);
+    }
+    if (inl > 0) {
+        DES_ede3_cfb64_encrypt(in, out, (long)inl,
+            &tctx->tks.ks[0], &tctx->tks.ks[1], &tctx->tks.ks[2],
+            (DES_cblock *)ctx->iv, &num, ctx->enc);
+    }
+    ctx->num = num;
+    return 1;
+}
+
+/*
+ * Although we have a CFB-r implementation for 3-DES, it doesn't pack the
+ * right way, so wrap it here
+ */
+private int ossl_cipher_hw_tdes_cfb1(PROV_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t inl)
+{
+    PROV_TDES_CTX *tctx = (PROV_TDES_CTX *)ctx;
+    size_t n;
+    unsigned char c[1];
+    unsigned char d[1] = { 0 };
+
+    if (ctx->use_bits == 0)
+        inl *= 8;
+    for (n = 0; n < inl; ++n) {
+        c[0] = (in[n / 8] & (1 << (7 - n % 8))) ? 0x80 : 0;
+        DES_ede3_cfb_encrypt(c, d, 1, 1,
+            &tctx->tks.ks[0], &tctx->tks.ks[1], &tctx->tks.ks[2],
+            (DES_cblock *)ctx->iv, ctx->enc);
+        out[n / 8] = (out[n / 8] & ~(0x80 >> (unsigned int)(n % 8)))
+            | ((d[0] & 0x80) >> (unsigned int)(n % 8));
+    }
+
+    return 1;
+}
+
+private int ossl_cipher_hw_tdes_cfb8(PROV_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t inl)
+{
+    PROV_TDES_CTX *tctx = (PROV_TDES_CTX *)ctx;
+
+    while (inl >= ((size_t)1 << 30)) {
+        DES_ede3_cfb_encrypt(in, out, 8, (long)((size_t)1 << 30),
+            &tctx->tks.ks[0], &tctx->tks.ks[1], &tctx->tks.ks[2],
+            (DES_cblock *)ctx->iv, ctx->enc);
+        inl -= ((size_t)1 << 30);
+        in += ((size_t)1 << 30);
+        out += ((size_t)1 << 30);
+    }
+    if (inl > 0)
+        DES_ede3_cfb_encrypt(in, out, 8, (long)inl,
+            &tctx->tks.ks[0], &tctx->tks.ks[1], &tctx->tks.ks[2],
+            (DES_cblock *)ctx->iv, ctx->enc);
+    return 1;
+}
+
+private const PROV_CIPHER_HW ede3_ofb = { ossl_cipher_hw_tdes_ede3_initkey, ossl_cipher_hw_tdes_ofb, ossl_cipher_hw_tdes_copyctx };
+const PROV_CIPHER_HW *ossl_prov_cipher_hw_tdes_ede3_ofb(void) { return &ede3_ofb; }
+private const PROV_CIPHER_HW ede3_cfb = { ossl_cipher_hw_tdes_ede3_initkey, ossl_cipher_hw_tdes_cfb, ossl_cipher_hw_tdes_copyctx };
+const PROV_CIPHER_HW *ossl_prov_cipher_hw_tdes_ede3_cfb(void) { return &ede3_cfb; }
+    private const PROV_CIPHER_HW ede3_cfb1 = { ossl_cipher_hw_tdes_ede3_initkey, ossl_cipher_hw_tdes_cfb1, ossl_cipher_hw_tdes_copyctx };
+    const PROV_CIPHER_HW *ossl_prov_cipher_hw_tdes_ede3_cfb1(void) { return &ede3_cfb1; }
+        private const PROV_CIPHER_HW ede3_cfb8 = { ossl_cipher_hw_tdes_ede3_initkey, ossl_cipher_hw_tdes_cfb8, ossl_cipher_hw_tdes_copyctx };
+        const PROV_CIPHER_HW *ossl_prov_cipher_hw_tdes_ede3_cfb8(void) { return &ede3_cfb8; }
+
+            private const PROV_CIPHER_HW ede2_ecb = { ossl_cipher_hw_tdes_ede2_initkey, ossl_cipher_hw_tdes_ecb, ossl_cipher_hw_tdes_copyctx };
+            const PROV_CIPHER_HW *ossl_prov_cipher_hw_tdes_ede2_ecb(void) { return &ede2_ecb; }
+                private const PROV_CIPHER_HW ede2_cbc = { ossl_cipher_hw_tdes_ede2_initkey, ossl_cipher_hw_tdes_cbc, ossl_cipher_hw_tdes_copyctx };
+                const PROV_CIPHER_HW *ossl_prov_cipher_hw_tdes_ede2_cbc(void) { return &ede2_cbc; }
+                    private const PROV_CIPHER_HW ede2_ofb = { ossl_cipher_hw_tdes_ede2_initkey, ossl_cipher_hw_tdes_ofb, ossl_cipher_hw_tdes_copyctx };
+                    const PROV_CIPHER_HW *ossl_prov_cipher_hw_tdes_ede2_ofb(void) { return &ede2_ofb; }
+                        private const PROV_CIPHER_HW ede2_cfb = { ossl_cipher_hw_tdes_ede2_initkey, ossl_cipher_hw_tdes_cfb, ossl_cipher_hw_tdes_copyctx };
+                        const PROV_CIPHER_HW *ossl_prov_cipher_hw_tdes_ede2_cfb(void) { return &ede2_cfb; }

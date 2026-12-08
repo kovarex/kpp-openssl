@@ -1,0 +1,734 @@
+/*
+ * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private typedef struct bio_connect_st {
+    int state;
+    int connect_family;
+    int connect_sock_type;
+    char *param_hostname;
+    char *param_service;
+    int connect_mode;
+    int tfo_first;
+
+    BIO_ADDRINFO *addr_first;
+    const BIO_ADDRINFO *addr_iter;
+    /*
+     * int socket; this will be kept in bio->num so that it is compatible
+     * with the bss_sock bio
+     */
+    /*
+     * called when the connection is initially made callback(BIO,state,ret);
+     * The callback should return 'ret'.  state is for compatibility with the
+     * ssl info_callback
+     */
+    BIO_info_cb *info_callback;
+    /*
+     * Used when connect_sock_type is SOCK_DGRAM. Owned by us; we forward
+     * read/write(mmsg) calls to this if present.
+     */
+    BIO *dgram_bio;
+} BIO_CONNECT;
+
+private const auto BIO_CONN_S_BEFORE = 1;
+private const auto BIO_CONN_S_GET_ADDR = 2;
+private const auto BIO_CONN_S_CREATE_SOCKET = 3;
+private const auto BIO_CONN_S_CONNECT = 4;
+private const auto BIO_CONN_S_OK = 5;
+private const auto BIO_CONN_S_BLOCKED_CONNECT = 6;
+private const auto BIO_CONN_S_CONNECT_ERROR = 7;
+
+private const BIO_METHOD methods_connectp = {
+    (12 | 0x0400 | 0x0100),
+    (char*)"socket connect",
+    bwrite_conv,
+    conn_write,
+    bread_conv,
+    conn_read,
+    conn_puts,
+    conn_gets,
+    conn_ctrl,
+    conn_new,
+    conn_free,
+    conn_callback_ctrl,
+    conn_sendmmsg,
+    conn_recvmmsg,
+};
+
+private int conn_create_dgram_bio(BIO *b, BIO_CONNECT *c)
+{
+    if (c->connect_sock_type != SOCK_DGRAM)
+        return 1;
+
+    c->dgram_bio = BIO_new_dgram(b->num, 0);
+    if (c->dgram_bio == nullptr)
+        goto err;
+
+    return 1;
+
+err:
+    c->state = BIO_CONN_S_CONNECT_ERROR;
+    return 0;
+}
+
+private int conn_state(BIO *b, BIO_CONNECT *c)
+{
+    int ret = -1, i, opts;
+    BIO_info_cb *cb = nullptr;
+
+    if (c->info_callback != nullptr)
+        cb = c->info_callback;
+
+    for (;;) {
+        switch (c->state) {
+        case BIO_CONN_S_BEFORE:
+            if (c->param_hostname == nullptr && c->param_service == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 123, "conn_state"),          ERR_set_error)(32,
+                    144,
+                    "hostname=%s service=%s",
+                    c->param_hostname, c->param_service);
+                goto exit_loop;
+            }
+            c->state = BIO_CONN_S_GET_ADDR;
+
+        case BIO_CONN_S_GET_ADDR: {
+            int family = AF_UNSPEC;
+            switch (c->connect_family) {
+            case 6:
+                if (1) { /* This is a trick we use to avoid bit rot.
+                          * at least the "else" part will always be
+                          * compiled.
+                          */
+                    family = AF_INET6;
+                } else {
+                    (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 144, "conn_state"),          ERR_set_error)((32), (145), nullptr);
+                    goto exit_loop;
+                }
+            case 4:
+                family = AF_INET;
+            case 256:
+                family = AF_UNSPEC;
+            default:
+                (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 155, "conn_state"),          ERR_set_error)((32), (146), nullptr);
+                goto exit_loop;
+            }
+            if (BIO_lookup(c->param_hostname, c->param_service,
+                    BIO_LOOKUP_CLIENT,
+                    family, c->connect_sock_type,
+                    &c->addr_first)
+                == 0)
+                goto exit_loop;
+        }
+            if (c->addr_first == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 166, "conn_state"),          ERR_set_error)((32), (142), nullptr);
+                goto exit_loop;
+            }
+            c->addr_iter = c->addr_first;
+            c->state = BIO_CONN_S_CREATE_SOCKET;
+
+        case BIO_CONN_S_CREATE_SOCKET:
+            ret = BIO_socket(BIO_ADDRINFO_family(c->addr_iter),
+                BIO_ADDRINFO_socktype(c->addr_iter),
+                BIO_ADDRINFO_protocol(c->addr_iter), 0);
+            if (ret == (int)(-1)) {
+                (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 178, "conn_state"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+                    "calling socket(%s, %s)",
+                    c->param_hostname, c->param_service);
+                (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 181, "conn_state"),          ERR_set_error)((32), (118), nullptr);
+                goto exit_loop;
+            }
+            b->num = ret;
+            c->state = BIO_CONN_S_CONNECT;
+
+        case BIO_CONN_S_CONNECT:
+            BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+            ERR_set_mark();
+
+            opts = c->connect_mode;
+            if (BIO_ADDRINFO_socktype(c->addr_iter) == SOCK_STREAM)
+                opts |= 0x04;
+
+            ret = BIO_connect(b->num, BIO_ADDRINFO_address(c->addr_iter), opts);
+            b->retry_reason = 0;
+            if (ret == 0) {
+                if (BIO_sock_should_retry(ret)) {
+                    BIO_set_flags(b, (0x04 | 0x08));
+                    c->state = BIO_CONN_S_BLOCKED_CONNECT;
+                    b->retry_reason = 0x02;
+                    ERR_pop_to_mark();
+                } else if ((c->addr_iter = BIO_ADDRINFO_next(c->addr_iter))
+                    != nullptr) {
+                    /*
+                     * if there are more addresses to try, do that first
+                     */
+                    BIO_closesocket(b->num);
+                    c->state = BIO_CONN_S_CREATE_SOCKET;
+                    ERR_pop_to_mark();
+                    break;
+                } else {
+                    ERR_clear_last_mark();
+                    (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 215, "conn_state"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+                        "calling connect(%s, %s)",
+                        c->param_hostname, c->param_service);
+                    c->state = BIO_CONN_S_CONNECT_ERROR;
+                    break;
+                }
+                goto exit_loop;
+            } else {
+                ERR_clear_last_mark();
+                if (!conn_create_dgram_bio(b, c))
+                    break;
+                c->state = BIO_CONN_S_OK;
+            }
+
+        case BIO_CONN_S_BLOCKED_CONNECT:
+            /* wait for socket being writable, before querying BIO_sock_error */
+            if (BIO_socket_wait(b->num, 0, time(nullptr)) == 0)
+                break;
+            i = BIO_sock_error(b->num);
+            if (i != 0) {
+                BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+                if ((c->addr_iter = BIO_ADDRINFO_next(c->addr_iter)) != nullptr) {
+                    /*
+                     * if there are more addresses to try, do that first
+                     */
+                    BIO_closesocket(b->num);
+                    c->state = BIO_CONN_S_CREATE_SOCKET;
+                    break;
+                }
+                (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 245, "conn_state"),          ERR_set_error)(2, i,
+                    "calling connect(%s, %s)",
+                    c->param_hostname, c->param_service);
+                (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 248, "conn_state"),          ERR_set_error)((32), (110), nullptr);
+                ret = 0;
+                goto exit_loop;
+            } else {
+                if (!conn_create_dgram_bio(b, c))
+                    break;
+                c->state = BIO_CONN_S_OK;
+            }
+
+        case BIO_CONN_S_CONNECT_ERROR:
+            (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 259, "conn_state"),          ERR_set_error)((32), (103), nullptr);
+            ret = 0;
+            goto exit_loop;
+
+        case BIO_CONN_S_OK:
+            ret = 1;
+            goto exit_loop;
+        default:
+            /* abort(); */
+            goto exit_loop;
+        }
+
+        if (cb != nullptr) {
+            if ((ret = cb((BIO *)b, c->state, ret)) == 0)
+                goto end;
+        }
+    }
+
+    /* Loop does not exit */
+exit_loop:
+    if (cb != nullptr)
+        ret = cb((BIO *)b, c->state, ret);
+end:
+    return ret;
+}
+
+private BIO_CONNECT *BIO_CONNECT_new(void)
+{
+    BIO_CONNECT *ret;
+
+    if ((ret = (BIO_CONNECT*)CRYPTO_zalloc(sizeof(*ret), "bss_conn.c", 289)) == nullptr)
+        return nullptr;
+    ret->state = BIO_CONN_S_BEFORE;
+    ret->connect_family = 256;
+    ret->connect_sock_type = SOCK_STREAM;
+    return ret;
+}
+
+private void BIO_CONNECT_free(BIO_CONNECT *a)
+{
+    if (a == nullptr)
+        return;
+    CRYPTO_free(a->param_hostname, "bss_conn.c", 301);
+    CRYPTO_free(a->param_service, "bss_conn.c", 302);
+    BIO_ADDRINFO_free(a->addr_first);
+    CRYPTO_free(a, "bss_conn.c", 304);
+}
+
+extern "C" const BIO_METHOD *BIO_s_connect(void)
+{
+    return &methods_connectp;
+}
+
+private int conn_new(BIO *bi)
+{
+    bi->init = 0;
+    bi->num = (int)(-1);
+    bi->flags = 0;
+    if ((bi->ptr = (char *)BIO_CONNECT_new()) == nullptr)
+        return 0;
+    else
+        return 1;
+}
+
+private void conn_close_socket(BIO *bio)
+{
+    BIO_CONNECT *c;
+
+    c = (BIO_CONNECT *)bio->ptr;
+    if (bio->num != (int)(-1)) {
+        /* Only do a shutdown if things were established */
+        if (c->state == BIO_CONN_S_OK)
+            shutdown(bio->num, 2);
+        BIO_closesocket(bio->num);
+        bio->num = (int)(-1);
+    }
+}
+
+private int conn_free(BIO *a)
+{
+    BIO_CONNECT *data;
+
+    if (a == nullptr)
+        return 0;
+    data = (BIO_CONNECT *)a->ptr;
+
+    BIO_free(data->dgram_bio);
+
+    if (a->shutdown) {
+        conn_close_socket(a);
+        BIO_CONNECT_free(data);
+        a->ptr = nullptr;
+        a->flags = 0;
+        a->init = 0;
+    }
+    return 1;
+}
+
+private int conn_read(BIO *b, char *out, int outl)
+{
+    int ret = 0;
+    BIO_CONNECT *data;
+
+    data = (BIO_CONNECT *)b->ptr;
+    if (data->state != BIO_CONN_S_OK) {
+        ret = conn_state(b, data);
+        if (ret <= 0)
+            return ret;
+    }
+
+    if (data->dgram_bio != nullptr) {
+        BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+        ret = BIO_read(data->dgram_bio, out, outl);
+        BIO_set_flags(b, BIO_test_flags(data->dgram_bio, ((0x01 | 0x02 | 0x04) | 0x08)));
+        return ret;
+    }
+
+    if (out != nullptr) {
+        (*std::platform::errnoLocation()) = 0;
+            ret = read((b->num), (out), (outl));
+        BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+        if (ret <= 0) {
+            if (BIO_sock_should_retry(ret))
+                BIO_set_flags(b, (0x01 | 0x08));
+            else if (ret == 0)
+                b->flags |= 0x800;
+        }
+    }
+    return ret;
+}
+
+private int conn_write(BIO *b, const char *in, int inl)
+{
+    int ret;
+    BIO_CONNECT *data;
+
+    data = (BIO_CONNECT *)b->ptr;
+    if (data->state != BIO_CONN_S_OK) {
+        ret = conn_state(b, data);
+        if (ret <= 0)
+            return ret;
+    }
+
+    if (data->dgram_bio != nullptr) {
+        BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+        ret = BIO_write(data->dgram_bio, in, inl);
+        BIO_set_flags(b, BIO_test_flags(data->dgram_bio, ((0x01 | 0x02 | 0x04) | 0x08)));
+        return ret;
+    }
+
+    (*std::platform::errnoLocation()) = 0;
+        ret = write((b->num), (in), (inl));
+    BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+    if (ret <= 0) {
+        if (BIO_sock_should_retry(ret))
+            BIO_set_flags(b, (0x02 | 0x08));
+    }
+    return ret;
+}
+
+private long conn_ctrl(BIO *b, int cmd, long num, void *ptr)
+{
+    BIO *dbio;
+    int *ip;
+    const char **pptr = nullptr;
+    long ret = 1;
+    BIO_CONNECT *data;
+    const BIO_ADDR *dg_addr;
+
+    data = (BIO_CONNECT *)b->ptr;
+
+    switch (cmd) {
+    case 1:
+        ret = 0;
+        data->state = BIO_CONN_S_BEFORE;
+        conn_close_socket(b);
+        BIO_ADDRINFO_free(data->addr_first);
+        data->addr_first = nullptr;
+        data->addr_iter = nullptr;
+        b->flags = 0;
+    case 101:
+        /* use this one to start the connection */
+        if (data->state != BIO_CONN_S_OK)
+            ret = (long)conn_state(b, data);
+        else
+            ret = 1;
+    case 123:
+        if (ptr != nullptr) {
+            pptr = (const char **)ptr;
+            if (num == 0) {
+                *pptr = data->param_hostname;
+            } else if (num == 1) {
+                *pptr = data->param_service;
+            } else if (num == 2) {
+                *pptr = (const char *)BIO_ADDRINFO_address(data->addr_iter);
+            } else if (num == 3) {
+                switch (BIO_ADDRINFO_family(data->addr_iter)) {
+                case AF_INET6:
+                    ret = 6;
+                case AF_INET:
+                    ret = 4;
+                case 0:
+                    ret = data->connect_family;
+                default:
+                    ret = -1;
+                }
+            } else if (num == 4) {
+                ret = data->connect_mode;
+            } else {
+                ret = 0;
+            }
+        } else {
+            ret = 0;
+        }
+    case 100:
+        if (ptr != nullptr) {
+            b->init = 1;
+            if (num == 0) { /* BIO_set_conn_hostname */
+                char *hold_service = data->param_service;
+                /* We affect the hostname regardless.  However, the input
+                 * string might contain a host:service spec, so we must
+                 * parse it, which might or might not affect the service
+                 */
+
+                CRYPTO_free(data->param_hostname, "bss_conn.c", 518);
+                data->param_hostname = nullptr;
+                ret = BIO_parse_hostserv((const char*)ptr,
+                    &data->param_hostname,
+                    &data->param_service,
+                    BIO_PARSE_PRIO_HOST);
+                if (hold_service != data->param_service)
+                    CRYPTO_free(hold_service, "bss_conn.c", 525);
+            } else if (num == 1) { /* BIO_set_conn_port */
+                CRYPTO_free(data->param_service, "bss_conn.c", 527);
+                if ((data->param_service = CRYPTO_strdup((const char*)ptr, "bss_conn.c", 528)) == nullptr)
+                    ret = 0;
+            } else if (num == 2) { /* BIO_set_conn_address */
+                const BIO_ADDR *addr = (const BIO_ADDR *)ptr;
+                char *host = BIO_ADDR_hostname_string(addr, 1);
+                char *service = BIO_ADDR_service_string(addr, 1);
+
+                ret = host != nullptr && service != nullptr;
+                if (ret) {
+                    CRYPTO_free(data->param_hostname, "bss_conn.c", 537);
+                    data->param_hostname = host;
+                    CRYPTO_free(data->param_service, "bss_conn.c", 539);
+                    data->param_service = service;
+                    BIO_ADDRINFO_free(data->addr_first);
+                    data->addr_first = nullptr;
+                    data->addr_iter = nullptr;
+                } else {
+                    CRYPTO_free(host, "bss_conn.c", 545);
+                    CRYPTO_free(service, "bss_conn.c", 546);
+                }
+            } else if (num == 3) { /* BIO_set_conn_ip_family */
+                data->connect_family = *(int *)ptr;
+            } else {
+                ret = 0;
+            }
+        }
+    case 157:
+        if ((num != SOCK_STREAM && num != SOCK_DGRAM)
+            || data->state >= BIO_CONN_S_GET_ADDR) {
+            ret = 0;
+            break;
+        }
+
+        data->connect_sock_type = (int)num;
+        ret = 1;
+    case 158:
+        ret = data->connect_sock_type;
+    case 159:
+        if (data->dgram_bio != nullptr) {
+            *(BIO **)ptr = data->dgram_bio;
+            ret = 1;
+        } else {
+            ret = 0;
+        }
+    case 46, 93:
+        if (data->state != BIO_CONN_S_OK)
+            conn_state(b, data); /* best effort */
+
+        if (data->state >= BIO_CONN_S_CREATE_SOCKET
+            && data->addr_iter != nullptr
+            && (dg_addr = BIO_ADDRINFO_address(data->addr_iter)) != nullptr) {
+            ret = BIO_ADDR_sockaddr_size(dg_addr);
+            if (num == 0 || num > ret)
+                num = ret;
+
+            memcpy(ptr, dg_addr, num);
+            ret = num;
+        } else {
+            ret = 0;
+        }
+
+    case 91, 92: {
+        BIO_POLL_DESCRIPTOR *pd = (BIO_POLL_DESCRIPTOR*)ptr;
+
+        if (data->state != BIO_CONN_S_OK)
+            conn_state(b, data); /* best effort */
+
+        if (data->state >= BIO_CONN_S_CREATE_SOCKET) {
+            pd->type = 1;
+            pd->value.fd = b->num;
+        } else {
+            ret = 0;
+        }
+    }
+    case 102:
+        if (num != 0)
+            data->connect_mode |= 0x08;
+        else
+            data->connect_mode &= ~0x08;
+
+        if (data->dgram_bio != nullptr)
+            ret = BIO_ctrl(data->dgram_bio, 102, (num), nullptr);
+
+    case 155:
+        data->connect_mode = (int)num;
+        if (num & 0x20)
+            data->tfo_first = 1;
+        else
+            data->tfo_first = 0;
+    case 105:
+        if (b->init) {
+            ip = (int *)ptr;
+            if (ip != nullptr)
+                *ip = b->num;
+            ret = b->num;
+        } else
+            ret = -1;
+    case 8:
+        ret = b->shutdown;
+    case 9:
+        b->shutdown = (int)num;
+    case 10, 13:
+        ret = 0;
+    case 11:
+    case 12: {
+        dbio = (BIO *)ptr;
+        if (data->param_hostname)
+            BIO_ctrl(dbio, 100, 0, (char *)(data->param_hostname));
+        if (data->param_service)
+            BIO_ctrl(dbio, 100, 1, (char *)(data->param_service));
+        BIO_int_ctrl(dbio, 100, 3, data->connect_family);
+        BIO_ctrl(dbio, 155, (data->connect_mode), nullptr);
+        /*
+         * FIXME: the cast of the function seems unlikely to be a good
+         * idea
+         */
+        (void)(int)BIO_callback_ctrl(dbio, 14, data->info_callback);
+    }
+    case 14:
+        ret = 0; /* use callback ctrl */
+    case 15: {
+        BIO_info_cb **fptr;
+
+        fptr = (BIO_info_cb **)ptr;
+        *fptr = data->info_callback;
+    }
+    case 2:
+        ret = (b->flags & 0x800) != 0;
+    default:
+        ret = 0;
+    }
+    return ret;
+}
+
+private long conn_callback_ctrl(BIO *b, int cmd, BIO_info_cb *fp)
+{
+    long ret = 1;
+    BIO_CONNECT *data;
+
+    data = (BIO_CONNECT *)b->ptr;
+
+    switch (cmd) {
+    case 14: {
+        data->info_callback = fp;
+    }
+    default:
+        ret = 0;
+    }
+    return ret;
+}
+
+private int conn_puts(BIO *bp, const char *str)
+{
+    int n, ret;
+
+    n = strlen(str);
+    ret = conn_write(bp, str, n);
+    return ret;
+}
+
+private int conn_gets(BIO *bio, char *buf, int size)
+{
+    BIO_CONNECT *data;
+    char *ptr = buf;
+    int ret = 0;
+
+    if (buf == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 752, "conn_gets"),          ERR_set_error)((32), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return -1;
+    }
+    if (size <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 756, "conn_gets"),          ERR_set_error)((32), (125), nullptr);
+        return -1;
+    }
+    *buf = '\0';
+
+    if (bio == nullptr || bio->ptr == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 762, "conn_gets"),          ERR_set_error)((32), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return -1;
+    }
+    data = (BIO_CONNECT *)bio->ptr;
+    if (data->state != BIO_CONN_S_OK) {
+        ret = conn_state(bio, data);
+        if (ret <= 0)
+            return ret;
+    }
+
+    if (data->dgram_bio != nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 773, "conn_gets"),          ERR_set_error)((32), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return -1;
+    }
+
+    (*std::platform::errnoLocation()) = 0;
+    while (size-- > 1) {
+            ret = read((bio->num), (ptr), (1));
+        BIO_clear_flags(bio, ((0x01 | 0x02 | 0x04) | 0x08));
+        if (ret <= 0) {
+            if (BIO_sock_should_retry(ret))
+                BIO_set_flags(bio, (0x01 | 0x08));
+            else if (ret == 0)
+                bio->flags |= 0x800;
+            break;
+        }
+        if (*ptr++ == '\n')
+            break;
+    }
+    *ptr = '\0';
+    return ret > 0 || (bio->flags & 0x800) != 0 ? ptr - buf : ret;
+}
+
+private int conn_sendmmsg(BIO *bio, BIO_MSG *msg, size_t stride, size_t num_msgs,
+    uint64_t flags, size_t *msgs_processed)
+{
+    int ret;
+    BIO_CONNECT *data;
+
+    if (bio == nullptr) {
+        *msgs_processed = 0;
+        (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 808, "conn_sendmmsg"),          ERR_set_error)((32), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    data = (BIO_CONNECT *)bio->ptr;
+    if (data->state != BIO_CONN_S_OK) {
+        ret = conn_state(bio, data);
+        if (ret <= 0) {
+            *msgs_processed = 0;
+            return 0;
+        }
+    }
+
+    if (data->dgram_bio == nullptr) {
+        *msgs_processed = 0;
+        (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 823, "conn_sendmmsg"),          ERR_set_error)((32), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    return BIO_sendmmsg(data->dgram_bio, msg, stride, num_msgs,
+        flags, msgs_processed);
+}
+
+private int conn_recvmmsg(BIO *bio, BIO_MSG *msg, size_t stride, size_t num_msgs,
+    uint64_t flags, size_t *msgs_processed)
+{
+    int ret;
+    BIO_CONNECT *data;
+
+    if (bio == nullptr) {
+        *msgs_processed = 0;
+        (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 839, "conn_recvmmsg"),          ERR_set_error)((32), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    data = (BIO_CONNECT *)bio->ptr;
+    if (data->state != BIO_CONN_S_OK) {
+        ret = conn_state(bio, data);
+        if (ret <= 0) {
+            *msgs_processed = 0;
+            return 0;
+        }
+    }
+
+    if (data->dgram_bio == nullptr) {
+        *msgs_processed = 0;
+        (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 854, "conn_recvmmsg"),          ERR_set_error)((32), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    return BIO_recvmmsg(data->dgram_bio, msg, stride, num_msgs,
+        flags, msgs_processed);
+}
+
+extern "C" BIO *BIO_new_connect(const char *str)
+{
+    BIO *ret;
+
+    ret = BIO_new(BIO_s_connect());
+    if (ret == nullptr)
+        return nullptr;
+    if (BIO_ctrl(ret, 100, 0, (char *)(str)))
+        return ret;
+    BIO_free(ret);
+    return nullptr;
+}

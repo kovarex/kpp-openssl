@@ -1,0 +1,483 @@
+/*
+ * Copyright 2006-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * ECDH and ECDSA low level APIs are deprecated for public use, but still ok
+ * for internal use.
+ */
+
+/* EC pkey context structure */
+
+private typedef struct {
+    /* Key and paramgen group */
+    EC_GROUP *gen_group;
+    /* message digest */
+    const EVP_MD *md;
+    /* Duplicate key if custom cofactor needed */
+    EC_KEY *co_key;
+    /* Cofactor mode */
+    signed char cofactor_mode;
+    /* KDF (if any) to use for ECDH */
+    char kdf_type;
+    /* Message digest to use for key derivation */
+    const EVP_MD *kdf_md;
+    /* User key material */
+    unsigned char *kdf_ukm;
+    size_t kdf_ukmlen;
+    /* KDF output length */
+    size_t kdf_outlen;
+} EC_PKEY_CTX;
+
+private int pkey_ec_init(EVP_PKEY_CTX *ctx)
+{
+    EC_PKEY_CTX *dctx;
+
+    if ((dctx = (EC_PKEY_CTX*)CRYPTO_zalloc(sizeof(*dctx), "ec_pmeth.c", 51)) == nullptr)
+        return 0;
+
+    dctx->cofactor_mode = -1;
+    dctx->kdf_type = 1;
+    ctx->data = dctx;
+    return 1;
+}
+
+private int pkey_ec_copy(EVP_PKEY_CTX *dst, const EVP_PKEY_CTX *src)
+{
+    EC_PKEY_CTX *dctx, *sctx;
+    if (!pkey_ec_init(dst))
+        return 0;
+    sctx = (EC_PKEY_CTX*)src->data;
+    dctx = (EC_PKEY_CTX*)dst->data;
+    if (sctx->gen_group) {
+        dctx->gen_group = EC_GROUP_dup(sctx->gen_group);
+        if (!dctx->gen_group)
+            return 0;
+    }
+    dctx->md = sctx->md;
+
+    if (sctx->co_key) {
+        dctx->co_key = EC_KEY_dup(sctx->co_key);
+        if (!dctx->co_key)
+            return 0;
+    }
+    dctx->kdf_type = sctx->kdf_type;
+    dctx->kdf_md = sctx->kdf_md;
+    dctx->kdf_outlen = sctx->kdf_outlen;
+    if (sctx->kdf_ukm) {
+        dctx->kdf_ukm = (unsigned char*)CRYPTO_memdup((sctx->kdf_ukm), sctx->kdf_ukmlen, "ec_pmeth.c", 83);
+        if (!dctx->kdf_ukm)
+            return 0;
+    } else
+        dctx->kdf_ukm = nullptr;
+    dctx->kdf_ukmlen = sctx->kdf_ukmlen;
+    return 1;
+}
+
+private void pkey_ec_cleanup(EVP_PKEY_CTX *ctx)
+{
+    EC_PKEY_CTX *dctx = (EC_PKEY_CTX*)ctx->data;
+    if (dctx != nullptr) {
+        EC_GROUP_free(dctx->gen_group);
+        EC_KEY_free(dctx->co_key);
+        CRYPTO_free(dctx->kdf_ukm, "ec_pmeth.c", 98);
+        CRYPTO_free(dctx, "ec_pmeth.c", 99);
+        ctx->data = nullptr;
+    }
+}
+
+private int pkey_ec_sign(EVP_PKEY_CTX *ctx, unsigned char *sig, size_t *siglen,
+    const unsigned char *tbs, size_t tbslen)
+{
+    int ret, type;
+    unsigned int sltmp;
+    EC_PKEY_CTX *dctx = (EC_PKEY_CTX*)ctx->data;
+    /*
+     * Discard const. Its marked as const because this may be a cached copy of
+     * the "real" key. These calls don't make any modifications that need to
+     * be reflected back in the "original" key.
+     */
+    EC_KEY *ec = (EC_KEY *)EVP_PKEY_get0_EC_KEY(ctx->pkey);
+    const int sig_sz = ECDSA_size(ec);
+
+    /* ensure cast to size_t is safe */
+    if (!__builtin_expect(!!((sig_sz > 0) != 0), 1))
+        return 0;
+
+    if (sig == nullptr) {
+        *siglen = (size_t)sig_sz;
+        return 1;
+    }
+
+    if (*siglen < (size_t)sig_sz) {
+        (ERR_new(),                                                           ERR_set_debug("ec_pmeth.c", 128, "pkey_ec_sign"),          ERR_set_error)((16), (100), nullptr);
+        return 0;
+    }
+
+    type = (dctx->md != nullptr) ? EVP_MD_get_type(dctx->md) : 64;
+
+    ret = ECDSA_sign(type, tbs, tbslen, sig, &sltmp, ec);
+
+    if (ret <= 0)
+        return ret;
+    *siglen = (size_t)sltmp;
+    return 1;
+}
+
+private int pkey_ec_verify(EVP_PKEY_CTX *ctx,
+    const unsigned char *sig, size_t siglen,
+    const unsigned char *tbs, size_t tbslen)
+{
+    int ret, type;
+    EC_PKEY_CTX *dctx = (EC_PKEY_CTX*)ctx->data;
+    /*
+     * Discard const. Its marked as const because this may be a cached copy of
+     * the "real" key. These calls don't make any modifications that need to
+     * be reflected back in the "original" key.
+     */
+    EC_KEY *ec = (EC_KEY *)EVP_PKEY_get0_EC_KEY(ctx->pkey);
+
+    if (dctx->md)
+        type = EVP_MD_get_type(dctx->md);
+    else
+        type = 64;
+
+    ret = ECDSA_verify(type, tbs, tbslen, sig, siglen, ec);
+
+    return ret;
+}
+
+private int pkey_ec_derive(EVP_PKEY_CTX *ctx, unsigned char *key, size_t *keylen)
+{
+    int ret;
+    size_t outlen;
+    const EC_POINT *pubkey = nullptr;
+    EC_KEY *eckey;
+    const EC_KEY *eckeypub;
+    EC_PKEY_CTX *dctx = (EC_PKEY_CTX*)ctx->data;
+
+    if (ctx->pkey == nullptr || ctx->peerkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ec_pmeth.c", 176, "pkey_ec_derive"),          ERR_set_error)((16), (140), nullptr);
+        return 0;
+    }
+    eckeypub = EVP_PKEY_get0_EC_KEY(ctx->peerkey);
+    if (eckeypub == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ec_pmeth.c", 181, "pkey_ec_derive"),          ERR_set_error)((16), (140), nullptr);
+        return 0;
+    }
+
+    eckey = dctx->co_key ? dctx->co_key
+                         : (EC_KEY *)EVP_PKEY_get0_EC_KEY(ctx->pkey);
+
+    if (!key) {
+        const EC_GROUP *group;
+        group = EC_KEY_get0_group(eckey);
+
+        if (group == nullptr)
+            return 0;
+        *keylen = (EC_GROUP_get_degree(group) + 7) / 8;
+        return 1;
+    }
+    pubkey = EC_KEY_get0_public_key(eckeypub);
+
+    /*
+     * NB: unlike PKCS#3 DH, if *outlen is less than maximum size this is not
+     * an error, the result is truncated.
+     */
+
+    outlen = *keylen;
+
+    ret = ECDH_compute_key(key, outlen, pubkey, eckey, nullptr);
+    if (ret <= 0)
+        return 0;
+    *keylen = ret;
+    return 1;
+}
+
+private int pkey_ec_kdf_derive(EVP_PKEY_CTX *ctx,
+    unsigned char *key, size_t *keylen)
+{
+    EC_PKEY_CTX *dctx = (EC_PKEY_CTX*)ctx->data;
+    unsigned char *ktmp = nullptr;
+    size_t ktmplen;
+    int rv = 0;
+    if (dctx->kdf_type == 1)
+        return pkey_ec_derive(ctx, key, keylen);
+    if (!key) {
+        *keylen = dctx->kdf_outlen;
+        return 1;
+    }
+    if (*keylen != dctx->kdf_outlen)
+        return 0;
+    if (!pkey_ec_derive(ctx, nullptr, &ktmplen))
+        return 0;
+    if ((ktmp = (unsigned char*)CRYPTO_malloc(ktmplen, "ec_pmeth.c", 230)) == nullptr)
+        return 0;
+    if (!pkey_ec_derive(ctx, ktmp, &ktmplen))
+        goto err;
+    /* Do KDF stuff */
+    if (!ossl_ecdh_kdf_X9_63(key, *keylen, ktmp, ktmplen,
+            dctx->kdf_ukm, dctx->kdf_ukmlen, dctx->kdf_md,
+            ctx->libctx, ctx->propquery))
+        goto err;
+    rv = 1;
+
+err:
+    CRYPTO_clear_free(ktmp, ktmplen, "ec_pmeth.c", 242);
+    return rv;
+}
+
+private int pkey_ec_ctrl(EVP_PKEY_CTX *ctx, int type, int p1, void *p2)
+{
+    EC_PKEY_CTX *dctx = (EC_PKEY_CTX*)ctx->data;
+    EC_GROUP *group;
+    switch (type) {
+    case (0x1000 + 1):
+        group = EC_GROUP_new_by_curve_name(p1);
+        if (group == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("ec_pmeth.c", 255, "pkey_ec_ctrl"),          ERR_set_error)((16), (141), nullptr);
+            return 0;
+        }
+        EC_GROUP_free(dctx->gen_group);
+        dctx->gen_group = group;
+        return 1;
+
+    case (0x1000 + 2):
+        if (!dctx->gen_group) {
+            (ERR_new(),                                                           ERR_set_debug("ec_pmeth.c", 264, "pkey_ec_ctrl"),          ERR_set_error)((16), (139), nullptr);
+            return 0;
+        }
+        EC_GROUP_set_asn1_flag(dctx->gen_group, p1);
+        return 1;
+
+    case (0x1000 + 3):
+        if (p1 == -2) {
+            if (dctx->cofactor_mode != -1)
+                return dctx->cofactor_mode;
+            else {
+                const EC_KEY *ec_key = EVP_PKEY_get0_EC_KEY(ctx->pkey);
+                return EC_KEY_get_flags(ec_key) & 0x1000 ? 1 : 0;
+            }
+        } else if (p1 < -1 || p1 > 1)
+            return -2;
+        dctx->cofactor_mode = p1;
+        if (p1 != -1) {
+            EC_KEY *ec_key = (EC_KEY *)EVP_PKEY_get0_EC_KEY(ctx->pkey);
+
+            /*
+             * We discarded the "const" above. This will only work if the key is
+             * a "real" legacy key, and not a cached copy of a provided key
+             */
+            if (((ctx->pkey)->keymgmt != nullptr)) {
+                (ERR_new(),                                                           ERR_set_debug("ec_pmeth.c", 290, "pkey_ec_ctrl"),          ERR_set_error)((16), ((268 | (0x2 << 18L))), nullptr);
+                return 0;
+            }
+            if (!ec_key->group)
+                return -2;
+            /* If cofactor is 1 cofactor mode does nothing */
+            if (BN_is_one(ec_key->group->cofactor))
+                return 1;
+            if (!dctx->co_key) {
+                dctx->co_key = EC_KEY_dup(ec_key);
+                if (!dctx->co_key)
+                    return 0;
+            }
+            if (p1)
+                EC_KEY_set_flags(dctx->co_key, 0x1000);
+            else
+                EC_KEY_clear_flags(dctx->co_key, 0x1000);
+        } else {
+            EC_KEY_free(dctx->co_key);
+            dctx->co_key = nullptr;
+        }
+        return 1;
+
+    case (0x1000 + 4):
+        if (p1 == -2)
+            return dctx->kdf_type;
+        if (p1 != 1 && p1 != 2)
+            return -2;
+        dctx->kdf_type = p1;
+        return 1;
+
+    case (0x1000 + 5):
+        dctx->kdf_md = (const EVP_MD*)p2;
+        return 1;
+
+    case (0x1000 + 6):
+        *(const EVP_MD **)p2 = dctx->kdf_md;
+        return 1;
+
+    case (0x1000 + 7):
+        if (p1 <= 0)
+            return -2;
+        dctx->kdf_outlen = (size_t)p1;
+        return 1;
+
+    case (0x1000 + 8):
+        *(int *)p2 = dctx->kdf_outlen;
+        return 1;
+
+    case (0x1000 + 9):
+        CRYPTO_free(dctx->kdf_ukm, "ec_pmeth.c", 341);
+        dctx->kdf_ukm = (unsigned char*)p2;
+        if (p2)
+            dctx->kdf_ukmlen = p1;
+        else
+            dctx->kdf_ukmlen = 0;
+        return 1;
+
+    case (0x1000 + 10):
+        *(unsigned char **)p2 = dctx->kdf_ukm;
+        return dctx->kdf_ukmlen;
+
+    case 1:
+        if (EVP_MD_get_type((const EVP_MD *)p2) != 64 && EVP_MD_get_type((const EVP_MD *)p2) != 416 && EVP_MD_get_type((const EVP_MD *)p2) != 675 && EVP_MD_get_type((const EVP_MD *)p2) != 672 && EVP_MD_get_type((const EVP_MD *)p2) != 673 && EVP_MD_get_type((const EVP_MD *)p2) != 674 && EVP_MD_get_type((const EVP_MD *)p2) != 1096 && EVP_MD_get_type((const EVP_MD *)p2) != 1097 && EVP_MD_get_type((const EVP_MD *)p2) != 1098 && EVP_MD_get_type((const EVP_MD *)p2) != 1099 && EVP_MD_get_type((const EVP_MD *)p2) != 1143) {
+            (ERR_new(),                                                           ERR_set_debug("ec_pmeth.c", 355, "pkey_ec_ctrl"),          ERR_set_error)((16), (138), nullptr);
+            return 0;
+        }
+        dctx->md = (const EVP_MD*)p2;
+        return 1;
+
+    case 13:
+        *(const EVP_MD **)p2 = dctx->md;
+        return 1;
+
+    /* Default behaviour is OK */
+    case 2, 7, 5, 11:
+        return 1;
+
+    default:
+        return -2;
+    }
+}
+
+private int pkey_ec_ctrl_str(EVP_PKEY_CTX *ctx,
+    const char *type, const char *value)
+{
+    if (strcmp(type, "ec_paramgen_curve") == 0) {
+        int nid;
+        nid = EC_curve_nist2nid(value);
+        if (nid == 0)
+            nid = OBJ_sn2nid(value);
+        if (nid == 0)
+            nid = OBJ_ln2nid(value);
+        if (nid == 0) {
+            (ERR_new(),                                                           ERR_set_debug("ec_pmeth.c", 388, "pkey_ec_ctrl_str"),          ERR_set_error)((16), (141), nullptr);
+            return 0;
+        }
+        return EVP_PKEY_CTX_set_ec_paramgen_curve_nid(ctx, nid);
+    } else if (strcmp(type, "ec_param_enc") == 0) {
+        int param_enc;
+        if (strcmp(value, "explicit") == 0)
+            param_enc = 0;
+        else if (strcmp(value, "named_curve") == 0)
+            param_enc = 0x001;
+        else
+            return -2;
+        return EVP_PKEY_CTX_set_ec_param_enc(ctx, param_enc);
+    } else if (strcmp(type, "ecdh_kdf_md") == 0) {
+        const EVP_MD *md;
+        if ((md = EVP_get_digestbyname(value)) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("ec_pmeth.c", 404, "pkey_ec_ctrl_str"),          ERR_set_error)((16), (151), nullptr);
+            return 0;
+        }
+        return EVP_PKEY_CTX_set_ecdh_kdf_md(ctx, md);
+    } else if (strcmp(type, "ecdh_cofactor_mode") == 0) {
+        int co_mode;
+        co_mode = atoi(value);
+        return EVP_PKEY_CTX_set_ecdh_cofactor_mode(ctx, co_mode);
+    }
+
+    return -2;
+}
+
+private int pkey_ec_paramgen(EVP_PKEY_CTX *ctx, EVP_PKEY *pkey)
+{
+    EC_KEY *ec = nullptr;
+    EC_PKEY_CTX *dctx = (EC_PKEY_CTX*)ctx->data;
+    int ret;
+
+    if (dctx->gen_group == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ec_pmeth.c", 424, "pkey_ec_paramgen"),          ERR_set_error)((16), (139), nullptr);
+        return 0;
+    }
+    ec = EC_KEY_new();
+    if (ec == nullptr)
+        return 0;
+    if (!(ret = EC_KEY_set_group(ec, dctx->gen_group))
+        || !__builtin_expect(!!((ret = EVP_PKEY_assign((pkey), 408, (ec))) != 0), 1))
+        EC_KEY_free(ec);
+    return ret;
+}
+
+private int pkey_ec_keygen(EVP_PKEY_CTX *ctx, EVP_PKEY *pkey)
+{
+    EC_KEY *ec = nullptr;
+    EC_PKEY_CTX *dctx = (EC_PKEY_CTX*)ctx->data;
+    int ret;
+
+    if (ctx->pkey == nullptr && dctx->gen_group == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ec_pmeth.c", 443, "pkey_ec_keygen"),          ERR_set_error)((16), (139), nullptr);
+        return 0;
+    }
+    ec = EC_KEY_new();
+    if (ec == nullptr)
+        return 0;
+    if (!__builtin_expect(!!((EVP_PKEY_assign((pkey), 408, (ec))) != 0), 1)) {
+        EC_KEY_free(ec);
+        return 0;
+    }
+    /* Note: if error is returned, we count on caller to free pkey->pkey.ec */
+    if (ctx->pkey != nullptr)
+        ret = EVP_PKEY_copy_parameters(pkey, ctx->pkey);
+    else
+        ret = EC_KEY_set_group(ec, dctx->gen_group);
+
+    return ret ? EC_KEY_generate_key(ec) : 0;
+}
+
+private const EVP_PKEY_METHOD ec_pkey_meth = {
+    408,
+    0,
+    pkey_ec_init,
+    pkey_ec_copy,
+    pkey_ec_cleanup,
+
+    nullptr,
+    pkey_ec_paramgen,
+
+    nullptr,
+    pkey_ec_keygen,
+
+    nullptr,
+    pkey_ec_sign,
+
+    nullptr,
+    pkey_ec_verify,
+
+    nullptr, nullptr,
+
+    nullptr, nullptr, nullptr, nullptr,
+
+    nullptr,
+    nullptr,
+
+    nullptr,
+    nullptr,
+
+    nullptr,
+    pkey_ec_kdf_derive,
+    pkey_ec_ctrl,
+    pkey_ec_ctrl_str
+};
+
+extern "C" const EVP_PKEY_METHOD *ossl_ec_pkey_method(void)
+{
+    return &ec_pkey_meth;
+}

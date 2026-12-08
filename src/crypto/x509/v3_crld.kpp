@@ -1,0 +1,771 @@
+/*
+ * Copyright 1999-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" const X509V3_EXT_METHOD ossl_v3_crld = {
+    103, 0, (CRL_DIST_POINTS_it),
+    nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr,
+    nullptr,
+    v2i_crld,
+    i2r_crldp, nullptr,
+    nullptr
+           };
+
+extern "C" const X509V3_EXT_METHOD ossl_v3_freshest_crl = {
+    857, 0, (CRL_DIST_POINTS_it),
+    nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr,
+    nullptr,
+    v2i_crld,
+    i2r_crldp, nullptr,
+    nullptr
+           };
+
+private struct stack_st_GENERAL_NAME *gnames_from_sectname(X509V3_CTX *ctx,
+    char *sect)
+{
+    struct stack_st_CONF_VALUE *gnsect;
+    struct stack_st_GENERAL_NAME *gens;
+    if (*sect == '@')
+        gnsect = X509V3_get_section(ctx, sect + 1);
+    else
+        gnsect = X509V3_parse_list(sect);
+    if (!gnsect) {
+        (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 56, "gnames_from_sectname"),          ERR_set_error)((34), (150), nullptr);
+        return nullptr;
+    }
+    gens = v2i_GENERAL_NAMES(nullptr, ctx, gnsect);
+    if (*sect == '@')
+        X509V3_section_free(ctx, gnsect);
+    else
+        OPENSSL_sk_pop_free(ossl_check_CONF_VALUE_sk_type(gnsect),ossl_check_CONF_VALUE_freefunc_type(X509V3_conf_free));
+    return gens;
+}
+
+private int set_dist_point_name(DIST_POINT_NAME **pdp, X509V3_CTX *ctx,
+    CONF_VALUE *cnf)
+{
+    struct stack_st_GENERAL_NAME *fnm = nullptr;
+    struct stack_st_X509_NAME_ENTRY *rnm = nullptr;
+
+    if (cnf->value == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 74, "set_dist_point_name"),          ERR_set_error)((34), (124), nullptr);
+        goto err;
+    }
+
+    if ((strncmp(cnf->name, "fullname" "", sizeof("fullname") - 1) == 0)) {
+        fnm = gnames_from_sectname(ctx, cnf->value);
+        if (!fnm)
+            goto err;
+    } else if (strcmp(cnf->name, "relativename") == 0) {
+        int ret;
+        struct stack_st_CONF_VALUE *dnsect;
+        X509_NAME *nm;
+        nm = X509_NAME_new();
+        if (nm == nullptr)
+            return -1;
+        dnsect = X509V3_get_section(ctx, cnf->value);
+        if (!dnsect) {
+            X509_NAME_free(nm);
+            (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 92, "set_dist_point_name"),          ERR_set_error)((34), (150), nullptr);
+            return -1;
+        }
+        ret = X509V3_NAME_from_section(nm, dnsect, (0x1000 | 1));
+        X509V3_section_free(ctx, dnsect);
+        rnm = nm->entries;
+        nm->entries = nullptr;
+        X509_NAME_free(nm);
+        if (!ret || OPENSSL_sk_num(ossl_check_const_X509_NAME_ENTRY_sk_type(rnm)) <= 0)
+            goto err;
+        /*
+         * Since its a name fragment can't have more than one RDNSequence
+         */
+        if (((X509_NAME_ENTRY *)OPENSSL_sk_value(ossl_check_const_X509_NAME_ENTRY_sk_type(rnm), (OPENSSL_sk_num(ossl_check_const_X509_NAME_ENTRY_sk_type(rnm)) - 1)))
+                ->set) {
+            (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 108, "set_dist_point_name"),          ERR_set_error)((34), (161), nullptr);
+            goto err;
+        }
+    } else
+        return 0;
+
+    if (*pdp) {
+        (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 115, "set_dist_point_name"),          ERR_set_error)((34), (160), nullptr);
+        goto err;
+    }
+
+    *pdp = DIST_POINT_NAME_new();
+    if (*pdp == nullptr)
+        goto err;
+    if (fnm) {
+        (*pdp)->type = 0;
+        (*pdp)->name.fullname = fnm;
+    } else {
+        (*pdp)->type = 1;
+        (*pdp)->name.relativename = rnm;
+    }
+
+    return 1;
+
+err:
+    OPENSSL_sk_pop_free(ossl_check_GENERAL_NAME_sk_type(fnm),ossl_check_GENERAL_NAME_freefunc_type(GENERAL_NAME_free));
+    OPENSSL_sk_pop_free(ossl_check_X509_NAME_ENTRY_sk_type(rnm),ossl_check_X509_NAME_ENTRY_freefunc_type(X509_NAME_ENTRY_free));
+    return -1;
+}
+
+private const BIT_STRING_BITNAME reason_flags[] = {
+    { 0, "Unused", "unused" },
+    { 1, "Key Compromise", "keyCompromise" },
+    { 2, "CA Compromise", "CACompromise" },
+    { 3, "Affiliation Changed", "affiliationChanged" },
+    { 4, "Superseded", "superseded" },
+    { 5, "Cessation Of Operation", "cessationOfOperation" },
+    { 6, "Certificate Hold", "certificateHold" },
+    { 7, "Privilege Withdrawn", "privilegeWithdrawn" },
+    { 8, "AA Compromise", "AACompromise" },
+    { -1, nullptr, nullptr }
+};
+
+private int set_reasons(ASN1_BIT_STRING **preas, char *value)
+{
+    struct stack_st_CONF_VALUE *rsk = nullptr;
+    const BIT_STRING_BITNAME *pbn;
+    const char *bnam;
+    int i, ret = 0;
+    rsk = X509V3_parse_list(value);
+    if (rsk == nullptr)
+        return 0;
+    if (*preas != nullptr)
+        goto err;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(rsk)); i++) {
+        bnam = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(rsk), (i)))->name;
+        if (*preas == nullptr) {
+            *preas = ASN1_BIT_STRING_new();
+            if (*preas == nullptr)
+                goto err;
+        }
+        for (pbn = reason_flags; pbn->lname; pbn++) {
+            if (strcmp(pbn->sname, bnam) == 0) {
+                if (!ASN1_BIT_STRING_set_bit(*preas, pbn->bitnum, 1))
+                    goto err;
+                break;
+            }
+        }
+        if (pbn->lname == nullptr)
+            goto err;
+    }
+    ret = 1;
+
+err:
+    OPENSSL_sk_pop_free(ossl_check_CONF_VALUE_sk_type(rsk),ossl_check_CONF_VALUE_freefunc_type(X509V3_conf_free));
+    return ret;
+}
+
+private int print_reasons(BIO *out, const char *rname,
+    ASN1_BIT_STRING *rflags, int indent)
+{
+    int first = 1;
+    const BIT_STRING_BITNAME *pbn;
+    BIO_printf(out, "%*s%s:\n%*s", indent, "", rname, indent + 2, "");
+    for (pbn = reason_flags; pbn->lname; pbn++) {
+        if (ASN1_BIT_STRING_get_bit(rflags, pbn->bitnum)) {
+            if (first)
+                first = 0;
+            else
+                BIO_puts(out, ", ");
+            BIO_puts(out, pbn->lname);
+        }
+    }
+    if (first)
+        BIO_puts(out, "<EMPTY>\n");
+    else
+        BIO_puts(out, "\n");
+    return 1;
+}
+
+private DIST_POINT *crldp_from_section(X509V3_CTX *ctx,
+    struct stack_st_CONF_VALUE *nval)
+{
+    int i;
+    CONF_VALUE *cnf;
+    DIST_POINT *point = DIST_POINT_new();
+
+    if (point == nullptr)
+        goto err;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(nval)); i++) {
+        int ret;
+        cnf = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(nval), (i)));
+        ret = set_dist_point_name(&point->distpoint, ctx, cnf);
+        if (ret > 0)
+            continue;
+        if (ret < 0)
+            goto err;
+        if (strcmp(cnf->name, "reasons") == 0) {
+            if (!set_reasons(&point->reasons, cnf->value))
+                goto err;
+        } else if (strcmp(cnf->name, "CRLissuer") == 0) {
+            point->CRLissuer = gnames_from_sectname(ctx, cnf->value);
+            if (point->CRLissuer == nullptr)
+                goto err;
+        }
+    }
+
+    return point;
+
+err:
+    DIST_POINT_free(point);
+    return nullptr;
+}
+
+private void *v2i_crld(const X509V3_EXT_METHOD *method,
+    X509V3_CTX *ctx, struct stack_st_CONF_VALUE *nval)
+{
+    struct stack_st_DIST_POINT *crld;
+    GENERAL_NAMES *gens = nullptr;
+    GENERAL_NAME *gen = nullptr;
+    CONF_VALUE *cnf;
+    const int num = OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(nval));
+    int i;
+
+    crld = ((struct stack_st_DIST_POINT *)OPENSSL_sk_new_reserve(ossl_check_DIST_POINT_compfunc_type(nullptr), (num)));
+    if (crld == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 254, "v2i_crld"),          ERR_set_error)((34), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    for (i = 0; i < num; i++) {
+        DIST_POINT *point;
+
+        cnf = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(nval), (i)));
+        if (cnf->value == nullptr) {
+            struct stack_st_CONF_VALUE *dpsect;
+            dpsect = X509V3_get_section(ctx, cnf->name);
+            if (!dpsect)
+                goto err;
+            point = crldp_from_section(ctx, dpsect);
+            X509V3_section_free(ctx, dpsect);
+            if (point == nullptr)
+                goto err;
+            OPENSSL_sk_push(ossl_check_DIST_POINT_sk_type(crld), ossl_check_DIST_POINT_type(point)); /* no failure as it was reserved */
+        } else {
+            if ((gen = v2i_GENERAL_NAME(method, ctx, cnf)) == nullptr)
+                goto err;
+            if ((gens = GENERAL_NAMES_new()) == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 275, "v2i_crld"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+                goto err;
+            }
+            if (!OPENSSL_sk_push(ossl_check_GENERAL_NAME_sk_type(gens), ossl_check_GENERAL_NAME_type(gen))) {
+                (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 279, "v2i_crld"),          ERR_set_error)((34), ((15          | (0x2 << 18L))), nullptr);
+                goto err;
+            }
+            gen = nullptr;
+            if ((point = DIST_POINT_new()) == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 284, "v2i_crld"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+                goto err;
+            }
+            OPENSSL_sk_push(ossl_check_DIST_POINT_sk_type(crld), ossl_check_DIST_POINT_type(point)); /* no failure as it was reserved */
+            if ((point->distpoint = DIST_POINT_NAME_new()) == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 289, "v2i_crld"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+                goto err;
+            }
+            point->distpoint->name.fullname = gens;
+            point->distpoint->type = 0;
+            gens = nullptr;
+        }
+    }
+    return crld;
+
+err:
+    GENERAL_NAME_free(gen);
+    GENERAL_NAMES_free(gens);
+    OPENSSL_sk_pop_free(ossl_check_DIST_POINT_sk_type(crld),ossl_check_DIST_POINT_freefunc_type(DIST_POINT_free));
+    return nullptr;
+}
+
+private int dpn_cb(int operation, ASN1_VALUE **pval, [[maybe_unused]] const ASN1_ITEM *it,
+    [[maybe_unused]] void *exarg)
+{
+    DIST_POINT_NAME *dpn = (DIST_POINT_NAME *)*pval;
+
+    switch (operation) {
+    case 1:
+        dpn->dpname = nullptr;
+
+    case 3:
+        X509_NAME_free(dpn->dpname);
+    }
+    return 1;
+}
+
+private const ASN1_AUX DIST_POINT_NAME_aux = { nullptr, 0, 0, 0, dpn_cb, 0, nullptr }; private const ASN1_TEMPLATE DIST_POINT_NAME_ch_tt[] = {
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x2 << 1))), (0), offsetof(DIST_POINT_NAME, name.fullname), "name.fullname", (GENERAL_NAME_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1 << 1))), (1), offsetof(DIST_POINT_NAME, name.relativename), "name.relativename", (X509_NAME_ENTRY_it) }
+} ; extern "C" const ASN1_ITEM *DIST_POINT_NAME_it(void) { static const ASN1_ITEM local_it = { 0x2, (long)(offsetof(DIST_POINT_NAME, type)), DIST_POINT_NAME_ch_tt, sizeof(DIST_POINT_NAME_ch_tt) / sizeof(ASN1_TEMPLATE), &DIST_POINT_NAME_aux, sizeof(DIST_POINT_NAME), "DIST_POINT_NAME" } ; return &local_it; }
+
+extern "C" DIST_POINT_NAME *d2i_DIST_POINT_NAME(DIST_POINT_NAME **a, const unsigned char **in, long len)
+{
+  return (DIST_POINT_NAME *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (DIST_POINT_NAME_it()));
+}
+
+extern "C" int i2d_DIST_POINT_NAME(const DIST_POINT_NAME *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (DIST_POINT_NAME_it()));
+}
+
+extern "C" DIST_POINT_NAME *DIST_POINT_NAME_new(void) { return (DIST_POINT_NAME *)ASN1_item_new((DIST_POINT_NAME_it())); }
+extern "C" void DIST_POINT_NAME_free(DIST_POINT_NAME *a) { ASN1_item_free((ASN1_VALUE *)a, (DIST_POINT_NAME_it())); }
+extern "C" DIST_POINT_NAME *DIST_POINT_NAME_dup(const DIST_POINT_NAME *x) { return (DIST_POINT_NAME*)ASN1_item_dup((DIST_POINT_NAME_it()), x); }
+
+private const ASN1_TEMPLATE DIST_POINT_seq_tt[] = {
+    { (((0x2 << 3) | (0x2 << 6)) | ((0x1))), (0), offsetof(DIST_POINT, distpoint), "distpoint", (DIST_POINT_NAME_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1))), (1), offsetof(DIST_POINT, reasons), "reasons", (ASN1_BIT_STRING_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x2 << 1) | (0x1))), (2), offsetof(DIST_POINT, CRLissuer), "CRLissuer", (GENERAL_NAME_it) }
+} ; extern "C" const ASN1_ITEM *DIST_POINT_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, DIST_POINT_seq_tt, sizeof(DIST_POINT_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(DIST_POINT), "DIST_POINT" } ; return &local_it; }
+
+extern "C" DIST_POINT *d2i_DIST_POINT(DIST_POINT **a, const unsigned char **in, long len)
+{
+  return (DIST_POINT *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (DIST_POINT_it()));
+}
+
+extern "C" int i2d_DIST_POINT(const DIST_POINT *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (DIST_POINT_it()));
+}
+
+extern "C" DIST_POINT *DIST_POINT_new(void) { return (DIST_POINT *)ASN1_item_new((DIST_POINT_it())); }
+extern "C" void DIST_POINT_free(DIST_POINT *a) { ASN1_item_free((ASN1_VALUE *)a, (DIST_POINT_it())); }
+
+private const ASN1_TEMPLATE CRL_DIST_POINTS_item_tt = { ((0x2 << 1)), (0), 0, "CRLDistributionPoints", (DIST_POINT_it) }
+;
+
+extern "C" const ASN1_ITEM *CRL_DIST_POINTS_it(void)
+{
+  static const ASN1_ITEM local_it = { 0x0, -1, &CRL_DIST_POINTS_item_tt, 0, nullptr, 0, "CRL_DIST_POINTS" } ;
+  return &local_it;
+}
+
+extern "C" CRL_DIST_POINTS *d2i_CRL_DIST_POINTS(CRL_DIST_POINTS **a, const unsigned char **in, long len)
+{
+  return (CRL_DIST_POINTS *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (CRL_DIST_POINTS_it()));
+}
+
+extern "C" int i2d_CRL_DIST_POINTS(const CRL_DIST_POINTS *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (CRL_DIST_POINTS_it()));
+}
+
+extern "C" CRL_DIST_POINTS *CRL_DIST_POINTS_new(void) { return (CRL_DIST_POINTS *)ASN1_item_new((CRL_DIST_POINTS_it())); }
+extern "C" void CRL_DIST_POINTS_free(CRL_DIST_POINTS *a) { ASN1_item_free((ASN1_VALUE *)a, (CRL_DIST_POINTS_it())); }
+
+private const ASN1_TEMPLATE ISSUING_DIST_POINT_seq_tt[] = {
+    { (((0x2 << 3) | (0x2 << 6)) | ((0x1))), (0), offsetof(ISSUING_DIST_POINT, distpoint), "distpoint", (DIST_POINT_NAME_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1))), (1), offsetof(ISSUING_DIST_POINT, onlyuser), "onlyuser", (ASN1_FBOOLEAN_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1))), (2), offsetof(ISSUING_DIST_POINT, onlyCA), "onlyCA", (ASN1_FBOOLEAN_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1))), (3), offsetof(ISSUING_DIST_POINT, onlysomereasons), "onlysomereasons", (ASN1_BIT_STRING_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1))), (4), offsetof(ISSUING_DIST_POINT, indirectCRL), "indirectCRL", (ASN1_FBOOLEAN_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1))), (5), offsetof(ISSUING_DIST_POINT, onlyattr), "onlyattr", (ASN1_FBOOLEAN_it) }
+} ; extern "C" const ASN1_ITEM *ISSUING_DIST_POINT_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, ISSUING_DIST_POINT_seq_tt, sizeof(ISSUING_DIST_POINT_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(ISSUING_DIST_POINT), "ISSUING_DIST_POINT" } ; return &local_it; }
+
+extern "C" ISSUING_DIST_POINT *d2i_ISSUING_DIST_POINT(ISSUING_DIST_POINT **a, const unsigned char **in, long len)
+{
+  return (ISSUING_DIST_POINT *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (ISSUING_DIST_POINT_it()));
+}
+
+extern "C" int i2d_ISSUING_DIST_POINT(const ISSUING_DIST_POINT *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (ISSUING_DIST_POINT_it()));
+}
+
+extern "C" ISSUING_DIST_POINT *ISSUING_DIST_POINT_new(void)
+{
+  return (ISSUING_DIST_POINT *)ASN1_item_new((ISSUING_DIST_POINT_it()));
+}
+
+extern "C" void ISSUING_DIST_POINT_free(ISSUING_DIST_POINT *a) { ASN1_item_free((ASN1_VALUE *)a, (ISSUING_DIST_POINT_it())); }
+
+extern "C" const X509V3_EXT_METHOD ossl_v3_idp = {
+    770, 0x4,
+    (ISSUING_DIST_POINT_it),
+    nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr,
+    nullptr,
+    v2i_idp,
+    i2r_idp, nullptr,
+    nullptr
+           };
+
+private void *v2i_idp([[maybe_unused]] const X509V3_EXT_METHOD *method, X509V3_CTX *ctx,
+    struct stack_st_CONF_VALUE *nval)
+{
+    ISSUING_DIST_POINT *idp = nullptr;
+    CONF_VALUE *cnf;
+    char *name, *val;
+    int i, ret;
+    idp = ISSUING_DIST_POINT_new();
+    if (idp == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 380, "v2i_idp"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(nval)); i++) {
+        cnf = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(nval), (i)));
+        name = cnf->name;
+        val = cnf->value;
+        ret = set_dist_point_name(&idp->distpoint, ctx, cnf);
+        if (ret > 0)
+            continue;
+        if (ret < 0)
+            goto err;
+        if (strcmp(name, "onlyuser") == 0) {
+            if (!X509V3_get_value_bool(cnf, &idp->onlyuser))
+                goto err;
+        } else if (strcmp(name, "onlyCA") == 0) {
+            if (!X509V3_get_value_bool(cnf, &idp->onlyCA))
+                goto err;
+        } else if (strcmp(name, "onlyAA") == 0) {
+            if (!X509V3_get_value_bool(cnf, &idp->onlyattr))
+                goto err;
+        } else if (strcmp(name, "indirectCRL") == 0) {
+            if (!X509V3_get_value_bool(cnf, &idp->indirectCRL))
+                goto err;
+        } else if (strcmp(name, "onlysomereasons") == 0) {
+            if (!set_reasons(&idp->onlysomereasons, val))
+                goto err;
+        } else {
+            (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 408, "v2i_idp"),          ERR_set_error)((34), (106), nullptr);
+            ERR_add_error_data(4, "name=", (cnf)->name, ", value=", (cnf)->value);
+            goto err;
+        }
+    }
+    return idp;
+
+err:
+    ISSUING_DIST_POINT_free(idp);
+    return nullptr;
+}
+
+private int print_distpoint(BIO *out, DIST_POINT_NAME *dpn, int indent)
+{
+    if (dpn->type == 0) {
+        BIO_printf(out, "%*sFull Name:\n", indent, "");
+        OSSL_GENERAL_NAMES_print(out, dpn->name.fullname, indent);
+        BIO_puts(out, "\n");
+    } else {
+        X509_NAME ntmp;
+        ntmp.entries = dpn->name.relativename;
+        BIO_printf(out, "%*sRelative Name:\n%*s", indent, "", indent + 2, "");
+        X509_NAME_print_ex(out, &ntmp, 0, ((1 | 2 | 4 | 0x10 | 0x100 | 0x200) | 8 | (2 << 16) | (1 << 23) | 0));
+        BIO_puts(out, "\n");
+    }
+    return 1;
+}
+
+private int i2r_idp([[maybe_unused]] const X509V3_EXT_METHOD *method, void *pidp, BIO *out,
+    int indent)
+{
+    ISSUING_DIST_POINT *idp = (ISSUING_DIST_POINT*)pidp;
+    if (idp->distpoint)
+        print_distpoint(out, idp->distpoint, indent);
+    if (idp->onlyuser > 0)
+        BIO_printf(out, "%*sOnly User Certificates\n", indent, "");
+    if (idp->onlyCA > 0)
+        BIO_printf(out, "%*sOnly CA Certificates\n", indent, "");
+    if (idp->indirectCRL > 0)
+        BIO_printf(out, "%*sIndirect CRL\n", indent, "");
+    if (idp->onlysomereasons)
+        print_reasons(out, "Only Some Reasons", idp->onlysomereasons, indent);
+    if (idp->onlyattr > 0)
+        BIO_printf(out, "%*sOnly Attribute Certificates\n", indent, "");
+    if (!idp->distpoint && (idp->onlyuser <= 0) && (idp->onlyCA <= 0)
+        && (idp->indirectCRL <= 0) && !idp->onlysomereasons
+        && (idp->onlyattr <= 0))
+        BIO_printf(out, "%*s<EMPTY>\n", indent, "");
+
+    return 1;
+}
+
+private int i2r_crldp([[maybe_unused]] const X509V3_EXT_METHOD *method, void *pcrldp, BIO *out,
+    int indent)
+{
+    struct stack_st_DIST_POINT *crld = (stack_st_DIST_POINT*)pcrldp;
+    DIST_POINT *point;
+    int i;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_DIST_POINT_sk_type(crld)); i++) {
+        if (i > 0)
+            BIO_puts(out, "\n");
+        point = ((DIST_POINT *)OPENSSL_sk_value(ossl_check_const_DIST_POINT_sk_type(crld), (i)));
+        if (point->distpoint)
+            print_distpoint(out, point->distpoint, indent);
+        if (point->reasons)
+            print_reasons(out, "Reasons", point->reasons, indent);
+        if (point->CRLissuer) {
+            BIO_printf(out, "%*sCRL Issuer:\n", indent, "");
+            OSSL_GENERAL_NAMES_print(out, point->CRLissuer, indent);
+        }
+    }
+    return 1;
+}
+
+extern "C" const X509V3_EXT_METHOD ossl_v3_crl_invdate = {
+    142, 0, (ASN1_GENERALIZEDTIME_it),
+    nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr,
+    nullptr, nullptr,
+    i2r_crl_invdate, nullptr,
+    nullptr
+           };
+
+extern "C" const X509V3_EXT_METHOD ossl_v3_crl_hold = {
+    430, 0, (ASN1_OBJECT_it),
+    nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr,
+    nullptr, nullptr,
+    i2r_object, nullptr,
+    nullptr
+           };
+
+private int i2r_crl_invdate([[maybe_unused]] const X509V3_EXT_METHOD *method, void *date,
+    BIO *bp, int ind)
+{
+    if (BIO_printf(bp, "%*s", ind, "") <= 0)
+        return 0;
+    if (!ASN1_GENERALIZEDTIME_print(bp, (const ASN1_GENERALIZEDTIME*)date))
+        return 0;
+    return 1;
+}
+
+private int i2r_object([[maybe_unused]] const X509V3_EXT_METHOD *method, void *oid, BIO *bp,
+    int ind)
+{
+    if (BIO_printf(bp, "%*s", ind, "") <= 0)
+        return 0;
+    if (i2a_ASN1_OBJECT(bp, (const ASN1_OBJECT*)oid) <= 0)
+        return 0;
+    return 1;
+}
+
+/*
+ * Return a new X509_NAME consisting of iname with the nameRelativeToCRLIssuer
+ * fragment of dpn appended, with its DER encoding already cached.
+ * dpn must be a relative name (type 1).  Returns NULL on error.
+ */
+extern "C" X509_NAME *ossl_dist_point_name_full(const DIST_POINT_NAME *dpn,
+    const X509_NAME *iname)
+{
+    int i;
+    struct stack_st_X509_NAME_ENTRY *frag = dpn->name.relativename;
+    X509_NAME_ENTRY *ne;
+    X509_NAME *dpname = X509_NAME_dup(iname);
+
+    if (dpname == nullptr)
+        return nullptr;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_NAME_ENTRY_sk_type(frag)); i++) {
+        ne = ((X509_NAME_ENTRY *)OPENSSL_sk_value(ossl_check_const_X509_NAME_ENTRY_sk_type(frag), (i)));
+        if (!X509_NAME_add_entry(dpname, ne, -1, i ? 0 : 1))
+            goto err;
+    }
+    /* generate cached encoding of name */
+    if (i2d_X509_NAME(dpname, nullptr) >= 0)
+        return dpname;
+
+err:
+    X509_NAME_free(dpname);
+    return nullptr;
+}
+
+/* Append any nameRelativeToCRLIssuer in dpn to iname, set in dpn->dpname */
+extern "C" int DIST_POINT_set_dpname(DIST_POINT_NAME *dpn, const X509_NAME *iname)
+{
+    if (dpn == nullptr || dpn->type != 1)
+        return 1;
+    X509_NAME_free(dpn->dpname); /* just in case it was already set */
+    dpn->dpname = ossl_dist_point_name_full(dpn, iname);
+    return dpn->dpname != nullptr;
+}
+
+private const ASN1_TEMPLATE OSSL_AA_DIST_POINT_seq_tt[] = {
+    { (((0x2 << 3) | (0x2 << 6)) | ((0x1))), (0), offsetof(OSSL_AA_DIST_POINT, distpoint), "distpoint", (DIST_POINT_NAME_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1))), (1), offsetof(OSSL_AA_DIST_POINT, reasons), "reasons", (ASN1_BIT_STRING_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1))), (2), offsetof(OSSL_AA_DIST_POINT, indirectCRL), "indirectCRL", (ASN1_FBOOLEAN_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1))), (3), offsetof(OSSL_AA_DIST_POINT, containsUserAttributeCerts), "containsUserAttributeCerts", (ASN1_TBOOLEAN_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1))), (4), offsetof(OSSL_AA_DIST_POINT, containsAACerts), "containsAACerts", (ASN1_TBOOLEAN_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1))), (5), offsetof(OSSL_AA_DIST_POINT, containsSOAPublicKeyCerts), "containsSOAPublicKeyCerts", (ASN1_TBOOLEAN_it) }
+} ; extern "C" const ASN1_ITEM *OSSL_AA_DIST_POINT_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, OSSL_AA_DIST_POINT_seq_tt, sizeof(OSSL_AA_DIST_POINT_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(OSSL_AA_DIST_POINT), "OSSL_AA_DIST_POINT" } ; return &local_it; }
+
+extern "C" OSSL_AA_DIST_POINT *d2i_OSSL_AA_DIST_POINT(OSSL_AA_DIST_POINT **a, const unsigned char **in, long len)
+{
+  return (OSSL_AA_DIST_POINT *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (OSSL_AA_DIST_POINT_it()));
+}
+
+extern "C" int i2d_OSSL_AA_DIST_POINT(const OSSL_AA_DIST_POINT *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (OSSL_AA_DIST_POINT_it()));
+}
+
+extern "C" OSSL_AA_DIST_POINT *OSSL_AA_DIST_POINT_new(void)
+{
+  return (OSSL_AA_DIST_POINT *)ASN1_item_new((OSSL_AA_DIST_POINT_it()));
+}
+
+extern "C" void OSSL_AA_DIST_POINT_free(OSSL_AA_DIST_POINT *a) { ASN1_item_free((ASN1_VALUE *)a, (OSSL_AA_DIST_POINT_it())); }
+
+private int print_boolean(BIO *out, ASN1_BOOLEAN b) { return BIO_puts(out, b ? "TRUE" : "FALSE"); }
+
+private OSSL_AA_DIST_POINT *aaidp_from_section(X509V3_CTX *ctx,
+    struct stack_st_CONF_VALUE *nval)
+{
+    int i, ret;
+    CONF_VALUE *cnf;
+    OSSL_AA_DIST_POINT *point = OSSL_AA_DIST_POINT_new();
+
+    if (point == nullptr)
+        goto err;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(nval)); i++) {
+        cnf = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(nval), (i)));
+        ret = set_dist_point_name(&point->distpoint, ctx, cnf);
+        if (ret > 0)
+            continue;
+        if (ret < 0)
+            goto err;
+        if (strcmp(cnf->name, "reasons") == 0) {
+            if (!set_reasons(&point->reasons, cnf->value))
+                goto err;
+        } else if (strcmp(cnf->name, "indirectCRL") == 0) {
+            if (!X509V3_get_value_bool(cnf, &point->indirectCRL))
+                goto err;
+        } else if (strcmp(cnf->name, "containsUserAttributeCerts") == 0) {
+            if (!X509V3_get_value_bool(cnf, &point->containsUserAttributeCerts))
+                goto err;
+        } else if (strcmp(cnf->name, "containsAACerts") == 0) {
+            if (!X509V3_get_value_bool(cnf, &point->containsAACerts))
+                goto err;
+        } else if (strcmp(cnf->name, "containsSOAPublicKeyCerts") == 0) {
+            if (!X509V3_get_value_bool(cnf, &point->containsSOAPublicKeyCerts))
+                goto err;
+        }
+    }
+
+    return point;
+
+err:
+    OSSL_AA_DIST_POINT_free(point);
+    return nullptr;
+}
+
+private void *v2i_aaidp(const X509V3_EXT_METHOD *method,
+    X509V3_CTX *ctx, struct stack_st_CONF_VALUE *nval)
+{
+    GENERAL_NAMES *gens = nullptr;
+    GENERAL_NAME *gen = nullptr;
+    CONF_VALUE *cnf;
+    OSSL_AA_DIST_POINT *point = nullptr;
+    struct stack_st_CONF_VALUE *dpsect;
+
+    cnf = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(nval), (0)));
+    if (cnf == nullptr)
+        return nullptr;
+    if (cnf->value == nullptr) {
+        dpsect = X509V3_get_section(ctx, cnf->name);
+        if (dpsect == nullptr)
+            goto err;
+        point = aaidp_from_section(ctx, dpsect);
+        X509V3_section_free(ctx, dpsect);
+        if (point == nullptr)
+            goto err;
+    } else {
+        if ((gen = v2i_GENERAL_NAME(method, ctx, cnf)) == nullptr)
+            goto err;
+        if ((gens = GENERAL_NAMES_new()) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 645, "v2i_aaidp"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        if (!OPENSSL_sk_push(ossl_check_GENERAL_NAME_sk_type(gens), ossl_check_GENERAL_NAME_type(gen))) {
+            (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 649, "v2i_aaidp"),          ERR_set_error)((34), ((15          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        gen = nullptr;
+        if ((point = OSSL_AA_DIST_POINT_new()) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 654, "v2i_aaidp"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        if ((point->distpoint = DIST_POINT_NAME_new()) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("v3_crld.c", 658, "v2i_aaidp"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        point->distpoint->name.fullname = gens;
+        point->distpoint->type = 0;
+        gens = nullptr;
+    }
+    return point;
+
+err:
+    OSSL_AA_DIST_POINT_free(point);
+    GENERAL_NAME_free(gen);
+    GENERAL_NAMES_free(gens);
+    return nullptr;
+}
+
+private int i2r_aaidp([[maybe_unused]] const X509V3_EXT_METHOD *method, void *dp, BIO *out,
+    int indent)
+{
+    OSSL_AA_DIST_POINT *pdp = (OSSL_AA_DIST_POINT*)dp;
+
+    if (pdp->distpoint)
+        if (print_distpoint(out, pdp->distpoint, indent) <= 0)
+            return 0;
+    if (pdp->reasons)
+        if (print_reasons(out, "Reasons", pdp->reasons, indent) <= 0)
+            return 0;
+    if (pdp->indirectCRL) {
+        if (BIO_printf(out, "%*sIndirect CRL: ", indent, "") <= 0)
+            return 0;
+        if (print_boolean(out, pdp->indirectCRL) <= 0)
+            return 0;
+        if (BIO_puts(out, "\n") <= 0)
+            return 0;
+    }
+    if (pdp->containsUserAttributeCerts) {
+        if (BIO_printf(out, "%*sContains User Attribute Certificates: ", indent, "") <= 0)
+            return 0;
+        if (print_boolean(out, pdp->containsUserAttributeCerts) <= 0)
+            return 0;
+        if (BIO_puts(out, "\n") <= 0)
+            return 0;
+    }
+    if (pdp->containsAACerts) {
+        if (BIO_printf(out, "%*sContains Attribute Authority (AA) Certificates: ",
+                indent, "")
+            <= 0)
+            return 0;
+        if (print_boolean(out, pdp->containsAACerts) <= 0)
+            return 0;
+        if (BIO_puts(out, "\n") <= 0)
+            return 0;
+    }
+    if (pdp->containsSOAPublicKeyCerts) {
+        if (BIO_printf(out,
+                "%*sContains Source Of Authority (SOA) Public Key Certificates: ",
+                indent, "")
+            <= 0)
+            return 0;
+        if (print_boolean(out, pdp->containsSOAPublicKeyCerts) <= 0)
+            return 0;
+        if (BIO_puts(out, "\n") <= 0)
+            return 0;
+    }
+    return 1;
+}
+
+extern "C" const X509V3_EXT_METHOD ossl_v3_aa_issuing_dist_point = {
+    1307, 0,
+    (OSSL_AA_DIST_POINT_it),
+    nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr,
+    nullptr,
+    v2i_aaidp,
+    i2r_aaidp, nullptr,
+    nullptr
+           };

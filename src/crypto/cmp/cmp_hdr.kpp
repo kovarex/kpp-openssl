@@ -1,0 +1,341 @@
+/*
+ * Copyright 2007-2024 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright Nokia 2007-2019
+ * Copyright Siemens AG 2015-2019
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* CMP functions for PKIHeader handling */
+
+/* explicit #includes not strictly needed since implied by the above: */
+
+extern "C" int ossl_cmp_hdr_set_pvno(OSSL_CMP_PKIHEADER *hdr, int pvno)
+{
+    if (!__builtin_expect(!!((hdr != nullptr) != 0), 1))
+        return 0;
+    return ASN1_INTEGER_set(hdr->pvno, pvno);
+}
+
+extern "C" int ossl_cmp_hdr_get_pvno(const OSSL_CMP_PKIHEADER *hdr)
+{
+    int64_t pvno;
+
+    if (!__builtin_expect(!!((hdr != nullptr) != 0), 1))
+        return -1;
+    if (!ASN1_INTEGER_get_int64(&pvno, hdr->pvno) || pvno < 0 || pvno > INT_MAX)
+        return -1;
+    return (int)pvno;
+}
+
+extern "C" int ossl_cmp_hdr_get_protection_nid(const OSSL_CMP_PKIHEADER *hdr)
+{
+    if (!__builtin_expect(!!((hdr != nullptr) != 0), 1)
+        || hdr->protectionAlg == nullptr)
+        return 0;
+    return OBJ_obj2nid(hdr->protectionAlg->algorithm);
+}
+
+extern "C" ASN1_OCTET_STRING *OSSL_CMP_HDR_get0_transactionID(const OSSL_CMP_PKIHEADER *hdr)
+{
+    if (hdr == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_hdr.c", 52, "OSSL_CMP_HDR_get0_transactionID"),          ERR_set_error)((58), (103), nullptr);
+        return nullptr;
+    }
+    return hdr->transactionID;
+}
+
+extern "C" ASN1_OCTET_STRING *ossl_cmp_hdr_get0_senderNonce(const OSSL_CMP_PKIHEADER *hdr)
+{
+    if (!__builtin_expect(!!((hdr != nullptr) != 0), 1))
+        return nullptr;
+    return hdr->senderNonce;
+}
+
+extern "C" ASN1_OCTET_STRING *OSSL_CMP_HDR_get0_recipNonce(const OSSL_CMP_PKIHEADER *hdr)
+{
+    if (hdr == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_hdr.c", 68, "OSSL_CMP_HDR_get0_recipNonce"),          ERR_set_error)((58), (103), nullptr);
+        return nullptr;
+    }
+    return hdr->recipNonce;
+}
+
+extern "C" struct stack_st_OSSL_CMP_ITAV
+*OSSL_CMP_HDR_get0_geninfo_ITAVs(const OSSL_CMP_PKIHEADER *hdr)
+{
+    if (hdr == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_hdr.c", 78, "OSSL_CMP_HDR_get0_geninfo_ITAVs"),          ERR_set_error)((58), (103), nullptr);
+        return nullptr;
+    }
+    return hdr->generalInfo;
+}
+
+/* a NULL-DN as an empty sequence of RDNs */
+extern "C" int ossl_cmp_general_name_is_NULL_DN(GENERAL_NAME *name)
+{
+    return name == nullptr
+        || (name->type == 4 && (X509_NAME_get_entry(name->d.directoryName, 0) == nullptr));
+}
+
+/*
+ * Set the sender name in PKIHeader.
+ * when nm is NULL, sender is set to an empty string
+ * returns 1 on success, 0 on error
+ */
+extern "C" int ossl_cmp_hdr_set1_sender(OSSL_CMP_PKIHEADER *hdr, const X509_NAME *nm)
+{
+    if (!__builtin_expect(!!((hdr != nullptr) != 0), 1))
+        return 0;
+    return GENERAL_NAME_set1_X509_NAME(&hdr->sender, nm);
+}
+
+extern "C" int ossl_cmp_hdr_set1_recipient(OSSL_CMP_PKIHEADER *hdr, const X509_NAME *nm)
+{
+    if (!__builtin_expect(!!((hdr != nullptr) != 0), 1))
+        return 0;
+    return GENERAL_NAME_set1_X509_NAME(&hdr->recipient, nm);
+}
+
+extern "C" int ossl_cmp_hdr_update_messageTime(OSSL_CMP_PKIHEADER *hdr)
+{
+    if (!__builtin_expect(!!((hdr != nullptr) != 0), 1))
+        return 0;
+    if (hdr->messageTime == nullptr
+        && (hdr->messageTime = ASN1_GENERALIZEDTIME_new()) == nullptr)
+        return 0;
+    return ASN1_GENERALIZEDTIME_set(hdr->messageTime, time(nullptr)) != nullptr;
+}
+
+/* assign to *tgt a random byte array of given length */
+private int set_random(ASN1_OCTET_STRING **tgt, OSSL_CMP_CTX *ctx, size_t len)
+{
+    unsigned char *bytes = (unsigned char*)CRYPTO_malloc(len, "cmp_hdr.c", 123);
+    int res = 0;
+
+    if (bytes == nullptr || RAND_bytes_ex(ctx->libctx, bytes, len, 0) <= 0)
+        (ERR_new(),                                                           ERR_set_debug("cmp_hdr.c", 127, "set_random"),          ERR_set_error)((58), (110), nullptr);
+    else
+        res = ossl_cmp_asn1_octet_string_set1_bytes(tgt, bytes, len);
+    CRYPTO_free(bytes, "cmp_hdr.c", 130);
+    return res;
+}
+
+extern "C" int ossl_cmp_hdr_set1_senderKID(OSSL_CMP_PKIHEADER *hdr,
+               const ASN1_OCTET_STRING *senderKID)
+{
+    if (!__builtin_expect(!!((hdr != nullptr) != 0), 1))
+        return 0;
+    return ossl_cmp_asn1_octet_string_set1(&hdr->senderKID, senderKID);
+}
+
+/* push the given text string to the given PKIFREETEXT ft */
+extern "C" int ossl_cmp_hdr_push0_freeText(OSSL_CMP_PKIHEADER *hdr, ASN1_UTF8STRING *text)
+{
+    if (!__builtin_expect(!!((hdr != nullptr && text != nullptr) != 0), 1))
+        return 0;
+
+    if (hdr->freeText == nullptr
+        && (hdr->freeText = ((struct stack_st_ASN1_UTF8STRING *)OPENSSL_sk_new_null())) == nullptr)
+        return 0;
+
+    return OPENSSL_sk_push(ossl_check_ASN1_UTF8STRING_sk_type(hdr->freeText), ossl_check_ASN1_UTF8STRING_type(text));
+}
+
+extern "C" int ossl_cmp_hdr_push1_freeText(OSSL_CMP_PKIHEADER *hdr, ASN1_UTF8STRING *text)
+{
+    if (!__builtin_expect(!!((hdr != nullptr && text != nullptr) != 0), 1))
+        return 0;
+
+    if (hdr->freeText == nullptr
+        && (hdr->freeText = ((struct stack_st_ASN1_UTF8STRING *)OPENSSL_sk_new_null())) == nullptr)
+        return 0;
+
+    return ossl_cmp_sk_ASN1_UTF8STRING_push_str(hdr->freeText, (char *)text->data,
+        text->length);
+}
+
+extern "C" int ossl_cmp_hdr_generalInfo_push0_item(OSSL_CMP_PKIHEADER *hdr,
+               OSSL_CMP_ITAV *itav)
+{
+    if (!__builtin_expect(!!((hdr != nullptr && itav != nullptr) != 0), 1))
+        return 0;
+    return OSSL_CMP_ITAV_push0_stack_item(&hdr->generalInfo, itav);
+}
+
+extern "C" int ossl_cmp_hdr_generalInfo_push1_items(OSSL_CMP_PKIHEADER *hdr,
+               const struct stack_st_OSSL_CMP_ITAV *itavs)
+{
+    int i;
+    OSSL_CMP_ITAV *itav;
+
+    if (!__builtin_expect(!!((hdr != nullptr) != 0), 1))
+        return 0;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_OSSL_CMP_ITAV_sk_type(itavs)); i++) {
+        itav = OSSL_CMP_ITAV_dup(((OSSL_CMP_ITAV *)OPENSSL_sk_value(ossl_check_const_OSSL_CMP_ITAV_sk_type(itavs), (i))));
+        if (itav == nullptr)
+            return 0;
+
+        if (!ossl_cmp_hdr_generalInfo_push0_item(hdr, itav)) {
+            OSSL_CMP_ITAV_free(itav);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+extern "C" int ossl_cmp_hdr_set_implicitConfirm(OSSL_CMP_PKIHEADER *hdr)
+{
+    OSSL_CMP_ITAV *itav;
+    ASN1_TYPE *asn1null;
+
+    if (!__builtin_expect(!!((hdr != nullptr) != 0), 1))
+        return 0;
+    asn1null = (ASN1_TYPE *)ASN1_NULL_new();
+    if (asn1null == nullptr)
+        return 0;
+    if ((itav = OSSL_CMP_ITAV_create(OBJ_nid2obj(310),
+             asn1null))
+        == nullptr)
+        goto err;
+    if (!ossl_cmp_hdr_generalInfo_push0_item(hdr, itav))
+        goto err;
+    return 1;
+
+err:
+    ASN1_TYPE_free(asn1null);
+    OSSL_CMP_ITAV_free(itav);
+    return 0;
+}
+
+/* return 1 if implicitConfirm in the generalInfo field of the header is set */
+extern "C" int ossl_cmp_hdr_has_implicitConfirm(const OSSL_CMP_PKIHEADER *hdr)
+{
+    int itavCount;
+    int i;
+    OSSL_CMP_ITAV *itav;
+
+    if (!__builtin_expect(!!((hdr != nullptr) != 0), 1))
+        return 0;
+
+    itavCount = OPENSSL_sk_num(ossl_check_const_OSSL_CMP_ITAV_sk_type(hdr->generalInfo));
+    for (i = 0; i < itavCount; i++) {
+        itav = ((OSSL_CMP_ITAV *)OPENSSL_sk_value(ossl_check_const_OSSL_CMP_ITAV_sk_type(hdr->generalInfo), (i)));
+        if (itav != nullptr
+            && OBJ_obj2nid(itav->infoType) == 310)
+            return 1;
+    }
+
+    return 0;
+}
+
+/*
+ * set ctx->transactionID in CMP header
+ * if ctx->transactionID is NULL, a random one is created with 128 bit
+ * according to section 5.1.1:
+ *
+ * It is RECOMMENDED that the clients fill the transactionID field with
+ * 128 bits of (pseudo-) random data for the start of a transaction to
+ * reduce the probability of having the transactionID in use at the server.
+ */
+extern "C" int ossl_cmp_hdr_set_transactionID(OSSL_CMP_CTX *ctx, OSSL_CMP_PKIHEADER *hdr)
+{
+    if (ctx->transactionID == nullptr) {
+        char *tid;
+
+        if (!set_random(&ctx->transactionID, ctx,
+                16))
+            return 0;
+        tid = i2s_ASN1_OCTET_STRING(nullptr, ctx->transactionID);
+        if (tid != nullptr)
+            ossl_cmp_print_log(7, ctx, "ossl_cmp_hdr_set_transactionID", "cmp_hdr.c", 262, "DEBUG", "Starting new transaction with ID=%s", tid);
+        CRYPTO_free(tid, "cmp_hdr.c", 264);
+    }
+
+    return ossl_cmp_asn1_octet_string_set1(&hdr->transactionID,
+        ctx->transactionID);
+}
+
+/* fill in all fields of the hdr according to the info given in ctx */
+extern "C" int ossl_cmp_hdr_init(OSSL_CMP_CTX *ctx, OSSL_CMP_PKIHEADER *hdr)
+{
+    const X509_NAME *sender;
+    const X509_NAME *rcp = nullptr;
+
+    if (!__builtin_expect(!!((ctx != nullptr && hdr != nullptr) != 0), 1))
+        return 0;
+
+    /* set the CMP version */
+    if (!ossl_cmp_hdr_set_pvno(hdr, 2))
+        return 0;
+
+    /*
+     * If no protection cert nor oldCert nor CSR nor subject is given,
+     * sender name is not known to the client and thus set to NULL-DN
+     */
+    sender = ctx->cert != nullptr ? X509_get_subject_name(ctx->cert) : ctx->oldCert != nullptr ? X509_get_subject_name(ctx->oldCert)
+        : ctx->p10CSR != nullptr                                                            ? X509_REQ_get_subject_name(ctx->p10CSR)
+                                                                                         : ctx->subjectName;
+    if (!ossl_cmp_hdr_set1_sender(hdr, sender))
+        return 0;
+
+    /* determine recipient entry in PKIHeader */
+    if (ctx->recipient != nullptr)
+        rcp = ctx->recipient;
+    else if (ctx->srvCert != nullptr)
+        rcp = X509_get_subject_name(ctx->srvCert);
+    else if (ctx->issuer != nullptr)
+        rcp = ctx->issuer;
+    else if (ctx->oldCert != nullptr)
+        rcp = X509_get_issuer_name(ctx->oldCert);
+    else if (ctx->cert != nullptr)
+        rcp = X509_get_issuer_name(ctx->cert);
+    if (!ossl_cmp_hdr_set1_recipient(hdr, rcp))
+        return 0;
+
+    /* set current time as message time */
+    if (!ossl_cmp_hdr_update_messageTime(hdr))
+        return 0;
+
+    if (ctx->recipNonce != nullptr
+        && !ossl_cmp_asn1_octet_string_set1(&hdr->recipNonce,
+            ctx->recipNonce))
+        return 0;
+
+    if (!ossl_cmp_hdr_set_transactionID(ctx, hdr))
+        return 0;
+
+    /*-
+     * set random senderNonce
+     * according to section 5.1.1:
+     *
+     * senderNonce                  present
+     *         -- 128 (pseudo-)random bits
+     * The senderNonce and recipNonce fields protect the PKIMessage against
+     * replay attacks. The senderNonce will typically be 128 bits of
+     * (pseudo-) random data generated by the sender, whereas the recipNonce
+     * is copied from the senderNonce of the previous message in the
+     * transaction.
+     */
+    if (!set_random(&hdr->senderNonce, ctx, 16))
+        return 0;
+
+    /* store senderNonce - for cmp with recipNonce in next outgoing msg */
+    if (!OSSL_CMP_CTX_set1_senderNonce(ctx, hdr->senderNonce))
+        return 0;
+
+    /*-
+     * freeText                [7] PKIFreeText OPTIONAL,
+     * -- this may be used to indicate context-specific instructions
+     * -- (this field is intended for human consumption)
+     */
+    if (ctx->freeText != nullptr
+        && !ossl_cmp_hdr_push1_freeText(hdr, ctx->freeText))
+        return 0;
+
+    return 1;
+}

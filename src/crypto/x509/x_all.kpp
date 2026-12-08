@@ -1,0 +1,829 @@
+/*
+ * Copyright 1995-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+extern "C" int X509_verify(X509 *a, EVP_PKEY *r)
+{
+    if (X509_ALGOR_cmp(&a->sig_alg, &a->cert_info.signature) != 0)
+        return 0;
+
+    return ASN1_item_verify_ex((X509_CINF_it()), &a->sig_alg,
+        &a->signature, &a->cert_info,
+        a->distinguishing_id, r, a->libctx, a->propq);
+}
+
+extern "C" int X509_REQ_verify_ex(X509_REQ *a, EVP_PKEY *r, OSSL_LIB_CTX *libctx,
+               const char *propq)
+{
+    if (X509_REQ_get_version(a) != 0) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 47, "X509_REQ_verify_ex"),          ERR_set_error)((11), (145), nullptr);
+        return -1;
+    }
+
+    return ASN1_item_verify_ex((X509_REQ_INFO_it()), &a->sig_alg,
+        a->signature, &a->req_info, a->distinguishing_id,
+        r, libctx, propq);
+}
+
+extern "C" int X509_REQ_verify(X509_REQ *a, EVP_PKEY *r)
+{
+    return X509_REQ_verify_ex(a, r, nullptr, nullptr);
+}
+
+extern "C" int X509_ACERT_verify(X509_ACERT *a, EVP_PKEY *r)
+{
+    if (X509_ALGOR_cmp(&a->sig_alg, &a->acinfo->signature) != 0)
+        return 0;
+
+    return ASN1_item_verify_ex((X509_ACERT_INFO_it()), &a->sig_alg,
+        &a->signature, a->acinfo,
+        nullptr, r, nullptr, nullptr);
+}
+
+extern "C" int NETSCAPE_SPKI_verify(NETSCAPE_SPKI *a, EVP_PKEY *r)
+{
+    return ASN1_item_verify((NETSCAPE_SPKAC_it()),
+        &a->sig_algor, a->signature, a->spkac, r);
+}
+
+extern "C" int X509_sign(X509 *x, EVP_PKEY *pkey, const EVP_MD *md)
+{
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 80, "X509_sign"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    if (OPENSSL_sk_num(ossl_check_const_X509_EXTENSION_sk_type(X509_get0_extensions(x))) > 0
+        && !X509_set_version(x, 2))
+        return 0;
+
+    /*
+     * Setting the modified flag before signing it. This makes the cached
+     * encoding to be ignored, so even if the certificate fields have changed,
+     * they are signed correctly.
+     * The X509_sign_ctx, X509_REQ_sign{,_ctx}, X509_CRL_sign{,_ctx} functions
+     * which exist below are the same.
+     */
+    x->cert_info.enc.modified = 1;
+    return ASN1_item_sign_ex((X509_CINF_it()), &x->cert_info.signature,
+        &x->sig_alg, &x->signature, &x->cert_info, nullptr,
+        pkey, md, x->libctx, x->propq);
+}
+
+extern "C" int X509_sign_ctx(X509 *x, EVP_MD_CTX *ctx)
+{
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 103, "X509_sign_ctx"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    if (OPENSSL_sk_num(ossl_check_const_X509_EXTENSION_sk_type(X509_get0_extensions(x))) > 0
+        && !X509_set_version(x, 2))
+        return 0;
+    x->cert_info.enc.modified = 1;
+    return ASN1_item_sign_ctx((X509_CINF_it()),
+        &x->cert_info.signature,
+        &x->sig_alg, &x->signature, &x->cert_info, ctx);
+}
+
+private ASN1_VALUE *simple_get_asn1(const char *url, BIO *bio, BIO *rbio,
+    int timeout, const ASN1_ITEM *it)
+{
+    size_t max_resp_len = (it == (X509_CRL_it())) ? (32 * 1024 * 1024) : (100 * 1024);
+    BIO *mem = OSSL_HTTP_get(url, nullptr /* proxy */, nullptr /* no_proxy */,
+        bio, rbio, nullptr /* cb */, nullptr /* arg */,
+        1024 /* buf_size */, nullptr /* headers */,
+        nullptr /* expected_ct */, 1 /* expect_asn1 */,
+        max_resp_len, timeout);
+    ASN1_VALUE *res = (ASN1_VALUE*)ASN1_item_d2i_bio(it, mem, nullptr);
+
+    BIO_free(mem);
+    return res;
+}
+
+extern "C" X509 *X509_load_http(const char *url, BIO *bio, BIO *rbio, int timeout)
+{
+    return (X509 *)simple_get_asn1(url, bio, rbio, timeout,
+        (X509_it()));
+}
+
+extern "C" int X509_REQ_sign(X509_REQ *x, EVP_PKEY *pkey, const EVP_MD *md)
+{
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 143, "X509_REQ_sign"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    x->req_info.enc.modified = 1;
+    return ASN1_item_sign_ex((X509_REQ_INFO_it()), &x->sig_alg, nullptr,
+        x->signature, &x->req_info, nullptr,
+        pkey, md, x->libctx, x->propq);
+}
+
+extern "C" int X509_REQ_sign_ctx(X509_REQ *x, EVP_MD_CTX *ctx)
+{
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 155, "X509_REQ_sign_ctx"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    x->req_info.enc.modified = 1;
+    return ASN1_item_sign_ctx((X509_REQ_INFO_it()),
+        &x->sig_alg, nullptr, x->signature, &x->req_info,
+        ctx);
+}
+
+extern "C" int X509_CRL_sign(X509_CRL *x, EVP_PKEY *pkey, const EVP_MD *md)
+{
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 167, "X509_CRL_sign"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    x->crl.enc.modified = 1;
+    return ASN1_item_sign_ex((X509_CRL_INFO_it()), &x->crl.sig_alg,
+        &x->sig_alg, &x->signature, &x->crl, nullptr,
+        pkey, md, x->libctx, x->propq);
+}
+
+extern "C" int X509_CRL_sign_ctx(X509_CRL *x, EVP_MD_CTX *ctx)
+{
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 179, "X509_CRL_sign_ctx"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    x->crl.enc.modified = 1;
+    return ASN1_item_sign_ctx((X509_CRL_INFO_it()),
+        &x->crl.sig_alg, &x->sig_alg, &x->signature,
+        &x->crl, ctx);
+}
+
+extern "C" X509_CRL *X509_CRL_load_http(const char *url, BIO *bio, BIO *rbio, int timeout)
+{
+    return (X509_CRL *)simple_get_asn1(url, bio, rbio, timeout,
+        (X509_CRL_it()));
+}
+
+extern "C" int X509_ACERT_sign(X509_ACERT *x, EVP_PKEY *pkey, const EVP_MD *md)
+{
+    return ASN1_item_sign_ex((X509_ACERT_INFO_it()), &x->sig_alg,
+        &x->acinfo->signature,
+        &x->signature, x->acinfo, nullptr,
+        pkey, md, nullptr, nullptr);
+}
+
+extern "C" int X509_ACERT_sign_ctx(X509_ACERT *x, EVP_MD_CTX *ctx)
+{
+    return ASN1_item_sign_ctx((X509_ACERT_INFO_it()),
+        &x->sig_alg, &x->acinfo->signature, &x->signature,
+        x->acinfo, ctx);
+}
+
+extern "C" int NETSCAPE_SPKI_sign(NETSCAPE_SPKI *x, EVP_PKEY *pkey, const EVP_MD *md)
+{
+    return ASN1_item_sign_ex((NETSCAPE_SPKAC_it()), &x->sig_algor, nullptr,
+        x->signature, x->spkac, nullptr, pkey, md, nullptr, nullptr);
+}
+
+extern "C" X509 *d2i_X509_fp(FILE *fp, X509 **x509)
+{
+    return (X509*)ASN1_item_d2i_fp((X509_it()), fp, x509);
+}
+
+extern "C" int i2d_X509_fp(FILE *fp, const X509 *x509)
+{
+    return ASN1_item_i2d_fp((X509_it()), fp, x509);
+}
+
+extern "C" X509 *d2i_X509_bio(BIO *bp, X509 **x509)
+{
+    return (X509*)ASN1_item_d2i_bio((X509_it()), bp, x509);
+}
+
+extern "C" int i2d_X509_bio(BIO *bp, const X509 *x509)
+{
+    return ASN1_item_i2d_bio((X509_it()), bp, x509);
+}
+
+extern "C" X509_CRL *d2i_X509_CRL_fp(FILE *fp, X509_CRL **crl)
+{
+    return (X509_CRL*)ASN1_item_d2i_fp((X509_CRL_it()), fp, crl);
+}
+
+extern "C" int i2d_X509_CRL_fp(FILE *fp, const X509_CRL *crl)
+{
+    return ASN1_item_i2d_fp((X509_CRL_it()), fp, crl);
+}
+
+extern "C" X509_CRL *d2i_X509_CRL_bio(BIO *bp, X509_CRL **crl)
+{
+    return (X509_CRL*)ASN1_item_d2i_bio((X509_CRL_it()), bp, crl);
+}
+
+extern "C" int i2d_X509_CRL_bio(BIO *bp, const X509_CRL *crl)
+{
+    return ASN1_item_i2d_bio((X509_CRL_it()), bp, crl);
+}
+
+extern "C" PKCS7 *d2i_PKCS7_fp(FILE *fp, PKCS7 **p7)
+{
+    PKCS7 *ret;
+    OSSL_LIB_CTX *libctx = nullptr;
+    const char *propq = nullptr;
+
+    if (p7 != nullptr && *p7 != nullptr) {
+        libctx = (*p7)->ctx.libctx;
+        propq = (*p7)->ctx.propq;
+    }
+
+    ret = (PKCS7*)ASN1_item_d2i_fp_ex((PKCS7_it()), fp, p7, libctx, propq);
+    if (ret != nullptr)
+        ossl_pkcs7_resolve_libctx(ret);
+    return ret;
+}
+
+extern "C" int i2d_PKCS7_fp(FILE *fp, const PKCS7 *p7)
+{
+    return ASN1_item_i2d_fp((PKCS7_it()), fp, p7);
+}
+
+extern "C" PKCS7 *d2i_PKCS7_bio(BIO *bp, PKCS7 **p7)
+{
+    PKCS7 *ret;
+    OSSL_LIB_CTX *libctx = nullptr;
+    const char *propq = nullptr;
+
+    if (p7 != nullptr && *p7 != nullptr) {
+        libctx = (*p7)->ctx.libctx;
+        propq = (*p7)->ctx.propq;
+    }
+
+    ret = (PKCS7*)ASN1_item_d2i_bio_ex((PKCS7_it()), bp, p7, libctx, propq);
+    if (ret != nullptr)
+        ossl_pkcs7_resolve_libctx(ret);
+    return ret;
+}
+
+extern "C" int i2d_PKCS7_bio(BIO *bp, const PKCS7 *p7)
+{
+    return ASN1_item_i2d_bio((PKCS7_it()), bp, p7);
+}
+
+extern "C" X509_REQ *d2i_X509_REQ_fp(FILE *fp, X509_REQ **req)
+{
+    return (X509_REQ*)ASN1_item_d2i_fp((X509_REQ_it()), fp, req);
+}
+
+extern "C" int i2d_X509_REQ_fp(FILE *fp, const X509_REQ *req)
+{
+    return ASN1_item_i2d_fp((X509_REQ_it()), fp, req);
+}
+
+extern "C" X509_REQ *d2i_X509_REQ_bio(BIO *bp, X509_REQ **req)
+{
+    OSSL_LIB_CTX *libctx = nullptr;
+    const char *propq = nullptr;
+
+    if (req != nullptr && *req != nullptr) {
+        libctx = (*req)->libctx;
+        propq = (*req)->propq;
+    }
+
+    return (X509_REQ*)ASN1_item_d2i_bio_ex((X509_REQ_it()), bp, req, libctx, propq);
+}
+
+extern "C" int i2d_X509_REQ_bio(BIO *bp, const X509_REQ *req)
+{
+    return ASN1_item_i2d_bio((X509_REQ_it()), bp, req);
+}
+
+extern "C" RSA *d2i_RSAPrivateKey_fp(FILE *fp, RSA **rsa)
+{
+    return (RSA*)ASN1_item_d2i_fp((RSAPrivateKey_it()), fp, rsa);
+}
+
+extern "C" int i2d_RSAPrivateKey_fp(FILE *fp, const RSA *rsa)
+{
+    return ASN1_item_i2d_fp((RSAPrivateKey_it()), fp, rsa);
+}
+
+extern "C" RSA *d2i_RSAPublicKey_fp(FILE *fp, RSA **rsa)
+{
+    return (RSA*)ASN1_item_d2i_fp((RSAPublicKey_it()), fp, rsa);
+}
+
+extern "C" RSA *d2i_RSA_PUBKEY_fp(FILE *fp, RSA **rsa)
+{
+    return (RSA*)ASN1_d2i_fp((void *(*)(void))
+                           RSA_new,
+        (void *(*)(void **, const unsigned char **, long))d2i_RSA_PUBKEY, fp,
+        (void **)rsa);
+}
+
+extern "C" int i2d_RSAPublicKey_fp(FILE *fp, const RSA *rsa)
+{
+    return ASN1_item_i2d_fp((RSAPublicKey_it()), fp, rsa);
+}
+
+extern "C" int i2d_RSA_PUBKEY_fp(FILE *fp, const RSA *rsa)
+{
+    return ASN1_i2d_fp((int (*)(const void *, unsigned char **))i2d_RSA_PUBKEY, fp, rsa);
+}
+
+extern "C" RSA *d2i_RSAPrivateKey_bio(BIO *bp, RSA **rsa)
+{
+    return (RSA*)ASN1_item_d2i_bio((RSAPrivateKey_it()), bp, rsa);
+}
+
+extern "C" int i2d_RSAPrivateKey_bio(BIO *bp, const RSA *rsa)
+{
+    return ASN1_item_i2d_bio((RSAPrivateKey_it()), bp, rsa);
+}
+
+extern "C" RSA *d2i_RSAPublicKey_bio(BIO *bp, RSA **rsa)
+{
+    return (RSA*)ASN1_item_d2i_bio((RSAPublicKey_it()), bp, rsa);
+}
+
+extern "C" RSA *d2i_RSA_PUBKEY_bio(BIO *bp, RSA **rsa)
+{
+    return ((RSA *)ASN1_d2i_bio(((void *(*)(void))(1 ? RSA_new : ((RSA * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_RSA_PUBKEY : ((RSA *(*)(RSA **, const unsigned char **, long))0))), bp, ((void **)(1 ? rsa : (RSA **)0))));
+}
+
+extern "C" int i2d_RSAPublicKey_bio(BIO *bp, const RSA *rsa)
+{
+    return ASN1_item_i2d_bio((RSAPublicKey_it()), bp, rsa);
+}
+
+extern "C" int i2d_RSA_PUBKEY_bio(BIO *bp, const RSA *rsa)
+{
+    return (ASN1_i2d_bio(((i2d_of_void *)(1 ? i2d_RSA_PUBKEY : ((int (*)(const RSA *, unsigned char **))0))), bp, ((void *)(1 ? rsa : (const RSA *)0))));
+}
+
+extern "C" DSA *d2i_DSAPrivateKey_fp(FILE *fp, DSA **dsa)
+{
+    return ((DSA *)ASN1_d2i_fp(((void *(*)(void))(1 ? DSA_new : ((DSA * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_DSAPrivateKey : ((DSA *(*)(DSA **, const unsigned char **, long))0))), fp, ((void **)(1 ? dsa : (DSA **)0))));
+}
+
+extern "C" int i2d_DSAPrivateKey_fp(FILE *fp, const DSA *dsa)
+{
+    return (ASN1_i2d_fp(((i2d_of_void *)(1 ? i2d_DSAPrivateKey : ((int (*)(const DSA *, unsigned char **))0))), fp, ((void *)(1 ? dsa : (const DSA *)0))));
+}
+
+extern "C" DSA *d2i_DSA_PUBKEY_fp(FILE *fp, DSA **dsa)
+{
+    return ((DSA *)ASN1_d2i_fp(((void *(*)(void))(1 ? DSA_new : ((DSA * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_DSA_PUBKEY : ((DSA *(*)(DSA **, const unsigned char **, long))0))), fp, ((void **)(1 ? dsa : (DSA **)0))));
+}
+
+extern "C" int i2d_DSA_PUBKEY_fp(FILE *fp, const DSA *dsa)
+{
+    return (ASN1_i2d_fp(((i2d_of_void *)(1 ? i2d_DSA_PUBKEY : ((int (*)(const DSA *, unsigned char **))0))), fp, ((void *)(1 ? dsa : (const DSA *)0))));
+}
+
+extern "C" DSA *d2i_DSAPrivateKey_bio(BIO *bp, DSA **dsa)
+{
+    return ((DSA *)ASN1_d2i_bio(((void *(*)(void))(1 ? DSA_new : ((DSA * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_DSAPrivateKey : ((DSA *(*)(DSA **, const unsigned char **, long))0))), bp, ((void **)(1 ? dsa : (DSA **)0))));
+}
+
+extern "C" int i2d_DSAPrivateKey_bio(BIO *bp, const DSA *dsa)
+{
+    return (ASN1_i2d_bio(((i2d_of_void *)(1 ? i2d_DSAPrivateKey : ((int (*)(const DSA *, unsigned char **))0))), bp, ((void *)(1 ? dsa : (const DSA *)0))));
+}
+
+extern "C" DSA *d2i_DSA_PUBKEY_bio(BIO *bp, DSA **dsa)
+{
+    return ((DSA *)ASN1_d2i_bio(((void *(*)(void))(1 ? DSA_new : ((DSA * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_DSA_PUBKEY : ((DSA *(*)(DSA **, const unsigned char **, long))0))), bp, ((void **)(1 ? dsa : (DSA **)0))));
+}
+
+extern "C" int i2d_DSA_PUBKEY_bio(BIO *bp, const DSA *dsa)
+{
+    return (ASN1_i2d_bio(((i2d_of_void *)(1 ? i2d_DSA_PUBKEY : ((int (*)(const DSA *, unsigned char **))0))), bp, ((void *)(1 ? dsa : (const DSA *)0))));
+}
+
+extern "C" EC_KEY *d2i_EC_PUBKEY_fp(FILE *fp, EC_KEY **eckey)
+{
+    return ((EC_KEY *)ASN1_d2i_fp(((void *(*)(void))(1 ? EC_KEY_new : ((EC_KEY * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_EC_PUBKEY : ((EC_KEY *(*)(EC_KEY **, const unsigned char **, long))0))), fp, ((void **)(1 ? eckey : (EC_KEY **)0))));
+}
+
+extern "C" int i2d_EC_PUBKEY_fp(FILE *fp, const EC_KEY *eckey)
+{
+    return (ASN1_i2d_fp(((i2d_of_void *)(1 ? i2d_EC_PUBKEY : ((int (*)(const EC_KEY *, unsigned char **))0))), fp, ((void *)(1 ? eckey : (const EC_KEY *)0))));
+}
+
+extern "C" EC_KEY *d2i_ECPrivateKey_fp(FILE *fp, EC_KEY **eckey)
+{
+    return ((EC_KEY *)ASN1_d2i_fp(((void *(*)(void))(1 ? EC_KEY_new : ((EC_KEY * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_ECPrivateKey : ((EC_KEY *(*)(EC_KEY **, const unsigned char **, long))0))), fp, ((void **)(1 ? eckey : (EC_KEY **)0))));
+}
+
+extern "C" int i2d_ECPrivateKey_fp(FILE *fp, const EC_KEY *eckey)
+{
+    return (ASN1_i2d_fp(((i2d_of_void *)(1 ? i2d_ECPrivateKey : ((int (*)(const EC_KEY *, unsigned char **))0))), fp, ((void *)(1 ? eckey : (const EC_KEY *)0))));
+}
+
+extern "C" EC_KEY *d2i_EC_PUBKEY_bio(BIO *bp, EC_KEY **eckey)
+{
+    return ((EC_KEY *)ASN1_d2i_bio(((void *(*)(void))(1 ? EC_KEY_new : ((EC_KEY * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_EC_PUBKEY : ((EC_KEY *(*)(EC_KEY **, const unsigned char **, long))0))), bp, ((void **)(1 ? eckey : (EC_KEY **)0))));
+}
+
+extern "C" int i2d_EC_PUBKEY_bio(BIO *bp, const EC_KEY *ecdsa)
+{
+    return (ASN1_i2d_bio(((i2d_of_void *)(1 ? i2d_EC_PUBKEY : ((int (*)(const EC_KEY *, unsigned char **))0))), bp, ((void *)(1 ? ecdsa : (const EC_KEY *)0))));
+}
+
+extern "C" EC_KEY *d2i_ECPrivateKey_bio(BIO *bp, EC_KEY **eckey)
+{
+    return ((EC_KEY *)ASN1_d2i_bio(((void *(*)(void))(1 ? EC_KEY_new : ((EC_KEY * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_ECPrivateKey : ((EC_KEY *(*)(EC_KEY **, const unsigned char **, long))0))), bp, ((void **)(1 ? eckey : (EC_KEY **)0))));
+}
+
+extern "C" int i2d_ECPrivateKey_bio(BIO *bp, const EC_KEY *eckey)
+{
+    return (ASN1_i2d_bio(((i2d_of_void *)(1 ? i2d_ECPrivateKey : ((int (*)(const EC_KEY *, unsigned char **))0))), bp, ((void *)(1 ? eckey : (const EC_KEY *)0))));
+}
+
+extern "C" int X509_pubkey_digest(const X509 *data, const EVP_MD *type,
+               unsigned char *md, unsigned int *len)
+{
+    ASN1_BIT_STRING *key = X509_get0_pubkey_bitstr(data);
+
+    if (key == nullptr)
+        return 0;
+    return EVP_Digest(key->data, key->length, md, len, type, nullptr);
+}
+
+extern "C" int X509_digest(const X509 *cert, const EVP_MD *md, unsigned char *data,
+               unsigned int *len)
+{
+    if (EVP_MD_is_a(md, "SHA1") && (cert->ex_flags & 0x100) != 0
+        && (cert->ex_flags & 0x100000) == 0) {
+        /* Asking for SHA1 and we already computed it. */
+        if (len != nullptr)
+            *len = sizeof(cert->sha1_hash);
+        memcpy(data, cert->sha1_hash, sizeof(cert->sha1_hash));
+        return 1;
+    }
+    return ossl_asn1_item_digest_ex((X509_it()), md, (char *)cert,
+        data, len, cert->libctx, cert->propq);
+}
+
+/* calculate cert digest using the same hash algorithm as in its signature */
+extern "C" ASN1_OCTET_STRING *X509_digest_sig(const X509 *cert,
+    EVP_MD **md_used, int *md_is_fallback)
+{
+    unsigned int len;
+    unsigned char hash[64];
+    int mdnid, pknid;
+    EVP_MD *md = nullptr;
+    const char *md_name;
+    ASN1_OCTET_STRING *new_;
+
+    if (md_used != nullptr)
+        *md_used = nullptr;
+    if (md_is_fallback != nullptr)
+        *md_is_fallback = 0;
+
+    if (cert == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 530, "X509_digest_sig"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+
+    if (!OBJ_find_sigid_algs(X509_get_signature_nid(cert), &mdnid, &pknid)) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 535, "X509_digest_sig"),          ERR_set_error)((11), (144), nullptr);
+        return nullptr;
+    }
+
+    if (mdnid == 0) {
+        if (pknid == 912) {
+            RSA_PSS_PARAMS *pss = ossl_rsa_pss_decode(&cert->sig_alg);
+            const EVP_MD *mgf1md, *mmd = nullptr;
+            int saltlen, trailerfield;
+
+            if (pss == nullptr
+                || !ossl_rsa_pss_get_param_unverified(pss, &mmd, &mgf1md,
+                    &saltlen,
+                    &trailerfield)
+                || mmd == nullptr) {
+                RSA_PSS_PARAMS_free(pss);
+                (ERR_new(),                                                           ERR_set_debug("x_all.c", 551, "X509_digest_sig"),          ERR_set_error)((11), (111), nullptr);
+                return nullptr;
+            }
+            RSA_PSS_PARAMS_free(pss);
+            /* Fetch explicitly and do not fallback */
+            if ((md = EVP_MD_fetch(cert->libctx, EVP_MD_get0_name(mmd),
+                     cert->propq))
+                == nullptr)
+                /* Error code from fetch is sufficient */
+                return nullptr;
+        } else if (pknid != 0) {
+            /* A known algorithm, but without a digest */
+            switch (pknid) {
+            case 1087: /* Follow CMS default given in RFC8419 */
+                md_name = "SHA512";
+            case 1088: /* Follow CMS default given in RFC8419 */
+                md_name = "SHAKE256";
+            default: /* Fall back to SHA-256 */
+                md_name = "SHA256";
+            }
+            if ((md = EVP_MD_fetch(cert->libctx, md_name,
+                     cert->propq))
+                == nullptr)
+                return nullptr;
+            if (md_is_fallback != nullptr)
+                *md_is_fallback = 1;
+        } else {
+            /* A completely unknown algorithm */
+            (ERR_new(),                                                           ERR_set_debug("x_all.c", 582, "X509_digest_sig"),          ERR_set_error)((11), (111), nullptr);
+            return nullptr;
+        }
+    } else if ((md = EVP_MD_fetch(cert->libctx, OBJ_nid2sn(mdnid),
+                    cert->propq))
+            == nullptr
+        && (md = (EVP_MD *)EVP_get_digestbyname(OBJ_nid2sn(mdnid))) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 589, "X509_digest_sig"),          ERR_set_error)((11), (111), nullptr);
+        return nullptr;
+    }
+    if (!X509_digest(cert, md, hash, &len)
+        || (new_ = ASN1_OCTET_STRING_new()) == nullptr)
+        goto err;
+    if (ASN1_OCTET_STRING_set(new_, hash, len)) {
+        if (md_used != nullptr)
+            *md_used = md;
+        else
+            EVP_MD_free(md);
+        return new_;
+    }
+    ASN1_OCTET_STRING_free(new_);
+err:
+    EVP_MD_free(md);
+    return nullptr;
+}
+
+extern "C" int X509_CRL_digest(const X509_CRL *data, const EVP_MD *type,
+               unsigned char *md, unsigned int *len)
+{
+    if (type == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 612, "X509_CRL_digest"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    if (EVP_MD_is_a(type, "SHA1")
+        && (data->flags & 0x100) != 0
+        && (data->flags & 0x100000) == 0) {
+        /* Asking for SHA1; always computed in CRL d2i. */
+        if (len != nullptr)
+            *len = sizeof(data->sha1_hash);
+        memcpy(md, data->sha1_hash, sizeof(data->sha1_hash));
+        return 1;
+    }
+    return ossl_asn1_item_digest_ex((X509_CRL_it()), type, (char *)data,
+        md, len, data->libctx, data->propq);
+}
+
+extern "C" int X509_REQ_digest(const X509_REQ *data, const EVP_MD *type,
+               unsigned char *md, unsigned int *len)
+{
+    return ossl_asn1_item_digest_ex((X509_REQ_it()), type, (char *)data,
+        md, len, data->libctx, data->propq);
+}
+
+extern "C" int X509_NAME_digest(const X509_NAME *data, const EVP_MD *type,
+               unsigned char *md, unsigned int *len)
+{
+    return ASN1_item_digest((X509_NAME_it()), type, (char *)data,
+        md, len);
+}
+
+extern "C" int PKCS7_ISSUER_AND_SERIAL_digest(PKCS7_ISSUER_AND_SERIAL *data,
+               const EVP_MD *type, unsigned char *md,
+               unsigned int *len)
+{
+    return ASN1_item_digest((PKCS7_ISSUER_AND_SERIAL_it()), type,
+        (char *)data, md, len);
+}
+
+extern "C" X509_SIG *d2i_PKCS8_fp(FILE *fp, X509_SIG **p8)
+{
+    return ((X509_SIG *)ASN1_d2i_fp(((void *(*)(void))(1 ? X509_SIG_new : ((X509_SIG * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_X509_SIG : ((X509_SIG *(*)(X509_SIG **, const unsigned char **, long))0))), fp, ((void **)(1 ? p8 : (X509_SIG **)0))));
+}
+
+extern "C" int i2d_PKCS8_fp(FILE *fp, const X509_SIG *p8)
+{
+    return (ASN1_i2d_fp(((i2d_of_void *)(1 ? i2d_X509_SIG : ((int (*)(const X509_SIG *, unsigned char **))0))), fp, ((void *)(1 ? p8 : (const X509_SIG *)0))));
+}
+
+extern "C" X509_SIG *d2i_PKCS8_bio(BIO *bp, X509_SIG **p8)
+{
+    return ((X509_SIG *)ASN1_d2i_bio(((void *(*)(void))(1 ? X509_SIG_new : ((X509_SIG * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_X509_SIG : ((X509_SIG *(*)(X509_SIG **, const unsigned char **, long))0))), bp, ((void **)(1 ? p8 : (X509_SIG **)0))));
+}
+
+extern "C" int i2d_PKCS8_bio(BIO *bp, const X509_SIG *p8)
+{
+    return (ASN1_i2d_bio(((i2d_of_void *)(1 ? i2d_X509_SIG : ((int (*)(const X509_SIG *, unsigned char **))0))), bp, ((void *)(1 ? p8 : (const X509_SIG *)0))));
+}
+
+extern "C" X509_PUBKEY *d2i_X509_PUBKEY_fp(FILE *fp, X509_PUBKEY **xpk)
+{
+    return ((X509_PUBKEY *)ASN1_d2i_fp(((void *(*)(void))(1 ? X509_PUBKEY_new : ((X509_PUBKEY * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_X509_PUBKEY : ((X509_PUBKEY *(*)(X509_PUBKEY **, const unsigned char **, long))0))), fp, ((void **)(1 ? xpk : (X509_PUBKEY **)0))))
+;
+}
+
+extern "C" int i2d_X509_PUBKEY_fp(FILE *fp, const X509_PUBKEY *xpk)
+{
+    return (ASN1_i2d_fp(((i2d_of_void *)(1 ? i2d_X509_PUBKEY : ((int (*)(const X509_PUBKEY *, unsigned char **))0))), fp, ((void *)(1 ? xpk : (const X509_PUBKEY *)0))));
+}
+
+extern "C" X509_PUBKEY *d2i_X509_PUBKEY_bio(BIO *bp, X509_PUBKEY **xpk)
+{
+    return ((X509_PUBKEY *)ASN1_d2i_bio(((void *(*)(void))(1 ? X509_PUBKEY_new : ((X509_PUBKEY * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_X509_PUBKEY : ((X509_PUBKEY *(*)(X509_PUBKEY **, const unsigned char **, long))0))), bp, ((void **)(1 ? xpk : (X509_PUBKEY **)0))))
+;
+}
+
+extern "C" int i2d_X509_PUBKEY_bio(BIO *bp, const X509_PUBKEY *xpk)
+{
+    return (ASN1_i2d_bio(((i2d_of_void *)(1 ? i2d_X509_PUBKEY : ((int (*)(const X509_PUBKEY *, unsigned char **))0))), bp, ((void *)(1 ? xpk : (const X509_PUBKEY *)0))));
+}
+
+extern "C" PKCS8_PRIV_KEY_INFO *d2i_PKCS8_PRIV_KEY_INFO_fp(FILE *fp,
+    PKCS8_PRIV_KEY_INFO **p8inf)
+{
+    return ((PKCS8_PRIV_KEY_INFO *)ASN1_d2i_fp(((void *(*)(void))(1 ? PKCS8_PRIV_KEY_INFO_new : ((PKCS8_PRIV_KEY_INFO * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_PKCS8_PRIV_KEY_INFO : ((PKCS8_PRIV_KEY_INFO *(*)(PKCS8_PRIV_KEY_INFO **, const unsigned char **, long))0))), fp, ((void **)(1 ? p8inf : (PKCS8_PRIV_KEY_INFO **)0))))
+;
+}
+
+extern "C" int i2d_PKCS8_PRIV_KEY_INFO_fp(FILE *fp, const PKCS8_PRIV_KEY_INFO *p8inf)
+{
+    return (ASN1_i2d_fp(((i2d_of_void *)(1 ? i2d_PKCS8_PRIV_KEY_INFO : ((int (*)(const PKCS8_PRIV_KEY_INFO *, unsigned char **))0))), fp, ((void *)(1 ? p8inf : (const PKCS8_PRIV_KEY_INFO *)0))))
+;
+}
+
+extern "C" int i2d_PKCS8PrivateKeyInfo_fp(FILE *fp, const EVP_PKEY *key)
+{
+    PKCS8_PRIV_KEY_INFO *p8inf;
+    int ret;
+
+    p8inf = EVP_PKEY2PKCS8(key);
+    if (p8inf == nullptr)
+        return 0;
+    ret = i2d_PKCS8_PRIV_KEY_INFO_fp(fp, p8inf);
+    PKCS8_PRIV_KEY_INFO_free(p8inf);
+    return ret;
+}
+
+extern "C" int i2d_PrivateKey_fp(FILE *fp, const EVP_PKEY *pkey)
+{
+    return (ASN1_i2d_fp(((i2d_of_void *)(1 ? i2d_PrivateKey : ((int (*)(const EVP_PKEY *, unsigned char **))0))), fp, ((void *)(1 ? pkey : (const EVP_PKEY *)0))));
+}
+
+extern "C" EVP_PKEY *d2i_PrivateKey_fp(FILE *fp, EVP_PKEY **a)
+{
+    return ((EVP_PKEY *)ASN1_d2i_fp(((void *(*)(void))(1 ? EVP_PKEY_new : ((EVP_PKEY * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_AutoPrivateKey : ((EVP_PKEY *(*)(EVP_PKEY **, const unsigned char **, long))0))), fp, ((void **)(1 ? a : (EVP_PKEY **)0))));
+}
+
+extern "C" EVP_PKEY *d2i_PrivateKey_ex_fp(FILE *fp, EVP_PKEY **a, OSSL_LIB_CTX *libctx,
+    const char *propq)
+{
+    BIO *b;
+    void *ret;
+
+    if ((b = BIO_new(BIO_s_file())) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 740, "d2i_PrivateKey_ex_fp"),          ERR_set_error)((11), ((7         | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+    BIO_ctrl(b, 106, 0x00, (char *)(fp));
+    ret = d2i_PrivateKey_ex_bio(b, a, libctx, propq);
+    BIO_free(b);
+    return (EVP_PKEY*)ret;
+}
+
+extern "C" int i2d_PUBKEY_fp(FILE *fp, const EVP_PKEY *pkey)
+{
+    return (ASN1_i2d_fp(((i2d_of_void *)(1 ? i2d_PUBKEY : ((int (*)(const EVP_PKEY *, unsigned char **))0))), fp, ((void *)(1 ? pkey : (const EVP_PKEY *)0))));
+}
+
+extern "C" EVP_PKEY *d2i_PUBKEY_ex_fp(FILE *fp, EVP_PKEY **a, OSSL_LIB_CTX *libctx,
+    const char *propq)
+{
+    BIO *b;
+    void *ret;
+
+    if ((b = BIO_new(BIO_s_file())) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x_all.c", 761, "d2i_PUBKEY_ex_fp"),          ERR_set_error)((11), ((7         | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+    BIO_ctrl(b, 106, 0x00, (char *)(fp));
+    ret = d2i_PUBKEY_ex_bio(b, a, libctx, propq);
+    BIO_free(b);
+    return (EVP_PKEY*)ret;
+}
+
+extern "C" EVP_PKEY *d2i_PUBKEY_fp(FILE *fp, EVP_PKEY **a)
+{
+    return ((EVP_PKEY *)ASN1_d2i_fp(((void *(*)(void))(1 ? EVP_PKEY_new : ((EVP_PKEY * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_PUBKEY : ((EVP_PKEY *(*)(EVP_PKEY **, const unsigned char **, long))0))), fp, ((void **)(1 ? a : (EVP_PKEY **)0))));
+}
+
+extern "C" PKCS8_PRIV_KEY_INFO *d2i_PKCS8_PRIV_KEY_INFO_bio(BIO *bp,
+    PKCS8_PRIV_KEY_INFO **p8inf)
+{
+    return ((PKCS8_PRIV_KEY_INFO *)ASN1_d2i_bio(((void *(*)(void))(1 ? PKCS8_PRIV_KEY_INFO_new : ((PKCS8_PRIV_KEY_INFO * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_PKCS8_PRIV_KEY_INFO : ((PKCS8_PRIV_KEY_INFO *(*)(PKCS8_PRIV_KEY_INFO **, const unsigned char **, long))0))), bp, ((void **)(1 ? p8inf : (PKCS8_PRIV_KEY_INFO **)0))))
+;
+}
+
+extern "C" int i2d_PKCS8_PRIV_KEY_INFO_bio(BIO *bp, const PKCS8_PRIV_KEY_INFO *p8inf)
+{
+    return (ASN1_i2d_bio(((i2d_of_void *)(1 ? i2d_PKCS8_PRIV_KEY_INFO : ((int (*)(const PKCS8_PRIV_KEY_INFO *, unsigned char **))0))), bp, ((void *)(1 ? p8inf : (const PKCS8_PRIV_KEY_INFO *)0))))
+;
+}
+
+extern "C" int i2d_PKCS8PrivateKeyInfo_bio(BIO *bp, const EVP_PKEY *key)
+{
+    PKCS8_PRIV_KEY_INFO *p8inf;
+    int ret;
+
+    p8inf = EVP_PKEY2PKCS8(key);
+    if (p8inf == nullptr)
+        return 0;
+    ret = i2d_PKCS8_PRIV_KEY_INFO_bio(bp, p8inf);
+    PKCS8_PRIV_KEY_INFO_free(p8inf);
+    return ret;
+}
+
+extern "C" int i2d_PrivateKey_bio(BIO *bp, const EVP_PKEY *pkey)
+{
+    return (ASN1_i2d_bio(((i2d_of_void *)(1 ? i2d_PrivateKey : ((int (*)(const EVP_PKEY *, unsigned char **))0))), bp, ((void *)(1 ? pkey : (const EVP_PKEY *)0))));
+}
+
+extern "C" EVP_PKEY *d2i_PrivateKey_bio(BIO *bp, EVP_PKEY **a)
+{
+    return ((EVP_PKEY *)ASN1_d2i_bio(((void *(*)(void))(1 ? EVP_PKEY_new : ((EVP_PKEY * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_AutoPrivateKey : ((EVP_PKEY *(*)(EVP_PKEY **, const unsigned char **, long))0))), bp, ((void **)(1 ? a : (EVP_PKEY **)0))));
+}
+
+extern "C" EVP_PKEY *d2i_PrivateKey_ex_bio(BIO *bp, EVP_PKEY **a, OSSL_LIB_CTX *libctx,
+    const char *propq)
+{
+    BUF_MEM *b = nullptr;
+    const unsigned char *p;
+    void *ret = nullptr;
+    int len;
+
+    len = asn1_d2i_read_bio(bp, &b);
+    if (len < 0)
+        goto err;
+
+    p = (unsigned char *)b->data;
+    ret = d2i_AutoPrivateKey_ex(a, &p, len, libctx, propq);
+err:
+    BUF_MEM_free(b);
+    return (EVP_PKEY*)ret;
+}
+
+extern "C" int i2d_PUBKEY_bio(BIO *bp, const EVP_PKEY *pkey)
+{
+    return (ASN1_i2d_bio(((i2d_of_void *)(1 ? i2d_PUBKEY : ((int (*)(const EVP_PKEY *, unsigned char **))0))), bp, ((void *)(1 ? pkey : (const EVP_PKEY *)0))));
+}
+
+extern "C" EVP_PKEY *d2i_PUBKEY_ex_bio(BIO *bp, EVP_PKEY **a, OSSL_LIB_CTX *libctx,
+    const char *propq)
+{
+    BUF_MEM *b = nullptr;
+    const unsigned char *p;
+    void *ret = nullptr;
+    int len;
+
+    len = asn1_d2i_read_bio(bp, &b);
+    if (len < 0)
+        goto err;
+
+    p = (unsigned char *)b->data;
+    ret = d2i_PUBKEY_ex(a, &p, len, libctx, propq);
+err:
+    BUF_MEM_free(b);
+    return (EVP_PKEY*)ret;
+}
+
+extern "C" EVP_PKEY *d2i_PUBKEY_bio(BIO *bp, EVP_PKEY **a)
+{
+    return ((EVP_PKEY *)ASN1_d2i_bio(((void *(*)(void))(1 ? EVP_PKEY_new : ((EVP_PKEY * (*)(void))0))), ((d2i_of_void *)(1 ? d2i_PUBKEY : ((EVP_PKEY *(*)(EVP_PKEY **, const unsigned char **, long))0))), bp, ((void **)(1 ? a : (EVP_PKEY **)0))));
+}
+
+extern "C" X509_ACERT *d2i_X509_ACERT_fp(FILE *fp, X509_ACERT **acert)
+{
+    return (X509_ACERT*)ASN1_item_d2i_fp((X509_ACERT_it()), fp, acert);
+}
+
+extern "C" int i2d_X509_ACERT_fp(FILE *fp, const X509_ACERT *acert)
+{
+    return ASN1_item_i2d_fp((X509_ACERT_it()), fp, acert);
+}
+
+extern "C" X509_ACERT *d2i_X509_ACERT_bio(BIO *bp, X509_ACERT **acert)
+{
+    return (X509_ACERT*)ASN1_item_d2i_bio((X509_ACERT_it()), bp, acert);
+}
+
+extern "C" int i2d_X509_ACERT_bio(BIO *bp, const X509_ACERT *acert)
+{
+    return ASN1_item_i2d_bio((X509_ACERT_it()), bp, acert);
+}

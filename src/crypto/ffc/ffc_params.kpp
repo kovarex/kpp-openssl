@@ -1,0 +1,309 @@
+/*
+ * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" void ossl_ffc_params_init(FFC_PARAMS *params)
+{
+    memset(params, 0, sizeof(*params));
+    params->pcounter = -1;
+    params->gindex = -1;
+    params->flags = (0x01 | 0x02);
+}
+
+extern "C" void ossl_ffc_params_cleanup(FFC_PARAMS *params)
+{
+    BN_free(params->p);
+    BN_free(params->q);
+    BN_free(params->g);
+    BN_free(params->j);
+    CRYPTO_free(params->seed, "ffc_params.c", 41);
+    ossl_ffc_params_init(params);
+}
+
+extern "C" void ossl_ffc_params_set0_pqg(FFC_PARAMS *d, BIGNUM *p, BIGNUM *q, BIGNUM *g)
+{
+    if (p != nullptr && p != d->p) {
+        BN_free(d->p);
+        d->p = p;
+    }
+    if (q != nullptr && q != d->q) {
+        BN_free(d->q);
+        d->q = q;
+    }
+    if (g != nullptr && g != d->g) {
+        BN_free(d->g);
+        d->g = g;
+    }
+}
+
+extern "C" void ossl_ffc_params_get0_pqg(const FFC_PARAMS *d, const BIGNUM **p,
+    const BIGNUM **q, const BIGNUM **g)
+{
+    if (p != nullptr)
+        *p = d->p;
+    if (q != nullptr)
+        *q = d->q;
+    if (g != nullptr)
+        *g = d->g;
+}
+
+/* j is the 'cofactor' that is optionally output for ASN1. */
+extern "C" void ossl_ffc_params_set0_j(FFC_PARAMS *d, BIGNUM *j)
+{
+    BN_free(d->j);
+    d->j = nullptr;
+    if (j != nullptr)
+        d->j = j;
+}
+
+extern "C" int ossl_ffc_params_set_seed(FFC_PARAMS *params,
+               const unsigned char *seed, size_t seedlen)
+{
+    if (params->seed != nullptr) {
+        if (params->seed == seed)
+            return 1;
+        CRYPTO_free(params->seed, "ffc_params.c", 88);
+    }
+
+    if (seed != nullptr && seedlen > 0) {
+        params->seed = (unsigned char*)CRYPTO_memdup((seed), seedlen, "ffc_params.c", 92);
+        if (params->seed == nullptr)
+            return 0;
+        params->seedlen = seedlen;
+    } else {
+        params->seed = nullptr;
+        params->seedlen = 0;
+    }
+    return 1;
+}
+
+extern "C" void ossl_ffc_params_set_gindex(FFC_PARAMS *params, int index)
+{
+    params->gindex = index;
+}
+
+extern "C" void ossl_ffc_params_set_pcounter(FFC_PARAMS *params, int index)
+{
+    params->pcounter = index;
+}
+
+extern "C" void ossl_ffc_params_set_h(FFC_PARAMS *params, int index)
+{
+    params->h = index;
+}
+
+extern "C" void ossl_ffc_params_set_flags(FFC_PARAMS *params, unsigned int flags)
+{
+    params->flags = flags;
+}
+
+extern "C" void ossl_ffc_params_enable_flags(FFC_PARAMS *params, unsigned int flags,
+    int enable)
+{
+    if (enable)
+        params->flags |= flags;
+    else
+        params->flags &= ~flags;
+}
+
+extern "C" void ossl_ffc_set_digest(FFC_PARAMS *params, const char *alg, const char *props)
+{
+    params->mdname = alg;
+    params->mdprops = props;
+}
+
+extern "C" int ossl_ffc_params_set_validate_params(FFC_PARAMS *params,
+               const unsigned char *seed,
+               size_t seedlen, int counter)
+{
+    if (!ossl_ffc_params_set_seed(params, seed, seedlen))
+        return 0;
+    params->pcounter = counter;
+    return 1;
+}
+
+extern "C" void ossl_ffc_params_get_validate_params(const FFC_PARAMS *params,
+    unsigned char **seed, size_t *seedlen,
+    int *pcounter)
+{
+    if (seed != nullptr)
+        *seed = params->seed;
+    if (seedlen != nullptr)
+        *seedlen = params->seedlen;
+    if (pcounter != nullptr)
+        *pcounter = params->pcounter;
+}
+
+private int ffc_bn_cpy(BIGNUM **dst, const BIGNUM *src)
+{
+    BIGNUM *a;
+
+    /*
+     * If source is read only just copy the pointer, so
+     * we don't have to reallocate it.
+     */
+    if (src == nullptr)
+        a = nullptr;
+    else if (BN_get_flags(src, 0x02)
+        && !BN_get_flags(src, 0x01))
+        a = (BIGNUM *)src;
+    else if ((a = BN_dup(src)) == nullptr)
+        return 0;
+    BN_clear_free(*dst);
+    *dst = a;
+    return 1;
+}
+
+extern "C" int ossl_ffc_params_copy(FFC_PARAMS *dst, const FFC_PARAMS *src)
+{
+    if (!ffc_bn_cpy(&dst->p, src->p)
+        || !ffc_bn_cpy(&dst->g, src->g)
+        || !ffc_bn_cpy(&dst->q, src->q)
+        || !ffc_bn_cpy(&dst->j, src->j)) {
+        ossl_ffc_params_cleanup(dst);
+        return 0;
+    }
+
+    dst->mdname = src->mdname;
+    dst->mdprops = src->mdprops;
+    CRYPTO_free(dst->seed, "ffc_params.c", 192);
+    dst->seedlen = src->seedlen;
+    if (src->seed != nullptr) {
+        dst->seed = (unsigned char*)CRYPTO_memdup((src->seed), src->seedlen, "ffc_params.c", 195);
+        if (dst->seed == nullptr) {
+            ossl_ffc_params_cleanup(dst);
+            return 0;
+        }
+    } else {
+        dst->seed = nullptr;
+    }
+    dst->nid = src->nid;
+    dst->pcounter = src->pcounter;
+    dst->h = src->h;
+    dst->gindex = src->gindex;
+    dst->flags = src->flags;
+    dst->keylength = src->keylength;
+    return 1;
+}
+
+extern "C" int ossl_ffc_params_cmp(const FFC_PARAMS *a, const FFC_PARAMS *b, int ignore_q)
+{
+    return BN_cmp(a->p, b->p) == 0
+        && BN_cmp(a->g, b->g) == 0
+        && (ignore_q || BN_cmp(a->q, b->q) == 0); /* Note: q may be NULL */
+}
+
+extern "C" int ossl_ffc_params_todata(const FFC_PARAMS *ffc, OSSL_PARAM_BLD *bld,
+               OSSL_PARAM *params)
+{
+    int test_flags;
+
+    if (ffc->p != nullptr
+        && !ossl_param_build_set_bn(bld, params, "p", ffc->p))
+        return 0;
+    if (ffc->q != nullptr
+        && !ossl_param_build_set_bn(bld, params, "q", ffc->q))
+        return 0;
+    if (ffc->g != nullptr
+        && !ossl_param_build_set_bn(bld, params, "g", ffc->g))
+        return 0;
+    if (ffc->j != nullptr
+        && !ossl_param_build_set_bn(bld, params, "j",
+            ffc->j))
+        return 0;
+    if (!ossl_param_build_set_int(bld, params, "gindex",
+            ffc->gindex))
+        return 0;
+    if (!ossl_param_build_set_int(bld, params, "pcounter",
+            ffc->pcounter))
+        return 0;
+    if (!ossl_param_build_set_int(bld, params, "hindex", ffc->h))
+        return 0;
+    if (ffc->seed != nullptr
+        && !ossl_param_build_set_octet_string(bld, params,
+            "seed",
+            ffc->seed, ffc->seedlen))
+        return 0;
+    if (ffc->nid != 0) {
+        const DH_NAMED_GROUP *group = ossl_ffc_uid_to_dh_named_group(ffc->nid);
+        const char *name = ossl_ffc_named_group_get_name(group);
+
+        if (name == nullptr
+            || !ossl_param_build_set_utf8_string(bld, params,
+                "group",
+                name))
+            return 0;
+    }
+    test_flags = ((ffc->flags & 0x01) != 0);
+    if (!ossl_param_build_set_int(bld, params,
+            "validate-pq", test_flags))
+        return 0;
+    test_flags = ((ffc->flags & 0x02) != 0);
+    if (!ossl_param_build_set_int(bld, params,
+            "validate-g", test_flags))
+        return 0;
+    test_flags = ((ffc->flags & 0x04) != 0);
+    if (!ossl_param_build_set_int(bld, params,
+            "validate-legacy",
+            test_flags))
+        return 0;
+
+    if (ffc->mdname != nullptr
+        && !ossl_param_build_set_utf8_string(bld, params,
+            "digest",
+            ffc->mdname))
+        return 0;
+    if (ffc->mdprops != nullptr
+        && !ossl_param_build_set_utf8_string(bld, params,
+            "properties",
+            ffc->mdprops))
+        return 0;
+    return 1;
+}
+
+extern "C" int ossl_ffc_params_print(BIO *bp, const FFC_PARAMS *ffc, int indent)
+{
+    if (!ASN1_bn_print(bp, "prime P:", ffc->p, nullptr, indent))
+        goto err;
+    if (!ASN1_bn_print(bp, "generator G:", ffc->g, nullptr, indent))
+        goto err;
+    if (ffc->q != nullptr
+        && !ASN1_bn_print(bp, "subgroup order Q:", ffc->q, nullptr, indent))
+        goto err;
+    if (ffc->j != nullptr
+        && !ASN1_bn_print(bp, "subgroup factor:", ffc->j, nullptr, indent))
+        goto err;
+    if (ffc->seed != nullptr) {
+        size_t i;
+
+        if (!BIO_indent(bp, indent, 128)
+            || BIO_puts(bp, "seed:") <= 0)
+            goto err;
+        for (i = 0; i < ffc->seedlen; i++) {
+            if ((i % 15) == 0) {
+                if (BIO_puts(bp, "\n") <= 0
+                    || !BIO_indent(bp, indent + 4, 128))
+                    goto err;
+            }
+            if (BIO_printf(bp, "%02x%s", ffc->seed[i],
+                    ((i + 1) == ffc->seedlen) ? "" : ":")
+                <= 0)
+                goto err;
+        }
+        if (BIO_write(bp, "\n", 1) <= 0)
+            return 0;
+    }
+    if (ffc->pcounter != -1) {
+        if (!BIO_indent(bp, indent, 128)
+            || BIO_printf(bp, "counter: %d\n", ffc->pcounter) <= 0)
+            goto err;
+    }
+    return 1;
+err:
+    return 0;
+}

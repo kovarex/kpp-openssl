@@ -1,0 +1,282 @@
+/*
+ * Copyright 2006-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * DSA low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+/* DSA pkey context structure */
+
+private typedef struct {
+    /* Parameter gen parameters */
+    int nbits; /* size of p in bits (default: 2048) */
+    int qbits; /* size of q in bits (default: 224) */
+    const EVP_MD *pmd; /* MD for parameter generation */
+    /* Keygen callback info */
+    int gentmp[2];
+    /* message digest */
+    const EVP_MD *md; /* MD for the signature */
+} DSA_PKEY_CTX;
+
+private int pkey_dsa_init(EVP_PKEY_CTX *ctx)
+{
+    DSA_PKEY_CTX *dctx = (DSA_PKEY_CTX*)CRYPTO_malloc(sizeof(*dctx), "dsa_pmeth.c", 40);
+
+    if (dctx == nullptr)
+        return 0;
+    dctx->nbits = 2048;
+    dctx->qbits = 224;
+    dctx->pmd = nullptr;
+    dctx->md = nullptr;
+
+    ctx->data = dctx;
+    ctx->keygen_info = dctx->gentmp;
+    ctx->keygen_info_count = 2;
+
+    return 1;
+}
+
+private int pkey_dsa_copy(EVP_PKEY_CTX *dst, const EVP_PKEY_CTX *src)
+{
+    DSA_PKEY_CTX *dctx, *sctx;
+
+    if (!pkey_dsa_init(dst))
+        return 0;
+    sctx = (DSA_PKEY_CTX*)src->data;
+    dctx = (DSA_PKEY_CTX*)dst->data;
+    dctx->nbits = sctx->nbits;
+    dctx->qbits = sctx->qbits;
+    dctx->pmd = sctx->pmd;
+    dctx->md = sctx->md;
+    return 1;
+}
+
+private void pkey_dsa_cleanup(EVP_PKEY_CTX *ctx)
+{
+    DSA_PKEY_CTX *dctx = (DSA_PKEY_CTX*)ctx->data;
+    CRYPTO_free(dctx, "dsa_pmeth.c", 74);
+}
+
+private int pkey_dsa_sign(EVP_PKEY_CTX *ctx, unsigned char *sig,
+    size_t *siglen, const unsigned char *tbs,
+    size_t tbslen)
+{
+    int ret, md_size;
+    unsigned int sltmp;
+    DSA_PKEY_CTX *dctx = (DSA_PKEY_CTX*)ctx->data;
+    /*
+     * Discard const. Its marked as const because this may be a cached copy of
+     * the "real" key. These calls don't make any modifications that need to
+     * be reflected back in the "original" key.
+     */
+    DSA *dsa = (DSA *)EVP_PKEY_get0_DSA(ctx->pkey);
+
+    if (dctx->md != nullptr) {
+        md_size = EVP_MD_get_size(dctx->md);
+        if (md_size <= 0)
+            return 0;
+        if (tbslen != (size_t)md_size)
+            return 0;
+    }
+
+    ret = DSA_sign(0, tbs, tbslen, sig, &sltmp, dsa);
+
+    if (ret <= 0)
+        return ret;
+    *siglen = sltmp;
+    return 1;
+}
+
+private int pkey_dsa_verify(EVP_PKEY_CTX *ctx,
+    const unsigned char *sig, size_t siglen,
+    const unsigned char *tbs, size_t tbslen)
+{
+    int ret, md_size;
+    DSA_PKEY_CTX *dctx = (DSA_PKEY_CTX*)ctx->data;
+    /*
+     * Discard const. Its marked as const because this may be a cached copy of
+     * the "real" key. These calls don't make any modifications that need to
+     * be reflected back in the "original" key.
+     */
+    DSA *dsa = (DSA *)EVP_PKEY_get0_DSA(ctx->pkey);
+
+    if (dctx->md != nullptr) {
+        md_size = EVP_MD_get_size(dctx->md);
+        if (md_size <= 0)
+            return 0;
+        if (tbslen != (size_t)md_size)
+            return 0;
+    }
+
+    ret = DSA_verify(0, tbs, tbslen, sig, siglen, dsa);
+
+    return ret;
+}
+
+private int pkey_dsa_ctrl(EVP_PKEY_CTX *ctx, int type, int p1, void *p2)
+{
+    DSA_PKEY_CTX *dctx = (DSA_PKEY_CTX*)ctx->data;
+
+    switch (type) {
+    case (0x1000 + 1):
+        if (p1 < 256)
+            return -2;
+        dctx->nbits = p1;
+        return 1;
+
+    case (0x1000 + 2):
+        if (p1 != 160 && p1 != 224 && p1 && p1 != 256)
+            return -2;
+        dctx->qbits = p1;
+        return 1;
+
+    case (0x1000 + 3):
+        if (EVP_MD_get_type((const EVP_MD *)p2) != 64 && EVP_MD_get_type((const EVP_MD *)p2) != 675 && EVP_MD_get_type((const EVP_MD *)p2) != 672) {
+            (ERR_new(),                                                           ERR_set_debug("dsa_pmeth.c", 152, "pkey_dsa_ctrl"),          ERR_set_error)((10), (106), nullptr);
+            return 0;
+        }
+        dctx->pmd = (const EVP_MD*)p2;
+        return 1;
+
+    case 1:
+        if (EVP_MD_get_type((const EVP_MD *)p2) != 64 && EVP_MD_get_type((const EVP_MD *)p2) != 116 && EVP_MD_get_type((const EVP_MD *)p2) != 66 && EVP_MD_get_type((const EVP_MD *)p2) != 675 && EVP_MD_get_type((const EVP_MD *)p2) != 672 && EVP_MD_get_type((const EVP_MD *)p2) != 673 && EVP_MD_get_type((const EVP_MD *)p2) != 674 && EVP_MD_get_type((const EVP_MD *)p2) != 1096 && EVP_MD_get_type((const EVP_MD *)p2) != 1097 && EVP_MD_get_type((const EVP_MD *)p2) != 1098 && EVP_MD_get_type((const EVP_MD *)p2) != 1099) {
+            (ERR_new(),                                                           ERR_set_debug("dsa_pmeth.c", 160, "pkey_dsa_ctrl"),          ERR_set_error)((10), (106), nullptr);
+            return 0;
+        }
+        dctx->md = (const EVP_MD*)p2;
+        return 1;
+
+    case 13:
+        *(const EVP_MD **)p2 = dctx->md;
+        return 1;
+
+    case 7, 5, 11:
+        return 1;
+
+    case 2:
+        (ERR_new(),                                                           ERR_set_debug("dsa_pmeth.c", 176, "pkey_dsa_ctrl"),          ERR_set_error)((10), (150), nullptr);
+        return -2;
+    default:
+        return -2;
+    }
+}
+
+private int pkey_dsa_ctrl_str(EVP_PKEY_CTX *ctx,
+    const char *type, const char *value)
+{
+    if (strcmp(type, "dsa_paramgen_bits") == 0) {
+        int nbits;
+        nbits = atoi(value);
+        return EVP_PKEY_CTX_set_dsa_paramgen_bits(ctx, nbits);
+    }
+    if (strcmp(type, "dsa_paramgen_q_bits") == 0) {
+        int qbits = atoi(value);
+        return EVP_PKEY_CTX_set_dsa_paramgen_q_bits(ctx, qbits);
+    }
+    if (strcmp(type, "dsa_paramgen_md") == 0) {
+        const EVP_MD *md = EVP_get_digestbyname(value);
+
+        if (md == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("dsa_pmeth.c", 199, "pkey_dsa_ctrl_str"),          ERR_set_error)((10), (106), nullptr);
+            return 0;
+        }
+        return EVP_PKEY_CTX_set_dsa_paramgen_md(ctx, md);
+    }
+    return -2;
+}
+
+private int pkey_dsa_paramgen(EVP_PKEY_CTX *ctx, EVP_PKEY *pkey)
+{
+    DSA *dsa = nullptr;
+    DSA_PKEY_CTX *dctx = (DSA_PKEY_CTX*)ctx->data;
+    BN_GENCB *pcb;
+    int ret, res;
+
+    if (ctx->pkey_gencb) {
+        pcb = BN_GENCB_new();
+        if (pcb == nullptr)
+            return 0;
+        evp_pkey_set_cb_translate(pcb, ctx);
+    } else
+        pcb = nullptr;
+    dsa = DSA_new();
+    if (dsa == nullptr) {
+        BN_GENCB_free(pcb);
+        return 0;
+    }
+    if (dctx->md != nullptr)
+        ossl_ffc_set_digest(&dsa->params, EVP_MD_get0_name(dctx->md), nullptr);
+
+    ret = ossl_ffc_params_FIPS186_4_generate(nullptr, &dsa->params,
+        0, dctx->nbits,
+        dctx->qbits, &res, pcb);
+    BN_GENCB_free(pcb);
+    if (ret > 0)
+        EVP_PKEY_assign((pkey), 116, (dsa));
+    else
+        DSA_free(dsa);
+    return ret;
+}
+
+private int pkey_dsa_keygen(EVP_PKEY_CTX *ctx, EVP_PKEY *pkey)
+{
+    DSA *dsa = nullptr;
+
+    if (ctx->pkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_pmeth.c", 245, "pkey_dsa_keygen"),          ERR_set_error)((10), (107), nullptr);
+        return 0;
+    }
+    dsa = DSA_new();
+    if (dsa == nullptr)
+        return 0;
+    EVP_PKEY_assign((pkey), 116, (dsa));
+    /* Note: if error return, pkey is freed by parent routine */
+    if (!EVP_PKEY_copy_parameters(pkey, ctx->pkey))
+        return 0;
+    return DSA_generate_key((DSA *)EVP_PKEY_get0_DSA(pkey));
+}
+
+private const EVP_PKEY_METHOD dsa_pkey_meth = {
+    116,
+    2,
+    pkey_dsa_init,
+    pkey_dsa_copy,
+    pkey_dsa_cleanup,
+
+    nullptr,
+    pkey_dsa_paramgen,
+
+    nullptr,
+    pkey_dsa_keygen,
+
+    nullptr,
+    pkey_dsa_sign,
+
+    nullptr,
+    pkey_dsa_verify,
+
+    nullptr, nullptr,
+
+    nullptr, nullptr, nullptr, nullptr,
+
+    nullptr, nullptr,
+
+    nullptr, nullptr,
+
+    nullptr, nullptr,
+
+    pkey_dsa_ctrl,
+    pkey_dsa_ctrl_str
+};
+
+extern "C" const EVP_PKEY_METHOD *ossl_dsa_pkey_method(void)
+{
+    return &dsa_pkey_meth;
+}

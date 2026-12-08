@@ -1,0 +1,612 @@
+/*
+ * Copyright 2022 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+// macro written out at its uses: OSSL_QUIC_RECORD_SHARED_H
+
+/*
+ * QUIC Record Layer EL Management Utilities
+ * =========================================
+ *
+ * This defines a structure for managing the cryptographic state at a given
+ * encryption level, as this functionality is shared between QRX and QTX. For
+ * QRL use only.
+ */
+
+/*
+ * States an EL can be in. The Updating and Cooldown states are used by RX only;
+ * a TX EL in the Provisioned state is always in the Normal substate.
+ *
+ * Key material is available if in the Provisioned state.
+ */
+
+typedef struct ossl_qrl_enc_level_st {
+    /*
+     * Cryptographic context used to apply and remove header protection from
+     * packet headers.
+     */
+    QUIC_HDR_PROTECTOR hpr;
+
+    /* Hash function used for key derivation. */
+    EVP_MD *md;
+
+    /* Context used for packet body ciphering. One for each keyslot. */
+    EVP_CIPHER_CTX *cctx[2];
+
+    OSSL_LIB_CTX *libctx;
+    const char *propq;
+
+    /*
+     * Key epoch, essentially the number of times we have done a key update.
+     *
+     * The least significant bit of this is therefore by definition the current
+     * Key Phase bit value.
+     */
+    uint64_t key_epoch;
+
+    /* Usage counter. The caller maintains this. Used by TX side only. */
+    uint64_t op_count;
+
+    /* QRL_SUITE_* value. */
+    uint32_t suite_id;
+
+    /* Length of authentication tag. */
+    uint32_t tag_len;
+
+    /* Current EL state. */
+    unsigned char state; /* QRL_EL_STATE_* */
+
+    /* 1 if for TX, else RX. Initialised when secret provided. */
+    unsigned char is_tx;
+
+    /* IV used to construct nonces used for AEAD packet body ciphering. */
+    unsigned char iv[2][16];
+
+    /*
+     * Secret for next key epoch.
+     */
+    unsigned char ku[64];
+} OSSL_QRL_ENC_LEVEL;
+
+typedef struct ossl_qrl_enc_level_set_st {
+    OSSL_QRL_ENC_LEVEL el[QUIC_ENC_LEVEL_NUM];
+} OSSL_QRL_ENC_LEVEL_SET;
+
+/*
+ * Returns 1 if we have key material for a given encryption level (that is, if
+ * we are in the PROVISIONED state), 0 if we do not yet have material (we are in
+ * the UNPROVISIONED state) and -1 if the EL is discarded (we are in the
+ * DISCARDED state).
+ */
+
+/*
+ * Returns EL in a set. If enc_level is not a valid QUIC_ENC_LEVEL_* value,
+ * returns NULL. If require_prov is 1, returns NULL if the EL is not in
+ * the PROVISIONED state; otherwise, the returned EL may be in any state.
+ */
+
+/* Provide secret to an EL. md may be NULL. */
+
+/*
+ * Returns 1 if the given keyslot index is currently valid for a given EL and EL
+ * state.
+ */
+
+/* Perform a key update. Transitions from PROV_NORMAL to PROV_UPDATING. */
+
+/* Transitions from PROV_UPDATING to PROV_COOLDOWN. */
+
+/*
+ * Transitions from PROV_COOLDOWN to PROV_NORMAL. (If in PROV_UPDATING,
+ * auto-transitions to PROV_COOLDOWN first.)
+ */
+
+/*
+ * Discard an EL. No secret can be provided for the EL ever again.
+ */
+
+/* Constants used for key derivation in QUIC v1. */
+private const unsigned char quic_v1_iv_label[] = {
+    0x71, 0x75, 0x69, 0x63, 0x20, 0x69, 0x76 /* "quic iv" */
+};
+private const unsigned char quic_v1_key_label[] = {
+    0x71, 0x75, 0x69, 0x63, 0x20, 0x6b, 0x65, 0x79 /* "quic key" */
+};
+private const unsigned char quic_v1_hp_label[] = {
+    0x71, 0x75, 0x69, 0x63, 0x20, 0x68, 0x70 /* "quic hp" */
+};
+private const unsigned char quic_v1_ku_label[] = {
+    0x71, 0x75, 0x69, 0x63, 0x20, 0x6b, 0x75 /* "quic ku" */
+};
+
+extern "C" OSSL_QRL_ENC_LEVEL *ossl_qrl_enc_level_set_get(OSSL_QRL_ENC_LEVEL_SET *els,
+    uint32_t enc_level,
+    int require_prov)
+{
+    OSSL_QRL_ENC_LEVEL *el;
+
+    if (!__builtin_expect(!!((enc_level < QUIC_ENC_LEVEL_NUM) != 0), 1))
+        return nullptr;
+
+    el = &els->el[enc_level];
+
+    if (require_prov)
+        switch (el->state) {
+        case 1, 2, 3:
+        default:
+            return nullptr;
+        }
+
+    return el;
+}
+
+extern "C" int ossl_qrl_enc_level_set_have_el(OSSL_QRL_ENC_LEVEL_SET *els,
+               uint32_t enc_level)
+{
+    OSSL_QRL_ENC_LEVEL *el = ossl_qrl_enc_level_set_get(els, enc_level, 0);
+
+    switch (el->state) {
+    case 0:
+        return 0;
+    case 1, 2, 3:
+        return 1;
+    default:
+        fallthrough;
+    case 4:
+        return -1;
+    }
+}
+
+extern "C" int ossl_qrl_enc_level_set_has_keyslot(OSSL_QRL_ENC_LEVEL_SET *els,
+               uint32_t enc_level,
+               unsigned char tgt_state,
+               size_t keyslot)
+{
+    OSSL_QRL_ENC_LEVEL *el = ossl_qrl_enc_level_set_get(els, enc_level, 0);
+
+    if (!__builtin_expect(!!((el != nullptr && keyslot < 2) != 0), 1))
+        return 0;
+
+    switch (tgt_state) {
+    case 1, 2:
+        return enc_level == QUIC_ENC_LEVEL_1RTT || keyslot == 0;
+    case 3:
+        assert(enc_level == QUIC_ENC_LEVEL_1RTT);
+        return keyslot == (el->key_epoch & 1);
+    default:
+        return 0;
+    }
+}
+
+private void el_teardown_keyslot(OSSL_QRL_ENC_LEVEL_SET *els,
+    uint32_t enc_level,
+    size_t keyslot)
+{
+    OSSL_QRL_ENC_LEVEL *el = ossl_qrl_enc_level_set_get(els, enc_level, 0);
+
+    if (el->cctx[keyslot] != nullptr) {
+        EVP_CIPHER_CTX_free(el->cctx[keyslot]);
+        el->cctx[keyslot] = nullptr;
+    }
+
+    OPENSSL_cleanse(el->iv[keyslot], sizeof(el->iv[keyslot]));
+}
+
+private int el_build_keyslot(OSSL_QRL_ENC_LEVEL *el,
+    const unsigned char *secret, size_t secret_len,
+    EVP_CIPHER_CTX **out_cctx, unsigned char *out_iv, size_t *out_iv_len)
+{
+    unsigned char key[64];
+    size_t key_len = 0, iv_len = 0;
+    const char *cipher_name = nullptr;
+    EVP_CIPHER *cipher = nullptr;
+    EVP_CIPHER_CTX *cctx = nullptr;
+
+    *out_cctx = nullptr;
+    *out_iv_len = 0;
+
+    cipher_name = ossl_qrl_get_suite_cipher_name(el->suite_id);
+    iv_len = ossl_qrl_get_suite_cipher_iv_len(el->suite_id);
+    key_len = ossl_qrl_get_suite_cipher_key_len(el->suite_id);
+    if (cipher_name == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 115, "el_build_keyslot"),          ERR_set_error)((20), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (secret_len != ossl_qrl_get_suite_secret_len(el->suite_id)
+        || secret_len > 64) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 121, "el_build_keyslot"),          ERR_set_error)((20), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    /* Derive "quic iv" into caller's buffer. */
+    if (!tls13_hkdf_expand_ex(el->libctx, el->propq, el->md, secret,
+            quic_v1_iv_label, sizeof(quic_v1_iv_label), nullptr, 0,
+            out_iv, iv_len, 1))
+        goto err;
+
+    /* Derive "quic key" into local. */
+    if (!tls13_hkdf_expand_ex(el->libctx, el->propq, el->md, secret,
+            quic_v1_key_label, sizeof(quic_v1_key_label), nullptr, 0,
+            key, key_len, 1))
+        goto err;
+
+    /* Create and initialise cipher context. */
+    if ((cipher = EVP_CIPHER_fetch(el->libctx, cipher_name, el->propq)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 139, "el_build_keyslot"),          ERR_set_error)((20), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if ((cctx = EVP_CIPHER_CTX_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 144, "el_build_keyslot"),          ERR_set_error)((20), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (!__builtin_expect(!!((iv_len == (size_t)EVP_CIPHER_get_iv_length(cipher)) != 0), 1)
+        || !__builtin_expect(!!((key_len == (size_t)EVP_CIPHER_get_key_length(cipher)) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 150, "el_build_keyslot"),          ERR_set_error)((20), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    /* IV will be changed on RX/TX so we don't need to use a real value here. */
+    if (!EVP_CipherInit_ex(cctx, cipher, nullptr, key, out_iv, 0)) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 156, "el_build_keyslot"),          ERR_set_error)((20), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    *out_cctx = cctx;
+    *out_iv_len = iv_len;
+
+    /* Zeroize intermediate keys. */
+    OPENSSL_cleanse(key, sizeof(key));
+    EVP_CIPHER_free(cipher);
+    return 1;
+
+err:
+    EVP_CIPHER_CTX_free(cctx);
+    EVP_CIPHER_free(cipher);
+    OPENSSL_cleanse(key, sizeof(key));
+    OPENSSL_cleanse(out_iv, iv_len);
+    return 0;
+}
+
+private void el_install_keyslot(OSSL_QRL_ENC_LEVEL *el, size_t keyslot,
+    EVP_CIPHER_CTX *new_cctx, const unsigned char *new_iv, size_t new_iv_len)
+{
+    assert(el->cctx[keyslot] == nullptr);
+    assert(new_iv_len <= sizeof(el->iv[keyslot]));
+
+    el->cctx[keyslot] = new_cctx;
+    memcpy(el->iv[keyslot], new_iv, new_iv_len);
+}
+
+private int el_setup_keyslot(OSSL_QRL_ENC_LEVEL_SET *els, uint32_t enc_level,
+    unsigned char tgt_state, size_t keyslot, const unsigned char *secret,
+    size_t secret_len)
+{
+    OSSL_QRL_ENC_LEVEL *el = ossl_qrl_enc_level_set_get(els, enc_level, 0);
+    EVP_CIPHER_CTX *new_cctx = nullptr;
+    unsigned char new_iv[16];
+    size_t new_iv_len = 16;
+
+    if (!__builtin_expect(!!((el != nullptr
+            && ossl_qrl_enc_level_set_has_keyslot(els, enc_level,
+                tgt_state, keyslot)) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 198, "el_setup_keyslot"),          ERR_set_error)((20), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    if (!el_build_keyslot(el, secret, secret_len, &new_cctx, new_iv,
+            &new_iv_len))
+        return 0;
+
+    el_install_keyslot(el, keyslot, new_cctx, new_iv, new_iv_len);
+
+    OPENSSL_cleanse(new_iv, sizeof(new_iv));
+    return 1;
+}
+
+extern "C" int ossl_qrl_enc_level_set_provide_secret(OSSL_QRL_ENC_LEVEL_SET *els,
+               OSSL_LIB_CTX *libctx,
+               const char *propq,
+               uint32_t enc_level,
+               uint32_t suite_id,
+               EVP_MD *md,
+               const unsigned char *secret,
+               size_t secret_len,
+               unsigned char init_key_phase_bit,
+               int is_tx)
+{
+    OSSL_QRL_ENC_LEVEL *el = ossl_qrl_enc_level_set_get(els, enc_level, 0);
+    unsigned char ku_key[64], hpr_key[64];
+    int have_ks0 = 0, have_ks1 = 0, own_md = 0;
+    const char *md_name = ossl_qrl_get_suite_md_name(suite_id);
+    size_t hpr_key_len, init_keyslot;
+
+    if (el == nullptr
+        || md_name == nullptr
+        || init_key_phase_bit > 1 || is_tx < 0 || is_tx > 1
+        || (init_key_phase_bit > 0 && enc_level != QUIC_ENC_LEVEL_1RTT)) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 233, "ossl_qrl_enc_level_set_provide_secret"),          ERR_set_error)((20), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    if (enc_level == QUIC_ENC_LEVEL_INITIAL
+        && el->state == 1) {
+        /*
+         * Sometimes the INITIAL EL needs to be reprovisioned, namely if a
+         * connection retry occurs. Exceptionally, if the caller wants to
+         * reprovision the INITIAL EL, tear it down as usual and then override
+         * the state so it can be provisioned again.
+         */
+        ossl_qrl_enc_level_set_discard(els, enc_level);
+        el->state = 0;
+    }
+
+    if (el->state != 0) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 250, "ossl_qrl_enc_level_set_provide_secret"),          ERR_set_error)((20), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    init_keyslot = is_tx ? 0 : init_key_phase_bit;
+    hpr_key_len = ossl_qrl_get_suite_hdr_prot_key_len(suite_id);
+    if (hpr_key_len == 0) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 257, "ossl_qrl_enc_level_set_provide_secret"),          ERR_set_error)((20), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (md == nullptr) {
+        md = EVP_MD_fetch(libctx, md_name, propq);
+        if (md == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 264, "ossl_qrl_enc_level_set_provide_secret"),          ERR_set_error)((20), ((6         | (0x2 << 18L))), nullptr);
+            return 0;
+        }
+
+        own_md = 1;
+    }
+
+    el->libctx = libctx;
+    el->propq = propq;
+    el->md = md;
+    el->suite_id = suite_id;
+    el->tag_len = ossl_qrl_get_suite_cipher_tag_len(suite_id);
+    el->op_count = 0;
+    el->key_epoch = (uint64_t)init_key_phase_bit;
+    el->is_tx = (unsigned char)is_tx;
+
+    /* Derive "quic hp" key. */
+    if (!tls13_hkdf_expand_ex(libctx, propq,
+            md,
+            secret,
+            quic_v1_hp_label,
+            sizeof(quic_v1_hp_label),
+            nullptr, 0,
+            hpr_key, hpr_key_len, 1))
+        goto err;
+
+    /* Setup KS0 (or KS1 if init_key_phase_bit), our initial keyslot. */
+    if (!el_setup_keyslot(els, enc_level, 1,
+            init_keyslot, secret, secret_len))
+        goto err;
+
+    have_ks0 = 1;
+
+    if (enc_level == QUIC_ENC_LEVEL_1RTT) {
+        /* Derive "quic ku" key (the epoch 1 secret). */
+        if (!tls13_hkdf_expand_ex(libctx, propq,
+                md,
+                secret,
+                quic_v1_ku_label,
+                sizeof(quic_v1_ku_label),
+                nullptr, 0,
+                is_tx ? el->ku : ku_key, secret_len, 1))
+            goto err;
+
+        if (!is_tx) {
+            /* Setup KS1 (or KS0 if init_key_phase_bit), our next keyslot. */
+            if (!el_setup_keyslot(els, enc_level, 1,
+                    !init_keyslot, ku_key, secret_len))
+                goto err;
+
+            have_ks1 = 1;
+
+            /* Derive NEXT "quic ku" key (the epoch 2 secret). */
+            if (!tls13_hkdf_expand_ex(libctx, propq,
+                    md,
+                    ku_key,
+                    quic_v1_ku_label,
+                    sizeof(quic_v1_ku_label),
+                    nullptr, 0,
+                    el->ku, secret_len, 1))
+                goto err;
+        }
+    }
+
+    /* Setup header protection context. */
+    if (!ossl_quic_hdr_protector_init(&el->hpr,
+            libctx, propq,
+            ossl_qrl_get_suite_hdr_prot_cipher_id(suite_id),
+            hpr_key, hpr_key_len))
+        goto err;
+
+    /*
+     * We are now provisioned: KS0 has our current key (for key epoch 0), KS1
+     * has our next key (for key epoch 1, in the case of the 1-RTT EL only), and
+     * el->ku has the secret which will be used to generate keys for key epoch
+     * 2.
+     */
+    OPENSSL_cleanse(hpr_key, sizeof(hpr_key));
+    OPENSSL_cleanse(ku_key, sizeof(ku_key));
+    el->state = 1;
+    return 1;
+
+err:
+    el->suite_id = 0;
+    el->md = nullptr;
+    OPENSSL_cleanse(hpr_key, sizeof(hpr_key));
+    OPENSSL_cleanse(ku_key, sizeof(ku_key));
+    OPENSSL_cleanse(el->ku, sizeof(el->ku));
+    if (have_ks0)
+        el_teardown_keyslot(els, enc_level, init_keyslot);
+    if (have_ks1)
+        el_teardown_keyslot(els, enc_level, !init_keyslot);
+    if (own_md)
+        EVP_MD_free(md);
+    return 0;
+}
+
+extern "C" int ossl_qrl_enc_level_set_key_update(OSSL_QRL_ENC_LEVEL_SET *els,
+               uint32_t enc_level)
+{
+    OSSL_QRL_ENC_LEVEL *el = ossl_qrl_enc_level_set_get(els, enc_level, 0);
+    EVP_CIPHER_CTX *new_cctx = nullptr;
+    unsigned char new_iv[16];
+    size_t new_iv_len = 16;
+    size_t secret_len;
+    unsigned char new_ku[64];
+
+    if (el == nullptr || !__builtin_expect(!!((enc_level == QUIC_ENC_LEVEL_1RTT) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 372, "ossl_qrl_enc_level_set_key_update"),          ERR_set_error)((20), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    if (el->state != 1) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 377, "ossl_qrl_enc_level_set_key_update"),          ERR_set_error)((20), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (!el->is_tx) {
+        /*
+         * We already have the key for the next epoch, so just move to using it.
+         */
+        ++el->key_epoch;
+        el->state = 2;
+        return 1;
+    }
+
+    /*
+     * TX case. For the TX side we use only keyslot 0; it replaces the old key
+     * immediately.
+     */
+    secret_len = ossl_qrl_get_suite_secret_len(el->suite_id);
+
+    /* Derive NEXT "quic ku" key (the epoch n+1 secret). */
+    if (!tls13_hkdf_expand_ex(el->libctx, el->propq,
+            el->md, el->ku,
+            quic_v1_ku_label,
+            sizeof(quic_v1_ku_label),
+            nullptr, 0,
+            new_ku, secret_len, 1))
+        return 0;
+
+    /* Build new keyslot first so if it fails, teardown is not done. */
+    if (!el_build_keyslot(el, el->ku, secret_len, &new_cctx, new_iv,
+            &new_iv_len))
+        return 0;
+
+    el_teardown_keyslot(els, enc_level, 0);
+    el_install_keyslot(el, 0, new_cctx, new_iv, new_iv_len);
+    OPENSSL_cleanse(new_iv, sizeof(new_iv));
+
+    ++el->key_epoch;
+    el->op_count = 0;
+    memcpy(el->ku, new_ku, secret_len);
+    /* Remain in PROV_NORMAL state */
+    return 1;
+}
+
+/* Transitions from PROV_UPDATING to PROV_COOLDOWN. */
+extern "C" int ossl_qrl_enc_level_set_key_update_done(OSSL_QRL_ENC_LEVEL_SET *els,
+               uint32_t enc_level)
+{
+    OSSL_QRL_ENC_LEVEL *el = ossl_qrl_enc_level_set_get(els, enc_level, 0);
+
+    if (el == nullptr || !__builtin_expect(!!((enc_level == QUIC_ENC_LEVEL_1RTT) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 428, "ossl_qrl_enc_level_set_key_update_done"),          ERR_set_error)((20), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    /* No new key yet, but erase key material to aid PFS. */
+    el_teardown_keyslot(els, enc_level, ~el->key_epoch & 1);
+    el->state = 3;
+    return 1;
+}
+
+/*
+ * Transitions from PROV_COOLDOWN to PROV_NORMAL. (If in PROV_UPDATING,
+ * auto-transitions to PROV_COOLDOWN first.)
+ */
+extern "C" int ossl_qrl_enc_level_set_key_cooldown_done(OSSL_QRL_ENC_LEVEL_SET *els,
+               uint32_t enc_level)
+{
+    OSSL_QRL_ENC_LEVEL *el = ossl_qrl_enc_level_set_get(els, enc_level, 0);
+    size_t secret_len;
+    unsigned char new_ku[64];
+
+    if (el == nullptr || !__builtin_expect(!!((enc_level == QUIC_ENC_LEVEL_1RTT) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 450, "ossl_qrl_enc_level_set_key_cooldown_done"),          ERR_set_error)((20), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    if (el->state == 2
+        && !ossl_qrl_enc_level_set_key_update_done(els, enc_level)) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 456, "ossl_qrl_enc_level_set_key_cooldown_done"),          ERR_set_error)((20), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (el->state != 3) {
+        (ERR_new(),                                                           ERR_set_debug("quic_record_shared.c", 461, "ossl_qrl_enc_level_set_key_cooldown_done"),          ERR_set_error)((20), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    secret_len = ossl_qrl_get_suite_secret_len(el->suite_id);
+
+    if (!el_setup_keyslot(els, enc_level, 1,
+            ~el->key_epoch & 1, el->ku, secret_len))
+        return 0;
+
+    /* Derive NEXT "quic ku" key (the epoch n+1 secret). */
+    if (!tls13_hkdf_expand_ex(el->libctx, el->propq,
+            el->md,
+            el->ku,
+            quic_v1_ku_label,
+            sizeof(quic_v1_ku_label),
+            nullptr, 0,
+            new_ku, secret_len, 1)) {
+        el_teardown_keyslot(els, enc_level, ~el->key_epoch & 1);
+        return 0;
+    }
+
+    memcpy(el->ku, new_ku, secret_len);
+    el->state = 1;
+    return 1;
+}
+
+/*
+ * Discards keying material for a given encryption level. Transitions from any
+ * state to DISCARDED.
+ */
+extern "C" void ossl_qrl_enc_level_set_discard(OSSL_QRL_ENC_LEVEL_SET *els,
+    uint32_t enc_level)
+{
+    OSSL_QRL_ENC_LEVEL *el = ossl_qrl_enc_level_set_get(els, enc_level, 0);
+
+    if (el == nullptr || el->state == 4)
+        return;
+
+    if (ossl_qrl_enc_level_set_have_el(els, enc_level) == 1) {
+        ossl_quic_hdr_protector_cleanup(&el->hpr);
+
+        el_teardown_keyslot(els, enc_level, 0);
+        el_teardown_keyslot(els, enc_level, 1);
+    }
+
+    EVP_MD_free(el->md);
+    el->md = nullptr;
+    el->state = 4;
+}

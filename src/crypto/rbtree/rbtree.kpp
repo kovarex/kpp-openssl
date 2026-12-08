@@ -1,0 +1,534 @@
+/*
+ * Copyright 2026 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright (c) 2016 David Gwynne <david@gwynne.id.au>
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * The code here comes from David Gwynne <david@gwynne.id.au>. The original
+ * version can be found:
+ *    https://github.com/dgwynne/data-structures/
+ * file bst.h. The same code is also part of OpenBSD OS where it is shipped
+ * under BSD license.
+ *
+ * David Gwynne agrees to include modified version to OpenSSL and ship it
+ * under OpenSSL Apache 2.0 license.
+ */
+
+private const auto OSSL_RBT_BLACK = 0;
+private const auto OSSL_RBT_RED = 1;
+
+private struct ossl_rbt_entry *
+rbt_n2e(const struct ossl_rbt_type *t, void *node)
+{
+    uintptr_t addr = (uintptr_t)node;
+
+    return (struct ossl_rbt_entry *)(addr + t->t_offset);
+}
+
+private void *
+rbt_e2n(const struct ossl_rbt_type *t, struct ossl_rbt_entry *rbe)
+{
+    uintptr_t addr = (uintptr_t)rbe;
+
+    return (void *)(addr - t->t_offset);
+}
+
+private void
+rbe_set(struct ossl_rbt_entry *rbe, struct ossl_rbt_entry *parent)
+{
+    (rbe)->rb_parent = parent;
+    (rbe)->rb_left = (rbe)->rb_right = nullptr;
+    (rbe)->rb_color = OSSL_RBT_RED;
+}
+
+private void
+rbe_set_blackred(struct ossl_rbt_entry *black, struct ossl_rbt_entry *red)
+{
+    (black)->rb_color = OSSL_RBT_BLACK;
+    (red)->rb_color = OSSL_RBT_RED;
+}
+
+private void
+rbe_rotate_left(struct ossl_rbt_tree *rbt, struct ossl_rbt_entry *rbe)
+{
+    struct ossl_rbt_entry *parent;
+    struct ossl_rbt_entry *tmp;
+
+    tmp = (rbe)->rb_right;
+    (rbe)->rb_right = (tmp)->rb_left;
+    if ((rbe)->rb_right != nullptr)
+        ((tmp)->rb_left)->rb_parent = rbe;
+
+    parent = (rbe)->rb_parent;
+    (tmp)->rb_parent = parent;
+    if (parent != nullptr) {
+        if (rbe == (parent)->rb_left)
+            (parent)->rb_left = tmp;
+        else
+            (parent)->rb_right = tmp;
+    } else
+        (rbt)->rb_root = tmp;
+
+    (tmp)->rb_left = rbe;
+    (rbe)->rb_parent = tmp;
+}
+
+private void
+rbe_rotate_right(struct ossl_rbt_tree *rbt, struct ossl_rbt_entry *rbe)
+{
+    struct ossl_rbt_entry *parent;
+    struct ossl_rbt_entry *tmp;
+
+    tmp = (rbe)->rb_left;
+    (rbe)->rb_left = (tmp)->rb_right;
+    if ((rbe)->rb_left != nullptr)
+        ((tmp)->rb_right)->rb_parent = rbe;
+
+    parent = (rbe)->rb_parent;
+    (tmp)->rb_parent = parent;
+    if (parent != nullptr) {
+        if (rbe == (parent)->rb_left)
+            (parent)->rb_left = tmp;
+        else
+            (parent)->rb_right = tmp;
+    } else
+        (rbt)->rb_root = tmp;
+
+    (tmp)->rb_right = rbe;
+    (rbe)->rb_parent = tmp;
+}
+
+private void
+rbe_insert_color(struct ossl_rbt_tree *rbt, struct ossl_rbt_entry *rbe)
+{
+    struct ossl_rbt_entry *parent, *gparent, *tmp;
+
+    while ((parent = (rbe)->rb_parent) != nullptr && (parent)->rb_color == OSSL_RBT_RED) {
+        gparent = (parent)->rb_parent;
+
+        if (parent == (gparent)->rb_left) {
+            tmp = (gparent)->rb_right;
+            if (tmp != nullptr && (tmp)->rb_color == OSSL_RBT_RED) {
+                (tmp)->rb_color = OSSL_RBT_BLACK;
+                rbe_set_blackred(parent, gparent);
+                rbe = gparent;
+                continue;
+            }
+
+            if ((parent)->rb_right == rbe) {
+                rbe_rotate_left(rbt, parent);
+                tmp = parent;
+                parent = rbe;
+                rbe = tmp;
+            }
+
+            rbe_set_blackred(parent, gparent);
+            rbe_rotate_right(rbt, gparent);
+        } else {
+            tmp = (gparent)->rb_left;
+            if (tmp != nullptr && (tmp)->rb_color == OSSL_RBT_RED) {
+                (tmp)->rb_color = OSSL_RBT_BLACK;
+                rbe_set_blackred(parent, gparent);
+                rbe = gparent;
+                continue;
+            }
+
+            if ((parent)->rb_left == rbe) {
+                rbe_rotate_right(rbt, parent);
+                tmp = parent;
+                parent = rbe;
+                rbe = tmp;
+            }
+
+            rbe_set_blackred(parent, gparent);
+            rbe_rotate_left(rbt, gparent);
+        }
+    }
+
+    ((rbt)->rb_root)->rb_color = OSSL_RBT_BLACK;
+}
+
+private void
+rbe_remove_color(struct ossl_rbt_tree *rbt,
+    struct ossl_rbt_entry *parent, struct ossl_rbt_entry *rbe)
+{
+    struct ossl_rbt_entry *tmp;
+
+    while ((rbe == nullptr || (rbe)->rb_color == OSSL_RBT_BLACK) && rbe != (rbt)->rb_root) {
+        if ((parent)->rb_left == rbe) {
+            tmp = (parent)->rb_right;
+            if ((tmp)->rb_color == OSSL_RBT_RED) {
+                rbe_set_blackred(tmp, parent);
+                rbe_rotate_left(rbt, parent);
+                tmp = (parent)->rb_right;
+            }
+            if (((tmp)->rb_left == nullptr || ((tmp)->rb_left)->rb_color == OSSL_RBT_BLACK) && ((tmp)->rb_right == nullptr || ((tmp)->rb_right)->rb_color == OSSL_RBT_BLACK)) {
+                (tmp)->rb_color = OSSL_RBT_RED;
+                rbe = parent;
+                parent = (rbe)->rb_parent;
+            } else {
+                if ((tmp)->rb_right == nullptr || ((tmp)->rb_right)->rb_color == OSSL_RBT_BLACK) {
+                    struct ossl_rbt_entry *oleft;
+
+                    oleft = (tmp)->rb_left;
+                    if (oleft != nullptr)
+                        (oleft)->rb_color = OSSL_RBT_BLACK;
+
+                    (tmp)->rb_color = OSSL_RBT_RED;
+                    rbe_rotate_right(rbt, tmp);
+                    tmp = (parent)->rb_right;
+                }
+
+                (tmp)->rb_color = (parent)->rb_color;
+                (parent)->rb_color = OSSL_RBT_BLACK;
+                if ((tmp)->rb_right)
+                    ((tmp)->rb_right)->rb_color = OSSL_RBT_BLACK;
+
+                rbe_rotate_left(rbt, parent);
+                rbe = (rbt)->rb_root;
+                break;
+            }
+        } else {
+            tmp = (parent)->rb_left;
+            if ((tmp)->rb_color == OSSL_RBT_RED) {
+                rbe_set_blackred(tmp, parent);
+                rbe_rotate_right(rbt, parent);
+                tmp = (parent)->rb_left;
+            }
+
+            if (((tmp)->rb_left == nullptr || ((tmp)->rb_left)->rb_color == OSSL_RBT_BLACK) && ((tmp)->rb_right == nullptr || ((tmp)->rb_right)->rb_color == OSSL_RBT_BLACK)) {
+                (tmp)->rb_color = OSSL_RBT_RED;
+                rbe = parent;
+                parent = (rbe)->rb_parent;
+            } else {
+                if ((tmp)->rb_left == nullptr || ((tmp)->rb_left)->rb_color == OSSL_RBT_BLACK) {
+                    struct ossl_rbt_entry *oright;
+
+                    oright = (tmp)->rb_right;
+                    if (oright != nullptr)
+                        (oright)->rb_color = OSSL_RBT_BLACK;
+
+                    (tmp)->rb_color = OSSL_RBT_RED;
+                    rbe_rotate_left(rbt, tmp);
+                    tmp = (parent)->rb_left;
+                }
+
+                (tmp)->rb_color = (parent)->rb_color;
+                (parent)->rb_color = OSSL_RBT_BLACK;
+                if ((tmp)->rb_left != nullptr)
+                    ((tmp)->rb_left)->rb_color = OSSL_RBT_BLACK;
+
+                rbe_rotate_right(rbt, parent);
+                rbe = (rbt)->rb_root;
+                break;
+            }
+        }
+    }
+
+    if (rbe != nullptr)
+        (rbe)->rb_color = OSSL_RBT_BLACK;
+}
+
+private struct ossl_rbt_entry *
+rbe_remove(struct ossl_rbt_tree *rbt, struct ossl_rbt_entry *rbe)
+{
+    struct ossl_rbt_entry *child, *parent, *old = rbe;
+    unsigned int color;
+
+    if ((rbe)->rb_left == nullptr)
+        child = (rbe)->rb_right;
+    else if ((rbe)->rb_right == nullptr)
+        child = (rbe)->rb_left;
+    else {
+        struct ossl_rbt_entry *tmp;
+
+        rbe = (rbe)->rb_right;
+        while ((tmp = (rbe)->rb_left) != nullptr)
+            rbe = tmp;
+
+        child = (rbe)->rb_right;
+        parent = (rbe)->rb_parent;
+        color = (rbe)->rb_color;
+        if (child != nullptr)
+            (child)->rb_parent = parent;
+        if (parent != nullptr) {
+            if ((parent)->rb_left == rbe)
+                (parent)->rb_left = child;
+            else
+                (parent)->rb_right = child;
+        } else
+            (rbt)->rb_root = child;
+        if ((rbe)->rb_parent == old)
+            parent = rbe;
+        *rbe = *old;
+
+        tmp = (old)->rb_parent;
+        if (tmp != nullptr) {
+            if ((tmp)->rb_left == old)
+                (tmp)->rb_left = rbe;
+            else
+                (tmp)->rb_right = rbe;
+        } else
+            (rbt)->rb_root = rbe;
+
+        ((old)->rb_left)->rb_parent = rbe;
+        if ((old)->rb_right)
+            ((old)->rb_right)->rb_parent = rbe;
+        goto color;
+    }
+
+    parent = (rbe)->rb_parent;
+    color = (rbe)->rb_color;
+
+    if (child != nullptr)
+        (child)->rb_parent = parent;
+    if (parent != nullptr) {
+        if ((parent)->rb_left == rbe)
+            (parent)->rb_left = child;
+        else
+            (parent)->rb_right = child;
+    } else
+        (rbt)->rb_root = child;
+color:
+    if (color == OSSL_RBT_BLACK)
+        rbe_remove_color(rbt, parent, child);
+
+    return old;
+}
+
+extern "C" void *
+ossl_rbt_remove(const struct ossl_rbt_type *t, struct ossl_rbt_tree *rbt, void *elm)
+{
+    struct ossl_rbt_entry *rbe = rbt_n2e(t, elm);
+    struct ossl_rbt_entry *old;
+
+    old = rbe_remove(rbt, rbe);
+
+    return old == nullptr ? nullptr : rbt_e2n(t, old);
+}
+
+extern "C" void *
+ossl_rbt_insert(const struct ossl_rbt_type *t, struct ossl_rbt_tree *rbt, void *elm)
+{
+    struct ossl_rbt_entry *rbe = rbt_n2e(t, elm);
+    struct ossl_rbt_entry *tmp;
+    struct ossl_rbt_entry *parent = nullptr;
+    void *node;
+    int comp = 0;
+
+    tmp = (rbt)->rb_root;
+    while (tmp != nullptr) {
+        parent = tmp;
+
+        node = rbt_e2n(t, tmp);
+        comp = (*t->t_compare)(elm, node);
+        if (comp < 0)
+            tmp = (tmp)->rb_left;
+        else if (comp > 0)
+            tmp = (tmp)->rb_right;
+        else
+            return node;
+    }
+
+    rbe_set(rbe, parent);
+
+    if (parent != nullptr) {
+        if (comp < 0)
+            (parent)->rb_left = rbe;
+        else
+            (parent)->rb_right = rbe;
+    } else
+        (rbt)->rb_root = rbe;
+
+    rbe_insert_color(rbt, rbe);
+
+    return nullptr;
+}
+
+/* Finds the node with the same key as elm */
+extern "C" void *
+ossl_rbt_find(const struct ossl_rbt_type *t, struct ossl_rbt_tree *rbt, const void *key)
+{
+    struct ossl_rbt_entry *tmp = (rbt)->rb_root;
+    void *node;
+    int comp;
+
+    while (tmp != nullptr) {
+        node = rbt_e2n(t, tmp);
+        comp = (*t->t_compare)(key, node);
+        if (comp < 0)
+            tmp = (tmp)->rb_left;
+        else if (comp > 0)
+            tmp = (tmp)->rb_right;
+        else
+            return node;
+    }
+
+    return nullptr;
+}
+
+/* Finds the first node greater than or equal to the search key */
+extern "C" void *
+ossl_rbt_nfind(const struct ossl_rbt_type *t, struct ossl_rbt_tree *rbt, const void *key)
+{
+    struct ossl_rbt_entry *tmp = (rbt)->rb_root;
+    void *node;
+    void *res = nullptr;
+    int comp;
+
+    while (tmp != nullptr) {
+        node = rbt_e2n(t, tmp);
+        comp = (*t->t_compare)(key, node);
+        if (comp < 0) {
+            res = node;
+            tmp = (tmp)->rb_left;
+        } else if (comp > 0)
+            tmp = (tmp)->rb_right;
+        else
+            return node;
+    }
+
+    return res;
+}
+
+extern "C" void *
+ossl_rbt_next(const struct ossl_rbt_type *t, void *elm)
+{
+    struct ossl_rbt_entry *rbe = rbt_n2e(t, elm);
+
+    if ((rbe)->rb_right != nullptr) {
+        rbe = (rbe)->rb_right;
+        while ((rbe)->rb_left != nullptr)
+            rbe = (rbe)->rb_left;
+    } else {
+        if ((rbe)->rb_parent && (rbe == ((rbe)->rb_parent)->rb_left))
+            rbe = (rbe)->rb_parent;
+        else {
+            while ((rbe)->rb_parent && (rbe == ((rbe)->rb_parent)->rb_right))
+                rbe = (rbe)->rb_parent;
+            rbe = (rbe)->rb_parent;
+        }
+    }
+
+    return rbe == nullptr ? nullptr : rbt_e2n(t, rbe);
+}
+
+extern "C" void *
+ossl_rbt_prev(const struct ossl_rbt_type *t, void *elm)
+{
+    struct ossl_rbt_entry *rbe = rbt_n2e(t, elm);
+
+    if ((rbe)->rb_left) {
+        rbe = (rbe)->rb_left;
+        while ((rbe)->rb_right)
+            rbe = (rbe)->rb_right;
+    } else {
+        if ((rbe)->rb_parent && (rbe == ((rbe)->rb_parent)->rb_right))
+            rbe = (rbe)->rb_parent;
+        else {
+            while ((rbe)->rb_parent && (rbe == ((rbe)->rb_parent)->rb_left))
+                rbe = (rbe)->rb_parent;
+            rbe = (rbe)->rb_parent;
+        }
+    }
+
+    return rbe == nullptr ? nullptr : rbt_e2n(t, rbe);
+}
+
+extern "C" void *
+ossl_rbt_root(const struct ossl_rbt_type *t, struct ossl_rbt_tree *rbt)
+{
+    struct ossl_rbt_entry *rbe = (rbt)->rb_root;
+
+    return rbe == nullptr ? rbe : rbt_e2n(t, rbe);
+}
+
+extern "C" void *
+ossl_rbt_min(const struct ossl_rbt_type *t, struct ossl_rbt_tree *rbt)
+{
+    struct ossl_rbt_entry *rbe = (rbt)->rb_root;
+    struct ossl_rbt_entry *parent = nullptr;
+
+    while (rbe != nullptr) {
+        parent = rbe;
+        rbe = (rbe)->rb_left;
+    }
+
+    return parent == nullptr ? nullptr : rbt_e2n(t, parent);
+}
+
+extern "C" void *
+ossl_rbt_max(const struct ossl_rbt_type *t, struct ossl_rbt_tree *rbt)
+{
+    struct ossl_rbt_entry *rbe = (rbt)->rb_root;
+    struct ossl_rbt_entry *parent = nullptr;
+
+    while (rbe != nullptr) {
+        parent = rbe;
+        rbe = (rbe)->rb_right;
+    }
+
+    return parent == nullptr ? nullptr : rbt_e2n(t, parent);
+}
+
+extern "C" void *
+ossl_rbt_left(const struct ossl_rbt_type *t, void *node)
+{
+    struct ossl_rbt_entry *rbe = rbt_n2e(t, node);
+    rbe = (rbe)->rb_left;
+    return rbe == nullptr ? nullptr : rbt_e2n(t, rbe);
+}
+
+extern "C" void *
+ossl_rbt_right(const struct ossl_rbt_type *t, void *node)
+{
+    struct ossl_rbt_entry *rbe = rbt_n2e(t, node);
+    rbe = (rbe)->rb_right;
+    return rbe == nullptr ? nullptr : rbt_e2n(t, rbe);
+}
+
+extern "C" void *
+ossl_rbt_parent(const struct ossl_rbt_type *t, void *node)
+{
+    struct ossl_rbt_entry *rbe = rbt_n2e(t, node);
+    rbe = (rbe)->rb_parent;
+    return rbe == nullptr ? nullptr : rbt_e2n(t, rbe);
+}
+
+extern "C" void ossl_rbt_set_left(const struct ossl_rbt_type *t, void *node, void *left)
+{
+    struct ossl_rbt_entry *rbe = rbt_n2e(t, node);
+    struct ossl_rbt_entry *rbl = (left == nullptr) ? nullptr : rbt_n2e(t, left);
+
+    (rbe)->rb_left = rbl;
+}
+
+extern "C" void ossl_rbt_set_right(const struct ossl_rbt_type *t, void *node, void *right)
+{
+    struct ossl_rbt_entry *rbe = rbt_n2e(t, node);
+    struct ossl_rbt_entry *rbr = (right == nullptr) ? nullptr : rbt_n2e(t, right);
+
+    (rbe)->rb_right = rbr;
+}
+
+extern "C" void ossl_rbt_set_parent(const struct ossl_rbt_type *t, void *node, void *parent)
+{
+    struct ossl_rbt_entry *rbe = rbt_n2e(t, node);
+    struct ossl_rbt_entry *rbp = (parent == nullptr) ? nullptr : rbt_n2e(t, parent);
+
+    (rbe)->rb_parent = rbp;
+}
+
+extern "C" void ossl_rbt_init_rbe(const struct ossl_rbt_type *t, void *node)
+{
+    struct ossl_rbt_entry *rbe = rbt_n2e(t, node);
+
+    (rbe)->rb_parent = nullptr;
+    (rbe)->rb_left = nullptr;
+    (rbe)->rb_right = nullptr;
+}

@@ -1,0 +1,603 @@
+/*
+ * Copyright 2006-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private void evp_asym_cipher_free(void *data) { EVP_ASYM_CIPHER_free((EVP_ASYM_CIPHER*)data); }
+private int evp_asym_cipher_up_ref(void *data) { return EVP_ASYM_CIPHER_up_ref((EVP_ASYM_CIPHER*)data); }
+
+private int evp_pkey_asym_cipher_init(EVP_PKEY_CTX *ctx, int operation,
+    const OSSL_PARAM *params)
+{
+    int ret = 0;
+    void *provkey = nullptr;
+    EVP_ASYM_CIPHER *cipher = nullptr;
+    const char *desc;
+    EVP_KEYMGMT *tmp_keymgmt = nullptr;
+    const OSSL_PROVIDER *tmp_prov = nullptr;
+    const char *supported_ciph = nullptr;
+    int iter;
+
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 43, "evp_pkey_asym_cipher_init"),          ERR_set_error)((6), (150), nullptr);
+        return -2;
+    }
+
+    evp_pkey_ctx_free_old_ops(ctx);
+    ctx->operation = operation;
+
+    ERR_set_mark();
+
+    if (((ctx)->keymgmt == nullptr))
+        goto legacy;
+
+    if (ctx->pkey == nullptr) {
+        ERR_clear_last_mark();
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 57, "evp_pkey_asym_cipher_init"),          ERR_set_error)((6), (154), nullptr);
+        goto err;
+    }
+
+    /*
+     * Try to derive the supported asym cipher from |ctx->keymgmt|.
+     */
+    if (!__builtin_expect(!!((ctx->pkey->keymgmt == nullptr
+            || ctx->pkey->keymgmt == ctx->keymgmt) != 0), 1)) {
+        ERR_clear_last_mark();
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 67, "evp_pkey_asym_cipher_init"),          ERR_set_error)((6), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+    supported_ciph
+        = evp_keymgmt_util_query_operation_name(ctx->keymgmt,
+            13);
+    if (supported_ciph == nullptr) {
+        ERR_clear_last_mark();
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 75, "evp_pkey_asym_cipher_init"),          ERR_set_error)((6), (134), nullptr);
+        goto err;
+    }
+
+    /*
+     * We perform two iterations:
+     *
+     * 1.  Do the normal asym cipher fetch, using the fetching data given by
+     *     the EVP_PKEY_CTX.
+     * 2.  Do the provider specific asym cipher fetch, from the same provider
+     *     as |ctx->keymgmt|
+     *
+     * We then try to fetch the keymgmt from the same provider as the
+     * asym cipher, and try to export |ctx->pkey| to that keymgmt (when
+     * this keymgmt happens to be the same as |ctx->keymgmt|, the export
+     * is a no-op, but we call it anyway to not complicate the code even
+     * more).
+     * If the export call succeeds (returns a non-NULL provider key pointer),
+     * we're done and can perform the operation itself.  If not, we perform
+     * the second iteration, or jump to legacy.
+     */
+    for (iter = 1, provkey = nullptr; iter < 3 && provkey == nullptr; iter++) {
+        EVP_KEYMGMT *tmp_keymgmt_tofree;
+
+        /*
+         * If we're on the second iteration, free the results from the first.
+         * They are NULL on the first iteration, so no need to check what
+         * iteration we're on.
+         */
+        EVP_ASYM_CIPHER_free(cipher);
+        cipher = nullptr;
+        EVP_KEYMGMT_free(tmp_keymgmt);
+        tmp_keymgmt = nullptr;
+
+        switch (iter) {
+        case 1:
+            cipher = EVP_ASYM_CIPHER_fetch(ctx->libctx, supported_ciph,
+                ctx->propquery);
+            if (cipher != nullptr)
+                tmp_prov = EVP_ASYM_CIPHER_get0_provider(cipher);
+        case 2:
+            tmp_prov = EVP_KEYMGMT_get0_provider(ctx->keymgmt);
+            cipher = evp_asym_cipher_fetch_from_prov((OSSL_PROVIDER *)tmp_prov,
+                supported_ciph, ctx->propquery);
+            if (cipher == nullptr)
+                goto legacy;
+        }
+        if (cipher == nullptr)
+            continue;
+
+        /*
+         * Ensure that the key is provided, either natively, or as a cached
+         * export.  We start by fetching the keymgmt with the same name as
+         * |ctx->pkey|, but from the provider of the asym cipher method, using
+         * the same property query as when fetching the asym cipher method.
+         * With the keymgmt we found (if we did), we try to export |ctx->pkey|
+         * to it (evp_pkey_export_to_provider() is smart enough to only actually
+         * export it if |tmp_keymgmt| is different from |ctx->pkey|'s keymgmt)
+         */
+        tmp_keymgmt_tofree = tmp_keymgmt
+            = evp_keymgmt_fetch_from_prov((OSSL_PROVIDER *)tmp_prov,
+                EVP_KEYMGMT_get0_name(ctx->keymgmt),
+                ctx->propquery);
+        if (tmp_keymgmt != nullptr)
+            provkey = evp_pkey_export_to_provider(ctx->pkey, ctx->libctx,
+                &tmp_keymgmt, ctx->propquery);
+        if (tmp_keymgmt == nullptr)
+            EVP_KEYMGMT_free(tmp_keymgmt_tofree);
+    }
+
+    if (provkey == nullptr) {
+        EVP_ASYM_CIPHER_free(cipher);
+        goto legacy;
+    }
+
+    ERR_pop_to_mark();
+
+    /* No more legacy from here down to legacy: */
+
+    ctx->op.ciph.cipher = cipher;
+    ctx->op.ciph.algctx = cipher->newctx(ossl_provider_ctx(cipher->prov));
+    if (ctx->op.ciph.algctx == nullptr) {
+        /* The provider key can stay in the cache */
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 160, "evp_pkey_asym_cipher_init"),          ERR_set_error)((6), (134), nullptr);
+        goto err;
+    }
+
+    desc = cipher->description != nullptr ? cipher->description : "";
+    switch (operation) {
+    case (1 << 9):
+        if (cipher->encrypt_init == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 168, "evp_pkey_asym_cipher_init"),          ERR_set_error)(6, 235,
+                "%s encrypt_init:%s", cipher->type_name, desc);
+            ret = -2;
+            goto err;
+        }
+        ret = cipher->encrypt_init(ctx->op.ciph.algctx, provkey, params);
+    case (1 << 10):
+        if (cipher->decrypt_init == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 177, "evp_pkey_asym_cipher_init"),          ERR_set_error)(6, 235,
+                "%s decrypt_init:%s", cipher->type_name, desc);
+            ret = -2;
+            goto err;
+        }
+        ret = cipher->decrypt_init(ctx->op.ciph.algctx, provkey, params);
+    default:
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 185, "evp_pkey_asym_cipher_init"),          ERR_set_error)((6), (134), nullptr);
+        goto err;
+    }
+
+    if (ret <= 0)
+        goto err;
+    EVP_KEYMGMT_free(tmp_keymgmt);
+    return 1;
+
+legacy:
+    /*
+     * If we don't have the full support we need with provided methods,
+     * let's go see if legacy does.
+     */
+    ERR_pop_to_mark();
+    EVP_KEYMGMT_free(tmp_keymgmt);
+    tmp_keymgmt = nullptr;
+
+    if (ctx->pmeth == nullptr || ctx->pmeth->encrypt == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 204, "evp_pkey_asym_cipher_init"),          ERR_set_error)((6), (150), nullptr);
+        return -2;
+    }
+    switch (ctx->operation) {
+    case (1 << 9):
+        if (ctx->pmeth->encrypt_init == nullptr)
+            return 1;
+        ret = ctx->pmeth->encrypt_init(ctx);
+    case (1 << 10):
+        if (ctx->pmeth->decrypt_init == nullptr)
+            return 1;
+        ret = ctx->pmeth->decrypt_init(ctx);
+    default:
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 219, "evp_pkey_asym_cipher_init"),          ERR_set_error)((6), (134), nullptr);
+        ret = -1;
+    }
+
+err:
+    if (ret <= 0) {
+        evp_pkey_ctx_free_old_ops(ctx);
+        ctx->operation = 0;
+    }
+    EVP_KEYMGMT_free(tmp_keymgmt);
+    return ret;
+}
+
+extern "C" int EVP_PKEY_encrypt_init(EVP_PKEY_CTX *ctx)
+{
+    return evp_pkey_asym_cipher_init(ctx, (1 << 9), nullptr);
+}
+
+extern "C" int EVP_PKEY_encrypt_init_ex(EVP_PKEY_CTX *ctx, const OSSL_PARAM *params)
+{
+    return evp_pkey_asym_cipher_init(ctx, (1 << 9), params);
+}
+
+extern "C" int EVP_PKEY_encrypt(EVP_PKEY_CTX *ctx,
+               unsigned char *out, size_t *outlen,
+               const unsigned char *in, size_t inlen)
+{
+    EVP_ASYM_CIPHER *cipher;
+    const char *desc;
+    int ret;
+
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 251, "EVP_PKEY_encrypt"),          ERR_set_error)((6), (150), nullptr);
+        return -2;
+    }
+
+    if (ctx->operation != (1 << 9)) {
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 256, "EVP_PKEY_encrypt"),          ERR_set_error)((6), (151), nullptr);
+        return -1;
+    }
+
+    if (ctx->op.ciph.algctx == nullptr)
+        goto legacy;
+
+    cipher = ctx->op.ciph.cipher;
+    desc = cipher->description != nullptr ? cipher->description : "";
+    ERR_set_mark();
+    ret = cipher->encrypt(ctx->op.ciph.algctx, out, outlen, (out == nullptr ? 0 : *outlen), in, inlen);
+    if (ret <= 0 && ERR_count_to_mark() == 0)
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 268, "EVP_PKEY_encrypt"),          ERR_set_error)(6, 232,
+            "%s encrypt:%s", cipher->type_name, desc);
+    ERR_clear_last_mark();
+    return ret;
+
+legacy:
+    if (ctx->pmeth == nullptr || ctx->pmeth->encrypt == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 275, "EVP_PKEY_encrypt"),          ERR_set_error)((6), (150), nullptr);
+        return -2;
+    }
+
+    if (ctx->pmeth->flags & 2)
+    {
+      size_t pksize = (size_t)EVP_PKEY_get_size(ctx->pkey);
+      if (pksize == 0)
+      {
+        (ERR_new(), ERR_set_debug("asymcipher.c", 278, "EVP_PKEY_encrypt"), ERR_set_error)((6), (163), nullptr);
+        return 0;
+      }
+      if (out == nullptr)
+      {
+        *outlen = pksize;
+        return 1;
+      }
+      if (*outlen < pksize)
+      {
+        (ERR_new(), ERR_set_debug("asymcipher.c", 278, "EVP_PKEY_encrypt"), ERR_set_error)((6), (155), nullptr);
+        return 0;
+      }
+    }
+
+    return ctx->pmeth->encrypt(ctx, out, outlen, in, inlen);
+}
+
+extern "C" int EVP_PKEY_decrypt_init(EVP_PKEY_CTX *ctx)
+{
+    return evp_pkey_asym_cipher_init(ctx, (1 << 10), nullptr);
+}
+
+extern "C" int EVP_PKEY_decrypt_init_ex(EVP_PKEY_CTX *ctx, const OSSL_PARAM *params)
+{
+    return evp_pkey_asym_cipher_init(ctx, (1 << 10), params);
+}
+
+extern "C" int EVP_PKEY_decrypt(EVP_PKEY_CTX *ctx,
+               unsigned char *out, size_t *outlen,
+               const unsigned char *in, size_t inlen)
+{
+    EVP_ASYM_CIPHER *cipher;
+    const char *desc;
+    int ret;
+
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 300, "EVP_PKEY_decrypt"),          ERR_set_error)((6), (150), nullptr);
+        return -2;
+    }
+
+    if (ctx->operation != (1 << 10)) {
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 305, "EVP_PKEY_decrypt"),          ERR_set_error)((6), (151), nullptr);
+        return -1;
+    }
+
+    if (ctx->op.ciph.algctx == nullptr)
+        goto legacy;
+
+    cipher = ctx->op.ciph.cipher;
+    desc = cipher->description != nullptr ? cipher->description : "";
+    ERR_set_mark();
+    ret = cipher->decrypt(ctx->op.ciph.algctx, out, outlen, (out == nullptr ? 0 : *outlen), in, inlen);
+    if (ret <= 0 && ERR_count_to_mark() == 0)
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 317, "EVP_PKEY_decrypt"),          ERR_set_error)(6, 232,
+            "%s decrypt:%s", cipher->type_name, desc);
+    ERR_clear_last_mark();
+
+    return ret;
+
+legacy:
+    if (ctx->pmeth == nullptr || ctx->pmeth->decrypt == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 325, "EVP_PKEY_decrypt"),          ERR_set_error)((6), (150), nullptr);
+        return -2;
+    }
+
+    if (ctx->pmeth->flags & 2)
+    {
+      size_t pksize = (size_t)EVP_PKEY_get_size(ctx->pkey);
+      if (pksize == 0)
+      {
+        (ERR_new(), ERR_set_debug("asymcipher.c", 328, "EVP_PKEY_decrypt"), ERR_set_error)((6), (163), nullptr);
+        return 0;
+      }
+      if (out == nullptr)
+      {
+        *outlen = pksize;
+        return 1;
+      }
+      if (*outlen < pksize)
+      {
+        (ERR_new(), ERR_set_debug("asymcipher.c", 328, "EVP_PKEY_decrypt"), ERR_set_error)((6), (155), nullptr);
+        return 0;
+      }
+    }
+
+    return ctx->pmeth->decrypt(ctx, out, outlen, in, inlen);
+}
+
+/* decrypt to new buffer of dynamic size, checking any pre-determined size */
+extern "C" int evp_pkey_decrypt_alloc(EVP_PKEY_CTX *ctx, unsigned char **outp,
+               size_t *outlenp, size_t expected_outlen,
+               const unsigned char *in, size_t inlen)
+{
+    if (EVP_PKEY_decrypt(ctx, nullptr, outlenp, in, inlen) <= 0
+        || (*outp = (unsigned char*)CRYPTO_malloc(*outlenp, "asymcipher.c", 337)) == nullptr)
+        return -1;
+    if (EVP_PKEY_decrypt(ctx, *outp, outlenp, in, inlen) <= 0
+        || *outlenp == 0
+        || (expected_outlen != 0 && *outlenp != expected_outlen)) {
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 342, "evp_pkey_decrypt_alloc"),          ERR_set_error)((6), ((6         | (0x2 << 18L))), nullptr);
+        CRYPTO_clear_free(*outp, *outlenp, "asymcipher.c", 343);
+        *outp = nullptr;
+        return 0;
+    }
+    return 1;
+}
+
+private EVP_ASYM_CIPHER *evp_asym_cipher_new(OSSL_PROVIDER *prov)
+{
+    EVP_ASYM_CIPHER *cipher = (EVP_ASYM_CIPHER*)CRYPTO_zalloc(sizeof(EVP_ASYM_CIPHER), "asymcipher.c", 352);
+
+    if (cipher == nullptr)
+        return nullptr;
+
+    if (!CRYPTO_NEW_REF(&cipher->refcnt, 1)
+        || !ossl_provider_up_ref(prov)) {
+        CRYPTO_FREE_REF(&cipher->refcnt);
+        CRYPTO_free(cipher, "asymcipher.c", 360);
+        return nullptr;
+    }
+    cipher->prov = prov;
+
+    return cipher;
+}
+
+private void *evp_asym_cipher_from_algorithm(int name_id,
+    const OSSL_ALGORITHM *algodef,
+    OSSL_PROVIDER *prov)
+{
+    const OSSL_DISPATCH *fns = algodef->implementation;
+    EVP_ASYM_CIPHER *cipher = nullptr;
+    int ctxfncnt = 0, encfncnt = 0, decfncnt = 0;
+    int gparamfncnt = 0, sparamfncnt = 0;
+
+    if ((cipher = evp_asym_cipher_new(prov)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 378, "evp_asym_cipher_from_algorithm"),          ERR_set_error)((6), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    cipher->name_id = name_id;
+    if ((cipher->type_name = ossl_algorithm_get1_first_name(algodef)) == nullptr)
+        goto err;
+    cipher->description = algodef->algorithm_description;
+
+    for (; fns->function_id != 0; fns++) {
+        switch (fns->function_id) {
+        case 1:
+            if (cipher->newctx != nullptr)
+                break;
+            cipher->newctx = OSSL_FUNC_asym_cipher_newctx(fns);
+            ctxfncnt++;
+        case 2:
+            if (cipher->encrypt_init != nullptr)
+                break;
+            cipher->encrypt_init = OSSL_FUNC_asym_cipher_encrypt_init(fns);
+            encfncnt++;
+        case 3:
+            if (cipher->encrypt != nullptr)
+                break;
+            cipher->encrypt = OSSL_FUNC_asym_cipher_encrypt(fns);
+            encfncnt++;
+        case 4:
+            if (cipher->decrypt_init != nullptr)
+                break;
+            cipher->decrypt_init = OSSL_FUNC_asym_cipher_decrypt_init(fns);
+            decfncnt++;
+        case 5:
+            if (cipher->decrypt != nullptr)
+                break;
+            cipher->decrypt = OSSL_FUNC_asym_cipher_decrypt(fns);
+            decfncnt++;
+        case 6:
+            if (cipher->freectx != nullptr)
+                break;
+            cipher->freectx = OSSL_FUNC_asym_cipher_freectx(fns);
+            ctxfncnt++;
+        case 7:
+            if (cipher->dupctx != nullptr)
+                break;
+            cipher->dupctx = OSSL_FUNC_asym_cipher_dupctx(fns);
+        case 8:
+            if (cipher->get_ctx_params != nullptr)
+                break;
+            cipher->get_ctx_params
+                = OSSL_FUNC_asym_cipher_get_ctx_params(fns);
+            gparamfncnt++;
+        case 9:
+            if (cipher->gettable_ctx_params != nullptr)
+                break;
+            cipher->gettable_ctx_params
+                = OSSL_FUNC_asym_cipher_gettable_ctx_params(fns);
+            gparamfncnt++;
+        case 10:
+            if (cipher->set_ctx_params != nullptr)
+                break;
+            cipher->set_ctx_params
+                = OSSL_FUNC_asym_cipher_set_ctx_params(fns);
+            sparamfncnt++;
+        case 11:
+            if (cipher->settable_ctx_params != nullptr)
+                break;
+            cipher->settable_ctx_params
+                = OSSL_FUNC_asym_cipher_settable_ctx_params(fns);
+            sparamfncnt++;
+        }
+    }
+    if (ctxfncnt != 2
+        || (encfncnt != 0 && encfncnt != 2)
+        || (decfncnt != 0 && decfncnt != 2)
+        || (encfncnt != 2 && decfncnt != 2)
+        || (gparamfncnt != 0 && gparamfncnt != 2)
+        || (sparamfncnt != 0 && sparamfncnt != 2)) {
+        /*
+         * In order to be a consistent set of functions we must have at least
+         * a set of context functions (newctx and freectx) as well as a pair of
+         * "cipher" functions: (encrypt_init, encrypt) or
+         * (decrypt_init decrypt). set_ctx_params and settable_ctx_params are
+         * optional, but if one of them is present then the other one must also
+         * be present. The same applies to get_ctx_params and
+         * gettable_ctx_params. The dupctx function is optional.
+         */
+        (ERR_new(),                                                           ERR_set_debug("asymcipher.c", 475, "evp_asym_cipher_from_algorithm"),          ERR_set_error)((6), (193), nullptr);
+        goto err;
+    }
+
+    return cipher;
+err:
+    EVP_ASYM_CIPHER_free(cipher);
+    return nullptr;
+}
+
+extern "C" void EVP_ASYM_CIPHER_free(EVP_ASYM_CIPHER *cipher)
+{
+    int i;
+
+    if (cipher == nullptr)
+        return;
+    CRYPTO_DOWN_REF(&cipher->refcnt, &i);
+    if (i > 0)
+        return;
+    CRYPTO_free(cipher->type_name, "asymcipher.c", 494);
+    ossl_provider_free(cipher->prov);
+    CRYPTO_FREE_REF(&cipher->refcnt);
+    CRYPTO_free(cipher, "asymcipher.c", 497);
+}
+
+extern "C" int EVP_ASYM_CIPHER_up_ref(EVP_ASYM_CIPHER *cipher)
+{
+    int ref = 0;
+
+    CRYPTO_UP_REF(&cipher->refcnt, &ref);
+    return 1;
+}
+
+extern "C" OSSL_PROVIDER *EVP_ASYM_CIPHER_get0_provider(const EVP_ASYM_CIPHER *cipher)
+{
+    return cipher->prov;
+}
+
+extern "C" EVP_ASYM_CIPHER *EVP_ASYM_CIPHER_fetch(OSSL_LIB_CTX *ctx, const char *algorithm,
+    const char *properties)
+{
+    return (EVP_ASYM_CIPHER*)evp_generic_fetch(ctx, 13, algorithm, properties,
+        evp_asym_cipher_from_algorithm,
+        evp_asym_cipher_up_ref,
+        evp_asym_cipher_free);
+}
+
+extern "C" EVP_ASYM_CIPHER *evp_asym_cipher_fetch_from_prov(OSSL_PROVIDER *prov,
+    const char *algorithm,
+    const char *properties)
+{
+    return (EVP_ASYM_CIPHER*)evp_generic_fetch_from_prov(prov, 13,
+        algorithm, properties,
+        evp_asym_cipher_from_algorithm,
+        evp_asym_cipher_up_ref,
+        evp_asym_cipher_free);
+}
+
+extern "C" int EVP_ASYM_CIPHER_is_a(const EVP_ASYM_CIPHER *cipher, const char *name)
+{
+    return evp_is_a(cipher->prov, cipher->name_id, nullptr, name);
+}
+
+extern "C" int evp_asym_cipher_get_number(const EVP_ASYM_CIPHER *cipher)
+{
+    return cipher->name_id;
+}
+
+extern "C" const char *EVP_ASYM_CIPHER_get0_name(const EVP_ASYM_CIPHER *cipher)
+{
+    return cipher->type_name;
+}
+
+extern "C" const char *EVP_ASYM_CIPHER_get0_description(const EVP_ASYM_CIPHER *cipher)
+{
+    return cipher->description;
+}
+
+extern "C" void EVP_ASYM_CIPHER_do_all_provided(OSSL_LIB_CTX *libctx,
+    void (*fn)(EVP_ASYM_CIPHER *cipher,
+        void *arg),
+    void *arg)
+{
+    evp_generic_do_all(libctx, 13,
+        (void (*)(void *, void *))fn, arg,
+        evp_asym_cipher_from_algorithm,
+        evp_asym_cipher_up_ref,
+        evp_asym_cipher_free);
+}
+
+extern "C" int EVP_ASYM_CIPHER_names_do_all(const EVP_ASYM_CIPHER *cipher,
+               void (*fn)(const char *name, void *data),
+               void *data)
+{
+    if (cipher->prov != nullptr)
+        return evp_names_do_all(cipher->prov, cipher->name_id, fn, data);
+
+    return 1;
+}
+
+extern "C" const OSSL_PARAM *EVP_ASYM_CIPHER_gettable_ctx_params(const EVP_ASYM_CIPHER *cip)
+{
+    void *provctx;
+
+    if (cip == nullptr || cip->gettable_ctx_params == nullptr)
+        return nullptr;
+
+    provctx = ossl_provider_ctx(EVP_ASYM_CIPHER_get0_provider(cip));
+    return cip->gettable_ctx_params(nullptr, provctx);
+}
+
+extern "C" const OSSL_PARAM *EVP_ASYM_CIPHER_settable_ctx_params(const EVP_ASYM_CIPHER *cip)
+{
+    void *provctx;
+
+    if (cip == nullptr || cip->settable_ctx_params == nullptr)
+        return nullptr;
+
+    provctx = ossl_provider_ctx(EVP_ASYM_CIPHER_get0_provider(cip));
+    return cip->settable_ctx_params(nullptr, provctx);
+}

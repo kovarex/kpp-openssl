@@ -1,0 +1,622 @@
+/*
+ * Copyright 2004-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* X509_VERIFY_PARAM functions */
+
+private const auto SET_HOST = 0;
+private const auto ADD_HOST = 1;
+
+private char *str_copy(const char *s) { return CRYPTO_strdup(s, "x509_vpm.c", 28); }
+private void str_free(char *s) { CRYPTO_free(s, "x509_vpm.c", 33); }
+
+private int int_x509_param_set_hosts(X509_VERIFY_PARAM *vpm, int mode,
+    const char *name, size_t namelen)
+{
+    char *copy;
+
+    /*
+     * Refuse names with embedded NUL bytes, except perhaps as final byte.
+     * XXX: Do we need to push an error onto the error stack?
+     */
+    if (namelen == 0 || name == nullptr)
+        namelen = name ? strlen(name) : 0;
+    else if (name != nullptr
+        && memchr(name, '\0', namelen > 1 ? namelen - 1 : namelen) != nullptr)
+        return 0;
+    if (namelen > 0 && name[namelen - 1] == '\0')
+        --namelen;
+
+    if (mode == SET_HOST) {
+        OPENSSL_sk_pop_free(ossl_check_OPENSSL_STRING_sk_type(vpm->hosts),ossl_check_OPENSSL_STRING_freefunc_type(str_free));
+        vpm->hosts = nullptr;
+    }
+    if (name == nullptr || namelen == 0)
+        return 1;
+
+    copy = CRYPTO_strndup(name, namelen, "x509_vpm.c", 60);
+    if (copy == nullptr)
+        return 0;
+
+    if (vpm->hosts == nullptr && (vpm->hosts = ((struct stack_st_OPENSSL_STRING *)OPENSSL_sk_new_null())) == nullptr) {
+        CRYPTO_free(copy, "x509_vpm.c", 65);
+        return 0;
+    }
+
+    if (!OPENSSL_sk_push(ossl_check_OPENSSL_STRING_sk_type(vpm->hosts), ossl_check_OPENSSL_STRING_type(copy))) {
+        CRYPTO_free(copy, "x509_vpm.c", 70);
+        if (OPENSSL_sk_num(ossl_check_const_OPENSSL_STRING_sk_type(vpm->hosts)) == 0) {
+            OPENSSL_sk_free(ossl_check_OPENSSL_STRING_sk_type(vpm->hosts));
+            vpm->hosts = nullptr;
+        }
+        return 0;
+    }
+
+    return 1;
+}
+
+extern "C" X509_VERIFY_PARAM *X509_VERIFY_PARAM_new(void)
+{
+    X509_VERIFY_PARAM *param;
+
+    param = (X509_VERIFY_PARAM*)CRYPTO_zalloc(sizeof(*param), "x509_vpm.c", 85);
+    if (param == nullptr)
+        return nullptr;
+    param->trust = 0;
+    /* param->inh_flags = X509_VP_FLAG_DEFAULT; */
+    param->depth = -1;
+    param->auth_level = -1; /* -1 means unset, 0 is explicit */
+    return param;
+}
+
+extern "C" void X509_VERIFY_PARAM_free(X509_VERIFY_PARAM *param)
+{
+    if (param == nullptr)
+        return;
+    OPENSSL_sk_pop_free(ossl_check_ASN1_OBJECT_sk_type(param->policies),ossl_check_ASN1_OBJECT_freefunc_type(ASN1_OBJECT_free));
+    OPENSSL_sk_pop_free(ossl_check_OPENSSL_STRING_sk_type(param->hosts),ossl_check_OPENSSL_STRING_freefunc_type(str_free));
+    CRYPTO_free(param->peername, "x509_vpm.c", 101);
+    CRYPTO_free(param->email, "x509_vpm.c", 102);
+    CRYPTO_free(param->ip, "x509_vpm.c", 103);
+    CRYPTO_free(param, "x509_vpm.c", 104);
+}
+
+/*-
+ * This function determines how parameters are "inherited" from one structure
+ * to another. There are several different ways this can happen.
+ *
+ * 1. If a child structure needs to have its values initialized from a parent
+ *    they are simply copied across. For example SSL_CTX copied to SSL.
+ * 2. If the structure should take on values only if they are currently unset.
+ *    For example the values in an SSL structure will take appropriate value
+ *    for SSL servers or clients but only if the application has not set new
+ *    ones.
+ *
+ * The "inh_flags" field determines how this function behaves.
+ *
+ * Normally any values which are set in the default are not copied from the
+ * destination and verify flags are ORed together.
+ *
+ * If X509_VP_FLAG_DEFAULT is set then anything set in the source is copied
+ * to the destination. Effectively the values in "to" become default values
+ * which will be used only if nothing new is set in "from".
+ *
+ * If X509_VP_FLAG_OVERWRITE is set then all value are copied across whether
+ * they are set or not. Flags is still Ored though.
+ *
+ * If X509_VP_FLAG_RESET_FLAGS is set then the flags value is copied instead
+ * of ORed.
+ *
+ * If X509_VP_FLAG_LOCKED is set then no values are copied.
+ *
+ * If X509_VP_FLAG_ONCE is set then the current inh_flags setting is zeroed
+ * after the next call.
+ */
+
+/* Macro to test if a field should be copied from src to dest */
+
+/* Macro to test and copy a field if necessary */
+
+extern "C" int X509_VERIFY_PARAM_inherit(X509_VERIFY_PARAM *dest,
+               const X509_VERIFY_PARAM *src)
+{
+    unsigned long inh_flags;
+    int to_default, to_overwrite;
+
+    if (src == nullptr)
+        return 1;
+    inh_flags = dest->inh_flags | src->inh_flags;
+
+    if ((inh_flags & 0x10) != 0)
+        dest->inh_flags = 0;
+
+    if ((inh_flags & 0x8) != 0)
+        return 1;
+
+    to_default = (inh_flags & 0x1) != 0;
+    to_overwrite = (inh_flags & 0x2) != 0;
+
+    if ((to_overwrite || (src->purpose != 0 && (to_default || dest->purpose == 0)))) dest->purpose = src->purpose;;
+    if ((to_overwrite || (src->trust != 0 && (to_default || dest->trust == 0)))) dest->trust = src->trust;;
+    if ((to_overwrite || (src->depth != -1 && (to_default || dest->depth == -1)))) dest->depth = src->depth;;
+    if ((to_overwrite || (src->auth_level != -1 && (to_default || dest->auth_level == -1)))) dest->auth_level = src->auth_level;;
+
+    /* If overwrite or check time not set, copy across */
+
+    if (to_overwrite || (dest->flags & 0x2) == 0) {
+        dest->check_time = src->check_time;
+        dest->flags &= ~0x2;
+        /* Don't need to copy flag: that is done below */
+    }
+
+    if ((inh_flags & 0x4) != 0)
+        dest->flags = 0;
+
+    dest->flags |= src->flags;
+
+    if ((to_overwrite || (src->policies != nullptr && (to_default || dest->policies == nullptr)))) {
+        if (!X509_VERIFY_PARAM_set1_policies(dest, src->policies))
+            return 0;
+    }
+
+    if ((to_overwrite || (src->hostflags != 0 && (to_default || dest->hostflags == 0)))) dest->hostflags = src->hostflags;;
+
+    if ((to_overwrite || (src->hosts != nullptr && (to_default || dest->hosts == nullptr)))) {
+        OPENSSL_sk_pop_free(ossl_check_OPENSSL_STRING_sk_type(dest->hosts),ossl_check_OPENSSL_STRING_freefunc_type(str_free));
+        dest->hosts = nullptr;
+        if (src->hosts != nullptr) {
+            dest->hosts = ((struct stack_st_OPENSSL_STRING *)OPENSSL_sk_deep_copy(ossl_check_const_OPENSSL_STRING_sk_type(src->hosts), ossl_check_OPENSSL_STRING_copyfunc_type(str_copy), ossl_check_OPENSSL_STRING_freefunc_type(str_free)));
+            if (dest->hosts == nullptr)
+                return 0;
+        }
+    }
+
+    if ((to_overwrite || (src->email != nullptr && (to_default || dest->email == nullptr)))) {
+        if (!X509_VERIFY_PARAM_set1_email(dest, src->email, src->emaillen))
+            return 0;
+    }
+
+    if ((to_overwrite || (src->ip != nullptr && (to_default || dest->ip == nullptr)))) {
+        if (!X509_VERIFY_PARAM_set1_ip(dest, src->ip, src->iplen))
+            return 0;
+    }
+
+    return 1;
+}
+
+extern "C" int X509_VERIFY_PARAM_set1(X509_VERIFY_PARAM *to,
+               const X509_VERIFY_PARAM *from)
+{
+    unsigned long save_flags;
+    int ret;
+
+    if (to == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x509_vpm.c", 224, "X509_VERIFY_PARAM_set1"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    save_flags = to->inh_flags;
+    to->inh_flags |= 0x1;
+    ret = X509_VERIFY_PARAM_inherit(to, from);
+    to->inh_flags = save_flags;
+    return ret;
+}
+
+private int int_x509_param_set1(char **pdest, size_t *pdestlen,
+    const char *src, size_t srclen)
+{
+    char *tmp;
+
+    if (src != nullptr) {
+        if (srclen == 0)
+            srclen = strlen(src);
+
+        tmp = (char*)CRYPTO_malloc(srclen + 1, "x509_vpm.c", 243);
+        if (tmp == nullptr)
+            return 0;
+        memcpy(tmp, src, srclen);
+        tmp[srclen] = '\0'; /* enforce NUL termination */
+    } else {
+        tmp = nullptr;
+        srclen = 0;
+    }
+    CRYPTO_free(*pdest, "x509_vpm.c", 252);
+    *pdest = tmp;
+    if (pdestlen != nullptr)
+        *pdestlen = srclen;
+    return 1;
+}
+
+extern "C" int X509_VERIFY_PARAM_set1_name(X509_VERIFY_PARAM *param, const char *name)
+{
+    CRYPTO_free(param->name, "x509_vpm.c", 261);
+    param->name = CRYPTO_strdup(name, "x509_vpm.c", 262);
+    return param->name != nullptr;
+}
+
+extern "C" int X509_VERIFY_PARAM_set_flags(X509_VERIFY_PARAM *param, unsigned long flags)
+{
+    param->flags |= flags;
+    if ((flags & (0x80      | 0x100                              | 0x200                                  | 0x400)) != 0)
+        param->flags |= 0x80;
+    return 1;
+}
+
+extern "C" int X509_VERIFY_PARAM_clear_flags(X509_VERIFY_PARAM *param,
+               unsigned long flags)
+{
+    param->flags &= ~flags;
+    return 1;
+}
+
+extern "C" unsigned long X509_VERIFY_PARAM_get_flags(const X509_VERIFY_PARAM *param)
+{
+    return param->flags;
+}
+
+extern "C" uint32_t X509_VERIFY_PARAM_get_inh_flags(const X509_VERIFY_PARAM *param)
+{
+    return param->inh_flags;
+}
+
+extern "C" int X509_VERIFY_PARAM_set_inh_flags(X509_VERIFY_PARAM *param, uint32_t flags)
+{
+    param->inh_flags = flags;
+    return 1;
+}
+
+/* resets to default (any) purpose if |purpose| == X509_PURPOSE_DEFAULT_ANY */
+extern "C" int X509_VERIFY_PARAM_set_purpose(X509_VERIFY_PARAM *param, int purpose)
+{
+    return X509_PURPOSE_set(&param->purpose, purpose);
+}
+
+extern "C" int X509_VERIFY_PARAM_get_purpose(const X509_VERIFY_PARAM *param)
+{
+    return param->purpose;
+}
+
+extern "C" int X509_VERIFY_PARAM_set_trust(X509_VERIFY_PARAM *param, int trust)
+{
+    return X509_TRUST_set(&param->trust, trust);
+}
+
+extern "C" void X509_VERIFY_PARAM_set_depth(X509_VERIFY_PARAM *param, int depth)
+{
+    param->depth = depth;
+}
+
+extern "C" void X509_VERIFY_PARAM_set_auth_level(X509_VERIFY_PARAM *param, int auth_level)
+{
+    param->auth_level = auth_level;
+}
+
+extern "C" time_t X509_VERIFY_PARAM_get_time(const X509_VERIFY_PARAM *param)
+{
+    return param->check_time;
+}
+
+extern "C" void X509_VERIFY_PARAM_set_time(X509_VERIFY_PARAM *param, time_t t)
+{
+    param->check_time = t;
+    param->flags |= 0x2;
+}
+
+extern "C" int X509_VERIFY_PARAM_add0_policy(X509_VERIFY_PARAM *param,
+               ASN1_OBJECT *policy)
+{
+    if (param->policies == nullptr) {
+        param->policies = ((struct stack_st_ASN1_OBJECT *)OPENSSL_sk_new_null());
+        if (param->policies == nullptr)
+            return 0;
+    }
+
+    if (OPENSSL_sk_push(ossl_check_ASN1_OBJECT_sk_type(param->policies), ossl_check_ASN1_OBJECT_type(policy)) <= 0)
+        return 0;
+    return 1;
+}
+
+extern "C" int X509_VERIFY_PARAM_set1_policies(X509_VERIFY_PARAM *param,
+               struct stack_st_ASN1_OBJECT *policies)
+{
+    int i;
+    ASN1_OBJECT *oid, *doid;
+
+    if (param == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x509_vpm.c", 355, "X509_VERIFY_PARAM_set1_policies"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    OPENSSL_sk_pop_free(ossl_check_ASN1_OBJECT_sk_type(param->policies),ossl_check_ASN1_OBJECT_freefunc_type(ASN1_OBJECT_free));
+
+    if (policies == nullptr) {
+        param->policies = nullptr;
+        return 1;
+    }
+
+    param->policies = ((struct stack_st_ASN1_OBJECT *)OPENSSL_sk_new_null());
+    if (param->policies == nullptr)
+        return 0;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_ASN1_OBJECT_sk_type(policies)); i++) {
+        oid = ((ASN1_OBJECT *)OPENSSL_sk_value(ossl_check_const_ASN1_OBJECT_sk_type(policies), (i)));
+        doid = OBJ_dup(oid);
+        if (doid == nullptr)
+            return 0;
+        if (!OPENSSL_sk_push(ossl_check_ASN1_OBJECT_sk_type(param->policies), ossl_check_ASN1_OBJECT_type(doid))) {
+            ASN1_OBJECT_free(doid);
+            return 0;
+        }
+    }
+    param->flags |= 0x80;
+    return 1;
+}
+
+extern "C" char *X509_VERIFY_PARAM_get0_host(X509_VERIFY_PARAM *param, int idx)
+{
+    return ((char *)OPENSSL_sk_value(ossl_check_const_OPENSSL_STRING_sk_type(param->hosts), (idx)));
+}
+
+extern "C" int X509_VERIFY_PARAM_set1_host(X509_VERIFY_PARAM *param,
+               const char *name, size_t namelen) { return int_x509_param_set_hosts(param, SET_HOST, name, namelen); }
+
+extern "C" int X509_VERIFY_PARAM_add1_host(X509_VERIFY_PARAM *param,
+               const char *name, size_t namelen) { return int_x509_param_set_hosts(param, ADD_HOST, name, namelen); }
+
+extern "C" void X509_VERIFY_PARAM_set_hostflags(X509_VERIFY_PARAM *param,
+    unsigned int flags) { param->hostflags = flags; }
+
+extern "C" unsigned int X509_VERIFY_PARAM_get_hostflags(const X509_VERIFY_PARAM *param)
+{
+    return param->hostflags;
+}
+
+extern "C" char *X509_VERIFY_PARAM_get0_peername(const X509_VERIFY_PARAM *param)
+{
+    return param->peername;
+}
+
+/*
+ * Move peername from one param structure to another, freeing any name present
+ * at the target.  If the source is a NULL parameter structure, free and zero
+ * the target peername.
+ */
+extern "C" void X509_VERIFY_PARAM_move_peername(X509_VERIFY_PARAM *to,
+    X509_VERIFY_PARAM *from)
+{
+    char *peername = (from != nullptr) ? from->peername : nullptr;
+
+    if (to->peername != peername) {
+        CRYPTO_free(to->peername, "x509_vpm.c", 427);
+        to->peername = peername;
+    }
+    if (from != nullptr)
+        from->peername = nullptr;
+}
+
+extern "C" char *X509_VERIFY_PARAM_get0_email(X509_VERIFY_PARAM *param)
+{
+    return param->email;
+}
+
+extern "C" int X509_VERIFY_PARAM_set1_email(X509_VERIFY_PARAM *param,
+               const char *email, size_t emaillen)
+{
+    return int_x509_param_set1(&param->email, &param->emaillen,
+        email, emaillen);
+}
+
+private unsigned char *int_X509_VERIFY_PARAM_get0_ip(X509_VERIFY_PARAM *param, size_t *plen)
+{
+    if (param == nullptr || param->ip == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("x509_vpm.c", 449, "int_X509_VERIFY_PARAM_get0_ip"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+    if (plen != nullptr)
+        *plen = param->iplen;
+    return param->ip;
+}
+
+extern "C" char *X509_VERIFY_PARAM_get1_ip_asc(X509_VERIFY_PARAM *param)
+{
+    size_t iplen;
+    unsigned char *ip = int_X509_VERIFY_PARAM_get0_ip(param, &iplen);
+
+    return ip == nullptr ? nullptr : ossl_ipaddr_to_asc(ip, iplen);
+}
+
+extern "C" int X509_VERIFY_PARAM_set1_ip(X509_VERIFY_PARAM *param,
+               const unsigned char *ip, size_t iplen)
+{
+    if (iplen != 0 && iplen != 4 && iplen != 16) {
+        (ERR_new(),                                                           ERR_set_debug("x509_vpm.c", 469, "X509_VERIFY_PARAM_set1_ip"),          ERR_set_error)((11), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    return int_x509_param_set1((char **)&param->ip, &param->iplen,
+        (char *)ip, iplen);
+}
+
+extern "C" int X509_VERIFY_PARAM_set1_ip_asc(X509_VERIFY_PARAM *param, const char *ipasc)
+{
+    unsigned char ipout[16];
+    size_t iplen = (size_t)ossl_a2i_ipadd(ipout, ipasc);
+
+    if (iplen == 0)
+        return 0;
+    return X509_VERIFY_PARAM_set1_ip(param, ipout, iplen);
+}
+
+extern "C" int X509_VERIFY_PARAM_get_depth(const X509_VERIFY_PARAM *param)
+{
+    return param->depth;
+}
+
+extern "C" int X509_VERIFY_PARAM_get_auth_level(const X509_VERIFY_PARAM *param)
+{
+    return param->auth_level;
+}
+
+extern "C" const char *X509_VERIFY_PARAM_get0_name(const X509_VERIFY_PARAM *param)
+{
+    return param->name;
+}
+
+// macro written out at its uses: vpm_empty_id
+
+/*
+ * Default verify parameters: these are used for various applications and can
+ * be overridden by the user specified table. NB: the 'name' field *must* be
+ * in alphabetical order because it will be searched using OBJ_search.
+ */
+
+private const X509_VERIFY_PARAM default_table[] = {
+    { (char*)"code_sign", /* Code sign parameters */
+        0, /* check time to use */
+        0, /* inheritance flags */
+        0, /* flags */
+        10, /* purpose */
+        5, /* trust */
+        -1, /* depth */
+        -1, /* auth_level */
+        nullptr, /* policies */
+        nullptr, 0U, nullptr, nullptr, 0, nullptr, 0 },
+    { (char*)"default", /* X509 default parameters */
+        0, /* check time to use */
+        0, /* inheritance flags */
+        0x8000, /* flags */
+        0, /* purpose */
+        0, /* trust */
+        100, /* depth */
+        -1, /* auth_level */
+        nullptr, /* policies */
+        nullptr, 0U, nullptr, nullptr, 0, nullptr, 0 },
+    { (char*)"pkcs7", /* S/MIME sign parameters */
+        0, /* check time to use */
+        0, /* inheritance flags */
+        0, /* flags */
+        4, /* purpose */
+        4, /* trust */
+        -1, /* depth */
+        -1, /* auth_level */
+        nullptr, /* policies */
+        nullptr, 0U, nullptr, nullptr, 0, nullptr, 0 },
+    { (char*)"smime_sign", /* S/MIME sign parameters */
+        0, /* check time to use */
+        0, /* inheritance flags */
+        0, /* flags */
+        4, /* purpose */
+        4, /* trust */
+        -1, /* depth */
+        -1, /* auth_level */
+        nullptr, /* policies */
+        nullptr, 0U, nullptr, nullptr, 0, nullptr, 0 },
+    { (char*)"ssl_client", /* SSL/TLS client parameters */
+        0, /* check time to use */
+        0, /* inheritance flags */
+        0, /* flags */
+        1, /* purpose */
+        2, /* trust */
+        -1, /* depth */
+        -1, /* auth_level */
+        nullptr, /* policies */
+        nullptr, 0U, nullptr, nullptr, 0, nullptr, 0 },
+    { (char*)"ssl_server", /* SSL/TLS server parameters */
+        0, /* check time to use */
+        0, /* inheritance flags */
+        0, /* flags */
+        2, /* purpose */
+        3, /* trust */
+        -1, /* depth */
+        -1, /* auth_level */
+        nullptr, /* policies */
+        nullptr, 0U, nullptr, nullptr, 0, nullptr, 0 }
+};
+
+private struct stack_st_X509_VERIFY_PARAM *param_table = nullptr;
+
+private int table_cmp(const X509_VERIFY_PARAM *a, const X509_VERIFY_PARAM *b) { return strcmp(a->name, b->name); }
+
+private int table_cmp_BSEARCH_CMP_FN(const void *a_, const void *b_)
+{
+  const X509_VERIFY_PARAM *a = (const X509_VERIFY_PARAM*)a_;
+  const X509_VERIFY_PARAM *b = (const X509_VERIFY_PARAM*)b_;
+  return table_cmp(a, b);
+}
+
+private X509_VERIFY_PARAM *OBJ_bsearch_table(X509_VERIFY_PARAM *key, const X509_VERIFY_PARAM *base, int num)
+{
+  return (X509_VERIFY_PARAM *)OBJ_bsearch_(key, base, num, sizeof(X509_VERIFY_PARAM), table_cmp_BSEARCH_CMP_FN);
+}
+
+private int param_cmp(const X509_VERIFY_PARAM *const *a,
+    const X509_VERIFY_PARAM *const *b) { return strcmp((*a)->name, (*b)->name); }
+
+extern "C" int X509_VERIFY_PARAM_add0_table(X509_VERIFY_PARAM *param)
+{
+    int idx;
+    X509_VERIFY_PARAM *ptmp;
+
+    if (param_table == nullptr) {
+        param_table = ((struct stack_st_X509_VERIFY_PARAM *)OPENSSL_sk_new(ossl_check_X509_VERIFY_PARAM_compfunc_type(param_cmp)));
+        if (param_table == nullptr)
+            return 0;
+    } else {
+        idx = OPENSSL_sk_find(ossl_check_X509_VERIFY_PARAM_sk_type(param_table), ossl_check_X509_VERIFY_PARAM_type(param));
+        if (idx >= 0) {
+            ptmp = ((X509_VERIFY_PARAM *)OPENSSL_sk_delete(ossl_check_X509_VERIFY_PARAM_sk_type(param_table), (idx)));
+            X509_VERIFY_PARAM_free(ptmp);
+        }
+    }
+
+    if (OPENSSL_sk_push(ossl_check_X509_VERIFY_PARAM_sk_type(param_table), ossl_check_X509_VERIFY_PARAM_type(param)) <= 0)
+        return 0;
+    return 1;
+}
+
+extern "C" int X509_VERIFY_PARAM_get_count(void)
+{
+    int num = (sizeof(default_table) / sizeof((default_table)[0]));
+
+    if (param_table != nullptr)
+        num += OPENSSL_sk_num(ossl_check_const_X509_VERIFY_PARAM_sk_type(param_table));
+    return num;
+}
+
+extern "C" const X509_VERIFY_PARAM *X509_VERIFY_PARAM_get0(int id)
+{
+    int num = (sizeof(default_table) / sizeof((default_table)[0]));
+
+    if (id < 0) {
+        (ERR_new(),                                                           ERR_set_debug("x509_vpm.c", 624, "X509_VERIFY_PARAM_get0"),          ERR_set_error)((11), ((262 | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    if (id < num)
+        return default_table + id;
+    return ((X509_VERIFY_PARAM *)OPENSSL_sk_value(ossl_check_const_X509_VERIFY_PARAM_sk_type(param_table), (id - num)));
+}
+
+extern "C" const X509_VERIFY_PARAM *X509_VERIFY_PARAM_lookup(const char *name)
+{
+    int idx;
+    X509_VERIFY_PARAM pm;
+
+    pm.name = (char *)name;
+    if (param_table != nullptr) {
+        /* Ideally, this would be done under a lock */
+        OPENSSL_sk_sort(ossl_check_X509_VERIFY_PARAM_sk_type(param_table));
+        idx = OPENSSL_sk_find(ossl_check_X509_VERIFY_PARAM_sk_type(param_table), ossl_check_X509_VERIFY_PARAM_type(&pm));
+        if (idx >= 0)
+            return ((X509_VERIFY_PARAM *)OPENSSL_sk_value(ossl_check_const_X509_VERIFY_PARAM_sk_type(param_table), (idx)));
+    }
+    return OBJ_bsearch_table(&pm, default_table, (sizeof(default_table) / sizeof((default_table)[0])));
+}
+
+extern "C" void X509_VERIFY_PARAM_table_cleanup(void)
+{
+    OPENSSL_sk_pop_free(ossl_check_X509_VERIFY_PARAM_sk_type(param_table),ossl_check_X509_VERIFY_PARAM_freefunc_type(X509_VERIFY_PARAM_free));
+    param_table = nullptr;
+}

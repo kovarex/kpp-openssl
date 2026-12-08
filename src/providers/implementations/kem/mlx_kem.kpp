@@ -1,0 +1,322 @@
+/*
+ * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private typedef struct {
+    OSSL_LIB_CTX *libctx;
+    MLX_KEY *key;
+    int op;
+} PROV_MLX_KEM_CTX;
+
+private void *mlx_kem_newctx(void *provctx)
+{
+    PROV_MLX_KEM_CTX *ctx;
+
+    if ((ctx = (PROV_MLX_KEM_CTX*)CRYPTO_malloc(sizeof(*ctx), "mlx_kem.c", 44)) == nullptr)
+        return nullptr;
+
+    ctx->libctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+    ctx->key = nullptr;
+    ctx->op = 0;
+    return ctx;
+}
+
+private void mlx_kem_freectx(void *vctx) { CRYPTO_free(vctx, "mlx_kem.c", 55); }
+
+private int mlx_kem_init(void *vctx, int op, void *key,
+     [[maybe_unused]] const OSSL_PARAM *params)
+{
+    PROV_MLX_KEM_CTX *ctx = (PROV_MLX_KEM_CTX*)vctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+    ctx->key = (MLX_KEY*)key;
+    ctx->op = op;
+    return 1;
+}
+
+private int
+mlx_kem_encapsulate_init(void *vctx, void *vkey, const OSSL_PARAM *params)
+{
+    MLX_KEY *key = (MLX_KEY*)vkey;
+
+    if (!((key)->state > 0)) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 76, "mlx_kem_encapsulate_init"),          ERR_set_error)((57), (128), nullptr);
+        return 0;
+    }
+    return mlx_kem_init(vctx, (1 << 12), key, params);
+}
+
+private int
+mlx_kem_decapsulate_init(void *vctx, void *vkey, const OSSL_PARAM *params)
+{
+    MLX_KEY *key = (MLX_KEY*)vkey;
+
+    if (!((key)->state > 1)) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 88, "mlx_kem_decapsulate_init"),          ERR_set_error)((57), (128), nullptr);
+        return 0;
+    }
+    return mlx_kem_init(vctx, (1 << 13), key, params);
+}
+
+private const OSSL_PARAM *mlx_kem_settable_ctx_params( [[maybe_unused]] void *vctx,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM params[] = { { nullptr, 0, nullptr, 0, 0 } };
+
+    return params;
+}
+
+private int
+mlx_kem_set_ctx_params([[maybe_unused]] void *vctx, [[maybe_unused]] const OSSL_PARAM *params) { return 1; }
+
+private int mlx_kem_encapsulate(void *vctx, unsigned char *ctext, size_t *clen,
+    unsigned char *shsec, size_t *slen)
+{
+    MLX_KEY *key = ((PROV_MLX_KEM_CTX *)vctx)->key;
+    EVP_PKEY_CTX *ctx = nullptr;
+    EVP_PKEY *xkey = nullptr;
+    size_t encap_clen;
+    size_t encap_slen;
+    uint8_t *cbuf;
+    uint8_t *sbuf;
+    int ml_kem_slot = key->xinfo->ml_kem_slot;
+    int ret = 0;
+
+    if (!((key)->state > 0)) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 141, "mlx_kem_encapsulate"),          ERR_set_error)((57), (128), nullptr);
+        return 0;
+    }
+    encap_clen = key->minfo->ctext_bytes + key->xinfo->pubkey_bytes;
+    encap_slen = 32 + key->xinfo->shsec_bytes;
+
+    if (ctext == nullptr) {
+        if (clen == nullptr && slen == nullptr)
+            return 0;
+        if (clen != nullptr)
+            *clen = encap_clen;
+        if (slen != nullptr)
+            *slen = encap_slen;
+        return 1;
+    }
+    if (shsec == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 157, "mlx_kem_encapsulate"),          ERR_set_error)(57, 248,
+            "null shared-secret output buffer");
+        return 0;
+    }
+
+    if (clen == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 163, "mlx_kem_encapsulate"),          ERR_set_error)(57, 247,
+            "null ciphertext input/output length pointer");
+        return 0;
+    } else if (*clen < encap_clen) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 167, "mlx_kem_encapsulate"),          ERR_set_error)(57, 106,
+            "ciphertext buffer too small");
+        return 0;
+    } else {
+        *clen = encap_clen;
+    }
+
+    if (slen == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 175, "mlx_kem_encapsulate"),          ERR_set_error)(57, 247,
+            "null shared secret input/output length pointer");
+        return 0;
+    } else if (*slen < encap_slen) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 179, "mlx_kem_encapsulate"),          ERR_set_error)(57, 106,
+            "shared-secret buffer too small");
+        return 0;
+    } else {
+        *slen = encap_slen;
+    }
+
+    /* ML-KEM encapsulation */
+    encap_clen = key->minfo->ctext_bytes;
+    encap_slen = 32;
+    cbuf = ctext + ml_kem_slot * key->xinfo->pubkey_bytes;
+    sbuf = shsec + ml_kem_slot * key->xinfo->shsec_bytes;
+    ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->mkey, key->propq);
+    if (ctx == nullptr
+        || EVP_PKEY_encapsulate_init(ctx, nullptr) <= 0
+        || EVP_PKEY_encapsulate(ctx, cbuf, &encap_clen, sbuf, &encap_slen) <= 0)
+        goto end;
+    if (encap_clen != key->minfo->ctext_bytes) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 197, "mlx_kem_encapsulate"),          ERR_set_error)(57, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+            "unexpected %s ciphertext output size: %lu",
+            key->minfo->algorithm_name, (unsigned long)encap_clen);
+        goto end;
+    }
+    if (encap_slen != 32) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 203, "mlx_kem_encapsulate"),          ERR_set_error)(57, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+            "unexpected %s shared secret output size: %lu",
+            key->minfo->algorithm_name, (unsigned long)encap_slen);
+        goto end;
+    }
+    EVP_PKEY_CTX_free(ctx);
+
+    /*-
+     * ECDHE encapsulation
+     *
+     * Generate own ephemeral private key and add its public key to ctext.
+     *
+     * Note, we could support a settable parameter that sets an extant ECDH
+     * keypair as the keys to use in encap, making it possible to reuse the
+     * same (TLS client) ECDHE keypair for both the classical EC keyshare and a
+     * corresponding ECDHE + ML-KEM keypair.  But the TLS layer would then need
+     * know that this is a hybrid, and that it can partly reuse the same keys
+     * as another group for which a keyshare will be sent.  Deferred until we
+     * support generating multiple keyshares, there's a workable keyshare
+     * prediction specification, and the optimisation is justified.
+     */
+    cbuf = ctext + (1 - ml_kem_slot) * key->minfo->ctext_bytes;
+    encap_clen = key->xinfo->pubkey_bytes;
+    ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->xkey, key->propq);
+    if (ctx == nullptr
+        || EVP_PKEY_keygen_init(ctx) <= 0
+        || EVP_PKEY_keygen(ctx, &xkey) <= 0
+        || EVP_PKEY_get_octet_string_param(xkey, "encoded-pub-key",
+               cbuf, encap_clen, &encap_clen)
+            <= 0)
+        goto end;
+    if (encap_clen != key->xinfo->pubkey_bytes) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 235, "mlx_kem_encapsulate"),          ERR_set_error)(57, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+            "unexpected %s public key output size: %lu",
+            key->xinfo->algorithm_name, (unsigned long)encap_clen);
+        goto end;
+    }
+    EVP_PKEY_CTX_free(ctx);
+
+    /* Derive the ECDH shared secret */
+    encap_slen = key->xinfo->shsec_bytes;
+    sbuf = shsec + (1 - ml_kem_slot) * 32;
+    ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, xkey, key->propq);
+    if (ctx == nullptr
+        || EVP_PKEY_derive_init(ctx) <= 0
+        || EVP_PKEY_derive_set_peer(ctx, key->xkey) <= 0
+        || EVP_PKEY_derive(ctx, sbuf, &encap_slen) <= 0)
+        goto end;
+    if (encap_slen != key->xinfo->shsec_bytes) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 252, "mlx_kem_encapsulate"),          ERR_set_error)(57, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+            "unexpected %s shared secret output size: %lu",
+            key->xinfo->algorithm_name, (unsigned long)encap_slen);
+        goto end;
+    }
+
+    ret = 1;
+end:
+    /* Erase any partial shared secret on failure */
+    if (ret == 0)
+        OPENSSL_cleanse(shsec,
+            32 + key->xinfo->shsec_bytes);
+    EVP_PKEY_free(xkey);
+    EVP_PKEY_CTX_free(ctx);
+    return ret;
+}
+
+private int mlx_kem_decapsulate(void *vctx, uint8_t *shsec, size_t *slen,
+    const uint8_t *ctext, size_t clen)
+{
+    MLX_KEY *key = ((PROV_MLX_KEM_CTX *)vctx)->key;
+    EVP_PKEY_CTX *ctx = nullptr;
+    EVP_PKEY *xkey = nullptr;
+    const uint8_t *cbuf;
+    uint8_t *sbuf;
+    size_t decap_slen = 32 + key->xinfo->shsec_bytes;
+    size_t decap_clen = key->minfo->ctext_bytes + key->xinfo->pubkey_bytes;
+    int ml_kem_slot = key->xinfo->ml_kem_slot;
+    int ret = 0;
+
+    if (!((key)->state > 1)) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 283, "mlx_kem_decapsulate"),          ERR_set_error)((57), (128), nullptr);
+        return 0;
+    }
+
+    if (shsec == nullptr) {
+        if (slen == nullptr)
+            return 0;
+        *slen = decap_slen;
+        return 1;
+    }
+
+    /* For now tolerate newly-deprecated NULL length pointers. */
+    if (slen == nullptr) {
+        slen = &decap_slen;
+    } else if (*slen < decap_slen) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 298, "mlx_kem_decapsulate"),          ERR_set_error)(57, 106,
+            "shared-secret buffer too small");
+        return 0;
+    } else {
+        *slen = decap_slen;
+    }
+    if (clen != decap_clen) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 305, "mlx_kem_decapsulate"),          ERR_set_error)(57, 251,
+            "wrong decapsulation input ciphertext size: %lu",
+            (unsigned long)clen);
+        return 0;
+    }
+
+    /* ML-KEM decapsulation */
+    decap_clen = key->minfo->ctext_bytes;
+    decap_slen = 32;
+    cbuf = ctext + ml_kem_slot * key->xinfo->pubkey_bytes;
+    sbuf = shsec + ml_kem_slot * key->xinfo->shsec_bytes;
+    ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->mkey, key->propq);
+    if (ctx == nullptr
+        || EVP_PKEY_decapsulate_init(ctx, nullptr) <= 0
+        || EVP_PKEY_decapsulate(ctx, sbuf, &decap_slen, cbuf, decap_clen) <= 0)
+        goto end;
+    if (decap_slen != 32) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 322, "mlx_kem_decapsulate"),          ERR_set_error)(57, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+            "unexpected %s shared secret output size: %lu",
+            key->minfo->algorithm_name, (unsigned long)decap_slen);
+        goto end;
+    }
+    EVP_PKEY_CTX_free(ctx);
+
+    /* ECDH decapsulation */
+    decap_clen = key->xinfo->pubkey_bytes;
+    decap_slen = key->xinfo->shsec_bytes;
+    cbuf = ctext + (1 - ml_kem_slot) * key->minfo->ctext_bytes;
+    sbuf = shsec + (1 - ml_kem_slot) * 32;
+    ctx = EVP_PKEY_CTX_new_from_pkey(key->libctx, key->xkey, key->propq);
+    if (ctx == nullptr
+        || (xkey = EVP_PKEY_new()) == nullptr
+        || EVP_PKEY_copy_parameters(xkey, key->xkey) <= 0
+        || EVP_PKEY_set1_encoded_public_key(xkey, cbuf, decap_clen) <= 0
+        || EVP_PKEY_derive_init(ctx) <= 0
+        || EVP_PKEY_derive_set_peer(ctx, xkey) <= 0
+        || EVP_PKEY_derive(ctx, sbuf, &decap_slen) <= 0)
+        goto end;
+    if (decap_slen != key->xinfo->shsec_bytes) {
+        (ERR_new(),                                                           ERR_set_debug("mlx_kem.c", 344, "mlx_kem_decapsulate"),          ERR_set_error)(57, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+            "unexpected %s shared secret output size: %lu",
+            key->xinfo->algorithm_name, (unsigned long)decap_slen);
+        goto end;
+    }
+
+    ret = 1;
+end:
+    /* Erase any partial shared secret on failure */
+    if (ret == 0)
+        OPENSSL_cleanse(shsec,
+            32 + key->xinfo->shsec_bytes);
+    EVP_PKEY_CTX_free(ctx);
+    EVP_PKEY_free(xkey);
+    return ret;
+}
+
+extern "C" const OSSL_DISPATCH ossl_mlx_kem_asym_kem_functions[] = {
+    { 1, (OSSL_FUNC)mlx_kem_newctx },
+    { 2, (OSSL_FUNC)mlx_kem_encapsulate_init },
+    { 3, (OSSL_FUNC)mlx_kem_encapsulate },
+    { 4, (OSSL_FUNC)mlx_kem_decapsulate_init },
+    { 5, (OSSL_FUNC)mlx_kem_decapsulate },
+    { 6, (OSSL_FUNC)mlx_kem_freectx },
+    { 10, (OSSL_FUNC)mlx_kem_set_ctx_params },
+    { 11, (OSSL_FUNC)mlx_kem_settable_ctx_params },
+    { 0, nullptr }
+           };

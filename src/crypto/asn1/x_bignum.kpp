@@ -1,0 +1,138 @@
+/*
+ * Copyright 2000-2016 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Custom primitive type for BIGNUM handling. This reads in an ASN1_INTEGER
+ * as a BIGNUM directly. Currently it ignores the sign which isn't a problem
+ * since all BIGNUMs used are non negative and anything that looks negative
+ * is normally due to an encoding error.
+ */
+
+private const auto BN_SENSITIVE = 1;
+
+private ASN1_PRIMITIVE_FUNCS bignum_pf = {
+    nullptr, 0,
+    bn_new,
+    bn_free,
+    nullptr,
+    bn_c2i,
+    bn_i2c,
+    bn_print
+};
+
+private ASN1_PRIMITIVE_FUNCS cbignum_pf = {
+    nullptr, 0,
+    bn_secure_new,
+    bn_free,
+    nullptr,
+    bn_secure_c2i,
+    bn_i2c,
+    bn_print
+};
+
+extern "C" const ASN1_ITEM *BIGNUM_it(void) { static const ASN1_ITEM local_it = {
+    0x0,
+    2, nullptr, 0, &bignum_pf, 0, "BIGNUM" } ; return &local_it; }
+
+                                                extern "C" const ASN1_ITEM *CBIGNUM_it(void) { static const ASN1_ITEM local_it = { 0x0,
+    2, nullptr, 0, &cbignum_pf, BN_SENSITIVE, "CBIGNUM" } ; return &local_it; }
+
+                                                            private int bn_new(ASN1_VALUE **pval, [[maybe_unused]] const ASN1_ITEM *it)
+{
+    *pval = (ASN1_VALUE *)BN_new();
+    if (*pval != nullptr)
+        return 1;
+    else
+        return 0;
+}
+
+private int bn_secure_new(ASN1_VALUE **pval, [[maybe_unused]] const ASN1_ITEM *it)
+{
+    *pval = (ASN1_VALUE *)BN_secure_new();
+    if (*pval != nullptr)
+        return 1;
+    else
+        return 0;
+}
+
+private void bn_free(ASN1_VALUE **pval, const ASN1_ITEM *it)
+{
+    if (*pval == nullptr)
+        return;
+    if (it->size & BN_SENSITIVE)
+        BN_clear_free((BIGNUM *)*pval);
+    else
+        BN_free((BIGNUM *)*pval);
+    *pval = nullptr;
+}
+
+private int bn_i2c(const ASN1_VALUE **pval, unsigned char *cont, [[maybe_unused]] int *putype,
+    [[maybe_unused]] const ASN1_ITEM *it)
+{
+    BIGNUM *bn;
+    int pad;
+    if (*pval == nullptr)
+        return -1;
+    bn = (BIGNUM *)*pval;
+    /* If MSB set in an octet we need a padding byte */
+    if (BN_num_bits(bn) & 0x7)
+        pad = 0;
+    else
+        pad = 1;
+    if (cont) {
+        if (pad)
+            *cont++ = 0;
+        BN_bn2bin(bn, cont);
+    }
+    return pad + ((BN_num_bits(bn) + 7) / 8);
+}
+
+private int bn_c2i(ASN1_VALUE **pval, const unsigned char *cont, int len,
+    [[maybe_unused]] int utype, [[maybe_unused]] char *free_cont, const ASN1_ITEM *it)
+{
+    BIGNUM *bn;
+
+    if (*pval == nullptr && !bn_new(pval, it))
+        return 0;
+    bn = (BIGNUM *)*pval;
+    if (!BN_bin2bn(cont, len, bn)) {
+        bn_free(pval, it);
+        return 0;
+    }
+    return 1;
+}
+
+private int bn_secure_c2i(ASN1_VALUE **pval, const unsigned char *cont, int len,
+    int utype, char *free_cont, const ASN1_ITEM *it)
+{
+    int ret;
+    BIGNUM *bn;
+
+    if (*pval == nullptr && !bn_secure_new(pval, it))
+        return 0;
+
+    ret = bn_c2i(pval, cont, len, utype, free_cont, it);
+    if (!ret)
+        return 0;
+
+    /* Set constant-time flag for all secure BIGNUMS */
+    bn = (BIGNUM *)*pval;
+    BN_set_flags(bn, 0x04);
+    return ret;
+}
+
+private int bn_print(BIO *out, const ASN1_VALUE **pval, [[maybe_unused]] const ASN1_ITEM *it,
+    [[maybe_unused]] int indent, [[maybe_unused]] const ASN1_PCTX *pctx)
+{
+    if (!BN_print(out, *(BIGNUM **)pval))
+        return 0;
+    if (BIO_puts(out, "\n") <= 0)
+        return 0;
+    return 1;
+}

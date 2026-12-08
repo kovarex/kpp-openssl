@@ -1,0 +1,482 @@
+/*
+ * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private typedef struct bio_ssl_st {
+    SSL *ssl; /* The ssl handle :-) */
+    /*
+     * Re-negotiate every time the total number of bytes is this size
+     * or when timeout expires.
+     * There is no proper support for TLS-1.3 or QUIC yet.
+     */
+    int num_renegotiates;
+    unsigned long renegotiate_count;
+    size_t byte_count;
+    unsigned long renegotiate_timeout;
+    unsigned long last_time;
+} BIO_SSL;
+
+private const BIO_METHOD methods_sslp = {
+    (7 | 0x0200),
+    (char*)"ssl",
+    ssl_write,
+    nullptr, /* ssl_write_old, */
+    ssl_read,
+    nullptr, /* ssl_read_old,  */
+    ssl_puts,
+    nullptr, /* ssl_gets,      */
+    ssl_ctrl,
+    ssl_new,
+    ssl_free,
+    ssl_callback_ctrl,
+};
+
+extern "C" const BIO_METHOD *BIO_f_ssl(void)
+{
+    return &methods_sslp;
+}
+
+private int ssl_new(BIO *bi)
+{
+    BIO_SSL *bs = (BIO_SSL*)CRYPTO_zalloc(sizeof(*bs), "bio_ssl.c", 64);
+
+    if (bs == nullptr)
+        return 0;
+    BIO_set_init(bi, 0);
+    BIO_set_data(bi, bs);
+    /* Clear all flags */
+    BIO_clear_flags(bi, ~0);
+
+    return 1;
+}
+
+private int ssl_free(BIO *a)
+{
+    BIO_SSL *bs;
+
+    if (a == nullptr)
+        return 0;
+    bs = (BIO_SSL*)BIO_get_data(a);
+    if (BIO_get_shutdown(a)) {
+        if (bs->ssl != nullptr && !SSL_in_init(bs->ssl))
+            SSL_shutdown(bs->ssl);
+        if (BIO_get_init(a))
+            SSL_free(bs->ssl);
+        BIO_clear_flags(a, ~0); /* Clear all flags */
+        BIO_set_init(a, 0);
+    }
+    CRYPTO_free(bs, "bio_ssl.c", 91);
+    BIO_set_data(a, nullptr);
+    return 1;
+}
+
+private int ssl_read(BIO *b, char *buf, size_t size, size_t *readbytes)
+{
+    int ret = 1;
+    BIO_SSL *sb;
+    SSL *ssl;
+    int retry_reason = 0;
+    int r = 0;
+
+    if (buf == nullptr)
+        return 0;
+    sb = (BIO_SSL*)BIO_get_data(b);
+    ssl = sb->ssl;
+
+    BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+    BIO_clear_flags(b, 0x800);
+
+    ret = ssl_read_internal(ssl, buf, size, readbytes);
+
+    switch (SSL_get_error(ssl, ret)) {
+    case 0:
+        if (sb->renegotiate_count > 0) {
+            sb->byte_count += *readbytes;
+            if (sb->byte_count > sb->renegotiate_count) {
+                sb->byte_count = 0;
+                sb->num_renegotiates++;
+                SSL_renegotiate(ssl);
+                r = 1;
+            }
+        }
+        if ((sb->renegotiate_timeout > 0) && (!r)) {
+            unsigned long tm;
+
+            tm = (unsigned long)time(nullptr);
+            if (tm > sb->last_time + sb->renegotiate_timeout) {
+                sb->last_time = tm;
+                sb->num_renegotiates++;
+                SSL_renegotiate(ssl);
+            }
+        }
+
+    case 2:
+        BIO_set_flags(b, (0x01 | 0x08));
+    case 3:
+        BIO_set_flags(b, (0x02 | 0x08));
+    case 4:
+        BIO_set_flags(b, (0x04 | 0x08));
+        retry_reason = 0x01;
+    case 8:
+        BIO_set_flags(b, (0x04 | 0x08));
+        retry_reason = 0x03;
+    case 7:
+        BIO_set_flags(b, (0x04 | 0x08));
+        retry_reason = 0x02;
+    case 6:
+        BIO_set_flags(b, 0x800);
+    case 5, 1:
+        fallthrough;
+    default:
+    }
+
+    BIO_set_retry_reason(b, retry_reason);
+
+    return ret;
+}
+
+private int ssl_write(BIO *b, const char *buf, size_t size, size_t *written)
+{
+    int ret, r = 0;
+    int retry_reason = 0;
+    SSL *ssl;
+    BIO_SSL *bs;
+
+    if (buf == nullptr)
+        return 0;
+    bs = (BIO_SSL*)BIO_get_data(b);
+    ssl = bs->ssl;
+
+    BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+
+    ret = ssl_write_internal(ssl, buf, size, 0, written);
+
+    switch (SSL_get_error(ssl, ret)) {
+    case 0:
+        if (bs->renegotiate_count > 0) {
+            bs->byte_count += *written;
+            if (bs->byte_count > bs->renegotiate_count) {
+                bs->byte_count = 0;
+                bs->num_renegotiates++;
+                SSL_renegotiate(ssl);
+                r = 1;
+            }
+        }
+        if ((bs->renegotiate_timeout > 0) && (!r)) {
+            unsigned long tm;
+
+            tm = (unsigned long)time(nullptr);
+            if (tm > bs->last_time + bs->renegotiate_timeout) {
+                bs->last_time = tm;
+                bs->num_renegotiates++;
+                SSL_renegotiate(ssl);
+            }
+        }
+    case 3:
+        BIO_set_flags(b, (0x02 | 0x08));
+    case 2:
+        BIO_set_flags(b, (0x01 | 0x08));
+    case 4:
+        BIO_set_flags(b, (0x04 | 0x08));
+        retry_reason = 0x01;
+    case 7:
+        BIO_set_flags(b, (0x04 | 0x08));
+        retry_reason = 0x02;
+        fallthrough;
+    case 5, 1:
+        fallthrough;
+    default:
+    }
+
+    BIO_set_retry_reason(b, retry_reason);
+
+    return ret;
+}
+
+private long ssl_ctrl(BIO *b, int cmd, long num, void *ptr)
+{
+    SSL **sslp, *ssl;
+    BIO_SSL *bs, *dbs;
+    BIO *dbio, *bio;
+    long ret = 1;
+    BIO *next;
+    SSL_CONNECTION *sc = nullptr;
+
+    bs = (BIO_SSL*)BIO_get_data(b);
+    next = BIO_next(b);
+    ssl = bs->ssl;
+    if (ssl == nullptr && cmd != 109)
+        return 0;
+    switch (cmd) {
+    case 1:
+        /* TODO(QUIC FUTURE): Add support when SSL_clear() is supported */
+        if ((sc = ((ssl) == nullptr ? nullptr : ((ssl)->type == 0 ? ( SSL_CONNECTION *)(ssl) : nullptr))) == nullptr)
+            return 0;
+
+        SSL_shutdown(ssl);
+
+        if (sc->handshake_func == ssl->method->ssl_connect)
+            SSL_set_connect_state(ssl);
+        else if (sc->handshake_func == ssl->method->ssl_accept)
+            SSL_set_accept_state(ssl);
+
+        if (!SSL_clear(ssl)) {
+            ret = 0;
+            break;
+        }
+
+        if (next != nullptr)
+            ret = BIO_ctrl(next, cmd, num, ptr);
+        else if (sc->rbio != nullptr)
+            ret = BIO_ctrl(sc->rbio, cmd, num, ptr);
+        else
+            ret = 1;
+    case 3:
+        ret = 0;
+    case 119:
+        if (num) /* client mode */
+            SSL_set_connect_state(ssl);
+        else
+            SSL_set_accept_state(ssl);
+    case 127:
+        ret = bs->renegotiate_timeout;
+        if (num < 60)
+            num = 5;
+        bs->renegotiate_timeout = (unsigned long)num;
+        bs->last_time = (unsigned long)time(nullptr);
+    case 125:
+        ret = bs->renegotiate_count;
+        if ((long)num >= 512)
+            bs->renegotiate_count = (unsigned long)num;
+    case 126:
+        ret = bs->num_renegotiates;
+    case 109:
+        if (ssl != nullptr) {
+            ssl_free(b);
+            if (!ssl_new(b))
+                return 0;
+            bs = (BIO_SSL*)BIO_get_data(b);
+        }
+        BIO_set_shutdown(b, num);
+        ssl = (SSL *)ptr;
+        bs->ssl = ssl;
+        bio = SSL_get_rbio(ssl);
+        if (bio != nullptr) {
+            if (!BIO_up_ref(bio)) {
+                ret = 0;
+                break;
+            }
+            if (next != nullptr)
+                BIO_push(bio, next);
+            BIO_set_next(b, bio);
+        }
+        BIO_set_init(b, 1);
+    case 110:
+        if (ptr != nullptr) {
+            sslp = (SSL **)ptr;
+            *sslp = ssl;
+        } else
+            ret = 0;
+    case 8:
+        ret = BIO_get_shutdown(b);
+    case 9:
+        BIO_set_shutdown(b, (int)num);
+    case 13:
+        ret = BIO_ctrl(SSL_get_wbio(ssl), cmd, num, ptr);
+    case 10:
+        ret = SSL_pending(ssl);
+        if (ret == 0)
+            ret = (int)BIO_ctrl(SSL_get_rbio(ssl), 10, 0, nullptr);
+    case 11:
+        BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+        ret = BIO_ctrl(SSL_get_wbio(ssl), cmd, num, ptr);
+        BIO_copy_next_retry(b);
+    case 6:
+        if ((next != nullptr) && (next != SSL_get_rbio(ssl))) {
+            /*
+             * We are going to pass ownership of next to the SSL object...but
+             * we don't own a reference to pass yet - so up ref
+             */
+            if (!BIO_up_ref(next))
+                ret = 0;
+            else
+                SSL_set_bio(ssl, next, next);
+        }
+    case 7:
+        /* Only detach if we are the BIO explicitly being popped */
+        if (b == ptr) {
+            /* This will clear the reference we obtained during push */
+            SSL_set_bio(ssl, nullptr, nullptr);
+        }
+    case 101:
+        BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+
+        BIO_set_retry_reason(b, 0);
+        ret = (int)SSL_do_handshake(ssl);
+
+        switch (SSL_get_error(ssl, (int)ret)) {
+        case 2:
+            BIO_set_flags(b, 0x01 | 0x08);
+        case 3:
+            BIO_set_flags(b, 0x02 | 0x08);
+        case 7:
+            BIO_set_flags(b, 0x04 | 0x08);
+            BIO_set_retry_reason(b, BIO_get_retry_reason(next));
+        case 4:
+            BIO_set_flags(b, (0x04 | 0x08));
+            BIO_set_retry_reason(b, 0x01);
+        default:
+        }
+    case 12:
+        dbio = (BIO *)ptr;
+        dbs = (BIO_SSL*)BIO_get_data(dbio);
+        SSL_free(dbs->ssl);
+        dbs->ssl = SSL_dup(ssl);
+        dbs->num_renegotiates = bs->num_renegotiates;
+        dbs->renegotiate_count = bs->renegotiate_count;
+        dbs->byte_count = bs->byte_count;
+        dbs->renegotiate_timeout = bs->renegotiate_timeout;
+        dbs->last_time = bs->last_time;
+        ret = (dbs->ssl != nullptr);
+    case 105:
+        ret = BIO_ctrl(SSL_get_rbio(ssl), cmd, num, ptr);
+    case 14:
+        ret = 0; /* use callback ctrl */
+    case 91:
+        if (!SSL_get_rpoll_descriptor(ssl, (BIO_POLL_DESCRIPTOR *)ptr))
+            ret = 0;
+    case 92:
+        if (!SSL_get_wpoll_descriptor(ssl, (BIO_POLL_DESCRIPTOR *)ptr))
+            ret = 0;
+    case 2:
+        ret = BIO_test_flags(b, 0x800)
+            ? 1
+            : BIO_ctrl(SSL_get_rbio(ssl), cmd, num, ptr);
+    default:
+        ret = BIO_ctrl(SSL_get_rbio(ssl), cmd, num, ptr);
+    }
+    return ret;
+}
+
+private long ssl_callback_ctrl(BIO *b, int cmd, BIO_info_cb *fp)
+{
+    SSL *ssl;
+    BIO_SSL *bs;
+    long ret = 1;
+
+    bs = (BIO_SSL*)BIO_get_data(b);
+    ssl = bs->ssl;
+    switch (cmd) {
+    case 14:
+        ret = BIO_callback_ctrl(SSL_get_rbio(ssl), cmd, fp);
+    default:
+        ret = 0;
+    }
+    return ret;
+}
+
+private int ssl_puts(BIO *bp, const char *str)
+{
+    int n, ret;
+
+    n = strlen(str);
+    ret = BIO_write(bp, str, n);
+    return ret;
+}
+
+extern "C" BIO *BIO_new_buffer_ssl_connect(SSL_CTX *ctx)
+{
+    BIO *ret = nullptr, *buf = nullptr, *ssl = nullptr;
+
+    if (ctx != nullptr && (((ctx)->method) == OSSL_QUIC_client_method() || ((ctx)->method) == OSSL_QUIC_client_thread_method() || ((ctx)->method) == OSSL_QUIC_server_method()))
+        /* Never use buffering for QUIC. */
+        return BIO_new_ssl_connect(ctx);
+
+    if ((buf = BIO_new(BIO_f_buffer())) == nullptr)
+        return nullptr;
+    if ((ssl = BIO_new_ssl_connect(ctx)) == nullptr)
+        goto err;
+    if ((ret = BIO_push(buf, ssl)) == nullptr)
+        goto err;
+    return ret;
+err:
+    BIO_free(buf);
+    BIO_free(ssl);
+    return nullptr;
+}
+
+extern "C" BIO *BIO_new_ssl_connect(SSL_CTX *ctx)
+{
+    BIO *ret = nullptr, *con = nullptr, *ssl = nullptr;
+
+    if ((con = BIO_new(BIO_s_connect())) == nullptr)
+        return nullptr;
+
+    if (ctx != nullptr && (((ctx)->method) == OSSL_QUIC_client_method() || ((ctx)->method) == OSSL_QUIC_client_thread_method() || ((ctx)->method) == OSSL_QUIC_server_method()))
+        if (!BIO_ctrl(con, 157, (SOCK_DGRAM), nullptr))
+            goto err;
+
+    if ((ssl = BIO_new_ssl(ctx, 1)) == nullptr)
+        goto err;
+    if ((ret = BIO_push(ssl, con)) == nullptr)
+        goto err;
+    return ret;
+err:
+    BIO_free(ssl);
+    BIO_free(con);
+    return nullptr;
+}
+
+extern "C" BIO *BIO_new_ssl(SSL_CTX *ctx, int client)
+{
+    BIO *ret;
+    SSL *ssl;
+
+    if ((ret = BIO_new(BIO_f_ssl())) == nullptr)
+        return nullptr;
+    if ((ssl = SSL_new(ctx)) == nullptr) {
+        BIO_free(ret);
+        return nullptr;
+    }
+    if (client)
+        SSL_set_connect_state(ssl);
+    else
+        SSL_set_accept_state(ssl);
+
+    BIO_ctrl(ret, 109, 0x01, (char *)(ssl));
+    return ret;
+}
+
+extern "C" int BIO_ssl_copy_session_id(BIO *t, BIO *f)
+{
+    BIO_SSL *tdata, *fdata;
+    t = BIO_find_type(t, (7 | 0x0200));
+    f = BIO_find_type(f, (7 | 0x0200));
+    if ((t == nullptr) || (f == nullptr))
+        return 0;
+    tdata = (BIO_SSL*)BIO_get_data(t);
+    fdata = (BIO_SSL*)BIO_get_data(f);
+    if ((tdata->ssl == nullptr) || (fdata->ssl == nullptr))
+        return 0;
+    if (!SSL_copy_session_id(tdata->ssl, (fdata->ssl)))
+        return 0;
+    return 1;
+}
+
+extern "C" void BIO_ssl_shutdown(BIO *b)
+{
+    BIO_SSL *bdata;
+
+    for (; b != nullptr; b = BIO_next(b)) {
+        if (BIO_method_type(b) != (7 | 0x0200))
+            continue;
+        bdata = (BIO_SSL*)BIO_get_data(b);
+        if (bdata != nullptr && bdata->ssl != nullptr)
+            SSL_shutdown(bdata->ssl);
+    }
+}

@@ -1,0 +1,5344 @@
+/*
+ * Copyright 2022-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private typedef struct qctx_st QCTX;
+
+/*
+ * QCTX is a utility structure which provides information we commonly wish to
+ * unwrap upon an API call being dispatched to us, namely:
+ *
+ *   - a pointer to the QUIC_CONNECTION (regardless of whether a QCSO or QSSO
+ *     was passed);
+ *   - a pointer to any applicable QUIC_XSO (e.g. if a QSSO was passed, or if
+ *     a QCSO with a default stream was passed);
+ *   - whether a QSSO was passed (xso == NULL must not be used to determine this
+ *     because it may be non-NULL when a QCSO is passed if that QCSO has a
+ *     default stream);
+ *   - a pointer to a QUIC_LISTENER object, if one is relevant;
+ *   - whether we are in "I/O context", meaning that non-normal errors can
+ *     be reported via SSL_get_error() as well as via ERR. Functions such as
+ *     SSL_read(), SSL_write() and SSL_do_handshake() are "I/O context"
+ *     functions which are allowed to change the value returned by
+ *     SSL_get_error. However, other functions (including functions which call
+ *     SSL_do_handshake() implicitly) are not allowed to change the return value
+ *     of SSL_get_error.
+ */
+private struct qctx_st {
+    QUIC_OBJ *obj;
+    QUIC_DOMAIN *qd;
+    QUIC_LISTENER *ql;
+    QUIC_CONNECTION *qc;
+    QUIC_XSO *xso;
+    int is_stream, is_listener, is_domain, in_io;
+};
+
+private void quic_set_last_error(QCTX *ctx, int last_error)
+{
+    if (!ctx->in_io)
+        return;
+
+    if (ctx->is_stream && ctx->xso != nullptr)
+        ctx->xso->last_error = last_error;
+    else if (!ctx->is_stream && ctx->qc != nullptr)
+        ctx->qc->last_error = last_error;
+}
+
+/*
+ * Raise a 'normal' error, meaning one that can be reported via SSL_get_error()
+ * rather than via ERR. Note that normal errors must always be raised while
+ * holding a lock.
+ */
+
+private int quic_raise_normal_error(QCTX *ctx,
+    int err)
+{
+    assert(ctx->in_io);
+    quic_set_last_error(ctx, err);
+
+    return 0;
+}
+
+/*
+ * Raise a 'non-normal' error, meaning any error that is not reported via
+ * SSL_get_error() and must be reported via ERR.
+ *
+ * qc should be provided if available. In exceptional circumstances when qc is
+ * not known NULL may be passed. This should generally only happen when an
+ * expect_...() function defined below fails, which generally indicates a
+ * dispatch error or caller error.
+ *
+ * ctx should be NULL if the connection lock is not held.
+ */
+private int quic_raise_non_normal_error(QCTX *ctx,
+    const char *file,
+    int line,
+    const char *func,
+    int reason,
+    const char *fmt,
+    ...)
+{
+    va_list args;
+
+    if (ctx != nullptr) {
+        quic_set_last_error(ctx, 1);
+
+        if (reason == 207 && ctx->qc != nullptr)
+            ossl_quic_channel_restore_err_state(ctx->qc->ch);
+    }
+
+    ERR_new();
+    ERR_set_debug(file, line, func);
+
+    va_start(args, fmt);
+    ERR_vset_error(20, reason, fmt, args);
+    va_end(args);
+
+    return 0;
+}
+
+/*
+ * Flags for expect_quic_as:
+ *
+ *   QCTX_C
+ *      The input SSL object may be a QCSO.
+ *
+ *   QCTX_S
+ *      The input SSL object may be a QSSO or a QCSO with a default stream
+ *      attached.
+ *
+ *      (Note this means there is no current way to require an SSL object with a
+ *      QUIC stream which is not a QCSO; a QCSO with a default stream attached
+ *      is always considered to satisfy QCTX_S.)
+ *
+ *   QCTX_AUTO_S
+ *      The input SSL object may be a QSSO or a QCSO with a default stream
+ *      attached. If no default stream is currently attached to a QCSO,
+ *      one may be auto-created if possible.
+ *
+ *      If QCTX_REMOTE_INIT is set, an auto-created default XSO is
+ *      initiated by the remote party (i.e., local party reads first).
+ *
+ *      If it is not set, an auto-created default XSO is
+ *      initiated by the local party (i.e., local party writes first).
+ *
+ *   QCTX_L
+ *      The input SSL object may be a QLSO.
+ *
+ *   QCTX_LOCK
+ *      If and only if the function returns successfully, the ctx
+ *      is guaranteed to be locked.
+ *
+ *   QCTX_IO
+ *      Begin an I/O context. If not set, begins a non-I/O context.
+ *      This determines whether SSL_get_error() is updated; the value it returns
+ *      is modified only by an I/O call.
+ *
+ *   QCTX_NO_ERROR
+ *      Don't raise an error if the object type is wrong. Should not be used in
+ *      conjunction with any flags that may raise errors not related to a wrong
+ *      object type.
+ */
+private const auto QCTX_C = (1U << 0);
+private const auto QCTX_S = (1U << 1);
+private const auto QCTX_L = (1U << 2);
+private const auto QCTX_AUTO_S = (1U << 3);
+private const auto QCTX_REMOTE_INIT = (1U << 4);
+private const auto QCTX_LOCK = (1U << 5);
+private const auto QCTX_IO = (1U << 6);
+private const auto QCTX_D = (1U << 7);
+private const auto QCTX_NO_ERROR = (1U << 8);
+
+/*
+ * Called when expect_quic failed. Used to diagnose why such a call failed and
+ * raise a reasonable error code based on the configured preconditions in flags.
+ */
+private int wrong_type([[maybe_unused]] const SSL *s, uint32_t flags)
+{
+    const uint32_t mask = QCTX_C | QCTX_S | QCTX_L | QCTX_D;
+    int code = (268 | (0x2 << 18L));
+
+    if ((flags & QCTX_NO_ERROR) != 0)
+        return 1;
+    else if ((flags & mask) == QCTX_D)
+        code = 422;
+    else if ((flags & mask) == QCTX_L)
+        code = 421;
+    else if ((flags & mask) == QCTX_C)
+        code = 356;
+    else if ((flags & mask) == QCTX_S
+        || (flags & mask) == (QCTX_C | QCTX_S))
+        code = 355;
+
+    return quic_raise_non_normal_error((nullptr), "quic_impl.c", 225, "wrong_type", (code), (nullptr));
+}
+
+/*
+ * Given a QDSO, QCSO, QSSO or QLSO, initialises a QCTX, determining the
+ * contextually applicable QUIC_LISTENER, QUIC_CONNECTION and QUIC_XSO
+ * pointers.
+ *
+ * After this returns 1, all fields of the passed QCTX are initialised.
+ * Returns 0 on failure. This function is intended to be used to provide API
+ * semantics and as such, it invokes QUIC_RAISE_NON_NORMAL_ERROR() on failure
+ * unless the QCTX_NO_ERROR flag is set.
+ *
+ * The flags argument controls the preconditions and postconditions of this
+ * function. See above for the different flags.
+ *
+ * The fields of a QCTX are initialised as follows depending on the identity of
+ * the SSL object, and assuming the preconditions demanded by the flags field as
+ * described above are met:
+ *
+ *                  QDSO        QLSO        QCSO        QSSO
+ *   qd             non-NULL    maybe       maybe       maybe
+ *   ql             NULL        non-NULL    maybe       maybe
+ *   qc             NULL        NULL        non-NULL    non-NULL
+ *   xso            NULL        NULL        maybe       non-NULL
+ *   is_stream      0           0           0           1
+ *   is_listener    0           1           0           0
+ *   is_domain      1           0           0           0
+ *
+ */
+private int expect_quic_as(const SSL *s, QCTX *ctx, uint32_t flags)
+{
+    int ok = 0, locked = 0, lock_requested = ((flags & QCTX_LOCK) != 0);
+    QUIC_DOMAIN *qd;
+    QUIC_LISTENER *ql;
+    QUIC_CONNECTION *qc;
+    QUIC_XSO *xso;
+
+    if ((flags & QCTX_AUTO_S) != 0)
+        flags |= QCTX_S;
+
+    ctx->obj = nullptr;
+    ctx->qd = nullptr;
+    ctx->ql = nullptr;
+    ctx->qc = nullptr;
+    ctx->xso = nullptr;
+    ctx->is_stream = 0;
+    ctx->is_listener = 0;
+    ctx->is_domain = 0;
+    ctx->in_io = ((flags & QCTX_IO) != 0);
+
+    if (s == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 277, "expect_quic_as", ((258 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    switch (s->type) {
+    case 0x83:
+        if ((flags & QCTX_D) == 0) {
+            wrong_type(s, flags);
+            goto err;
+        }
+
+        qd = (QUIC_DOMAIN *)s;
+        ctx->obj = &qd->obj;
+        ctx->qd = qd;
+        ctx->is_domain = 1;
+
+    case 0x82:
+        if ((flags & QCTX_L) == 0) {
+            wrong_type(s, flags);
+            goto err;
+        }
+
+        ql = (QUIC_LISTENER *)s;
+        ctx->obj = &ql->obj;
+        ctx->qd = ql->domain;
+        ctx->ql = ql;
+        ctx->is_listener = 1;
+
+    case 0x80:
+        qc = (QUIC_CONNECTION *)s;
+        ctx->obj = &qc->obj;
+        ctx->qd = qc->domain;
+        ctx->ql = qc->listener; /* never changes, so can be read without lock */
+        ctx->qc = qc;
+
+        if ((flags & QCTX_AUTO_S) != 0) {
+            if ((flags & QCTX_IO) != 0)
+                qctx_lock_for_io(ctx);
+            else
+                qctx_lock(ctx);
+
+            locked = 1;
+        }
+
+        if ((flags & QCTX_AUTO_S) != 0 && qc->default_xso == nullptr) {
+            if (!quic_mutation_allowed(qc, /*req_active=*/0)) {
+                quic_raise_non_normal_error((ctx), "quic_impl.c", 325, "expect_quic_as", (207), (nullptr));
+                goto err;
+            }
+
+            /* If we haven't finished the handshake, try to advance it. */
+            if (quic_do_handshake(ctx) < 1)
+                /* ossl_quic_do_handshake raised error here */
+                goto err;
+
+            if ((flags & QCTX_REMOTE_INIT) != 0) {
+                if (!qc_wait_for_default_xso_for_read(ctx, /*peek=*/0))
+                    goto err;
+            } else {
+                if (!qc_try_create_default_xso_for_write(ctx))
+                    goto err;
+            }
+        }
+
+        if ((flags & QCTX_C) == 0
+            && (qc->default_xso == nullptr || (flags & QCTX_S) == 0)) {
+            wrong_type(s, flags);
+            goto err;
+        }
+
+        ctx->xso = qc->default_xso;
+
+    case 0x81:
+        if ((flags & QCTX_S) == 0) {
+            wrong_type(s, flags);
+            goto err;
+        }
+
+        xso = (QUIC_XSO *)s;
+        ctx->obj = &xso->obj;
+        ctx->qd = xso->conn->domain;
+        ctx->ql = xso->conn->listener;
+        ctx->qc = xso->conn;
+        ctx->xso = xso;
+        ctx->is_stream = 1;
+
+    default:
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 368, "expect_quic_as", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    if (lock_requested && !locked) {
+        if ((flags & QCTX_IO) != 0)
+            qctx_lock_for_io(ctx);
+        else
+            qctx_lock(ctx);
+
+        locked = 1;
+    }
+
+    ok = 1;
+err:
+    if (locked && (!ok || !lock_requested))
+        qctx_unlock(ctx);
+
+    return ok;
+}
+
+private int is_quic_c(const SSL *s, QCTX *ctx, int raiseerrs)
+{
+    uint32_t flags = QCTX_C;
+
+    if (!raiseerrs)
+        flags |= QCTX_NO_ERROR;
+    return expect_quic_as(s, ctx, flags);
+}
+
+/* Same as expect_quic_cs except that errors are not raised if raiseerrs == 0 */
+private int is_quic_cs(const SSL *s, QCTX *ctx, int raiseerrs)
+{
+    uint32_t flags = QCTX_C | QCTX_S;
+
+    if (!raiseerrs)
+        flags |= QCTX_NO_ERROR;
+    return expect_quic_as(s, ctx, flags);
+}
+
+private int expect_quic_cs(const SSL *s, QCTX *ctx) { return expect_quic_as(s, ctx, QCTX_C | QCTX_S); }
+private int expect_quic_cl(const SSL *s, QCTX *ctx) { return expect_quic_as(s, ctx, QCTX_C | QCTX_L); }
+private int expect_quic_csl(const SSL *s, QCTX *ctx) { return expect_quic_as(s, ctx, QCTX_C | QCTX_S | QCTX_L); }
+private int expect_quic_csld(const SSL *s, QCTX *ctx) { return expect_quic_as(s, ctx, QCTX_C | QCTX_S | QCTX_L | QCTX_D); }
+
+// macro written out at its uses: expect_quic_any
+
+private int expect_quic_listener(const SSL *s, QCTX *ctx) { return expect_quic_as(s, ctx, QCTX_L); }
+private int expect_quic_domain(const SSL *s, QCTX *ctx) { return expect_quic_as(s, ctx, QCTX_D); }
+
+/*
+ * Like expect_quic_cs(), but requires a QUIC_XSO be contextually available. In
+ * other words, requires that the passed QSO be a QSSO or a QCSO with a default
+ * stream.
+ *
+ * remote_init determines if we expect the default XSO to be remotely created or
+ * not. If it is -1, do not instantiate a default XSO if one does not yet exist.
+ *
+ * Channel mutex is acquired and retained on success.
+ */
+
+private int  expect_quic_with_stream_lock(const SSL *s, int remote_init,
+    int in_io, QCTX *ctx)
+{
+    uint32_t flags = QCTX_S | QCTX_LOCK;
+
+    if (remote_init >= 0)
+        flags |= QCTX_AUTO_S;
+
+    if (remote_init > 0)
+        flags |= QCTX_REMOTE_INIT;
+
+    if (in_io)
+        flags |= QCTX_IO;
+
+    return expect_quic_as(s, ctx, flags);
+}
+
+/*
+ * Like expect_quic_cs(), but fails if called on a QUIC_XSO. ctx->xso may still
+ * be non-NULL if the QCSO has a default stream.
+ */
+private int  expect_quic_conn_only(const SSL *s, QCTX *ctx) { return expect_quic_as(s, ctx, QCTX_C); }
+
+/*
+ * Ensures that the domain mutex is held for a method which touches channel
+ * state.
+ *
+ * Precondition: Domain mutex is not held (unchecked)
+ */
+private void qctx_lock(QCTX *ctx)
+{
+    assert(ctx->obj != nullptr);
+    ossl_crypto_mutex_lock(ossl_quic_obj_get0_mutex(ctx->obj));
+}
+
+/* Precondition: Channel mutex is held (unchecked) */
+
+private void qctx_unlock(QCTX *ctx)
+{
+    assert(ctx->obj != nullptr);
+    ossl_crypto_mutex_unlock(ossl_quic_obj_get0_mutex(ctx->obj));
+}
+
+private void qctx_lock_for_io(QCTX *ctx)
+{
+    qctx_lock(ctx);
+    ctx->in_io = 1;
+
+    /*
+     * We are entering an I/O function so we must update the values returned by
+     * SSL_get_error and SSL_want. Set no error. This will be overridden later
+     * if a call to QUIC_RAISE_NORMAL_ERROR or QUIC_RAISE_NON_NORMAL_ERROR
+     * occurs during the API call.
+     */
+    quic_set_last_error(ctx, 0);
+}
+
+/*
+ * This predicate is the criterion which should determine API call rejection for
+ * *most* mutating API calls, particularly stream-related operations for send
+ * parts.
+ *
+ * A call is rejected (this function returns 0) if shutdown is in progress
+ * (stream flushing), or we are in a TERMINATING or TERMINATED state. If
+ * req_active=1, the connection must be active (i.e., the IDLE state is also
+ * rejected).
+ */
+private int quic_mutation_allowed(QUIC_CONNECTION *qc, int req_active)
+{
+    if (qc->shutting_down || ossl_quic_channel_is_term_any(qc->ch))
+        return 0;
+
+    if (req_active && !ossl_quic_channel_is_active(qc->ch))
+        return 0;
+
+    return 1;
+}
+
+private int qctx_is_top_level(QCTX *ctx) { return ctx->obj->parent_obj == nullptr; }
+private int qctx_blocking(QCTX *ctx) { return ossl_quic_obj_blocking(ctx->obj); }
+
+/*
+ * Block until a predicate is met.
+ *
+ * Precondition: Must have a channel.
+ * Precondition: Must hold channel lock (unchecked).
+ */
+
+private int block_until_pred(QCTX *ctx,
+    int (*pred)(void *arg), void *pred_arg,
+    uint32_t flags)
+{
+    QUIC_ENGINE *qeng;
+    QUIC_REACTOR *rtor;
+
+    qeng = ossl_quic_obj_get0_engine(ctx->obj);
+    assert(qeng != nullptr);
+
+    /*
+     * Any attempt to block auto-disables tick inhibition as otherwise we will
+     * hang around forever.
+     */
+    ossl_quic_engine_set_inhibit_tick(qeng, 0);
+
+    rtor = ossl_quic_engine_get0_reactor(qeng);
+    return ossl_quic_reactor_block_until_pred(rtor, pred, pred_arg, flags);
+}
+
+/*
+ * QUIC Front-End I/O API: Initialization
+ * ======================================
+ *
+ *         SSL_new                  => ossl_quic_new
+ *                                     ossl_quic_init
+ *         SSL_reset                => ossl_quic_reset
+ *         SSL_clear                => ossl_quic_clear
+ *                                     ossl_quic_deinit
+ *         SSL_free                 => ossl_quic_free
+ *
+ *         SSL_set_options          => ossl_quic_set_options
+ *         SSL_get_options          => ossl_quic_get_options
+ *         SSL_clear_options        => ossl_quic_clear_options
+ *
+ */
+
+/* SSL_new */
+extern "C" SSL *ossl_quic_new(SSL_CTX *ctx)
+{
+    QUIC_CONNECTION *qc = nullptr;
+    SSL_CONNECTION *sc = nullptr;
+
+    /*
+     * QUIC_server_method should not be used with SSL_new.
+     * It should only be used with SSL_new_listener.
+     */
+    if (ctx->method == OSSL_QUIC_server_method()) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 601, "ossl_quic_new", ((257 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        return nullptr;
+    }
+
+    qc = (QUIC_CONNECTION*)CRYPTO_zalloc(sizeof(*qc), "quic_impl.c", 605);
+    if (qc == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 607, "ossl_quic_new", ((15          | (0x2 << 18L))), (nullptr));
+        return nullptr;
+    }
+
+    /* Create the QUIC domain mutex. */
+    if ((qc->mutex = ossl_crypto_mutex_new()) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 614, "ossl_quic_new", ((15          | (0x2 << 18L))), (nullptr));
+        goto err;
+    }
+
+    /* Create the handshake layer. */
+    qc->tls = ossl_ssl_connection_new_int(ctx, &qc->obj.ssl, TLS_method());
+    if (qc->tls == nullptr || (sc = ((qc->tls) == nullptr ? nullptr : ((qc->tls)->type == 0 ? ( SSL_CONNECTION *)(qc->tls) : (((((qc->tls)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(qc->tls)) : nullptr)))) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 622, "ossl_quic_new", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    /* override the user_ssl of the inner connection */
+    sc->s3.flags |= 0x2000 | 0x4000;
+
+    /* Restrict options derived from the SSL_CTX. */
+    sc->options &= ((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)22) | ((uint64_t)1 << (uint64_t)9) | ((uint64_t)1 << (uint64_t)32) | ((uint64_t)1 << (uint64_t)33) | ((uint64_t)1 << (uint64_t)21) | ((uint64_t)1 << (uint64_t)12) | ((uint64_t)1 << (uint64_t)14) | ((uint64_t)1 << (uint64_t)24));
+    sc->pha_enabled = 0;
+
+    /* Determine mode of operation. */
+    qc->is_thread_assisted
+        = ((ctx->domain_flags & (1U << 2)) != 0);
+
+    qc->as_server = 0;
+    qc->as_server_state = qc->as_server;
+
+    if (!create_channel(qc, ctx))
+        goto err;
+
+    ossl_quic_channel_set_msg_callback(qc->ch, ctx->msg_callback, &qc->obj.ssl);
+    ossl_quic_channel_set_msg_callback_arg(qc->ch, ctx->msg_callback_arg);
+
+    /* Initialise the QUIC_CONNECTION's QUIC_OBJ base. */
+    if (!ossl_quic_obj_init(&qc->obj, ctx, 0x80, nullptr,
+            qc->engine, qc->port)) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 651, "ossl_quic_new", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    /* Initialise libssl APL-related state. */
+    qc->default_stream_mode = 1;
+    qc->default_ssl_mode = qc->obj.ssl.ctx->mode;
+    qc->default_ssl_options = qc->obj.ssl.ctx->options & (((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)22) | ((uint64_t)1 << (uint64_t)9) | ((uint64_t)1 << (uint64_t)32) | ((uint64_t)1 << (uint64_t)33) | ((uint64_t)1 << (uint64_t)21) | ((uint64_t)1 << (uint64_t)12) | ((uint64_t)1 << (uint64_t)14) | ((uint64_t)1 << (uint64_t)24)) | ((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)1)));
+    qc->incoming_stream_policy = 0;
+    qc->last_error = 0;
+
+    qc_update_reject_policy(qc);
+
+    /*
+     * We do not create the default XSO yet. The reason for this is that the
+     * stream ID of the default XSO will depend on whether the stream is client
+     * or server-initiated, which depends on who transmits first. Since we do
+     * not know whether the application will be using a client-transmits-first
+     * or server-transmits-first protocol, we defer default XSO creation until
+     * the client calls SSL_read() or SSL_write(). If it calls SSL_read() first,
+     * we take that as a cue that the client is expecting a server-initiated
+     * stream, and vice versa if SSL_write() is called first.
+     */
+    return &qc->obj.ssl;
+
+err:
+    if (qc != nullptr) {
+        qc_cleanup(qc, /*have_lock=*/0);
+        CRYPTO_free(qc, "quic_impl.c", 679);
+    }
+    return nullptr;
+}
+
+private void quic_unref_port_bios(QUIC_PORT *port)
+{
+    BIO *b;
+
+    if (port == nullptr)
+        return;
+
+    b = ossl_quic_port_get_net_rbio(port);
+    BIO_free_all(b);
+
+    b = ossl_quic_port_get_net_wbio(port);
+    BIO_free_all(b);
+}
+
+private void qc_cleanup(QUIC_CONNECTION *qc, int have_lock)
+{
+    SSL_free(qc->tls);
+    qc->tls = nullptr;
+
+    ossl_quic_channel_free(qc->ch);
+    qc->ch = nullptr;
+
+    if (qc->port != nullptr && qc->listener == nullptr && qc->pending == 0) { /* TODO */
+        quic_unref_port_bios(qc->port);
+        ossl_quic_port_free(qc->port);
+        qc->port = nullptr;
+
+        ossl_quic_engine_free(qc->engine);
+        qc->engine = nullptr;
+    }
+
+    if (have_lock)
+        /* tsan doesn't like freeing locked mutexes */
+        ossl_crypto_mutex_unlock(qc->mutex);
+
+    if (qc->listener == nullptr && qc->pending == 0)
+        ossl_crypto_mutex_free(&qc->mutex);
+}
+
+/* SSL_free */
+
+private void quic_free_listener(QCTX *ctx)
+{
+    quic_unref_port_bios(ctx->ql->port);
+    ossl_quic_port_drop_incoming(ctx->ql->port);
+    ossl_quic_port_free(ctx->ql->port);
+
+    if (ctx->ql->domain == nullptr) {
+        ossl_quic_engine_free(ctx->ql->engine);
+        ossl_crypto_mutex_free(&ctx->ql->mutex);
+    } else {
+        SSL_free(&ctx->ql->domain->obj.ssl);
+    }
+}
+
+/* SSL_free */
+
+private void quic_free_domain(QCTX *ctx)
+{
+    ossl_quic_engine_free(ctx->qd->engine);
+    ossl_crypto_mutex_free(&ctx->qd->mutex);
+}
+
+extern "C" void ossl_quic_free(SSL *s)
+{
+    QCTX ctx;
+    int is_default;
+
+    /* We should never be called on anything but a QSO. */
+    if (!expect_quic_csld(s, &ctx))
+        return;
+
+    if (ctx.is_domain) {
+        quic_free_domain(&ctx);
+        return;
+    }
+
+    if (ctx.is_listener) {
+        quic_free_listener(&ctx);
+        return;
+    }
+
+    qctx_lock(&ctx);
+
+    if (ctx.is_stream) {
+        /*
+         * When a QSSO is freed, the XSO is freed immediately, because the XSO
+         * itself only contains API personality layer data. However the
+         * underlying QUIC_STREAM is not freed immediately but is instead marked
+         * as deleted for later collection.
+         */
+
+        assert(ctx.qc->num_xso > 0);
+        --ctx.qc->num_xso;
+
+        /* If a stream's send part has not been finished, auto-reset it. */
+        if ((ctx.xso->stream->send_state == 1
+                || ctx.xso->stream->send_state == 2)
+            && !ossl_quic_sstream_get_final_size(ctx.xso->stream->sstream, nullptr))
+            ossl_quic_stream_map_reset_stream_send_part(ossl_quic_channel_get_qsm(ctx.qc->ch),
+                ctx.xso->stream, 0);
+
+        /* Do STOP_SENDING for the receive part, if applicable. */
+        if (ctx.xso->stream->recv_state == 1
+            || ctx.xso->stream->recv_state == 2)
+            ossl_quic_stream_map_stop_sending_recv_part(ossl_quic_channel_get_qsm(ctx.qc->ch),
+                ctx.xso->stream, 0);
+
+        /* Update stream state. */
+        ctx.xso->stream->deleted = 1;
+        ossl_quic_stream_map_update_state(ossl_quic_channel_get_qsm(ctx.qc->ch),
+            ctx.xso->stream);
+
+        is_default = (ctx.xso == ctx.qc->default_xso);
+        qctx_unlock(&ctx);
+
+        /*
+         * Unref the connection in most cases; the XSO has a ref to the QC and
+         * not vice versa. But for a default XSO, to avoid circular references,
+         * the QC refs the XSO but the XSO does not ref the QC. If we are the
+         * default XSO, we only get here when the QC is being torn down anyway,
+         * so don't call SSL_free(qc) as we are already in it.
+         */
+        if (!is_default)
+            SSL_free(&ctx.qc->obj.ssl);
+
+        /* Note: SSL_free calls OPENSSL_free(xso) for us */
+        return;
+    }
+
+    /*
+     * Free the default XSO, if any. The QUIC_STREAM is not deleted at this
+     * stage, but is freed during the channel free when the whole QSM is freed.
+     */
+    if (ctx.qc->default_xso != nullptr) {
+        QUIC_XSO *xso = ctx.qc->default_xso;
+
+        qctx_unlock(&ctx);
+        SSL_free(&xso->obj.ssl);
+        qctx_lock(&ctx);
+        ctx.qc->default_xso = nullptr;
+    }
+
+    /* Ensure we have no remaining XSOs. */
+    assert(ctx.qc->num_xso == 0);
+
+    if (ctx.qc->is_thread_assisted && ctx.qc->started) {
+        ossl_quic_thread_assist_wait_stopped(&ctx.qc->thread_assist);
+        ossl_quic_thread_assist_cleanup(&ctx.qc->thread_assist);
+    }
+
+    /*
+     * Note: SSL_free (that called this function) calls OPENSSL_free(ctx.qc) for
+     * us
+     */
+    qc_cleanup(ctx.qc, /*have_lock=*/1);
+    /* Note: SSL_free calls OPENSSL_free(qc) for us */
+
+    if (ctx.qc->listener != nullptr)
+        SSL_free(&ctx.qc->listener->obj.ssl);
+    if (ctx.qc->domain != nullptr)
+        SSL_free(&ctx.qc->domain->obj.ssl);
+}
+
+/* SSL method init */
+extern "C" int ossl_quic_init(SSL *s)
+{
+    /* Same op as SSL_clear, forward the call. */
+    return ossl_quic_clear(s);
+}
+
+/* SSL method deinit */
+extern "C" void ossl_quic_deinit(SSL *s)
+{
+    /* No-op. */
+}
+
+/* SSL_clear (ssl_reset method) */
+extern "C" int ossl_quic_reset(SSL *s)
+{
+    QCTX ctx;
+
+    if (!expect_quic_csld(s, &ctx))
+        return 0;
+
+    (ERR_new(),                                                           ERR_set_debug("quic_impl.c", 880, "ossl_quic_reset"),          ERR_set_error)((20), ((268 | (0x2 << 18L))), nullptr);
+    return 0;
+}
+
+/* ssl_clear method (unused) */
+extern "C" int ossl_quic_clear(SSL *s)
+{
+    QCTX ctx;
+
+    if (!expect_quic_csld(s, &ctx))
+        return 0;
+
+    (ERR_new(),                                                           ERR_set_debug("quic_impl.c", 892, "ossl_quic_clear"),          ERR_set_error)((20), ((268 | (0x2 << 18L))), nullptr);
+    return 0;
+}
+
+extern "C" int ossl_quic_set_override_now_cb(SSL *s,
+               OSSL_TIME (*now_cb)(void *arg),
+               void *now_cb_arg)
+{
+    QCTX ctx;
+
+    if (!expect_quic_csld(s, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+
+    ossl_quic_engine_set_time_cb(ctx.obj->engine, now_cb, now_cb_arg);
+
+    qctx_unlock(&ctx);
+    return 1;
+}
+
+extern "C" void ossl_quic_conn_force_assist_thread_wake(SSL *s)
+{
+    QCTX ctx;
+
+    if (!expect_quic_conn_only(s, &ctx))
+        return;
+
+    if (ctx.qc->is_thread_assisted && ctx.qc->started)
+        ossl_quic_thread_assist_notify_deadline_changed(&ctx.qc->thread_assist);
+}
+
+private void qc_touch_default_xso(QUIC_CONNECTION *qc)
+{
+    qc->default_xso_created = 1;
+    qc_update_reject_policy(qc);
+}
+
+/*
+ * Changes default XSO. Allows caller to keep reference to the old default XSO
+ * (if any). Reference to new XSO is transferred from caller.
+ */
+
+private void qc_set_default_xso_keep_ref(QUIC_CONNECTION *qc, QUIC_XSO *xso,
+    int touch,
+    QUIC_XSO **old_xso)
+{
+    int refs;
+
+    *old_xso = nullptr;
+
+    if (qc->default_xso != xso) {
+        *old_xso = qc->default_xso; /* transfer old XSO ref to caller */
+
+        qc->default_xso = xso;
+
+        if (xso == nullptr) {
+            /*
+             * Changing to not having a default XSO. XSO becomes standalone and
+             * now has a ref to the QC.
+             */
+            if (!__builtin_expect(!!((SSL_up_ref(&qc->obj.ssl)) != 0), 1))
+                return;
+        } else {
+            /*
+             * Changing from not having a default XSO to having one. The new XSO
+             * will have had a reference to the QC we need to drop to avoid a
+             * circular reference.
+             *
+             * Currently we never change directly from one default XSO to
+             * another, though this function would also still be correct if this
+             * weren't the case.
+             */
+            assert(*old_xso == nullptr);
+
+            CRYPTO_DOWN_REF(&qc->obj.ssl.references, &refs);
+            assert(refs > 0);
+        }
+    }
+
+    if (touch)
+        qc_touch_default_xso(qc);
+}
+
+/*
+ * Changes default XSO, releasing the reference to any previous default XSO.
+ * Reference to new XSO is transferred from caller.
+ */
+
+private void qc_set_default_xso(QUIC_CONNECTION *qc, QUIC_XSO *xso, int touch)
+{
+    QUIC_XSO *old_xso = nullptr;
+
+    qc_set_default_xso_keep_ref(qc, xso, touch, &old_xso);
+
+    if (old_xso != nullptr)
+        SSL_free(&old_xso->obj.ssl);
+}
+
+private void xso_update_options(QUIC_XSO *xso)
+{
+    int cleanse = ((xso->ssl_options & ((uint64_t)1 << (uint64_t)1)) != 0);
+
+    if (xso->stream->rstream != nullptr)
+        ossl_quic_rstream_set_cleanse(xso->stream->rstream, cleanse);
+
+    if (xso->stream->sstream != nullptr)
+        ossl_quic_sstream_set_cleanse(xso->stream->sstream, cleanse);
+}
+
+/*
+ * SSL_set_options
+ * ---------------
+ *
+ * Setting options on a QCSO
+ *   - configures the handshake-layer options;
+ *   - configures the default data-plane options for new streams;
+ *   - configures the data-plane options on the default XSO, if there is one.
+ *
+ * Setting options on a QSSO
+ *   - configures data-plane options for that stream only.
+ */
+
+private uint64_t quic_mask_or_options(SSL *ssl, uint64_t mask_value, uint64_t or_value)
+{
+    QCTX ctx;
+    uint64_t hs_mask_value, hs_or_value, ret;
+
+    if (!expect_quic_cs(ssl, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+
+    if (!ctx.is_stream) {
+        /*
+         * If we were called on the connection, we apply any handshake option
+         * changes.
+         */
+        hs_mask_value = (mask_value & ((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)22) | ((uint64_t)1 << (uint64_t)9) | ((uint64_t)1 << (uint64_t)32) | ((uint64_t)1 << (uint64_t)33) | ((uint64_t)1 << (uint64_t)21) | ((uint64_t)1 << (uint64_t)12) | ((uint64_t)1 << (uint64_t)14) | ((uint64_t)1 << (uint64_t)24)));
+        hs_or_value = (or_value & ((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)22) | ((uint64_t)1 << (uint64_t)9) | ((uint64_t)1 << (uint64_t)32) | ((uint64_t)1 << (uint64_t)33) | ((uint64_t)1 << (uint64_t)21) | ((uint64_t)1 << (uint64_t)12) | ((uint64_t)1 << (uint64_t)14) | ((uint64_t)1 << (uint64_t)24)));
+
+        SSL_clear_options(ctx.qc->tls, hs_mask_value);
+        SSL_set_options(ctx.qc->tls, hs_or_value);
+
+        /* Update defaults for new streams. */
+        ctx.qc->default_ssl_options
+            = ((ctx.qc->default_ssl_options & ~mask_value) | or_value)
+            & (((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)22) | ((uint64_t)1 << (uint64_t)9) | ((uint64_t)1 << (uint64_t)32) | ((uint64_t)1 << (uint64_t)33) | ((uint64_t)1 << (uint64_t)21) | ((uint64_t)1 << (uint64_t)12) | ((uint64_t)1 << (uint64_t)14) | ((uint64_t)1 << (uint64_t)24)) | ((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)1)));
+    }
+
+    ret = ctx.qc->default_ssl_options;
+    if (ctx.xso != nullptr) {
+        ctx.xso->ssl_options
+            = ((ctx.xso->ssl_options & ~mask_value) | or_value)
+            & ((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)1));
+
+        xso_update_options(ctx.xso);
+
+        if (ctx.is_stream)
+            ret = ctx.xso->ssl_options;
+    }
+
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+extern "C" uint64_t ossl_quic_set_options(SSL *ssl, uint64_t options)
+{
+    return quic_mask_or_options(ssl, 0, options);
+}
+
+/* SSL_clear_options */
+extern "C" uint64_t ossl_quic_clear_options(SSL *ssl, uint64_t options)
+{
+    return quic_mask_or_options(ssl, options, 0);
+}
+
+/* SSL_get_options */
+extern "C" uint64_t ossl_quic_get_options(const SSL *ssl)
+{
+    return quic_mask_or_options((SSL *)ssl, 0, 0);
+}
+
+/*
+ * QUIC Front-End I/O API: Network BIO Configuration
+ * =================================================
+ *
+ * Handling the different BIOs is difficult:
+ *
+ *   - It is more or less a requirement that we use non-blocking network I/O;
+ *     we need to be able to have timeouts on recv() calls, and make best effort
+ *     (non blocking) send() and recv() calls.
+ *
+ *     The only sensible way to do this is to configure the socket into
+ *     non-blocking mode. We could try to do select() before calling send() or
+ *     recv() to get a guarantee that the call will not block, but this will
+ *     probably run into issues with buggy OSes which generate spurious socket
+ *     readiness events. In any case, relying on this to work reliably does not
+ *     seem sane.
+ *
+ *     Timeouts could be handled via setsockopt() socket timeout options, but
+ *     this depends on OS support and adds another syscall to every network I/O
+ *     operation. It also has obvious thread safety concerns if we want to move
+ *     to concurrent use of a single socket at some later date.
+ *
+ *     Some OSes support a MSG_DONTWAIT flag which allows a single I/O option to
+ *     be made non-blocking. However some OSes (e.g. Windows) do not support
+ *     this, so we cannot rely on this.
+ *
+ *     As such, we need to configure any FD in non-blocking mode. This may
+ *     confound users who pass a blocking socket to libssl. However, in practice
+ *     it would be extremely strange for a user of QUIC to pass an FD to us,
+ *     then also try and send receive traffic on the same socket(!). Thus the
+ *     impact of this should be limited, and can be documented.
+ *
+ *   - We support both blocking and non-blocking operation in terms of the API
+ *     presented to the user. One prospect is to set the blocking mode based on
+ *     whether the socket passed to us was already in blocking mode. However,
+ *     Windows has no API for determining if a socket is in blocking mode (!),
+ *     therefore this cannot be done portably. Currently therefore we expose an
+ *     explicit API call to set this, and default to blocking mode.
+ *
+ *   - We need to determine our initial destination UDP address. The "natural"
+ *     way for a user to do this is to set the peer variable on a BIO_dgram.
+ *     However, this has problems because BIO_dgram's peer variable is used for
+ *     both transmission and reception. This means it can be constantly being
+ *     changed to a malicious value (e.g. if some random unrelated entity on the
+ *     network starts sending traffic to us) on every read call. This is not a
+ *     direct issue because we use the 'stateless' BIO_sendmmsg and BIO_recvmmsg
+ *     calls only, which do not use this variable. However, we do need to let
+ *     the user specify the peer in a 'normal' manner. The compromise here is
+ *     that we grab the current peer value set at the time the write BIO is set
+ *     and do not read the value again.
+ *
+ *   - We also need to support memory BIOs (e.g. BIO_dgram_pair) or custom BIOs.
+ *     Currently we do this by only supporting non-blocking mode.
+ *
+ */
+
+/*
+ * Determines what initial destination UDP address we should use, if possible.
+ * If this fails the client must set the destination address manually, or use a
+ * BIO which does not need a destination address.
+ */
+private int csm_analyse_init_peer_addr(BIO *net_wbio, BIO_ADDR *peer)
+{
+    if ((int)BIO_ctrl(net_wbio, 93, 0, (char *)(peer)) <= 0)
+        return 0;
+
+    return 1;
+}
+
+private int
+quic_set0_net_rbio(QUIC_OBJ *obj, BIO *net_rbio)
+{
+    QUIC_PORT *port;
+    BIO *old_rbio = nullptr;
+
+    port = ossl_quic_obj_get0_port(obj);
+    old_rbio = ossl_quic_port_get_net_rbio(port);
+    if (old_rbio == net_rbio)
+        return 0;
+
+    if (!ossl_quic_port_set_net_rbio(port, net_rbio))
+        return 0;
+
+    BIO_free_all(old_rbio);
+    if (net_rbio != nullptr)
+        BIO_ctrl(net_rbio, 102, (1), nullptr); /* best effort autoconfig */
+
+    return 1;
+}
+
+private int
+quic_set0_net_wbio(QUIC_OBJ *obj, BIO *net_wbio)
+{
+    QUIC_PORT *port;
+    BIO *old_wbio = nullptr;
+
+    port = ossl_quic_obj_get0_port(obj);
+    old_wbio = ossl_quic_port_get_net_wbio(port);
+    if (old_wbio == net_wbio)
+        return 0;
+
+    if (!ossl_quic_port_set_net_wbio(port, net_wbio))
+        return 0;
+
+    BIO_free_all(old_wbio);
+    if (net_wbio != nullptr)
+        BIO_ctrl(net_wbio, 102, (1), nullptr); /* best effort autoconfig */
+
+    return 1;
+}
+
+extern "C" void ossl_quic_conn_set0_net_rbio(SSL *s, BIO *net_rbio)
+{
+    QCTX ctx;
+
+    if (!expect_quic_csl(s, &ctx))
+        goto free;
+
+    /* Returns 0 if no change or on failure. */
+    if (!quic_set0_net_rbio(ctx.obj, net_rbio))
+        goto free;
+
+    net_rbio = nullptr;
+
+free:
+    /* we are supposed to consume net_rbio */
+    BIO_free_all(net_rbio);
+}
+
+extern "C" void ossl_quic_conn_set0_net_wbio(SSL *s, BIO *net_wbio)
+{
+    QCTX ctx;
+
+    if (!expect_quic_csl(s, &ctx))
+        goto free;
+
+    /* Returns 0 if no change or on failure. */
+    if (!quic_set0_net_wbio(ctx.obj, net_wbio))
+        goto free;
+
+    net_wbio = nullptr;
+
+free:
+    /* we are supposed to consume net_wbio */
+    BIO_free_all(net_wbio);
+}
+
+extern "C" BIO *ossl_quic_conn_get_net_rbio(const SSL *s)
+{
+    QCTX ctx;
+    QUIC_PORT *port;
+
+    if (!expect_quic_csl(s, &ctx))
+        return nullptr;
+
+    port = ossl_quic_obj_get0_port(ctx.obj);
+    assert(port != nullptr);
+    return ossl_quic_port_get_net_rbio(port);
+}
+
+extern "C" BIO *ossl_quic_conn_get_net_wbio(const SSL *s)
+{
+    QCTX ctx;
+    QUIC_PORT *port;
+
+    if (!expect_quic_csl(s, &ctx))
+        return nullptr;
+
+    port = ossl_quic_obj_get0_port(ctx.obj);
+    assert(port != nullptr);
+    return ossl_quic_port_get_net_wbio(port);
+}
+
+extern "C" int ossl_quic_conn_get_blocking_mode(const SSL *s)
+{
+    QCTX ctx;
+
+    if (!expect_quic_csl(s, &ctx))
+        return 0;
+
+    return qctx_blocking(&ctx);
+}
+
+extern "C" int ossl_quic_conn_set_blocking_mode(SSL *s, int blocking)
+{
+    int ret = 0;
+    unsigned int mode;
+    QCTX ctx;
+
+    if (!expect_quic_csl(s, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+
+    /* Sanity check - can we support the request given the current network BIO? */
+    if (blocking) {
+        /*
+         * If called directly on a top-level object (QCSO or QLSO), update our
+         * information on network BIO capabilities.
+         */
+        if (qctx_is_top_level(&ctx))
+            ossl_quic_engine_update_poll_descriptors(ctx.obj->engine, /*force=*/1);
+
+        /* Cannot enable blocking mode if we do not have pollable FDs. */
+        if (!ossl_quic_obj_can_support_blocking(ctx.obj)) {
+            ret = quic_raise_non_normal_error((&ctx), "quic_impl.c", 1285, "ossl_quic_conn_set_blocking_mode", ((268 | (0x2 << 18L))), (nullptr));
+            goto out;
+        }
+    }
+
+    mode = (blocking != 0)
+        ? QUIC_BLOCKING_MODE_BLOCKING
+        : QUIC_BLOCKING_MODE_NONBLOCKING;
+
+    ossl_quic_obj_set_blocking_mode(ctx.obj, mode);
+
+    ret = 1;
+out:
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+extern "C" int ossl_quic_conn_set_initial_peer_addr(SSL *s,
+               const BIO_ADDR *peer_addr)
+{
+    QCTX ctx;
+
+    if (!expect_quic_cs(s, &ctx))
+        return 0;
+
+    if (ctx.qc->started)
+        return quic_raise_non_normal_error((&ctx), "quic_impl.c", 1311, "ossl_quic_conn_set_initial_peer_addr", ((257 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+
+    if (peer_addr == nullptr) {
+        BIO_ADDR_clear(&ctx.qc->init_peer_addr);
+        return 1;
+    }
+
+    return BIO_ADDR_copy(&ctx.qc->init_peer_addr, peer_addr);
+}
+
+/*
+ * QUIC Front-End I/O API: Asynchronous I/O Management
+ * ===================================================
+ *
+ *   (BIO/)SSL_handle_events        => ossl_quic_handle_events
+ *   (BIO/)SSL_get_event_timeout    => ossl_quic_get_event_timeout
+ *   (BIO/)SSL_get_poll_fd          => ossl_quic_get_poll_fd
+ *
+ */
+
+/* SSL_handle_events; performs QUIC I/O and timeout processing. */
+
+extern "C" int ossl_quic_handle_events(SSL *s)
+{
+    QCTX ctx;
+
+    if (!expect_quic_csld(s, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+    ossl_quic_reactor_tick(ossl_quic_obj_get0_reactor(ctx.obj), 0);
+    qctx_unlock(&ctx);
+    return 1;
+}
+
+/*
+ * SSL_get_event_timeout. Get the time in milliseconds until the SSL object
+ * should next have events handled by the application by calling
+ * SSL_handle_events(). tv is set to 0 if the object should have events handled
+ * immediately. If no timeout is currently active, *is_infinite is set to 1 and
+ * the value of *tv is undefined.
+ */
+
+extern "C" int ossl_quic_get_event_timeout(SSL *s, struct timeval *tv, int *is_infinite)
+{
+    QCTX ctx;
+    QUIC_REACTOR *reactor;
+    OSSL_TIME deadline;
+    OSSL_TIME basetime;
+
+    if (!expect_quic_csld(s, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+
+    reactor = ossl_quic_obj_get0_reactor(ctx.obj);
+    deadline = ossl_quic_reactor_get_tick_deadline(reactor);
+
+    if (ossl_time_is_infinite(deadline)) {
+        qctx_unlock(&ctx);
+        *is_infinite = 1;
+
+        /*
+         * Robustness against faulty applications that don't check *is_infinite;
+         * harmless long timeout.
+         */
+        tv->tv_sec = 1000000;
+        tv->tv_usec = 0;
+        return 1;
+    }
+
+    basetime = ossl_quic_engine_get_time(ctx.obj->engine);
+
+    qctx_unlock(&ctx);
+
+    *tv = ossl_time_to_timeval(ossl_time_subtract(deadline, basetime));
+    *is_infinite = 0;
+
+    return 1;
+}
+
+/* SSL_get_rpoll_descriptor */
+extern "C" int ossl_quic_get_rpoll_descriptor(SSL *s, BIO_POLL_DESCRIPTOR *desc)
+{
+    QCTX ctx;
+    QUIC_PORT *port = nullptr;
+    BIO *net_rbio;
+
+    if (!expect_quic_csl(s, &ctx))
+        return 0;
+
+    port = ossl_quic_obj_get0_port(ctx.obj);
+    net_rbio = ossl_quic_port_get_net_rbio(port);
+    if (desc == nullptr || net_rbio == nullptr)
+        return quic_raise_non_normal_error((&ctx), "quic_impl.c", 1406, "ossl_quic_get_rpoll_descriptor", ((262 | (0x2 << 18L))), (nullptr));
+
+    return BIO_get_rpoll_descriptor(net_rbio, desc);
+}
+
+/* SSL_get_wpoll_descriptor */
+extern "C" int ossl_quic_get_wpoll_descriptor(SSL *s, BIO_POLL_DESCRIPTOR *desc)
+{
+    QCTX ctx;
+    QUIC_PORT *port = nullptr;
+    BIO *net_wbio;
+
+    if (!expect_quic_csl(s, &ctx))
+        return 0;
+
+    port = ossl_quic_obj_get0_port(ctx.obj);
+    net_wbio = ossl_quic_port_get_net_wbio(port);
+    if (desc == nullptr || net_wbio == nullptr)
+        return quic_raise_non_normal_error((&ctx), "quic_impl.c", 1425, "ossl_quic_get_wpoll_descriptor", ((262 | (0x2 << 18L))), (nullptr));
+
+    return BIO_get_wpoll_descriptor(net_wbio, desc);
+}
+
+/* SSL_net_read_desired */
+
+extern "C" int ossl_quic_get_net_read_desired(SSL *s)
+{
+    QCTX ctx;
+    int ret;
+
+    if (!expect_quic_csl(s, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+    ret = ossl_quic_reactor_net_read_desired(ossl_quic_obj_get0_reactor(ctx.obj));
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+/* SSL_net_write_desired */
+
+extern "C" int ossl_quic_get_net_write_desired(SSL *s)
+{
+    int ret;
+    QCTX ctx;
+
+    if (!expect_quic_csl(s, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+    ret = ossl_quic_reactor_net_write_desired(ossl_quic_obj_get0_reactor(ctx.obj));
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+/*
+ * QUIC Front-End I/O API: Connection Lifecycle Operations
+ * =======================================================
+ *
+ *         SSL_do_handshake         => ossl_quic_do_handshake
+ *         SSL_set_connect_state    => ossl_quic_set_connect_state
+ *         SSL_set_accept_state     => ossl_quic_set_accept_state
+ *         SSL_shutdown             => ossl_quic_shutdown
+ *         SSL_ctrl                 => ossl_quic_ctrl
+ *   (BIO/)SSL_connect              => ossl_quic_connect
+ *   (BIO/)SSL_accept               => ossl_quic_accept
+ *
+ */
+
+private void qc_shutdown_flush_init(QUIC_CONNECTION *qc)
+{
+    QUIC_STREAM_MAP *qsm;
+
+    if (qc->shutting_down)
+        return;
+
+    qsm = ossl_quic_channel_get_qsm(qc->ch);
+
+    ossl_quic_stream_map_begin_shutdown_flush(qsm);
+    qc->shutting_down = 1;
+}
+
+/* Returns 1 if all shutdown-flush streams have been done with. */
+
+private int qc_shutdown_flush_finished(QUIC_CONNECTION *qc)
+{
+    QUIC_STREAM_MAP *qsm = ossl_quic_channel_get_qsm(qc->ch);
+
+    return qc->shutting_down
+        && ossl_quic_stream_map_is_shutdown_flush_finished(qsm);
+}
+
+/* SSL_shutdown */
+private int quic_shutdown_wait(void *arg)
+{
+    QUIC_CONNECTION *qc = (QUIC_CONNECTION*)arg;
+
+    return ossl_quic_channel_is_terminated(qc->ch);
+}
+
+/* Returns 1 if shutdown flush process has finished or is inapplicable. */
+private int quic_shutdown_flush_wait(void *arg)
+{
+    QUIC_CONNECTION *qc = (QUIC_CONNECTION*)arg;
+
+    return ossl_quic_channel_is_term_any(qc->ch)
+        || qc_shutdown_flush_finished(qc);
+}
+
+private int quic_shutdown_peer_wait(void *arg)
+{
+    QUIC_CONNECTION *qc = (QUIC_CONNECTION*)arg;
+    return ossl_quic_channel_is_term_any(qc->ch);
+}
+
+extern "C" int ossl_quic_conn_shutdown(SSL *s, uint64_t flags,
+               const SSL_SHUTDOWN_EX_ARGS *args,
+               [[maybe_unused]] size_t args_len)
+{
+    int ret;
+    QCTX ctx;
+    int stream_flush = ((flags & (1U << 1)) == 0);
+    int no_block = ((flags & (1U << 2)) != 0);
+    int wait_peer = ((flags & (1U << 3)) != 0);
+
+    if (!expect_quic_cs(s, &ctx))
+        return -1;
+
+    if (ctx.is_stream) {
+        quic_raise_non_normal_error((&ctx), "quic_impl.c", 1539, "ossl_quic_conn_shutdown", (356), (nullptr));
+        return -1;
+    }
+
+    qctx_lock(&ctx);
+
+    if (ossl_quic_channel_is_terminated(ctx.qc->ch)) {
+        qctx_unlock(&ctx);
+        return 1;
+    }
+
+    /* Phase 1: Stream Flushing */
+    if (!wait_peer && stream_flush) {
+        qc_shutdown_flush_init(ctx.qc);
+
+        if (!qc_shutdown_flush_finished(ctx.qc)) {
+            if (!no_block && qctx_blocking(&ctx)) {
+                ret = block_until_pred(&ctx, quic_shutdown_flush_wait, ctx.qc, 0);
+                if (ret < 1) {
+                    ret = 0;
+                    goto err;
+                }
+            } else {
+                qctx_maybe_autotick(&ctx);
+            }
+        }
+
+        if (!qc_shutdown_flush_finished(ctx.qc)) {
+            qctx_unlock(&ctx);
+            return 0; /* ongoing */
+        }
+    }
+
+    /* Phase 2: Connection Closure */
+    if (wait_peer && !ossl_quic_channel_is_term_any(ctx.qc->ch)) {
+        if (!no_block && qctx_blocking(&ctx)) {
+            ret = block_until_pred(&ctx, quic_shutdown_peer_wait, ctx.qc, 0);
+            if (ret < 1) {
+                ret = 0;
+                goto err;
+            }
+        } else {
+            qctx_maybe_autotick(&ctx);
+        }
+
+        if (!ossl_quic_channel_is_term_any(ctx.qc->ch)) {
+            ret = 0; /* peer hasn't closed yet - still not done */
+            goto err;
+        }
+
+        /*
+         * We are at least terminating - go through the normal process of
+         * waiting until we are in the TERMINATED state.
+         */
+    }
+
+    /* Block mutation ops regardless of if we did stream flush. */
+    ctx.qc->shutting_down = 1;
+
+    /*
+     * This call is a no-op if we are already terminating, so it doesn't
+     * affect the wait_peer case.
+     */
+    ossl_quic_channel_local_close(ctx.qc->ch,
+        args != nullptr ? args->quic_error_code : 0,
+        args != nullptr ? args->quic_reason : nullptr);
+
+    SSL_set_shutdown(ctx.qc->tls, 1);
+
+    if (ossl_quic_channel_is_terminated(ctx.qc->ch)) {
+        qctx_unlock(&ctx);
+        return 1;
+    }
+
+    /* Phase 3: Terminating Wait Time */
+    if (!no_block && qctx_blocking(&ctx)
+        && (flags & (1U << 0)) == 0) {
+        ret = block_until_pred(&ctx, quic_shutdown_wait, ctx.qc, 0);
+        if (ret < 1) {
+            ret = 0;
+            goto err;
+        }
+    } else {
+        qctx_maybe_autotick(&ctx);
+    }
+
+    ret = ossl_quic_channel_is_terminated(ctx.qc->ch);
+err:
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+/* SSL_ctrl */
+extern "C" long ossl_quic_ctrl(SSL *s, int cmd, long larg, void *parg)
+{
+    QCTX ctx;
+
+    if (!expect_quic_csl(s, &ctx))
+        return 0;
+
+    switch (cmd) {
+    case 33:
+        if (ctx.is_listener)
+            return quic_raise_non_normal_error((&ctx), "quic_impl.c", 1642, "ossl_quic_ctrl", ((268 | (0x2 << 18L))), (nullptr));
+
+        /* If called on a QCSO, update the default mode. */
+        if (!ctx.is_stream)
+            ctx.qc->default_ssl_mode |= (uint32_t)larg;
+
+        /*
+         * If we were called on a QSSO or have a default stream, we also update
+         * that.
+         */
+        if (ctx.xso != nullptr) {
+            /* Cannot enable EPW while AON write in progress. */
+            if (ctx.xso->aon_write_in_progress)
+                larg &= ~0x00000001U;
+
+            ctx.xso->ssl_mode |= (uint32_t)larg;
+            return ctx.xso->ssl_mode;
+        }
+
+        return ctx.qc->default_ssl_mode;
+    case 78:
+        if (ctx.is_listener)
+            return quic_raise_non_normal_error((&ctx), "quic_impl.c", 1664, "ossl_quic_ctrl", ((268 | (0x2 << 18L))), (nullptr));
+
+        if (!ctx.is_stream)
+            ctx.qc->default_ssl_mode &= ~(uint32_t)larg;
+
+        if (ctx.xso != nullptr) {
+            ctx.xso->ssl_mode &= ~(uint32_t)larg;
+            return ctx.xso->ssl_mode;
+        }
+
+        return ctx.qc->default_ssl_mode;
+
+    case 16:
+        if (ctx.is_listener)
+            return quic_raise_non_normal_error((&ctx), "quic_impl.c", 1678, "ossl_quic_ctrl", ((268 | (0x2 << 18L))), (nullptr));
+
+        ossl_quic_channel_set_msg_callback_arg(ctx.qc->ch, parg);
+        /* This ctrl also needs to be passed to the internal SSL object */
+        return SSL_ctrl(ctx.qc->tls, cmd, larg, parg);
+
+    case 73: /* DTLSv1_get_timeout */
+    {
+        int is_infinite;
+
+        if (!ossl_quic_get_event_timeout(s, (timeval*)parg, &is_infinite))
+            return 0;
+
+        return !is_infinite;
+    }
+    case 74: /* DTLSv1_handle_timeout */
+        /* For legacy compatibility with DTLS calls. */
+        return ossl_quic_handle_events(s) == 1 ? 1 : -1;
+
+        /* Mask ctrls we shouldn't support for QUIC. */
+    case 40, 41, 52, 125, 126:
+        return 0;
+
+    default:
+        /*
+         * Probably a TLS related ctrl. Send back to the frontend SSL_ctrl
+         * implementation. Either SSL_ctrl will handle it itself by direct
+         * access into handshake layer state, or failing that, it will be passed
+         * to the handshake layer via the SSL_METHOD vtable. If the ctrl is not
+         * supported by anything, the handshake layer's ctrl method will finally
+         * return 0.
+         */
+        if (ctx.is_listener)
+            return quic_raise_non_normal_error((&ctx), "quic_impl.c", 1715, "ossl_quic_ctrl", ((268 | (0x2 << 18L))), (nullptr));
+
+        return ossl_ctrl_internal(&ctx.qc->obj.ssl, cmd, larg, parg, /*no_quic=*/1);
+    }
+}
+
+/* SSL_set_connect_state */
+extern "C" int ossl_quic_set_connect_state(SSL *s, int raiseerrs)
+{
+    QCTX ctx;
+
+    if (!is_quic_c(s, &ctx, raiseerrs))
+        return 0;
+
+    if (ctx.qc->as_server_state == 0)
+        return 1;
+
+    /* Cannot be changed after handshake started */
+    if (ctx.qc->started) {
+        if (raiseerrs)
+            quic_raise_non_normal_error((nullptr), "quic_impl.c", 1735, "ossl_quic_set_connect_state", (280), (nullptr));
+        return 0;
+    }
+
+    ctx.qc->as_server_state = 0;
+    return 1;
+}
+
+/* SSL_set_accept_state */
+extern "C" int ossl_quic_set_accept_state(SSL *s, int raiseerrs)
+{
+    QCTX ctx;
+
+    if (!is_quic_c(s, &ctx, raiseerrs))
+        return 0;
+
+    if (ctx.qc->as_server_state == 1)
+        return 1;
+
+    /* Cannot be changed after handshake started */
+    if (ctx.qc->started) {
+        if (raiseerrs)
+            quic_raise_non_normal_error((nullptr), "quic_impl.c", 1757, "ossl_quic_set_accept_state", (280), (nullptr));
+        return 0;
+    }
+
+    ctx.qc->as_server_state = 1;
+    return 1;
+}
+
+/* SSL_do_handshake */
+private struct quic_handshake_wait_args {
+    QUIC_CONNECTION *qc;
+};
+
+private int tls_wants_non_io_retry(QUIC_CONNECTION *qc)
+{
+    int want = SSL_want(qc->tls);
+
+    if (want == 4
+        || want == 7
+        || want == 8)
+        return 1;
+
+    return 0;
+}
+
+private int quic_handshake_wait(void *arg)
+{
+    struct quic_handshake_wait_args *args = (quic_handshake_wait_args*)arg;
+
+    if (!quic_mutation_allowed(args->qc, /*req_active=*/1))
+        return -1;
+
+    if (ossl_quic_channel_is_handshake_complete(args->qc->ch))
+        return 1;
+
+    if (tls_wants_non_io_retry(args->qc))
+        return 1;
+
+    return 0;
+}
+
+private int configure_channel(QUIC_CONNECTION *qc)
+{
+    assert(qc->ch != nullptr);
+
+    if (!ossl_quic_channel_set_peer_addr(qc->ch, &qc->init_peer_addr))
+        return 0;
+
+    return 1;
+}
+
+private int need_notifier_for_domain_flags(uint64_t domain_flags)
+{
+    return (domain_flags & (1U << 2)) != 0
+        || ((domain_flags & (1U << 1)) != 0
+            && (domain_flags & (1U << 3)) != 0);
+}
+
+private int create_channel(QUIC_CONNECTION *qc, SSL_CTX *ctx)
+{
+    QUIC_ENGINE_ARGS engine_args = { nullptr };
+    QUIC_PORT_ARGS port_args = { nullptr };
+
+    engine_args.libctx = ctx->libctx;
+    engine_args.propq = ctx->propq;
+    engine_args.mutex = qc->mutex;
+
+    if (need_notifier_for_domain_flags(ctx->domain_flags))
+        engine_args.reactor_flags |= (1U << 0);
+
+    qc->engine = ossl_quic_engine_new(&engine_args);
+    if (qc->engine == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 1832, "create_channel", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        return 0;
+    }
+
+    port_args.channel_ctx = ctx;
+    qc->port = ossl_quic_engine_create_port(qc->engine, &port_args);
+    if (qc->port == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 1839, "create_channel", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        ossl_quic_engine_free(qc->engine);
+        qc->engine = nullptr;
+        return 0;
+    }
+
+    qc->ch = ossl_quic_port_create_outgoing(qc->port, qc->tls);
+    if (qc->ch == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 1847, "create_channel", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        ossl_quic_port_free(qc->port);
+        qc->port = nullptr;
+        ossl_quic_engine_free(qc->engine);
+        qc->engine = nullptr;
+        return 0;
+    }
+
+    return 1;
+}
+
+/*
+ * Configures a channel with the information we have accumulated via calls made
+ * to us from the application prior to starting a handshake attempt.
+ */
+
+private int ensure_channel_started(QCTX *ctx)
+{
+    QUIC_CONNECTION *qc = ctx->qc;
+
+    if (!qc->started) {
+        if (!configure_channel(qc)) {
+            quic_raise_non_normal_error((ctx), "quic_impl.c", 1869, "ensure_channel_started", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), ("failed to configure channel"));
+            return 0;
+        }
+
+        if (!ossl_quic_channel_start(qc->ch)) {
+            ossl_quic_channel_restore_err_state(qc->ch);
+            quic_raise_non_normal_error((ctx), "quic_impl.c", 1876, "ensure_channel_started", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), ("failed to start channel"));
+            return 0;
+        }
+
+        if (qc->is_thread_assisted)
+            if (!ossl_quic_thread_assist_init_start(&qc->thread_assist, qc->ch)) {
+                quic_raise_non_normal_error((ctx), "quic_impl.c", 1884, "ensure_channel_started", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), ("failed to start assist thread"));
+                return 0;
+            }
+    }
+
+    qc->started = 1;
+    return 1;
+}
+
+private int quic_do_handshake(QCTX *ctx)
+{
+    int ret;
+    QUIC_CONNECTION *qc = ctx->qc;
+    QUIC_PORT *port;
+    BIO *net_rbio, *net_wbio;
+
+    if (ossl_quic_channel_is_handshake_complete(qc->ch))
+        /* Handshake already completed. */
+        return 1;
+
+    if (!quic_mutation_allowed(qc, /*req_active=*/0))
+        return quic_raise_non_normal_error((ctx), "quic_impl.c", 1908, "quic_do_handshake", (207), (nullptr));
+
+    if (qc->as_server != qc->as_server_state) {
+        quic_raise_non_normal_error((ctx), "quic_impl.c", 1911, "quic_do_handshake", ((262 | (0x2 << 18L))), (nullptr));
+        return -1; /* Non-protocol error */
+    }
+
+    port = ossl_quic_obj_get0_port(ctx->obj);
+    net_rbio = ossl_quic_port_get_net_rbio(port);
+    net_wbio = ossl_quic_port_get_net_wbio(port);
+    if (net_rbio == nullptr || net_wbio == nullptr) {
+        /* Need read and write BIOs. */
+        quic_raise_non_normal_error((ctx), "quic_impl.c", 1920, "quic_do_handshake", (128), (nullptr));
+        return -1; /* Non-protocol error */
+    }
+
+    if (!qc->started && ossl_quic_port_is_addressed_w(port)
+        && BIO_ADDR_family(&qc->init_peer_addr) == AF_UNSPEC) {
+        /*
+         * We are trying to connect and are using addressed mode, which means we
+         * need an initial peer address; if we do not have a peer address yet,
+         * we should try to autodetect one.
+         *
+         * We do this as late as possible because some BIOs (e.g. BIO_s_connect)
+         * may not be able to provide us with a peer address until they have
+         * finished their own processing. They may not be able to perform this
+         * processing until an application has finished configuring that BIO
+         * (e.g. with setter calls), which might happen after SSL_set_bio is
+         * called.
+         */
+        if (!csm_analyse_init_peer_addr(net_wbio, &qc->init_peer_addr))
+            /* best effort */
+            BIO_ADDR_clear(&qc->init_peer_addr);
+        else
+            ossl_quic_channel_set_peer_addr(qc->ch, &qc->init_peer_addr);
+    }
+
+    if (!qc->started
+        && ossl_quic_port_is_addressed_w(port)
+        && BIO_ADDR_family(&qc->init_peer_addr) == AF_UNSPEC) {
+        /*
+         * If we still don't have a peer address in addressed mode, we can't do
+         * anything.
+         */
+        quic_raise_non_normal_error((ctx), "quic_impl.c", 1952, "quic_do_handshake", (346), (nullptr));
+        return -1; /* Non-protocol error */
+    }
+
+    /*
+     * Start connection process. Note we may come here multiple times in
+     * non-blocking mode, which is fine.
+     */
+    if (!ensure_channel_started(ctx)) /* raises on failure */
+        return -1; /* Non-protocol error */
+
+    if (ossl_quic_channel_is_handshake_complete(qc->ch))
+        /* The handshake is now done. */
+        return 1;
+
+    if (!qctx_blocking(ctx)) {
+        /* Try to advance the reactor. */
+        qctx_maybe_autotick(ctx);
+
+        if (ossl_quic_channel_is_handshake_complete(qc->ch))
+            /* The handshake is now done. */
+            return 1;
+
+        if (ossl_quic_channel_is_term_any(qc->ch)) {
+            quic_raise_non_normal_error((ctx), "quic_impl.c", 1976, "quic_do_handshake", (207), (nullptr));
+            return 0;
+        } else if (ossl_quic_obj_desires_blocking(&qc->obj)) {
+            /*
+             * As a special case when doing a handshake when blocking mode is
+             * desired yet not available, see if the network BIOs have become
+             * poll descriptor-enabled. This supports BIOs such as BIO_s_connect
+             * which do late creation of socket FDs and therefore cannot expose
+             * a poll descriptor until after a network BIO is set on the QCSO.
+             */
+            ossl_quic_engine_update_poll_descriptors(qc->obj.engine, /*force=*/1);
+        }
+    }
+
+    /*
+     * We are either in blocking mode or just entered it due to the code above.
+     */
+    if (qctx_blocking(ctx)) {
+        /* In blocking mode, wait for the handshake to complete. */
+        struct quic_handshake_wait_args args;
+
+        args.qc = qc;
+
+        ret = block_until_pred(ctx, quic_handshake_wait, &args, 0);
+        if (!quic_mutation_allowed(qc, /*req_active=*/1)) {
+            quic_raise_non_normal_error((ctx), "quic_impl.c", 2001, "quic_do_handshake", (207), (nullptr));
+            return 0; /* Shutdown before completion */
+        } else if (ret <= 0) {
+            quic_raise_non_normal_error((ctx), "quic_impl.c", 2004, "quic_do_handshake", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+            return -1; /* Non-protocol error */
+        }
+
+        if (tls_wants_non_io_retry(qc)) {
+            quic_raise_normal_error((ctx), (SSL_get_error(qc->tls, 0)));
+            return -1;
+        }
+
+        assert(ossl_quic_channel_is_handshake_complete(qc->ch));
+        return 1;
+    }
+
+    if (tls_wants_non_io_retry(qc)) {
+        quic_raise_normal_error((ctx), (SSL_get_error(qc->tls, 0)));
+        return -1;
+    }
+
+    /*
+     * Otherwise, indicate that the handshake isn't done yet.
+     * We can only get here in non-blocking mode.
+     */
+    quic_raise_normal_error((ctx), (2));
+    return -1; /* Non-protocol error */
+}
+
+extern "C" int ossl_quic_do_handshake(SSL *s)
+{
+    int ret;
+    QCTX ctx;
+
+    if (!expect_quic_cs(s, &ctx))
+        return 0;
+
+    qctx_lock_for_io(&ctx);
+
+    ret = quic_do_handshake(&ctx);
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+/* SSL_connect */
+extern "C" int ossl_quic_connect(SSL *s)
+{
+    /* Ensure we are in connect state (no-op if non-idle). */
+    if (!ossl_quic_set_connect_state(s, 1))
+        return -1;
+
+    /* Begin or continue the handshake */
+    return ossl_quic_do_handshake(s);
+}
+
+/* SSL_accept */
+extern "C" int ossl_quic_accept(SSL *s)
+{
+    /* Ensure we are in accept state (no-op if non-idle). */
+    if (!ossl_quic_set_accept_state(s, 1))
+        return -1;
+
+    /* Begin or continue the handshake */
+    return ossl_quic_do_handshake(s);
+}
+
+/*
+ * QUIC Front-End I/O API: Stream Lifecycle Operations
+ * ===================================================
+ *
+ *         SSL_stream_new       => ossl_quic_conn_stream_new
+ *
+ */
+
+/*
+ * Try to create the default XSO if it doesn't already exist. Returns 1 if the
+ * default XSO was created. Returns 0 if it was not (e.g. because it already
+ * exists). Note that this is NOT an error condition.
+ */
+
+private int qc_try_create_default_xso_for_write(QCTX *ctx)
+{
+    uint64_t flags = 0;
+    QUIC_CONNECTION *qc = ctx->qc;
+
+    if (qc->default_xso_created
+        || qc->default_stream_mode == 0)
+        /*
+         * We only do this once. If the user detaches a previously created
+         * default XSO we don't auto-create another one.
+         */
+        return quic_raise_non_normal_error((ctx), "quic_impl.c", 2093, "qc_try_create_default_xso_for_write", (355), (nullptr));
+
+    /* Create a locally-initiated stream. */
+    if (qc->default_stream_mode == 2)
+        flags |= (1U << 0);
+
+    qc_set_default_xso(qc, (QUIC_XSO *)quic_conn_stream_new(ctx, flags,
+                               /*needs_lock=*/0),
+        /*touch=*/0);
+    if (qc->default_xso == nullptr)
+        return quic_raise_non_normal_error((ctx), "quic_impl.c", 2103, "qc_try_create_default_xso_for_write", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+
+    qc_touch_default_xso(qc);
+    return 1;
+}
+
+private struct quic_wait_for_stream_args {
+    QUIC_CONNECTION *qc;
+    QUIC_STREAM *qs;
+    QCTX *ctx;
+    uint64_t expect_id;
+};
+
+private QUIC_STREAM *quic_get_incoming_default_stream(QUIC_CONNECTION *qc,
+    uint64_t expect_id)
+{
+    QUIC_STREAM_MAP *qsm = ossl_quic_channel_get_qsm(qc->ch);
+    QUIC_STREAM *qs;
+
+    qs = ossl_quic_stream_map_get_by_id(qsm,
+        expect_id | 0);
+    if (qs == nullptr)
+        qs = ossl_quic_stream_map_get_by_id(qsm,
+            expect_id | 2);
+
+    /* Auto-rejected streams remain in the map until garbage collection. */
+    return qs != nullptr && qs->accept_node.next != nullptr ? qs : nullptr;
+}
+
+private int quic_wait_for_stream(void *arg)
+{
+    struct quic_wait_for_stream_args *args = (quic_wait_for_stream_args*)arg;
+
+    if (!quic_mutation_allowed(args->qc, /*req_active=*/1)) {
+        /* If connection is torn down due to an error while blocking, stop. */
+        quic_raise_non_normal_error((args->ctx), "quic_impl.c", 2140, "quic_wait_for_stream", (207), (nullptr));
+        return -1;
+    }
+
+    args->qs = quic_get_incoming_default_stream(args->qc, args->expect_id);
+
+    if (args->qs != nullptr)
+        return 1; /* stream now exists */
+
+    return 0; /* did not get a stream, keep trying */
+}
+
+private int qc_wait_for_default_xso_for_read(QCTX *ctx, int peek)
+{
+    /* Called on a QCSO and we don't currently have a default stream. */
+    uint64_t expect_id;
+    QUIC_CONNECTION *qc = ctx->qc;
+    QUIC_STREAM *qs;
+    int res;
+    struct quic_wait_for_stream_args wargs;
+    OSSL_RTT_INFO rtt_info;
+
+    /*
+     * If default stream functionality is disabled or we already detached
+     * one, don't make another default stream and just fail.
+     */
+    if (qc->default_xso_created
+        || qc->default_stream_mode == 0)
+        return quic_raise_non_normal_error((ctx), "quic_impl.c", 2169, "qc_wait_for_default_xso_for_read", (355), (nullptr));
+
+    /*
+     * The peer may have opened a stream since we last ticked. So tick and
+     * see if the stream with ordinal 0 (remote, bidi/uni based on stream
+     * mode) exists yet. QUIC stream IDs must be allocated in order, so the
+     * first stream created by a peer must have an ordinal of 0.
+     */
+    expect_id = qc->as_server
+        ? 0
+        : 1;
+
+    qs = quic_get_incoming_default_stream(qc, expect_id);
+
+    if (qs == nullptr) {
+        qctx_maybe_autotick(ctx);
+
+        qs = quic_get_incoming_default_stream(qc, expect_id);
+    }
+
+    if (qs == nullptr) {
+        if (peek)
+            return 0;
+
+        if (ossl_quic_channel_is_term_any(qc->ch)) {
+            return quic_raise_non_normal_error((ctx), "quic_impl.c", 2194, "qc_wait_for_default_xso_for_read", (207), (nullptr));
+        } else if (!qctx_blocking(ctx)) {
+            /* Non-blocking mode, so just bail immediately. */
+            return quic_raise_normal_error((ctx), (2));
+        }
+
+        /* Block until we have a stream. */
+        wargs.qc = qc;
+        wargs.qs = nullptr;
+        wargs.ctx = ctx;
+        wargs.expect_id = expect_id;
+
+        res = block_until_pred(ctx, quic_wait_for_stream, &wargs, 0);
+        if (res == 0)
+            return quic_raise_non_normal_error((ctx), "quic_impl.c", 2208, "qc_wait_for_default_xso_for_read", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        else if (res < 0 || wargs.qs == nullptr)
+            /* quic_wait_for_stream raised error here */
+            return 0;
+
+        qs = wargs.qs;
+    }
+
+    /*
+     * We now have qs != NULL. Remove it from the incoming stream queue so that
+     * it isn't also returned by any future SSL_accept_stream calls.
+     */
+    ossl_statm_get_rtt_info(ossl_quic_channel_get_statm(qc->ch), &rtt_info);
+    ossl_quic_stream_map_remove_from_accept_queue(ossl_quic_channel_get_qsm(qc->ch),
+        qs, rtt_info.smoothed_rtt);
+
+    /*
+     * Now make qs the default stream, creating the necessary XSO.
+     */
+    qc_set_default_xso(qc, create_xso_from_stream(qc, qs), /*touch=*/0);
+    if (qc->default_xso == nullptr)
+        return quic_raise_non_normal_error((ctx), "quic_impl.c", 2229, "qc_wait_for_default_xso_for_read", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+
+    qc_touch_default_xso(qc); /* inhibits default XSO */
+    return 1;
+}
+
+private QUIC_XSO *create_xso_from_stream(QUIC_CONNECTION *qc, QUIC_STREAM *qs)
+{
+    QUIC_XSO *xso = nullptr;
+
+    if ((xso = (QUIC_XSO*)CRYPTO_zalloc(sizeof(*xso), "quic_impl.c", 2240)) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 2241, "create_xso_from_stream", ((15          | (0x2 << 18L))), (nullptr));
+        goto err;
+    }
+
+    if (!ossl_quic_obj_init(&xso->obj, qc->obj.ssl.ctx, 0x81,
+            &qc->obj.ssl, nullptr, nullptr)) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 2247, "create_xso_from_stream", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    /* XSO refs QC */
+    if (!SSL_up_ref(&qc->obj.ssl)) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 2253, "create_xso_from_stream", ((20          | (0x2 << 18L))), (nullptr));
+        goto err;
+    }
+
+    xso->conn = qc;
+    xso->ssl_mode = qc->default_ssl_mode;
+    xso->ssl_options
+        = qc->default_ssl_options & ((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)1));
+    xso->last_error = 0;
+
+    xso->stream = qs;
+
+    ++qc->num_xso;
+    xso_update_options(xso);
+    return xso;
+
+err:
+    CRYPTO_free(xso, "quic_impl.c", 2270);
+    return nullptr;
+}
+
+private struct quic_new_stream_wait_args {
+    QUIC_CONNECTION *qc;
+    int is_uni;
+};
+
+private int quic_new_stream_wait(void *arg)
+{
+    struct quic_new_stream_wait_args *args = (quic_new_stream_wait_args*)arg;
+    QUIC_CONNECTION *qc = args->qc;
+
+    if (!quic_mutation_allowed(qc, /*req_active=*/1))
+        return -1;
+
+    if (ossl_quic_channel_is_new_local_stream_admissible(qc->ch, args->is_uni))
+        return 1;
+
+    return 0;
+}
+
+/* locking depends on need_lock */
+private SSL *quic_conn_stream_new(QCTX *ctx, uint64_t flags, int need_lock)
+{
+    int ret;
+    QUIC_CONNECTION *qc = ctx->qc;
+    QUIC_XSO *xso = nullptr;
+    QUIC_STREAM *qs = nullptr;
+    int is_uni = ((flags & (1U << 0)) != 0);
+    int no_blocking = ((flags & (1U << 1)) != 0);
+    int advance = ((flags & (1U << 2)) != 0);
+
+    if (need_lock)
+        qctx_lock(ctx);
+
+    if (!quic_mutation_allowed(qc, /*req_active=*/0)) {
+        quic_raise_non_normal_error((ctx), "quic_impl.c", 2308, "quic_conn_stream_new", (207), (nullptr));
+        goto err;
+    }
+
+    if (!advance
+        && !ossl_quic_channel_is_new_local_stream_admissible(qc->ch, is_uni)) {
+        struct quic_new_stream_wait_args args;
+
+        /*
+         * Stream count flow control currently doesn't permit this stream to be
+         * opened.
+         */
+        if (no_blocking || !qctx_blocking(ctx)) {
+            quic_raise_non_normal_error((ctx), "quic_impl.c", 2321, "quic_conn_stream_new", (411), (nullptr));
+            goto err;
+        }
+
+        args.qc = qc;
+        args.is_uni = is_uni;
+
+        /* Blocking mode - wait until we can get a stream. */
+        ret = block_until_pred(ctx, quic_new_stream_wait, &args, 0);
+        if (!quic_mutation_allowed(qc, /*req_active=*/1)) {
+            quic_raise_non_normal_error((ctx), "quic_impl.c", 2331, "quic_conn_stream_new", (207), (nullptr));
+            goto err; /* Shutdown before completion */
+        } else if (ret <= 0) {
+            quic_raise_non_normal_error((ctx), "quic_impl.c", 2334, "quic_conn_stream_new", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+            goto err; /* Non-protocol error */
+        }
+    }
+
+    qs = ossl_quic_channel_new_stream_local(qc->ch, is_uni);
+    if (qs == nullptr) {
+        quic_raise_non_normal_error((ctx), "quic_impl.c", 2341, "quic_conn_stream_new", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    xso = create_xso_from_stream(qc, qs);
+    if (xso == nullptr)
+        goto err;
+
+    qc_touch_default_xso(qc); /* inhibits default XSO */
+    if (need_lock)
+        qctx_unlock(ctx);
+
+    return &xso->obj.ssl;
+
+err:
+    CRYPTO_free(xso, "quic_impl.c", 2356);
+    ossl_quic_stream_map_release(ossl_quic_channel_get_qsm(qc->ch), qs);
+    if (need_lock)
+        qctx_unlock(ctx);
+
+    return nullptr;
+}
+
+extern "C" SSL *ossl_quic_conn_stream_new(SSL *s, uint64_t flags)
+{
+    QCTX ctx;
+
+    if (!expect_quic_conn_only(s, &ctx))
+        return nullptr;
+
+    return quic_conn_stream_new(&ctx, flags, /*need_lock=*/1);
+}
+
+/*
+ * QUIC Front-End I/O API: Steady-State Operations
+ * ===============================================
+ *
+ * Here we dispatch calls to the steady-state front-end I/O API functions; that
+ * is, the functions used during the established phase of a QUIC connection
+ * (e.g. SSL_read, SSL_write).
+ *
+ * Each function must handle both blocking and non-blocking modes. As discussed
+ * above, all QUIC I/O is implemented using non-blocking mode internally.
+ *
+ *         SSL_get_error        => partially implemented by ossl_quic_get_error
+ *         SSL_want             => ossl_quic_want
+ *   (BIO/)SSL_read             => ossl_quic_read
+ *   (BIO/)SSL_write            => ossl_quic_write
+ *         SSL_pending          => ossl_quic_pending
+ *         SSL_stream_conclude  => ossl_quic_conn_stream_conclude
+ *         SSL_key_update       => ossl_quic_key_update
+ */
+
+/* SSL_get_error */
+extern "C" int ossl_quic_get_error(const SSL *s, [[maybe_unused]] int i)
+{
+    QCTX ctx;
+    int net_error, last_error;
+
+    /* SSL_get_errors() should not raise new errors */
+    if (!is_quic_cs(s, &ctx, 0 /* suppress errors */))
+        return 1;
+
+    qctx_lock(&ctx);
+    net_error = ossl_quic_channel_net_error(ctx.qc->ch);
+    last_error = ctx.is_stream ? ctx.xso->last_error : ctx.qc->last_error;
+    qctx_unlock(&ctx);
+
+    if (net_error)
+        return 5;
+
+    return last_error;
+}
+
+/* Converts a code returned by SSL_get_error to a code returned by SSL_want. */
+private int error_to_want(int error)
+{
+    switch (error) {
+    /* never used - UDP is connectionless */
+    /* never used - UDP is connectionless */
+    case 7, 8, 6:
+        fallthrough;
+    default:
+        return 1;
+
+    case 2:
+        return 3;
+
+    case 3:
+        return 2;
+
+    case 12:
+        return 8;
+
+    case 11:
+        return 7;
+
+    case 4:
+        return 4;
+    }
+}
+
+/* SSL_want */
+extern "C" int ossl_quic_want(const SSL *s)
+{
+    QCTX ctx;
+    int w;
+
+    if (!expect_quic_cs(s, &ctx))
+        return 1;
+
+    qctx_lock(&ctx);
+
+    w = error_to_want(ctx.is_stream ? ctx.xso->last_error : ctx.qc->last_error);
+
+    qctx_unlock(&ctx);
+    return w;
+}
+
+/*
+ * SSL_write
+ * ---------
+ *
+ * The set of functions below provide the implementation of the public SSL_write
+ * function. We must handle:
+ *
+ *   - both blocking and non-blocking operation at the application level,
+ *     depending on how we are configured;
+ *
+ *   - SSL_MODE_ENABLE_PARTIAL_WRITE being on or off;
+ *
+ *   - SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER.
+ *
+ */
+
+private void quic_post_write(QUIC_XSO *xso, int did_append,
+    int did_append_all, uint64_t flags,
+    int do_tick)
+{
+    /*
+     * We have appended at least one byte to the stream.
+     * Potentially mark stream as active, depending on FC.
+     */
+    if (did_append)
+        ossl_quic_stream_map_update_state(ossl_quic_channel_get_qsm(xso->conn->ch),
+            xso->stream);
+
+    if (did_append_all && (flags & (1U << 0)) != 0)
+        ossl_quic_sstream_fin(xso->stream->sstream);
+
+    /*
+     * Try and send.
+     *
+     * TODO(QUIC FUTURE): It is probably inefficient to try and do this
+     * immediately, plus we should eventually consider Nagle's algorithm.
+     */
+    if (do_tick)
+        ossl_quic_reactor_tick(ossl_quic_channel_get_reactor(xso->conn->ch), 0);
+}
+
+private struct quic_write_again_args {
+    QUIC_XSO *xso;
+    const unsigned char *buf;
+    size_t len;
+    size_t total_written;
+    int err;
+    uint64_t flags;
+};
+
+/*
+ * Absolute maximum write buffer size, enforced to prevent a rogue peer from
+ * deliberately inducing DoS. This has been chosen based on the optimal buffer
+ * size for an RTT of 500ms and a bandwidth of 100 Mb/s.
+ */
+private const auto MAX_WRITE_BUF_SIZE = (6 * 1024 * 1024);
+
+/*
+ * Ensure spare buffer space available (up until a limit, at least).
+ */
+
+private int sstream_ensure_spare(QUIC_SSTREAM *sstream, uint64_t spare)
+{
+    size_t cur_sz = ossl_quic_sstream_get_buffer_size(sstream);
+    size_t avail = ossl_quic_sstream_get_buffer_avail(sstream);
+    size_t spare_ = (spare > SIZE_MAX) ? SIZE_MAX : (size_t)spare;
+    size_t new_sz, growth;
+
+    if (spare_ <= avail || cur_sz == MAX_WRITE_BUF_SIZE)
+        return 1;
+
+    growth = spare_ - avail;
+    if (cur_sz + growth > MAX_WRITE_BUF_SIZE)
+        new_sz = MAX_WRITE_BUF_SIZE;
+    else
+        new_sz = cur_sz + growth;
+
+    return ossl_quic_sstream_set_buffer_size(sstream, new_sz);
+}
+
+/*
+ * Append to a QUIC_STREAM's QUIC_SSTREAM, ensuring buffer space is expanded
+ * as needed according to flow control.
+ */
+
+private int xso_sstream_append(QUIC_XSO *xso, const unsigned char *buf,
+    size_t len, size_t *actual_written)
+{
+    QUIC_SSTREAM *sstream = xso->stream->sstream;
+    uint64_t cur = ossl_quic_sstream_get_cur_size(sstream);
+    uint64_t cwm = ossl_quic_txfc_get_cwm(&xso->stream->txfc);
+    uint64_t permitted = (cwm >= cur ? cwm - cur : 0);
+
+    if (len > permitted)
+        len = (size_t)permitted;
+
+    if (!sstream_ensure_spare(sstream, len))
+        return 0;
+
+    return ossl_quic_sstream_append(sstream, buf, len, actual_written);
+}
+
+private int quic_write_again(void *arg)
+{
+    struct quic_write_again_args *args = (quic_write_again_args*)arg;
+    size_t actual_written = 0;
+
+    if (!quic_mutation_allowed(args->xso->conn, /*req_active=*/1))
+        /* If connection is torn down due to an error while blocking, stop. */
+        return -2;
+
+    if (!quic_validate_for_write(args->xso, &args->err))
+        /*
+         * Stream may have become invalid for write due to connection events
+         * while we blocked.
+         */
+        return -2;
+
+    args->err = (259 | ((0x1 << 18L) | (0x2 << 18L)));
+    if (!xso_sstream_append(args->xso, args->buf, args->len, &actual_written))
+        return -2;
+
+    quic_post_write(args->xso, actual_written > 0,
+        args->len == actual_written, args->flags, 0);
+
+    args->buf += actual_written;
+    args->len -= actual_written;
+    args->total_written += actual_written;
+
+    if (args->len == 0)
+        /* Written everything, done. */
+        return 1;
+
+    /* Not written everything yet, keep trying. */
+    return 0;
+}
+
+private int quic_write_blocking(QCTX *ctx, const void *buf, size_t len,
+    uint64_t flags, size_t *written)
+{
+    int res;
+    QUIC_XSO *xso = ctx->xso;
+    struct quic_write_again_args args;
+    size_t actual_written = 0;
+
+    /* First make a best effort to append as much of the data as possible. */
+    if (!xso_sstream_append(xso, (const unsigned char*)buf, len, &actual_written)) {
+        /* Stream already finished or allocation error. */
+        *written = 0;
+        return quic_raise_non_normal_error((ctx), "quic_impl.c", 2611, "quic_write_blocking", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+    }
+
+    quic_post_write(xso, actual_written > 0, actual_written == len, flags, 1);
+
+    /*
+     * Record however much data we wrote
+     */
+    *written = actual_written;
+
+    if (actual_written == len) {
+        /* Managed to append everything on the first try. */
+        return 1;
+    }
+
+    /*
+     * We did not manage to append all of the data immediately, so the stream
+     * buffer has probably filled up. This means we need to block until some of
+     * it is freed up.
+     */
+    args.xso = xso;
+    args.buf = (const unsigned char *)buf + actual_written;
+    args.len = len - actual_written;
+    args.total_written = 0;
+    args.err = (259 | ((0x1 << 18L) | (0x2 << 18L)));
+    args.flags = flags;
+
+    res = block_until_pred(ctx, quic_write_again, &args, 0);
+    if (res <= 0) {
+        if (!quic_mutation_allowed(xso->conn, /*req_active=*/1))
+            return quic_raise_non_normal_error((ctx), "quic_impl.c", 2641, "quic_write_blocking", (207), (nullptr));
+        else
+            return quic_raise_non_normal_error((ctx), "quic_impl.c", 2643, "quic_write_blocking", (args.err), (nullptr));
+    }
+
+    /*
+     * When waiting on extra buffer space to be available, args.total_written
+     * holds the amount of remaining data we requested to write, which will be
+     * something less than the len parameter passed in, however much we wrote
+     * here, add it to the value that we wrote when we initially called
+     * xso_sstream_append
+     */
+    *written += args.total_written;
+    return 1;
+}
+
+/*
+ * Functions to manage All-or-Nothing (AON) (that is, non-ENABLE_PARTIAL_WRITE)
+ * write semantics.
+ */
+private void aon_write_begin(QUIC_XSO *xso, const unsigned char *buf,
+    size_t buf_len, size_t already_sent)
+{
+    assert(!xso->aon_write_in_progress);
+
+    xso->aon_write_in_progress = 1;
+    xso->aon_buf_base = buf;
+    xso->aon_buf_pos = already_sent;
+    xso->aon_buf_len = buf_len;
+}
+
+private void aon_write_finish(QUIC_XSO *xso)
+{
+    xso->aon_write_in_progress = 0;
+    xso->aon_buf_base = nullptr;
+    xso->aon_buf_pos = 0;
+    xso->aon_buf_len = 0;
+}
+
+private int quic_write_nonblocking_aon(QCTX *ctx, const void *buf,
+    size_t len, uint64_t flags,
+    size_t *written)
+{
+    QUIC_XSO *xso = ctx->xso;
+    const void *actual_buf;
+    size_t actual_len, actual_written = 0;
+    int accept_moving_buffer
+        = ((xso->ssl_mode & 0x00000002U) != 0);
+
+    if (xso->aon_write_in_progress) {
+        /*
+         * We are in the middle of an AON write (i.e., a previous write did not
+         * manage to append all data to the SSTREAM and we have Enable Partial
+         * Write (EPW) mode disabled.)
+         */
+        if ((!accept_moving_buffer && xso->aon_buf_base != buf)
+            || len != xso->aon_buf_len)
+            /*
+             * Pointer must not have changed if we are not in accept moving
+             * buffer mode. Length must never change.
+             */
+            return quic_raise_non_normal_error((ctx), "quic_impl.c", 2703, "quic_write_nonblocking_aon", (127), (nullptr));
+
+        actual_buf = (unsigned char *)buf + xso->aon_buf_pos;
+        actual_len = len - xso->aon_buf_pos;
+        assert(actual_len > 0);
+    } else {
+        actual_buf = buf;
+        actual_len = len;
+    }
+
+    /* First make a best effort to append as much of the data as possible. */
+    if (!xso_sstream_append(xso, (const unsigned char*)actual_buf, actual_len, &actual_written)) {
+        /* Stream already finished or allocation error. */
+        *written = 0;
+        return quic_raise_non_normal_error((ctx), "quic_impl.c", 2717, "quic_write_nonblocking_aon", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+    }
+
+    quic_post_write(xso, actual_written > 0, actual_written == actual_len,
+        flags, qctx_should_autotick(ctx));
+
+    if (actual_written == actual_len) {
+        /* We have sent everything. */
+        if (xso->aon_write_in_progress) {
+            /*
+             * We have sent everything, and we were in the middle of an AON
+             * write. The output write length is the total length of the AON
+             * buffer, not however many bytes we managed to write to the stream
+             * in this call.
+             */
+            *written = xso->aon_buf_len;
+            aon_write_finish(xso);
+        } else {
+            *written = actual_written;
+        }
+
+        return 1;
+    }
+
+    if (xso->aon_write_in_progress) {
+        /*
+         * AON write is in progress but we have not written everything yet. We
+         * may have managed to send zero bytes, or some number of bytes less
+         * than the total remaining which need to be appended during this
+         * AON operation.
+         */
+        xso->aon_buf_pos += actual_written;
+        assert(xso->aon_buf_pos < xso->aon_buf_len);
+        return quic_raise_normal_error((ctx), (3));
+    }
+
+    /*
+     * Not in an existing AON operation but partial write is not enabled, so we
+     * need to begin a new AON operation. However we needn't bother if we didn't
+     * actually append anything.
+     */
+    if (actual_written > 0)
+        aon_write_begin(xso, (const unsigned char*)buf, len, actual_written);
+
+    /*
+     * AON - We do not publicly admit to having appended anything until AON
+     * completes.
+     */
+    *written = 0;
+    return quic_raise_normal_error((ctx), (3));
+}
+
+private int quic_write_nonblocking_epw(QCTX *ctx, const void *buf, size_t len,
+    uint64_t flags, size_t *written)
+{
+    QUIC_XSO *xso = ctx->xso;
+
+    /* Simple best effort operation. */
+    if (!xso_sstream_append(xso, (const unsigned char*)buf, len, written)) {
+        /* Stream already finished or allocation error. */
+        *written = 0;
+        return quic_raise_non_normal_error((ctx), "quic_impl.c", 2779, "quic_write_nonblocking_epw", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+    }
+
+    quic_post_write(xso, *written > 0, *written == len, flags,
+        qctx_should_autotick(ctx));
+
+    if (*written == 0)
+        /* SSL_write_ex returns 0 if it didn't write anything. */
+        return quic_raise_normal_error((ctx), (3));
+
+    return 1;
+}
+
+private int quic_validate_for_write(QUIC_XSO *xso, int *err)
+{
+    QUIC_STREAM_MAP *qsm;
+
+    if (xso == nullptr || xso->stream == nullptr) {
+        *err = (259 | ((0x1 << 18L) | (0x2 << 18L)));
+        return 0;
+    }
+
+    switch (xso->stream->send_state) {
+    default:
+        fallthrough;
+    case 0:
+        *err = 366;
+        return 0;
+
+    case 1:
+        qsm = ossl_quic_channel_get_qsm(xso->conn->ch);
+
+        if (!ossl_quic_stream_map_ensure_send_part_id(qsm, xso->stream)) {
+            *err = (259 | ((0x1 << 18L) | (0x2 << 18L)));
+            return 0;
+        }
+
+        /* FALLTHROUGH */
+        fallthrough;
+    case 2, 3:
+        if (ossl_quic_sstream_get_final_size(xso->stream->sstream, nullptr)) {
+            *err = 365;
+            return 0;
+        }
+        return 1;
+
+    case 4:
+        *err = 365;
+        return 0;
+
+    case 5, 6:
+        *err = 375;
+        return 0;
+    }
+}
+
+extern "C" int ossl_quic_write_flags(SSL *s, const void *buf, size_t len,
+               uint64_t flags, size_t *written)
+{
+    int ret;
+    QCTX ctx;
+    int partial_write, err;
+
+    *written = 0;
+
+    if (len == 0) {
+        /* Do not autocreate default XSO for zero-length writes. */
+        if (!expect_quic_cs(s, &ctx))
+            return 0;
+
+        qctx_lock_for_io(&ctx);
+    } else {
+        if (!expect_quic_with_stream_lock(s, /*remote_init=*/0, /*io=*/1, &ctx))
+            return 0;
+    }
+
+    partial_write = ((ctx.xso != nullptr)
+            ? ((ctx.xso->ssl_mode & 0x00000001U) != 0)
+            : 0);
+
+    if ((flags & ~(1U << 0)) != 0) {
+        ret = quic_raise_non_normal_error((&ctx), "quic_impl.c", 2862, "ossl_quic_write_flags", (412), (nullptr));
+        goto out;
+    }
+
+    if (!quic_mutation_allowed(ctx.qc, /*req_active=*/0)) {
+        ret = quic_raise_non_normal_error((&ctx), "quic_impl.c", 2867, "ossl_quic_write_flags", (207), (nullptr));
+        goto out;
+    }
+
+    /*
+     * If we haven't finished the handshake, try to advance it.
+     * We don't accept writes until the handshake is completed.
+     */
+    if (quic_do_handshake(&ctx) < 1) {
+        ret = 0;
+        goto out;
+    }
+
+    /* Ensure correct stream state, stream send part not concluded, etc. */
+    if (len > 0 && !quic_validate_for_write(ctx.xso, &err)) {
+        ret = quic_raise_non_normal_error((&ctx), "quic_impl.c", 2882, "ossl_quic_write_flags", (err), (nullptr));
+        goto out;
+    }
+
+    if (len == 0) {
+        if ((flags & (1U << 0)) != 0)
+            quic_post_write(ctx.xso, 0, 1, flags,
+                qctx_should_autotick(&ctx));
+
+        ret = 1;
+        goto out;
+    }
+
+    if (qctx_blocking(&ctx))
+        ret = quic_write_blocking(&ctx, buf, len, flags, written);
+    else if (partial_write)
+        ret = quic_write_nonblocking_epw(&ctx, buf, len, flags, written);
+    else
+        ret = quic_write_nonblocking_aon(&ctx, buf, len, flags, written);
+
+out:
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+extern "C" int ossl_quic_write(SSL *s, const void *buf, size_t len, size_t *written)
+{
+    return ossl_quic_write_flags(s, buf, len, 0, written);
+}
+
+/*
+ * SSL_read
+ * --------
+ */
+private struct quic_read_again_args {
+    QCTX *ctx;
+    QUIC_STREAM *stream;
+    void *buf;
+    size_t len;
+    size_t *bytes_read;
+    int peek;
+};
+
+private int quic_validate_for_read(QUIC_XSO *xso, int *err, int *eos)
+{
+    QUIC_STREAM_MAP *qsm;
+
+    *eos = 0;
+
+    if (xso == nullptr || xso->stream == nullptr) {
+        *err = (259 | ((0x1 << 18L) | (0x2 << 18L)));
+        return 0;
+    }
+
+    switch (xso->stream->recv_state) {
+    default:
+        fallthrough;
+    case 0:
+        *err = 379;
+        return 0;
+
+    case 1, 2, 3:
+        return 1;
+
+    case 4:
+        *eos = 1;
+        return 0;
+
+    case 5:
+        qsm = ossl_quic_channel_get_qsm(xso->conn->ch);
+        ossl_quic_stream_map_notify_app_read_reset_recv_part(qsm, xso->stream);
+
+        /* FALLTHROUGH */
+        fallthrough;
+    case 6:
+        *err = 375;
+        return 0;
+    }
+}
+
+private int quic_read_actual(QCTX *ctx,
+    QUIC_STREAM *stream,
+    void *buf, size_t buf_len,
+    size_t *bytes_read,
+    int peek)
+{
+    int is_fin = 0, err, eos;
+    QUIC_CONNECTION *qc = ctx->qc;
+
+    if (!quic_validate_for_read(ctx->xso, &err, &eos)) {
+        if (eos) {
+            ctx->xso->retired_fin = 1;
+            return quic_raise_normal_error((ctx), (6));
+        } else {
+            return quic_raise_non_normal_error((ctx), "quic_impl.c", 2979, "quic_read_actual", (err), (nullptr));
+        }
+    }
+
+    if (peek) {
+        if (!ossl_quic_rstream_peek(stream->rstream, (unsigned char*)buf, buf_len,
+                bytes_read, &is_fin))
+            return quic_raise_non_normal_error((ctx), "quic_impl.c", 2986, "quic_read_actual", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+    } else {
+        if (!ossl_quic_rstream_read(stream->rstream, (unsigned char*)buf, buf_len,
+                bytes_read, &is_fin))
+            return quic_raise_non_normal_error((ctx), "quic_impl.c", 2991, "quic_read_actual", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+    }
+
+    if (!peek) {
+        if (*bytes_read > 0) {
+            /*
+             * We have read at least one byte from the stream. Inform stream-level
+             * RXFC of the retirement of controlled bytes. Update the active stream
+             * status (the RXFC may now want to emit a frame granting more credit to
+             * the peer).
+             */
+            OSSL_RTT_INFO rtt_info;
+
+            ossl_statm_get_rtt_info(ossl_quic_channel_get_statm(qc->ch), &rtt_info);
+
+            if (!ossl_quic_rxfc_on_retire(&stream->rxfc, *bytes_read,
+                    rtt_info.smoothed_rtt))
+                return quic_raise_non_normal_error((ctx), "quic_impl.c", 3008, "quic_read_actual", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        }
+
+        if (is_fin && !peek) {
+            QUIC_STREAM_MAP *qsm = ossl_quic_channel_get_qsm(ctx->qc->ch);
+
+            ossl_quic_stream_map_notify_totally_read(qsm, ctx->xso->stream);
+        }
+
+        if (*bytes_read > 0)
+            ossl_quic_stream_map_update_state(ossl_quic_channel_get_qsm(qc->ch),
+                stream);
+    }
+
+    if (*bytes_read == 0 && is_fin) {
+        ctx->xso->retired_fin = 1;
+        return quic_raise_normal_error((ctx), (6));
+    }
+
+    return 1;
+}
+
+private int quic_read_again(void *arg)
+{
+    struct quic_read_again_args *args = (quic_read_again_args*)arg;
+
+    if (!quic_mutation_allowed(args->ctx->qc, /*req_active=*/1)) {
+        /* If connection is torn down due to an error while blocking, stop. */
+        quic_raise_non_normal_error((args->ctx), "quic_impl.c", 3037, "quic_read_again", (207), (nullptr));
+        return -1;
+    }
+
+    if (!quic_read_actual(args->ctx, args->stream,
+            args->buf, args->len, args->bytes_read,
+            args->peek))
+        return -1;
+
+    if (*args->bytes_read > 0)
+        /* got at least one byte, the SSL_read op can finish now */
+        return 1;
+
+    return 0; /* did not read anything, keep trying */
+}
+
+private int quic_read(SSL *s, void *buf, size_t len, size_t *bytes_read, int peek)
+{
+    int ret, res;
+    QCTX ctx;
+    struct quic_read_again_args args;
+
+    *bytes_read = 0;
+
+    if (!expect_quic_cs(s, &ctx))
+        return 0;
+
+    qctx_lock_for_io(&ctx);
+
+    /* If we haven't finished the handshake, try to advance it. */
+    if (quic_do_handshake(&ctx) < 1) {
+        ret = 0; /* ossl_quic_do_handshake raised error here */
+        goto out;
+    }
+
+    if (ctx.xso == nullptr) {
+        /*
+         * Called on a QCSO and we don't currently have a default stream.
+         *
+         * Wait until we get a stream initiated by the peer (blocking mode) or
+         * fail if we don't have one yet (non-blocking mode).
+         */
+        if (!qc_wait_for_default_xso_for_read(&ctx, /*peek=*/0)) {
+            ret = 0; /* error already raised here */
+            goto out;
+        }
+
+        ctx.xso = ctx.qc->default_xso;
+    }
+
+    if (!quic_read_actual(&ctx, ctx.xso->stream, buf, len, bytes_read, peek)) {
+        ret = 0; /* quic_read_actual raised error here */
+        goto out;
+    }
+
+    if (*bytes_read > 0) {
+        /*
+         * Even though we succeeded, tick the reactor here to ensure we are
+         * handling other aspects of the QUIC connection.
+         */
+        if (quic_mutation_allowed(ctx.qc, /*req_active=*/0))
+            qctx_maybe_autotick(&ctx);
+
+        ret = 1;
+    } else if (!quic_mutation_allowed(ctx.qc, /*req_active=*/0)) {
+        ret = quic_raise_non_normal_error((&ctx), "quic_impl.c", 3103, "quic_read", (207), (nullptr));
+        goto out;
+    } else if (qctx_blocking(&ctx)) {
+        /*
+         * We were not able to read anything immediately, so our stream
+         * buffer is empty. This means we need to block until we get
+         * at least one byte.
+         */
+        args.ctx = &ctx;
+        args.stream = ctx.xso->stream;
+        args.buf = buf;
+        args.len = len;
+        args.bytes_read = bytes_read;
+        args.peek = peek;
+
+        res = block_until_pred(&ctx, quic_read_again, &args, 0);
+        if (res == 0) {
+            ret = quic_raise_non_normal_error((&ctx), "quic_impl.c", 3120, "quic_read", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+            goto out;
+        } else if (res < 0) {
+            ret = 0; /* quic_read_again raised error here */
+            goto out;
+        }
+
+        ret = 1;
+    } else {
+        /*
+         * We did not get any bytes and are not in blocking mode.
+         * Tick to see if this delivers any more.
+         */
+        qctx_maybe_autotick(&ctx);
+
+        /* Try the read again. */
+        if (!quic_read_actual(&ctx, ctx.xso->stream, buf, len, bytes_read, peek)) {
+            ret = 0; /* quic_read_actual raised error here */
+            goto out;
+        }
+
+        if (*bytes_read > 0)
+            ret = 1; /* Succeeded this time. */
+        else
+            ret = quic_raise_normal_error((&ctx), (2));
+    }
+
+out:
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+extern "C" int ossl_quic_read(SSL *s, void *buf, size_t len, size_t *bytes_read)
+{
+    return quic_read(s, buf, len, bytes_read, 0);
+}
+
+extern "C" int ossl_quic_peek(SSL *s, void *buf, size_t len, size_t *bytes_read)
+{
+    return quic_read(s, buf, len, bytes_read, 1);
+}
+
+/*
+ * SSL_pending
+ * -----------
+ */
+
+private size_t ossl_quic_pending_int(const SSL *s, int check_channel)
+{
+    QCTX ctx;
+    size_t avail = 0;
+
+    if (!expect_quic_cs(s, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+
+    if (!ctx.qc->started)
+        goto out;
+
+    if (ctx.xso == nullptr) {
+        /* No XSO yet, but there might be a default XSO eligible to be created. */
+        if (qc_wait_for_default_xso_for_read(&ctx, /*peek=*/1)) {
+            ctx.xso = ctx.qc->default_xso;
+        } else {
+            quic_raise_non_normal_error((&ctx), "quic_impl.c", 3186, "ossl_quic_pending_int", (355), (nullptr));
+            goto out;
+        }
+    }
+
+    if (ctx.xso->stream == nullptr) {
+        quic_raise_non_normal_error((&ctx), "quic_impl.c", 3192, "ossl_quic_pending_int", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto out;
+    }
+
+    if (check_channel)
+        avail = ossl_quic_stream_recv_pending(ctx.xso->stream,
+                    /*include_fin=*/1)
+            || ossl_quic_channel_has_pending(ctx.qc->ch)
+            || ossl_quic_channel_is_term_any(ctx.qc->ch);
+    else
+        avail = ossl_quic_stream_recv_pending(ctx.xso->stream,
+            /*include_fin=*/0);
+
+out:
+    qctx_unlock(&ctx);
+    return avail;
+}
+
+extern "C" size_t ossl_quic_pending(const SSL *s)
+{
+    return ossl_quic_pending_int(s, /*check_channel=*/0);
+}
+
+extern "C" int ossl_quic_has_pending(const SSL *s)
+{
+    /* Do we have app-side pending data or pending URXEs or RXEs? */
+    return ossl_quic_pending_int(s, /*check_channel=*/1) > 0;
+}
+
+/*
+ * SSL_stream_conclude
+ * -------------------
+ */
+
+extern "C" int ossl_quic_conn_stream_conclude(SSL *s)
+{
+    QCTX ctx;
+    QUIC_STREAM *qs;
+    int err;
+    int ret;
+
+    if (!expect_quic_with_stream_lock(s, /*remote_init=*/0, /*io=*/0, &ctx))
+        return 0;
+
+    qs = ctx.xso->stream;
+
+    if (!quic_mutation_allowed(ctx.qc, /*req_active=*/1)) {
+        ret = quic_raise_non_normal_error((&ctx), "quic_impl.c", 3239, "ossl_quic_conn_stream_conclude", (207), (nullptr));
+        qctx_unlock(&ctx);
+        return ret;
+    }
+
+    if (!quic_validate_for_write(ctx.xso, &err)) {
+        ret = quic_raise_non_normal_error((&ctx), "quic_impl.c", 3245, "ossl_quic_conn_stream_conclude", (err), (nullptr));
+        qctx_unlock(&ctx);
+        return ret;
+    }
+
+    if (ossl_quic_sstream_get_final_size(qs->sstream, nullptr)) {
+        qctx_unlock(&ctx);
+        return 1;
+    }
+
+    ossl_quic_sstream_fin(qs->sstream);
+    quic_post_write(ctx.xso, 1, 0, 0, qctx_should_autotick(&ctx));
+    qctx_unlock(&ctx);
+    return 1;
+}
+
+/*
+ * SSL_inject_net_dgram
+ * --------------------
+ */
+
+extern "C" int SSL_inject_net_dgram(SSL *s, const unsigned char *buf,
+               size_t buf_len,
+               const BIO_ADDR *peer,
+               const BIO_ADDR *local)
+{
+    int ret = 0;
+    QCTX ctx;
+    QUIC_DEMUX *demux;
+    QUIC_PORT *port;
+
+    if (!expect_quic_csl(s, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+
+    port = ossl_quic_obj_get0_port(ctx.obj);
+    if (port == nullptr) {
+        quic_raise_non_normal_error((&ctx), "quic_impl.c", 3283, "SSL_inject_net_dgram", ((268 | (0x2 << 18L))), (nullptr));
+        goto err;
+    }
+
+    demux = ossl_quic_port_get0_demux(port);
+    ret = ossl_quic_demux_inject(demux, buf, buf_len, peer, local);
+
+err:
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+/*
+ * SSL_get0_connection
+ * -------------------
+ */
+extern "C" SSL *ossl_quic_get0_connection(SSL *s)
+{
+    QCTX ctx;
+
+    if (!expect_quic_cs(s, &ctx))
+        return nullptr;
+
+    return &ctx.qc->obj.ssl;
+}
+
+/*
+ * SSL_get0_listener
+ * -----------------
+ */
+extern "C" SSL *ossl_quic_get0_listener(SSL *s)
+{
+    QCTX ctx;
+
+    if (!expect_quic_csl(s, &ctx))
+        return nullptr;
+
+    return ctx.ql != nullptr ? &ctx.ql->obj.ssl : nullptr;
+}
+
+/*
+ * SSL_get0_domain
+ * ---------------
+ */
+extern "C" SSL *ossl_quic_get0_domain(SSL *s)
+{
+    QCTX ctx;
+
+    if (!expect_quic_csld(s, &ctx))
+        return nullptr;
+
+    return ctx.qd != nullptr ? &ctx.qd->obj.ssl : nullptr;
+}
+
+/*
+ * SSL_get_domain_flags
+ * --------------------
+ */
+extern "C" int ossl_quic_get_domain_flags(const SSL *ssl, uint64_t *domain_flags)
+{
+    QCTX ctx;
+
+    if (!expect_quic_csld(ssl, &ctx))
+        return 0;
+
+    if (domain_flags != nullptr)
+        *domain_flags = ctx.obj->domain_flags;
+
+    return 1;
+}
+
+/*
+ * SSL_get_stream_type
+ * -------------------
+ */
+extern "C" int ossl_quic_get_stream_type(SSL *s)
+{
+    QCTX ctx;
+
+    if (!expect_quic_cs(s, &ctx))
+        return ((1U << 0) | (1U << 1));
+
+    if (ctx.xso == nullptr) {
+        /*
+         * If deferred XSO creation has yet to occur, proceed according to the
+         * default stream mode. If AUTO_BIDI or AUTO_UNI is set, we cannot know
+         * what kind of stream will be created yet, so return BIDI on the basis
+         * that at this time, the client still has the option of calling
+         * SSL_read() or SSL_write() first.
+         */
+        if (ctx.qc->default_xso_created
+            || ctx.qc->default_stream_mode == 0)
+            return 0;
+        else
+            return ((1U << 0) | (1U << 1));
+    }
+
+    if (ossl_quic_stream_is_bidi(ctx.xso->stream))
+        return ((1U << 0) | (1U << 1));
+
+    if (ossl_quic_stream_is_server_init(ctx.xso->stream) != ctx.qc->as_server)
+        return (1U << 0);
+    else
+        return (1U << 1);
+}
+
+/*
+ * SSL_get_stream_id
+ * -----------------
+ */
+
+extern "C" uint64_t ossl_quic_get_stream_id(SSL *s)
+{
+    QCTX ctx;
+    uint64_t id;
+
+    if (!expect_quic_with_stream_lock(s, /*remote_init=*/-1, /*io=*/0, &ctx))
+        return UINT64_MAX;
+
+    id = ctx.xso->stream->id;
+    qctx_unlock(&ctx);
+
+    return id;
+}
+
+/*
+ * SSL_is_stream_local
+ * -------------------
+ */
+
+extern "C" int ossl_quic_is_stream_local(SSL *s)
+{
+    QCTX ctx;
+    int is_local;
+
+    if (!expect_quic_with_stream_lock(s, /*remote_init=*/-1, /*io=*/0, &ctx))
+        return -1;
+
+    is_local = ossl_quic_stream_is_local_init(ctx.xso->stream);
+    qctx_unlock(&ctx);
+
+    return is_local;
+}
+
+/*
+ * SSL_set_default_stream_mode
+ * ---------------------------
+ */
+
+extern "C" int ossl_quic_set_default_stream_mode(SSL *s, uint32_t mode)
+{
+    QCTX ctx;
+
+    if (!expect_quic_conn_only(s, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+
+    if (ctx.qc->default_xso_created) {
+        qctx_unlock(&ctx);
+        return quic_raise_non_normal_error((&ctx), "quic_impl.c", 3443, "ossl_quic_set_default_stream_mode", ((257 | ((0x1 << 18L) | (0x2 << 18L)))), ("too late to change default stream mode"));
+    }
+
+    switch (mode) {
+    case 0, 1, 2:
+        ctx.qc->default_stream_mode = mode;
+    default:
+        qctx_unlock(&ctx);
+        return quic_raise_non_normal_error((&ctx), "quic_impl.c", 3455, "ossl_quic_set_default_stream_mode", ((262 | (0x2 << 18L))), ("bad default stream type"));
+    }
+
+    qctx_unlock(&ctx);
+    return 1;
+}
+
+/*
+ * SSL_detach_stream
+ * -----------------
+ */
+
+extern "C" SSL *ossl_quic_detach_stream(SSL *s)
+{
+    QCTX ctx;
+    QUIC_XSO *xso = nullptr;
+
+    if (!expect_quic_conn_only(s, &ctx))
+        return nullptr;
+
+    qctx_lock(&ctx);
+
+    /* Calling this function inhibits default XSO autocreation. */
+    /* QC ref to any default XSO is transferred to us and to caller. */
+    qc_set_default_xso_keep_ref(ctx.qc, nullptr, /*touch=*/1, &xso);
+
+    qctx_unlock(&ctx);
+
+    return xso != nullptr ? &xso->obj.ssl : nullptr;
+}
+
+/*
+ * SSL_attach_stream
+ * -----------------
+ */
+
+extern "C" int ossl_quic_attach_stream(SSL *conn, SSL *stream)
+{
+    QCTX ctx;
+    QUIC_XSO *xso;
+    int nref;
+
+    if (!expect_quic_conn_only(conn, &ctx))
+        return 0;
+
+    if (stream == nullptr || stream->type != 0x81)
+        return quic_raise_non_normal_error((&ctx), "quic_impl.c", 3502, "ossl_quic_attach_stream", ((258 | ((0x1 << 18L) | (0x2 << 18L)))), ("stream to attach must be a valid QUIC stream"));
+
+    xso = (QUIC_XSO *)stream;
+
+    qctx_lock(&ctx);
+
+    if (ctx.qc->default_xso != nullptr) {
+        qctx_unlock(&ctx);
+        return quic_raise_non_normal_error((&ctx), "quic_impl.c", 3511, "ossl_quic_attach_stream", ((257 | ((0x1 << 18L) | (0x2 << 18L)))), ("connection already has a default stream"));
+    }
+
+    /*
+     * It is a caller error for the XSO being attached as a default XSO to have
+     * more than one ref.
+     */
+    if (!CRYPTO_GET_REF(&xso->obj.ssl.references, &nref)) {
+        qctx_unlock(&ctx);
+        return quic_raise_non_normal_error((&ctx), "quic_impl.c", 3521, "ossl_quic_attach_stream", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), ("ref"));
+    }
+
+    if (nref != 1) {
+        qctx_unlock(&ctx);
+        return quic_raise_non_normal_error((&ctx), "quic_impl.c", 3527, "ossl_quic_attach_stream", ((262 | (0x2 << 18L))), ("stream being attached must have "
+            "only 1 reference"));
+    }
+
+    /* Caller's reference to the XSO is transferred to us. */
+    /* Calling this function inhibits default XSO autocreation. */
+    qc_set_default_xso(ctx.qc, xso, /*touch=*/1);
+
+    qctx_unlock(&ctx);
+    return 1;
+}
+
+/*
+ * SSL_set_incoming_stream_policy
+ * ------------------------------
+ */
+
+private int qc_get_effective_incoming_stream_policy(QUIC_CONNECTION *qc)
+{
+    switch (qc->incoming_stream_policy) {
+    case 0:
+        if ((qc->default_xso == nullptr && !qc->default_xso_created)
+            || qc->default_stream_mode == 0)
+            return 1;
+        else
+            return 2;
+
+    default:
+        return qc->incoming_stream_policy;
+    }
+}
+
+private void qc_update_reject_policy(QUIC_CONNECTION *qc)
+{
+    int policy = qc_get_effective_incoming_stream_policy(qc);
+    int enable_reject = (policy == 2);
+
+    ossl_quic_channel_set_incoming_stream_auto_reject(qc->ch,
+        enable_reject,
+        qc->incoming_stream_aec);
+}
+
+extern "C" int ossl_quic_set_incoming_stream_policy(SSL *s, int policy,
+               uint64_t aec)
+{
+    int ret = 1;
+    QCTX ctx;
+
+    if (!expect_quic_conn_only(s, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+
+    switch (policy) {
+    case 0, 1, 2:
+        ctx.qc->incoming_stream_policy = policy;
+        ctx.qc->incoming_stream_aec = aec;
+
+    default:
+        quic_raise_non_normal_error((&ctx), "quic_impl.c", 3592, "ossl_quic_set_incoming_stream_policy", ((262 | (0x2 << 18L))), (nullptr));
+        ret = 0;
+    }
+
+    qc_update_reject_policy(ctx.qc);
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+/*
+ * SSL_get_value, SSL_set_value
+ * ----------------------------
+ */
+
+private int qc_getset_idle_timeout(QCTX *ctx, uint32_t class_,
+    uint64_t *p_value_out, uint64_t *p_value_in)
+{
+    int ret = 0;
+    uint64_t value_out = 0, value_in;
+
+    qctx_lock(ctx);
+
+    switch (class_) {
+    case 1:
+        value_out = ossl_quic_channel_get_max_idle_timeout_request(ctx->qc->ch);
+
+        if (p_value_in != nullptr) {
+            value_in = *p_value_in;
+            if (value_in > (((uint64_t)1 << 62) - 1)) {
+                quic_raise_non_normal_error((ctx), "quic_impl.c", 3622, "qc_getset_idle_timeout", ((262 | (0x2 << 18L))), (nullptr));
+                goto err;
+            }
+
+            if (ossl_quic_channel_have_generated_transport_params(ctx->qc->ch)) {
+                quic_raise_non_normal_error((ctx), "quic_impl.c", 3628, "qc_getset_idle_timeout", (413), (nullptr));
+                goto err;
+            }
+
+            ossl_quic_channel_set_max_idle_timeout_request(ctx->qc->ch, value_in);
+        }
+
+    case 2, 3:
+        if (p_value_in != nullptr) {
+            quic_raise_non_normal_error((ctx), "quic_impl.c", 3640, "qc_getset_idle_timeout", (416), (nullptr));
+            goto err;
+        }
+
+        if (!ossl_quic_channel_is_handshake_complete(ctx->qc->ch)) {
+            quic_raise_non_normal_error((ctx), "quic_impl.c", 3646, "qc_getset_idle_timeout", (417), (nullptr));
+            goto err;
+        }
+
+        value_out = (class_ == 3)
+            ? ossl_quic_channel_get_max_idle_timeout_actual(ctx->qc->ch)
+            : ossl_quic_channel_get_max_idle_timeout_peer_request(ctx->qc->ch);
+
+    default:
+        quic_raise_non_normal_error((ctx), "quic_impl.c", 3657, "qc_getset_idle_timeout", (415), (nullptr));
+        goto err;
+    }
+
+    ret = 1;
+err:
+    qctx_unlock(ctx);
+    if (ret && p_value_out != nullptr)
+        *p_value_out = value_out;
+
+    return ret;
+}
+
+private int qc_getset_max_pending_channels(QCTX *ctx, uint32_t class_,
+    uint64_t *p_value_out, uint64_t *p_value_in)
+{
+    int ret = 0;
+    uint64_t value_out = 0;
+
+    qctx_lock(ctx);
+
+    if (class_ == 0 && ctx->is_listener) {
+        value_out = ossl_quic_port_get_max_pending_channels(ctx->ql->port);
+        if (p_value_in != nullptr)
+            ossl_quic_port_set_max_pending_channels(ctx->ql->port, *p_value_in);
+        ret = 1;
+    } else {
+        quic_raise_non_normal_error((ctx), "quic_impl.c", 3686, "qc_getset_max_pending_channels", (415), (nullptr));
+        ret = 0;
+    }
+
+    qctx_unlock(ctx);
+
+    if (ret && p_value_out != nullptr)
+        *p_value_out = value_out;
+
+    return ret;
+}
+
+private int qc_get_stream_avail(QCTX *ctx, uint32_t class_,
+    int is_uni, int is_remote,
+    uint64_t *value)
+{
+    int ret = 0;
+
+    if (class_ != 0) {
+        quic_raise_non_normal_error((ctx), "quic_impl.c", 3706, "qc_get_stream_avail", (415), (nullptr));
+        return 0;
+    }
+
+    qctx_lock(ctx);
+
+    *value = is_remote
+        ? ossl_quic_channel_get_remote_stream_count_avail(ctx->qc->ch, is_uni)
+        : ossl_quic_channel_get_local_stream_count_avail(ctx->qc->ch, is_uni);
+
+    ret = 1;
+    qctx_unlock(ctx);
+    return ret;
+}
+
+private int qctx_should_autotick(QCTX *ctx)
+{
+    int event_handling_mode;
+    QUIC_OBJ *obj = ctx->obj;
+
+    for (; (event_handling_mode = obj->event_handling_mode) == 0
+        && obj->parent_obj != nullptr;
+        obj = obj->parent_obj)
+        ;
+
+    return event_handling_mode != 2;
+}
+
+private void qctx_maybe_autotick(QCTX *ctx)
+{
+    if (!qctx_should_autotick(ctx))
+        return;
+
+    ossl_quic_reactor_tick(ossl_quic_obj_get0_reactor(ctx->obj), 0);
+}
+
+private int qc_getset_event_handling(QCTX *ctx, uint32_t class_,
+    uint64_t *p_value_out,
+    uint64_t *p_value_in)
+{
+    int ret = 0;
+    uint64_t value_out = 0;
+
+    qctx_lock(ctx);
+
+    if (class_ != 0) {
+        quic_raise_non_normal_error((ctx), "quic_impl.c", 3756, "qc_getset_event_handling", (415), (nullptr));
+        goto err;
+    }
+
+    if (p_value_in != nullptr) {
+        switch (*p_value_in) {
+        case 0, 1, 2:
+        default:
+            quic_raise_non_normal_error((ctx), "quic_impl.c", 3768, "qc_getset_event_handling", ((262 | (0x2 << 18L))), (nullptr));
+            goto err;
+        }
+
+        value_out = *p_value_in;
+        ctx->obj->event_handling_mode = (int)value_out;
+    } else {
+        value_out = ctx->obj->event_handling_mode;
+    }
+
+    ret = 1;
+err:
+    qctx_unlock(ctx);
+    if (ret && p_value_out != nullptr)
+        *p_value_out = value_out;
+
+    return ret;
+}
+
+private int qc_get_stream_write_buf_stat(QCTX *ctx, uint32_t class_,
+    uint64_t *p_value_out,
+    size_t (*getter)(QUIC_SSTREAM *sstream))
+{
+    int ret = 0;
+    size_t value = 0;
+
+    qctx_lock(ctx);
+
+    if (class_ != 0) {
+        quic_raise_non_normal_error((ctx), "quic_impl.c", 3799, "qc_get_stream_write_buf_stat", (415), (nullptr));
+        goto err;
+    }
+
+    if (ctx->xso == nullptr) {
+        quic_raise_non_normal_error((ctx), "quic_impl.c", 3805, "qc_get_stream_write_buf_stat", (355), (nullptr));
+        goto err;
+    }
+
+    if (!ossl_quic_stream_has_send(ctx->xso->stream)) {
+        quic_raise_non_normal_error((ctx), "quic_impl.c", 3810, "qc_get_stream_write_buf_stat", (366), (nullptr));
+        goto err;
+    }
+
+    if (ossl_quic_stream_has_send_buffer(ctx->xso->stream))
+        value = getter(ctx->xso->stream->sstream);
+
+    ret = 1;
+err:
+    qctx_unlock(ctx);
+    *p_value_out = (uint64_t)value;
+    return ret;
+}
+
+private int expect_quic_for_value(SSL *s, QCTX *ctx, uint32_t id)
+{
+    switch (id) {
+    case 6, 7, 8, 9:
+        return expect_quic_cs(s, ctx);
+    case 16:
+        return expect_quic_cl(s, ctx);
+    default:
+        return expect_quic_conn_only(s, ctx);
+    }
+}
+
+extern "C" int ossl_quic_get_value_uint(SSL *s, uint32_t class_, uint32_t id,
+               uint64_t *value)
+{
+    QCTX ctx;
+
+    if (!expect_quic_for_value(s, &ctx, id))
+        return 0;
+
+    if (value == nullptr)
+        return quic_raise_non_normal_error((&ctx), "quic_impl.c", 3850, "ossl_quic_get_value_uint", ((262 | (0x2 << 18L))), (nullptr));
+
+    switch (id) {
+    case 5:
+        return qc_getset_idle_timeout(&ctx, class_, value, nullptr);
+    case 16:
+        return qc_getset_max_pending_channels(&ctx, class_, value, nullptr);
+
+    case 1:
+        return qc_get_stream_avail(&ctx, class_, /*uni=*/0, /*remote=*/0, value);
+    case 2:
+        return qc_get_stream_avail(&ctx, class_, /*uni=*/0, /*remote=*/1, value);
+    case 3:
+        return qc_get_stream_avail(&ctx, class_, /*uni=*/1, /*remote=*/0, value);
+    case 4:
+        return qc_get_stream_avail(&ctx, class_, /*uni=*/1, /*remote=*/1, value);
+
+    case 6:
+        return qc_getset_event_handling(&ctx, class_, value, nullptr);
+
+    case 7:
+        return qc_get_stream_write_buf_stat(&ctx, class_, value,
+            ossl_quic_sstream_get_buffer_size);
+    case 8:
+        return qc_get_stream_write_buf_stat(&ctx, class_, value,
+            ossl_quic_sstream_get_buffer_used);
+    case 9:
+        return qc_get_stream_write_buf_stat(&ctx, class_, value,
+            ossl_quic_sstream_get_buffer_avail);
+
+    default:
+        return quic_raise_non_normal_error((&ctx), "quic_impl.c", 3882, "ossl_quic_get_value_uint", (414), (nullptr));
+    }
+
+    return 1;
+}
+
+extern "C" int ossl_quic_set_value_uint(SSL *s, uint32_t class_, uint32_t id,
+               uint64_t value)
+{
+    QCTX ctx;
+
+    if (!expect_quic_for_value(s, &ctx, id))
+        return 0;
+
+    switch (id) {
+    case 5:
+        return qc_getset_idle_timeout(&ctx, class_, nullptr, &value);
+
+    case 6:
+        return qc_getset_event_handling(&ctx, class_, nullptr, &value);
+    case 16:
+        return qc_getset_max_pending_channels(&ctx, class_, nullptr, &value);
+
+    default:
+        return quic_raise_non_normal_error((&ctx), "quic_impl.c", 3908, "ossl_quic_set_value_uint", (414), (nullptr));
+    }
+
+    return 1;
+}
+
+/*
+ * SSL_accept_stream
+ * -----------------
+ */
+private struct wait_for_incoming_stream_args {
+    QCTX *ctx;
+    QUIC_STREAM *qs;
+};
+
+private int wait_for_incoming_stream(void *arg)
+{
+    struct wait_for_incoming_stream_args *args = (wait_for_incoming_stream_args*)arg;
+    QUIC_CONNECTION *qc = args->ctx->qc;
+    QUIC_STREAM_MAP *qsm = ossl_quic_channel_get_qsm(qc->ch);
+
+    if (!quic_mutation_allowed(qc, /*req_active=*/1)) {
+        /* If connection is torn down due to an error while blocking, stop. */
+        quic_raise_non_normal_error((args->ctx), "quic_impl.c", 3933, "wait_for_incoming_stream", (207), (nullptr));
+        return -1;
+    }
+
+    args->qs = ossl_quic_stream_map_peek_accept_queue(qsm);
+    if (args->qs != nullptr)
+        return 1; /* got a stream */
+
+    return 0; /* did not get a stream, keep trying */
+}
+
+extern "C" SSL *ossl_quic_accept_stream(SSL *s, uint64_t flags)
+{
+    QCTX ctx;
+    int ret;
+    SSL *new_s = nullptr;
+    QUIC_STREAM_MAP *qsm;
+    QUIC_STREAM *qs;
+    QUIC_XSO *xso;
+    OSSL_RTT_INFO rtt_info;
+
+    if (!expect_quic_conn_only(s, &ctx))
+        return nullptr;
+
+    qctx_lock(&ctx);
+
+    if (qc_get_effective_incoming_stream_policy(ctx.qc)
+        == 2) {
+        quic_raise_non_normal_error((&ctx), "quic_impl.c", 3962, "ossl_quic_accept_stream", ((257 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto out;
+    }
+
+    qsm = ossl_quic_channel_get_qsm(ctx.qc->ch);
+
+    qs = ossl_quic_stream_map_peek_accept_queue(qsm);
+    if (qs == nullptr) {
+        if (qctx_blocking(&ctx)
+            && (flags & (1U << 0)) == 0) {
+            struct wait_for_incoming_stream_args args;
+
+            args.ctx = &ctx;
+            args.qs = nullptr;
+
+            ret = block_until_pred(&ctx, wait_for_incoming_stream, &args, 0);
+            if (ret == 0) {
+                quic_raise_non_normal_error((&ctx), "quic_impl.c", 3979, "ossl_quic_accept_stream", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+                goto out;
+            } else if (ret < 0 || args.qs == nullptr) {
+                goto out;
+            }
+
+            qs = args.qs;
+        } else {
+            goto out;
+        }
+    }
+
+    xso = create_xso_from_stream(ctx.qc, qs);
+    if (xso == nullptr)
+        goto out;
+
+    ossl_statm_get_rtt_info(ossl_quic_channel_get_statm(ctx.qc->ch), &rtt_info);
+    ossl_quic_stream_map_remove_from_accept_queue(qsm, qs,
+        rtt_info.smoothed_rtt);
+    new_s = &xso->obj.ssl;
+
+    /* Calling this function inhibits default XSO autocreation. */
+    qc_touch_default_xso(ctx.qc); /* inhibits default XSO */
+
+out:
+    qctx_unlock(&ctx);
+    return new_s;
+}
+
+/*
+ * SSL_get_accept_stream_queue_len
+ * -------------------------------
+ */
+
+extern "C" size_t ossl_quic_get_accept_stream_queue_len(SSL *s)
+{
+    QCTX ctx;
+    size_t v;
+
+    if (!expect_quic_conn_only(s, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+
+    v = ossl_quic_stream_map_get_total_accept_queue_len(ossl_quic_channel_get_qsm(ctx.qc->ch));
+
+    qctx_unlock(&ctx);
+    return v;
+}
+
+/*
+ * SSL_stream_reset
+ * ----------------
+ */
+extern "C" int ossl_quic_stream_reset(SSL *ssl,
+               const SSL_STREAM_RESET_ARGS *args,
+               [[maybe_unused]] size_t args_len)
+{
+    QCTX ctx;
+    QUIC_STREAM_MAP *qsm;
+    QUIC_STREAM *qs;
+    uint64_t error_code;
+    int ok, err;
+
+    if (!expect_quic_with_stream_lock(ssl, /*remote_init=*/0, /*io=*/0, &ctx))
+        return 0;
+
+    qsm = ossl_quic_channel_get_qsm(ctx.qc->ch);
+    qs = ctx.xso->stream;
+    error_code = (args != nullptr ? args->quic_error_code : 0);
+
+    if (!quic_validate_for_write(ctx.xso, &err)) {
+        ok = quic_raise_non_normal_error((&ctx), "quic_impl.c", 4051, "ossl_quic_stream_reset", (err), (nullptr));
+        goto err;
+    }
+
+    ok = ossl_quic_stream_map_reset_stream_send_part(qsm, qs, error_code);
+    if (ok)
+        ctx.xso->requested_reset = 1;
+
+err:
+    qctx_unlock(&ctx);
+    return ok;
+}
+
+/*
+ * SSL_get_stream_read_state
+ * -------------------------
+ */
+private void quic_classify_stream(QUIC_CONNECTION *qc,
+    QUIC_STREAM *qs,
+    int is_write,
+    int *state,
+    uint64_t *app_error_code)
+{
+    int local_init;
+    uint64_t scratch_pad; /* throw away value */
+
+    local_init = (ossl_quic_stream_is_server_init(qs) == qc->as_server);
+
+    if (app_error_code != nullptr)
+        *app_error_code = UINT64_MAX;
+    else
+        app_error_code = &scratch_pad;
+
+    if (!ossl_quic_stream_is_bidi(qs) && local_init != is_write) {
+        /*
+         * Unidirectional stream and this direction of transmission doesn't
+         * exist.
+         */
+        *state = 2;
+    } else if (ossl_quic_channel_is_term_any(qc->ch)) {
+        /* Connection already closed. */
+        *state = 6;
+    } else if (!is_write && qs->recv_state == 4) {
+        /* Application has read a FIN. */
+        *state = 3;
+    } else if ((!is_write && qs->stop_sending)
+        || (is_write && ossl_quic_stream_send_is_reset(qs))) {
+        /*
+         * Stream has been reset locally. FIN takes precedence over this for the
+         * read case as the application need not care if the stream is reset
+         * after a FIN has been successfully processed.
+         */
+        *state = 4;
+        *app_error_code = !is_write
+            ? qs->stop_sending_aec
+            : qs->reset_stream_aec;
+    } else if ((!is_write && ossl_quic_stream_recv_is_reset(qs))
+        || (is_write && qs->peer_stop_sending)) {
+        /*
+         * Stream has been reset remotely. */
+        *state = 5;
+        *app_error_code = !is_write
+            ? qs->peer_reset_stream_aec
+            : qs->peer_stop_sending_aec;
+    } else if (is_write && qs->have_final_size) {
+        /*
+         * Stream has been finished. Stream reset takes precedence over this for
+         * the write case as peer may not have received all data.
+         */
+        *state = 3;
+    } else {
+        /* Stream still healthy. */
+        *state = 1;
+    }
+}
+
+private int quic_get_stream_state(SSL *ssl, int is_write)
+{
+    QCTX ctx;
+    int state;
+
+    if (!expect_quic_with_stream_lock(ssl, /*remote_init=*/-1, /*io=*/0, &ctx))
+        return 0;
+
+    quic_classify_stream(ctx.qc, ctx.xso->stream, is_write, &state, nullptr);
+    qctx_unlock(&ctx);
+    return state;
+}
+
+extern "C" int ossl_quic_get_stream_read_state(SSL *ssl)
+{
+    return quic_get_stream_state(ssl, /*is_write=*/0);
+}
+
+/*
+ * SSL_get_stream_write_state
+ * --------------------------
+ */
+extern "C" int ossl_quic_get_stream_write_state(SSL *ssl)
+{
+    return quic_get_stream_state(ssl, /*is_write=*/1);
+}
+
+/*
+ * SSL_get_stream_read_error_code
+ * ------------------------------
+ */
+private int quic_get_stream_error_code(SSL *ssl, int is_write,
+    uint64_t *app_error_code)
+{
+    QCTX ctx;
+    int state;
+
+    if (!expect_quic_with_stream_lock(ssl, /*remote_init=*/-1, /*io=*/0, &ctx))
+        return -1;
+
+    quic_classify_stream(ctx.qc, ctx.xso->stream, is_write,
+        &state, app_error_code);
+
+    qctx_unlock(&ctx);
+    switch (state) {
+    case 3:
+        return 0;
+    case 4, 5:
+        return 1;
+    default:
+        return -1;
+    }
+}
+
+extern "C" int ossl_quic_get_stream_read_error_code(SSL *ssl, uint64_t *app_error_code)
+{
+    return quic_get_stream_error_code(ssl, /*is_write=*/0, app_error_code);
+}
+
+/*
+ * SSL_get_stream_write_error_code
+ * -------------------------------
+ */
+extern "C" int ossl_quic_get_stream_write_error_code(SSL *ssl, uint64_t *app_error_code)
+{
+    return quic_get_stream_error_code(ssl, /*is_write=*/1, app_error_code);
+}
+
+/*
+ * Write buffer size mutation
+ * --------------------------
+ */
+extern "C" int ossl_quic_set_write_buffer_size(SSL *ssl, size_t size)
+{
+    int ret = 0;
+    QCTX ctx;
+
+    if (!expect_quic_with_stream_lock(ssl, /*remote_init=*/-1, /*io=*/0, &ctx))
+        return 0;
+
+    if (!ossl_quic_stream_has_send(ctx.xso->stream)) {
+        /* Called on a unidirectional receive-only stream - error. */
+        quic_raise_non_normal_error((&ctx), "quic_impl.c", 4210, "ossl_quic_set_write_buffer_size", ((257 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto out;
+    }
+
+    if (!ossl_quic_stream_has_send_buffer(ctx.xso->stream)) {
+        /*
+         * If the stream has a send part but we have disposed of it because we
+         * no longer need it, this is a no-op.
+         */
+        ret = 1;
+        goto out;
+    }
+
+    if (!ossl_quic_sstream_set_buffer_size(ctx.xso->stream->sstream, size)) {
+        quic_raise_non_normal_error((&ctx), "quic_impl.c", 4224, "ossl_quic_set_write_buffer_size", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto out;
+    }
+
+    ret = 1;
+
+out:
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+/*
+ * SSL_get_conn_close_info
+ * -----------------------
+ */
+extern "C" int ossl_quic_get_conn_close_info(SSL *ssl,
+               SSL_CONN_CLOSE_INFO *info,
+               [[maybe_unused]] size_t info_len)
+{
+    QCTX ctx;
+    const QUIC_TERMINATE_CAUSE *tc;
+    int ret = 0;
+
+    if (!expect_quic_conn_only(ssl, &ctx))
+        return -1;
+
+    qctx_lock(&ctx);
+
+    tc = ossl_quic_channel_get_terminate_cause(ctx.qc->ch);
+    if (tc == nullptr)
+        goto out;
+
+    info->error_code = tc->error_code;
+    info->frame_type = tc->frame_type;
+    info->reason = tc->reason;
+    info->reason_len = tc->reason_len;
+    info->flags = 0;
+    if (!tc->remote)
+        info->flags |= (1U << 0);
+    if (!tc->app)
+        info->flags |= (1U << 1);
+    ret = 1;
+
+out:
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+/*
+ * SSL_key_update
+ * --------------
+ */
+extern "C" int ossl_quic_key_update(SSL *ssl, int update_type)
+{
+    QCTX ctx;
+
+    if (!expect_quic_conn_only(ssl, &ctx))
+        return 0;
+
+    switch (update_type) {
+    /*
+         * QUIC signals peer key update implicily by triggering a local
+         * spontaneous TXKU. Silently upgrade this to SSL_KEY_UPDATE_REQUESTED.
+         */
+    case 0, 1:
+
+    default:
+        quic_raise_non_normal_error((&ctx), "quic_impl.c", 4293, "ossl_quic_key_update", ((262 | (0x2 << 18L))), (nullptr));
+        return 0;
+    }
+
+    qctx_lock(&ctx);
+
+    /* Attempt to perform a TXKU. */
+    if (!ossl_quic_channel_trigger_txku(ctx.qc->ch)) {
+        quic_raise_non_normal_error((&ctx), "quic_impl.c", 4301, "ossl_quic_key_update", (132), (nullptr));
+        qctx_unlock(&ctx);
+        return 0;
+    }
+
+    qctx_unlock(&ctx);
+    return 1;
+}
+
+/*
+ * SSL_get_key_update_type
+ * -----------------------
+ */
+extern "C" int ossl_quic_get_key_update_type([[maybe_unused]] const SSL *s)
+{
+    /*
+     * We always handle key updates immediately so a key update is never
+     * pending.
+     */
+    return -1;
+}
+
+/**
+ * @brief Allocates an SSL object for a user from a QUIC channel.
+ *
+ * This function creates a new QUIC_CONNECTION object based on an incoming
+ * connection associated with the provided QUIC_LISTENER. If the connection
+ * creation fails, the function returns NULL. Otherwise, it returns a pointer
+ * to the SSL object associated with the newly created connection.
+ *
+ * Note: This function is a registered port callback made from
+ * ossl_quic_new_listener and ossl_quic_new_listener_from, and allows for
+ * pre-allocation of the user_ssl object when a channel is created, rather than
+ * when it is accepted
+ *
+ * @param ch  Pointer to the QUIC_CHANNEL representing the incoming connection.
+ * @param arg Pointer to a QUIC_LISTENER used to create the connection.
+ *
+ * @return Pointer to the SSL object on success, or NULL on failure.
+ */
+private SSL *alloc_port_user_ssl(QUIC_CHANNEL *ch, void *arg)
+{
+    QUIC_LISTENER *ql = (QUIC_LISTENER*)arg;
+    QUIC_CONNECTION *qc = create_qc_from_incoming_conn(ql, ch);
+
+    return (qc == nullptr) ? nullptr : &qc->obj.ssl;
+}
+
+/*
+ * QUIC Front-End I/O API: Listeners
+ * =================================
+ */
+
+/*
+ * SSL_new_listener
+ * ----------------
+ */
+extern "C" SSL *ossl_quic_new_listener(SSL_CTX *ctx, uint64_t flags)
+{
+    QUIC_LISTENER *ql = nullptr;
+    QUIC_ENGINE_ARGS engine_args = { nullptr };
+    QUIC_PORT_ARGS port_args = { nullptr };
+
+    if ((ql = (QUIC_LISTENER*)CRYPTO_zalloc(sizeof(*ql), "quic_impl.c", 4364)) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 4365, "ossl_quic_new_listener", ((15          | (0x2 << 18L))), (nullptr));
+        return nullptr;
+    }
+
+    if ((ql->mutex = ossl_crypto_mutex_new()) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 4371, "ossl_quic_new_listener", ((15          | (0x2 << 18L))), (nullptr));
+        goto err;
+    }
+
+    engine_args.libctx = ctx->libctx;
+    engine_args.propq = ctx->propq;
+    engine_args.mutex = ql->mutex;
+
+    if (need_notifier_for_domain_flags(ctx->domain_flags))
+        engine_args.reactor_flags |= (1U << 0);
+
+    if ((ql->engine = ossl_quic_engine_new(&engine_args)) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 4386, "ossl_quic_new_listener", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    port_args.channel_ctx = ctx;
+    port_args.is_multi_conn = 1;
+    port_args.get_conn_user_ssl = alloc_port_user_ssl;
+    port_args.user_ssl_arg = ql;
+    if ((flags & (1UL << 1)) == 0)
+        port_args.do_addr_validation = 1;
+    ql->port = ossl_quic_engine_create_port(ql->engine, &port_args);
+    if (ql->port == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 4398, "ossl_quic_new_listener", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    /* TODO(QUIC FUTURE): Implement SSL_LISTENER_FLAG_NO_ACCEPT */
+
+    ossl_quic_port_set_allow_incoming(ql->port, 1);
+
+    /* Initialise the QUIC_LISTENER's object header. */
+    if (!ossl_quic_obj_init(&ql->obj, ctx, 0x82, nullptr,
+            ql->engine, ql->port))
+        goto err;
+
+    return &ql->obj.ssl;
+
+err:
+    ossl_quic_port_free(ql->port);
+    ossl_quic_engine_free(ql->engine);
+
+    ossl_crypto_mutex_free(&ql->mutex);
+    CRYPTO_free(ql, "quic_impl.c", 4420);
+    return nullptr;
+}
+
+/*
+ * SSL_new_listener_from
+ * ---------------------
+ */
+extern "C" SSL *ossl_quic_new_listener_from(SSL *ssl, uint64_t flags)
+{
+    QCTX ctx;
+    QUIC_LISTENER *ql = nullptr;
+    QUIC_PORT_ARGS port_args = { nullptr };
+
+    if (!expect_quic_domain(ssl, &ctx))
+        return nullptr;
+
+    if (!SSL_up_ref(&ctx.qd->obj.ssl))
+        return nullptr;
+
+    qctx_lock(&ctx);
+
+    if ((ql = (QUIC_LISTENER*)CRYPTO_zalloc(sizeof(*ql), "quic_impl.c", 4442)) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 4443, "ossl_quic_new_listener_from", ((15          | (0x2 << 18L))), (nullptr));
+        goto err;
+    }
+
+    port_args.channel_ctx = ssl->ctx;
+    port_args.is_multi_conn = 1;
+    port_args.get_conn_user_ssl = alloc_port_user_ssl;
+    port_args.user_ssl_arg = ql;
+    if ((flags & (1UL << 1)) == 0)
+        port_args.do_addr_validation = 1;
+    ql->port = ossl_quic_engine_create_port(ctx.qd->engine, &port_args);
+    if (ql->port == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 4455, "ossl_quic_new_listener_from", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    ql->domain = ctx.qd;
+    ql->engine = ctx.qd->engine;
+    ql->mutex = ctx.qd->mutex;
+
+    /*
+     * TODO(QUIC FUTURE): Implement SSL_LISTENER_FLAG_NO_ACCEPT
+     * Given that we have apis to create client SSL objects from
+     * server SSL objects (see SSL_new_from_listener), we have aspirations
+     * to enable a flag that allows for the creation of the latter, but not
+     * be used to do accept any connections.  This is a placeholder for the
+     * implementation of that flag
+     */
+
+    ossl_quic_port_set_allow_incoming(ql->port, 1);
+
+    /* Initialise the QUIC_LISTENER's object header. */
+    if (!ossl_quic_obj_init(&ql->obj, ssl->ctx, 0x82,
+            &ctx.qd->obj.ssl, nullptr, ql->port))
+        goto err;
+
+    qctx_unlock(&ctx);
+    return &ql->obj.ssl;
+
+err:
+    if (ql != nullptr)
+        ossl_quic_port_free(ql->port);
+
+    CRYPTO_free(ql, "quic_impl.c", 4488);
+    qctx_unlock(&ctx);
+    SSL_free(&ctx.qd->obj.ssl);
+
+    return nullptr;
+}
+
+/*
+ * SSL_new_from_listener
+ * ---------------------
+ * code here is derived from ossl_quic_new(). The `ssl` argument is
+ * a listener object which already comes with QUIC port/engine. The newly
+ * created QUIC connection object (QCSO) is going to share the port/engine
+ * with listener (`ssl`).  The `ssl` also becomes a parent of QCSO created
+ * by this function. The caller uses QCSO instance to connect to
+ * remote QUIC server.
+ *
+ * The QCSO created here requires us to also create a channel so we
+ * can connect to remote server.
+ */
+extern "C" SSL *ossl_quic_new_from_listener(SSL *ssl, uint64_t flags)
+{
+    QCTX ctx;
+    QUIC_CONNECTION *qc = nullptr;
+    QUIC_LISTENER *ql;
+    SSL_CONNECTION *sc = nullptr;
+
+    if (flags != 0)
+        return nullptr;
+
+    if (!expect_quic_listener(ssl, &ctx))
+        return nullptr;
+
+    if (!SSL_up_ref(&ctx.ql->obj.ssl))
+        return nullptr;
+
+    qctx_lock(&ctx);
+
+    ql = ctx.ql;
+
+    /*
+     * listeners (server) contexts don't typically
+     * allocate a token cache because they don't need
+     * to store them, but here we are using a server side
+     * ctx as a client, so we should allocate one now
+     */
+    if (ssl->ctx->tokencache == nullptr)
+        if ((ssl->ctx->tokencache = ossl_quic_new_token_store()) == nullptr)
+            goto err;
+
+    if ((qc = (QUIC_CONNECTION*)CRYPTO_zalloc(sizeof(*qc), "quic_impl.c", 4538)) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 4539, "ossl_quic_new_from_listener", ((15          | (0x2 << 18L))), (nullptr));
+        goto err;
+    }
+
+    /*
+     * NOTE: setting a listener here is needed so `qc_cleanup()` does the right
+     * thing. Setting listener to ql avoids premature destruction of port in
+     * qc_cleanup()
+     */
+    qc->listener = ql;
+    qc->engine = ql->engine;
+    qc->port = ql->port;
+/* create channel */
+    /* this is the engine mutex */
+    qc->mutex = ql->mutex;
+    qc->is_thread_assisted
+        = ((ql->obj.domain_flags & (1U << 2)) != 0);
+
+    /* Create the handshake layer. */
+    qc->tls = ossl_ssl_connection_new_int(ql->obj.ssl.ctx, &qc->obj.ssl, TLS_method());
+    if (qc->tls == nullptr || (sc = ((qc->tls) == nullptr ? nullptr : ((qc->tls)->type == 0 ? ( SSL_CONNECTION *)(qc->tls) : (((((qc->tls)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(qc->tls)) : nullptr)))) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 4564, "ossl_quic_new_from_listener", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+    sc->s3.flags |= 0x2000 | 0x4000;
+
+    qc->default_ssl_options = (((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)22) | ((uint64_t)1 << (uint64_t)9) | ((uint64_t)1 << (uint64_t)32) | ((uint64_t)1 << (uint64_t)33) | ((uint64_t)1 << (uint64_t)21) | ((uint64_t)1 << (uint64_t)12) | ((uint64_t)1 << (uint64_t)14) | ((uint64_t)1 << (uint64_t)24)) | ((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)1)));
+    qc->last_error = 0;
+
+    /*
+     * This is QCSO, we don't expect to accept connections
+     * on success the channel assumes ownership of tls, we need
+     * to grab reference for qc.
+     */
+    qc->ch = ossl_quic_port_create_outgoing(qc->port, qc->tls);
+    if (qc->ch == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 4579, "ossl_quic_new_from_listener", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    ossl_quic_channel_set_msg_callback(qc->ch, ql->obj.ssl.ctx->msg_callback, &qc->obj.ssl);
+    ossl_quic_channel_set_msg_callback_arg(qc->ch, ql->obj.ssl.ctx->msg_callback_arg);
+
+    /*
+     * We deliberately pass NULL for engine and port, because we don't want to
+     * to turn QCSO we create here into an event leader, nor port leader.
+     * Both those roles are occupied already by listener (`ssl`) we use
+     * to create a new QCSO here.
+     */
+    if (!ossl_quic_obj_init(&qc->obj, ql->obj.ssl.ctx,
+            0x80,
+            &ql->obj.ssl, nullptr, nullptr)) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 4595, "ossl_quic_new_from_listener", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    /* Initialise libssl APL-related state. */
+    qc->default_stream_mode = 1;
+    qc->default_ssl_mode = qc->obj.ssl.ctx->mode;
+    qc->default_ssl_options = qc->obj.ssl.ctx->options & (((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)22) | ((uint64_t)1 << (uint64_t)9) | ((uint64_t)1 << (uint64_t)32) | ((uint64_t)1 << (uint64_t)33) | ((uint64_t)1 << (uint64_t)21) | ((uint64_t)1 << (uint64_t)12) | ((uint64_t)1 << (uint64_t)14) | ((uint64_t)1 << (uint64_t)24)) | ((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)1)));
+    qc->incoming_stream_policy = 0;
+    qc->last_error = 0;
+
+    qc_update_reject_policy(qc);
+
+    qctx_unlock(&ctx);
+
+    return &qc->obj.ssl;
+
+err:
+    if (qc != nullptr) {
+        qc_cleanup(qc, /* have_lock= */ 0);
+        CRYPTO_free(qc, "quic_impl.c", 4615);
+    }
+    qctx_unlock(&ctx);
+    SSL_free(&ctx.ql->obj.ssl);
+
+    return nullptr;
+}
+
+/*
+ * SSL_listen
+ * ----------
+ */
+
+private int ql_listen(QUIC_LISTENER *ql)
+{
+    if (ql->listening)
+        return 1;
+
+    ossl_quic_port_set_allow_incoming(ql->port, 1);
+    ql->listening = 1;
+    return 1;
+}
+
+extern "C" int ossl_quic_listen(SSL *ssl)
+{
+    QCTX ctx;
+    int ret;
+
+    if (!expect_quic_listener(ssl, &ctx))
+        return 0;
+
+    qctx_lock_for_io(&ctx);
+
+    ret = ql_listen(ctx.ql);
+
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+/*
+ * SSL_accept_connection
+ * ---------------------
+ */
+private int quic_accept_connection_wait(void *arg)
+{
+    QUIC_PORT *port = (QUIC_PORT*)arg;
+
+    if (!ossl_quic_port_is_running(port))
+        return -1;
+
+    if (ossl_quic_port_have_incoming(port))
+        return 1;
+
+    return 0;
+}
+
+extern "C" SSL *ossl_quic_accept_connection(SSL *ssl, uint64_t flags)
+{
+    int ret;
+    QCTX ctx;
+    SSL *conn_ssl = nullptr;
+    SSL *conn_ssl_tmp = nullptr;
+    SSL_CONNECTION *conn = nullptr;
+    QUIC_CHANNEL *new_ch = nullptr;
+    QUIC_CONNECTION *qc = nullptr;
+    int no_block = ((flags & (1UL << 0)) != 0);
+
+    if (!expect_quic_listener(ssl, &ctx))
+        return nullptr;
+
+    qctx_lock_for_io(&ctx);
+
+    if (!ql_listen(ctx.ql))
+        goto out;
+
+    /* Wait for an incoming connection if needed. */
+    new_ch = ossl_quic_port_pop_incoming(ctx.ql->port);
+    if (new_ch == nullptr && ossl_quic_port_is_running(ctx.ql->port)) {
+        if (!no_block && qctx_blocking(&ctx)) {
+            ret = block_until_pred(&ctx, quic_accept_connection_wait,
+                ctx.ql->port, 0);
+            if (ret < 1)
+                goto out;
+        } else {
+            qctx_maybe_autotick(&ctx);
+        }
+
+        if (!ossl_quic_port_is_running(ctx.ql->port))
+            goto out;
+
+        new_ch = ossl_quic_port_pop_incoming(ctx.ql->port);
+    }
+
+    if (new_ch == nullptr && ossl_quic_port_is_running(ctx.ql->port)) {
+        /* No connections already queued. */
+        ossl_quic_reactor_tick(ossl_quic_engine_get0_reactor(ctx.ql->engine), 0);
+
+        new_ch = ossl_quic_port_pop_incoming(ctx.ql->port);
+    }
+
+    /*
+     * port_make_channel pre-allocates our user_ssl for us for each newly
+     * created channel, so once we pop the new channel from the port above
+     * we just need to extract it
+     */
+    if (new_ch == nullptr)
+        goto out;
+
+    /*
+     * All objects below must exist, because new_ch != NULL. The objects are
+     * bound to new_ch. If channel constructor fails to create any item here
+     * it just fails to create channel.
+     */
+    if (!__builtin_expect(!!(((conn_ssl_tmp = ossl_quic_channel_get0_tls(new_ch)) != nullptr) != 0), 1)
+        || !__builtin_expect(!!(((conn = ((conn_ssl_tmp) == nullptr ? nullptr : ((conn_ssl_tmp)->type == 0 ? ( SSL_CONNECTION *)(conn_ssl_tmp) : (((((conn_ssl_tmp)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(conn_ssl_tmp)) : nullptr)))) != nullptr) != 0), 1)
+        || !__builtin_expect(!!(((conn_ssl_tmp = ((conn)->user_ssl)) != nullptr) != 0), 1))
+        goto out;
+
+    qc = (QUIC_CONNECTION *)conn_ssl_tmp;
+    if (SSL_up_ref(&ctx.ql->obj.ssl)) {
+        qc->listener = ctx.ql;
+        conn_ssl = conn_ssl_tmp;
+        conn_ssl_tmp = nullptr;
+        qc->pending = 0;
+    }
+
+out:
+
+    qctx_unlock(&ctx);
+    /*
+     * You might expect ossl_quic_channel_free() to be called here. Be
+     * assured it happens, The process goes as follows:
+     *    - The SSL_free() here is being handled by ossl_quic_free().
+     *    - The very last step of ossl_quic_free() is call to qc_cleanup()
+     *      where channel gets freed.
+     * NOTE: We defer this SSL_free until after the call to qctx_unlock above
+     * to avoid the deadlock that would occur when ossl_quic_free attempts to
+     * re-acquire this mutex.  We also do the gymnastics with conn_ssl and
+     * conn_ssl_tmp above so that we only actually do the free on the SSL
+     * object if the up-ref above fails, in such a way that we don't unbalance
+     * the listener refcount (i.e. if the up-ref fails above, we don't set the
+     * listener pointer so that we don't then drop the ref-count erroneously
+     * during the free operation.
+     */
+    SSL_free(conn_ssl_tmp);
+    return conn_ssl;
+}
+
+private QUIC_CONNECTION *create_qc_from_incoming_conn(QUIC_LISTENER *ql, QUIC_CHANNEL *ch)
+{
+    QUIC_CONNECTION *qc = nullptr;
+
+    if ((qc = (QUIC_CONNECTION*)CRYPTO_zalloc(sizeof(*qc), "quic_impl.c", 4769)) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 4770, "create_qc_from_incoming_conn", ((15          | (0x2 << 18L))), (nullptr));
+        goto err;
+    }
+
+    if (!ossl_quic_obj_init(&qc->obj, ql->obj.ssl.ctx,
+            0x80,
+            &ql->obj.ssl, nullptr, nullptr)) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 4777, "create_qc_from_incoming_conn", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    ossl_quic_channel_get_peer_addr(ch, &qc->init_peer_addr); /* best effort */
+    qc->pending = 1;
+    qc->engine = ql->engine;
+    qc->port = ql->port;
+    qc->ch = ch;
+    qc->mutex = ql->mutex;
+    qc->tls = ossl_quic_channel_get0_tls(ch);
+    qc->started = 1;
+    qc->as_server = 1;
+    qc->as_server_state = 1;
+    qc->default_stream_mode = 1;
+    qc->default_ssl_options = ql->obj.ssl.ctx->options & (((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)22) | ((uint64_t)1 << (uint64_t)9) | ((uint64_t)1 << (uint64_t)32) | ((uint64_t)1 << (uint64_t)33) | ((uint64_t)1 << (uint64_t)21) | ((uint64_t)1 << (uint64_t)12) | ((uint64_t)1 << (uint64_t)14) | ((uint64_t)1 << (uint64_t)24)) | ((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)1)));
+    qc->incoming_stream_policy = 0;
+    qc->last_error = 0;
+    qc_update_reject_policy(qc);
+    return qc;
+
+err:
+    CRYPTO_free(qc, "quic_impl.c", 4801);
+    return nullptr;
+}
+
+private union lh_QUIC_TOKEN_dummy { void *d1; unsigned long d2; int d3; };
+
+private struct lhash_st_QUIC_TOKEN { union lh_QUIC_TOKEN_dummy dummy; };
+
+private unsigned long lh_QUIC_TOKEN_hfn_thunk(const void *data, OPENSSL_LH_HASHFUNC hfn)
+{
+  unsigned long (*hfn_conv)(const QUIC_TOKEN *) = (unsigned long (*)(const QUIC_TOKEN *))hfn;
+  return hfn_conv((const QUIC_TOKEN *)data);
+}
+
+private int lh_QUIC_TOKEN_cfn_thunk(const void *da, const void *db, OPENSSL_LH_COMPFUNC cfn)
+{
+  int (*cfn_conv)(const QUIC_TOKEN *, const QUIC_TOKEN *) = (int (*)(const QUIC_TOKEN *, const QUIC_TOKEN *))cfn;
+  return cfn_conv((const QUIC_TOKEN *)da, (const QUIC_TOKEN *)db);
+}
+
+private inline void lh_QUIC_TOKEN_free(struct lhash_st_QUIC_TOKEN *lh) { OPENSSL_LH_free((OPENSSL_LHASH *)lh); }
+private inline void lh_QUIC_TOKEN_flush(struct lhash_st_QUIC_TOKEN *lh) { OPENSSL_LH_flush((OPENSSL_LHASH *)lh); }
+
+private inline QUIC_TOKEN * lh_QUIC_TOKEN_insert(struct lhash_st_QUIC_TOKEN *lh, QUIC_TOKEN *d)
+{
+  return (QUIC_TOKEN *)OPENSSL_LH_insert((OPENSSL_LHASH *)lh, d);
+}
+
+private inline QUIC_TOKEN * lh_QUIC_TOKEN_delete(struct lhash_st_QUIC_TOKEN *lh, const QUIC_TOKEN *d)
+{
+  return (QUIC_TOKEN *)OPENSSL_LH_delete((OPENSSL_LHASH *)lh, d);
+}
+
+private inline QUIC_TOKEN * lh_QUIC_TOKEN_retrieve(struct lhash_st_QUIC_TOKEN *lh, const QUIC_TOKEN *d)
+{
+  return (QUIC_TOKEN *)OPENSSL_LH_retrieve((OPENSSL_LHASH *)lh, d);
+}
+
+private inline int lh_QUIC_TOKEN_error(struct lhash_st_QUIC_TOKEN *lh) { return OPENSSL_LH_error((OPENSSL_LHASH *)lh); }
+
+private inline unsigned long lh_QUIC_TOKEN_num_items(struct lhash_st_QUIC_TOKEN *lh)
+{
+  return OPENSSL_LH_num_items((OPENSSL_LHASH *)lh);
+}
+
+private inline unsigned long lh_QUIC_TOKEN_get_down_load(struct lhash_st_QUIC_TOKEN *lh)
+{
+  return OPENSSL_LH_get_down_load((OPENSSL_LHASH *)lh);
+}
+
+private inline void lh_QUIC_TOKEN_set_down_load(struct lhash_st_QUIC_TOKEN *lh, unsigned long dl)
+{
+  OPENSSL_LH_set_down_load((OPENSSL_LHASH *)lh, dl);
+}
+
+private inline void lh_QUIC_TOKEN_doall_thunk(void *node, OPENSSL_LH_DOALL_FUNC doall)
+{
+  void (*doall_conv)(QUIC_TOKEN *) = (void (*)(QUIC_TOKEN *))doall;
+  doall_conv((QUIC_TOKEN *)node);
+}
+
+private inline void lh_QUIC_TOKEN_doall_arg_thunk(void *node, void *arg, OPENSSL_LH_DOALL_FUNCARG doall)
+{
+  void (*doall_conv)(QUIC_TOKEN *, void *) = (void (*)(QUIC_TOKEN *, void *))doall;
+  doall_conv((QUIC_TOKEN *)node, arg);
+}
+
+private inline void lh_QUIC_TOKEN_doall(struct lhash_st_QUIC_TOKEN *lh, void (*doall)(QUIC_TOKEN *))
+{
+  OPENSSL_LH_doall((OPENSSL_LHASH *)lh, (OPENSSL_LH_DOALL_FUNC)doall);
+}
+
+private inline struct lhash_st_QUIC_TOKEN * lh_QUIC_TOKEN_new(unsigned long (*hfn)(const QUIC_TOKEN *), int (*cfn)(const QUIC_TOKEN *, const QUIC_TOKEN *))
+{
+  return (struct lhash_st_QUIC_TOKEN *)OPENSSL_LH_set_thunks(OPENSSL_LH_new((OPENSSL_LH_HASHFUNC)hfn, (OPENSSL_LH_COMPFUNC)cfn), lh_QUIC_TOKEN_hfn_thunk, lh_QUIC_TOKEN_cfn_thunk, lh_QUIC_TOKEN_doall_thunk, lh_QUIC_TOKEN_doall_arg_thunk);
+}
+
+private inline void lh_QUIC_TOKEN_doall_arg(struct lhash_st_QUIC_TOKEN *lh, void (*doallarg)(QUIC_TOKEN *, void *), void *arg)
+{
+  OPENSSL_LH_doall_arg((OPENSSL_LHASH *)lh, (OPENSSL_LH_DOALL_FUNCARG)doallarg, arg);
+}
+
+struct ssl_token_store_st {
+    struct lhash_st_QUIC_TOKEN *cache;
+    CRYPTO_REF_COUNT references;
+    CRYPTO_MUTEX *mutex;
+};
+
+private unsigned long quic_token_hash(const QUIC_TOKEN *item)
+{
+    return (unsigned long)ossl_fnv1a_hash(item->hashkey, item->hashkey_len);
+}
+
+private int quic_token_cmp(const QUIC_TOKEN *a, const QUIC_TOKEN *b)
+{
+    if (a->hashkey_len != b->hashkey_len)
+        return 1;
+    return memcmp(a->hashkey, b->hashkey, a->hashkey_len);
+}
+
+extern "C" SSL_TOKEN_STORE *ossl_quic_new_token_store(void)
+{
+    int ok = 0;
+    SSL_TOKEN_STORE *newcache = (SSL_TOKEN_STORE*)CRYPTO_zalloc(sizeof(SSL_TOKEN_STORE), "quic_impl.c", 4828);
+
+    if (newcache == nullptr)
+        goto out;
+
+    newcache->cache = lh_QUIC_TOKEN_new(quic_token_hash, quic_token_cmp);
+    if (newcache->cache == nullptr)
+        goto out;
+
+    if ((newcache->mutex = ossl_crypto_mutex_new()) == nullptr)
+        goto out;
+
+    if (!CRYPTO_NEW_REF(&newcache->references, 1))
+        goto out;
+
+    ok = 1;
+out:
+    if (!ok) {
+        ossl_quic_free_token_store(newcache);
+        newcache = nullptr;
+    }
+    return newcache;
+}
+
+private void free_this_token(QUIC_TOKEN *tok) { ossl_quic_free_peer_token(tok); }
+
+extern "C" void ossl_quic_free_token_store(SSL_TOKEN_STORE *hdl)
+{
+    int refs;
+
+    if (hdl == nullptr)
+        return;
+
+    if (!CRYPTO_DOWN_REF(&hdl->references, &refs))
+        return;
+
+    if (refs > 0)
+        return;
+
+    /* last reference, we can clean up */
+    ossl_crypto_mutex_free(&hdl->mutex);
+    lh_QUIC_TOKEN_doall(hdl->cache, free_this_token);
+    lh_QUIC_TOKEN_free(hdl->cache);
+    CRYPTO_FREE_REF(&hdl->references);
+    CRYPTO_free(hdl, "quic_impl.c", 4877);
+    return;
+}
+
+/**
+ * @brief build a new QUIC_TOKEN
+ *
+ * This function creates a new token storage structure for saving in our
+ * tokencache
+ *
+ * In an effort to make allocation and freeing of these tokens a bit faster
+ * We do them in a single allocation in this format
+ * +---------------+        --\
+ * |   hashkey *   |---|      |
+ * |   hashkey_len |   |      | QUIC_TOKEN
+ * |   token *     |---|--|   |
+ * |   token_len   |   |  |   |
+ * +---------------+<--|  | --/
+ * |  hashkey buf  |      |
+ * |               |      |
+ * |---------------|<-----|
+ * |  token buf    |
+ * |               |
+ * +---------------+
+ *
+ * @param peer - the peer address that sent the token
+ * @param token - the buffer holding the token
+ * @param token_len - the size of token
+ *
+ * @returns a QUIC_TOKEN pointer or NULL on error
+ */
+private QUIC_TOKEN *ossl_quic_build_new_token(BIO_ADDR *peer, uint8_t *token,
+    size_t token_len)
+{
+    QUIC_TOKEN *new_token;
+    size_t hashkey_len = 0;
+    size_t addr_len = 0;
+    int family;
+    unsigned short port;
+    int *famptr;
+    unsigned short *portptr;
+    uint8_t *addrptr;
+
+    if ((token != nullptr && token_len == 0) || (token == nullptr && token_len != 0))
+        return nullptr;
+
+    if (!BIO_ADDR_rawaddress(peer, nullptr, &addr_len))
+        return nullptr;
+    family = BIO_ADDR_family(peer);
+    port = BIO_ADDR_rawport(peer);
+
+    hashkey_len += sizeof(int); /* hashkey(family) */
+    hashkey_len += sizeof(unsigned short); /* hashkey(port) */
+    hashkey_len += addr_len; /* hashkey(address) */
+
+    new_token = (QUIC_TOKEN*)CRYPTO_zalloc(sizeof(QUIC_TOKEN) + hashkey_len + token_len, "quic_impl.c", 4932);
+    if (new_token == nullptr)
+        return nullptr;
+
+    if (!CRYPTO_NEW_REF(&new_token->references, 1)) {
+        CRYPTO_free(new_token, "quic_impl.c", 4937);
+        return nullptr;
+    }
+
+    new_token->hashkey_len = hashkey_len;
+    /* hashkey is allocated inline, immediately after the QUIC_TOKEN struct */
+    new_token->hashkey = (uint8_t *)(new_token + 1);
+    /* token buffer follows the hashkey in the inline allocation */
+    new_token->token = new_token->hashkey + hashkey_len;
+    new_token->token_len = token_len;
+    famptr = (int *)new_token->hashkey;
+    portptr = (unsigned short *)(famptr + 1);
+    addrptr = (uint8_t *)(portptr + 1);
+    *famptr = family;
+    *portptr = port;
+    if (!BIO_ADDR_rawaddress(peer, addrptr, nullptr)) {
+        ossl_quic_free_peer_token(new_token);
+        return nullptr;
+    }
+    if (token != nullptr)
+        memcpy(new_token->token, token, token_len);
+    return new_token;
+}
+
+extern "C" int ossl_quic_set_peer_token(SSL_CTX *ctx, BIO_ADDR *peer,
+               const uint8_t *token, size_t token_len)
+{
+    SSL_TOKEN_STORE *c = ctx->tokencache;
+    QUIC_TOKEN *tok, *old = nullptr;
+
+    if (ctx->tokencache == nullptr)
+        return 0;
+
+    tok = ossl_quic_build_new_token(peer, (uint8_t *)token, token_len);
+    if (tok == nullptr)
+        return 0;
+
+    /* we might be sharing this cache, lock it */
+    ossl_crypto_mutex_lock(c->mutex);
+
+    old = lh_QUIC_TOKEN_retrieve(c->cache, tok);
+    if (old != nullptr) {
+        lh_QUIC_TOKEN_delete(c->cache, old);
+        ossl_quic_free_peer_token(old);
+    }
+    lh_QUIC_TOKEN_insert(c->cache, tok);
+    if (lh_QUIC_TOKEN_error(c->cache)) {
+        ossl_quic_free_peer_token(tok);
+        ossl_crypto_mutex_unlock(c->mutex);
+        return 0;
+    }
+
+    ossl_crypto_mutex_unlock(c->mutex);
+    return 1;
+}
+
+extern "C" int ossl_quic_get_peer_token(SSL_CTX *ctx, BIO_ADDR *peer,
+               QUIC_TOKEN **token)
+{
+    SSL_TOKEN_STORE *c = ctx->tokencache;
+    QUIC_TOKEN *key = nullptr;
+    QUIC_TOKEN *tok = nullptr;
+    int ret;
+    int rc = 0;
+
+    if (c == nullptr)
+        return 0;
+
+    key = ossl_quic_build_new_token(peer, nullptr, 0);
+    if (key == nullptr)
+        return 0;
+
+    ossl_crypto_mutex_lock(c->mutex);
+    tok = lh_QUIC_TOKEN_retrieve(c->cache, key);
+    if (tok != nullptr) {
+        *token = tok;
+        CRYPTO_UP_REF(&tok->references, &ret);
+        rc = 1;
+    }
+
+    ossl_crypto_mutex_unlock(c->mutex);
+    ossl_quic_free_peer_token(key);
+    return rc;
+}
+
+extern "C" void ossl_quic_free_peer_token(QUIC_TOKEN *token)
+{
+    int refs = 0;
+
+    if (!CRYPTO_DOWN_REF(&token->references, &refs))
+        return;
+
+    if (refs > 0)
+        return;
+
+    CRYPTO_FREE_REF(&token->references);
+    CRYPTO_free(token, "quic_impl.c", 5033);
+}
+
+/*
+ * SSL_get_accept_connection_queue_len
+ * -----------------------------------
+ */
+
+extern "C" size_t ossl_quic_get_accept_connection_queue_len(SSL *ssl)
+{
+    QCTX ctx;
+    int ret;
+
+    if (!expect_quic_listener(ssl, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+
+    ret = ossl_quic_port_get_num_incoming_channels(ctx.ql->port);
+
+    qctx_unlock(&ctx);
+    return ret;
+}
+
+/*
+ * QUIC Front-End I/O API: Domains
+ * ===============================
+ */
+
+/*
+ * SSL_new_domain
+ * --------------
+ */
+extern "C" SSL *ossl_quic_new_domain(SSL_CTX *ctx, uint64_t flags)
+{
+    QUIC_DOMAIN *qd = nullptr;
+    QUIC_ENGINE_ARGS engine_args = { nullptr };
+    uint64_t domain_flags;
+
+    domain_flags = ctx->domain_flags;
+    if ((flags & ((1U << 0) | (1U << 1) | (1U << 2))) != 0)
+        domain_flags = flags;
+    else
+        domain_flags = ctx->domain_flags | flags;
+
+    if (!ossl_adjust_domain_flags(domain_flags, &domain_flags))
+        return nullptr;
+
+    if ((qd = (QUIC_DOMAIN*)CRYPTO_zalloc(sizeof(*qd), "quic_impl.c", 5081)) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 5082, "ossl_quic_new_domain", ((15          | (0x2 << 18L))), (nullptr));
+        return nullptr;
+    }
+
+    if ((qd->mutex = ossl_crypto_mutex_new()) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 5088, "ossl_quic_new_domain", ((15          | (0x2 << 18L))), (nullptr));
+        goto err;
+    }
+
+    engine_args.libctx = ctx->libctx;
+    engine_args.propq = ctx->propq;
+    engine_args.mutex = qd->mutex;
+
+    if (need_notifier_for_domain_flags(domain_flags))
+        engine_args.reactor_flags |= (1U << 0);
+
+    if ((qd->engine = ossl_quic_engine_new(&engine_args)) == nullptr) {
+        quic_raise_non_normal_error((nullptr), "quic_impl.c", 5103, "ossl_quic_new_domain", ((259 | ((0x1 << 18L) | (0x2 << 18L)))), (nullptr));
+        goto err;
+    }
+
+    /* Initialise the QUIC_DOMAIN's object header. */
+    if (!ossl_quic_obj_init(&qd->obj, ctx, 0x83, nullptr,
+            qd->engine, nullptr))
+        goto err;
+
+    ossl_quic_obj_set_domain_flags(&qd->obj, domain_flags);
+    return &qd->obj.ssl;
+
+err:
+    ossl_quic_engine_free(qd->engine);
+    ossl_crypto_mutex_free(&qd->mutex);
+    CRYPTO_free(qd, "quic_impl.c", 5120);
+    return nullptr;
+}
+
+/*
+ * QUIC Front-End I/O API: SSL_CTX Management
+ * ==========================================
+ */
+
+extern "C" long ossl_quic_ctx_ctrl(SSL_CTX *ctx, int cmd, long larg, void *parg)
+{
+    switch (cmd) {
+    default:
+        return ssl3_ctx_ctrl(ctx, cmd, larg, parg);
+    }
+}
+
+extern "C" long ossl_quic_callback_ctrl(SSL *s, int cmd, void (*fp)(void))
+{
+    QCTX ctx;
+
+    if (!expect_quic_conn_only(s, &ctx))
+        return 0;
+
+    switch (cmd) {
+    case 15:
+        ossl_quic_channel_set_msg_callback(ctx.qc->ch, (ossl_msg_cb)fp,
+            &ctx.qc->obj.ssl);
+        /* This callback also needs to be set on the internal SSL object */
+        return ssl3_callback_ctrl(ctx.qc->tls, cmd, fp);
+
+    default:
+        /* Probably a TLS related ctrl. Defer to our internal SSL object */
+        return ssl3_callback_ctrl(ctx.qc->tls, cmd, fp);
+    }
+}
+
+extern "C" long ossl_quic_ctx_callback_ctrl(SSL_CTX *ctx, int cmd, void (*fp)(void))
+{
+    return ssl3_ctx_callback_ctrl(ctx, cmd, fp);
+}
+
+extern "C" int ossl_quic_renegotiate_check([[maybe_unused]] SSL *ssl, [[maybe_unused]] int initok)
+{
+    /* We never do renegotiation. */
+    return 0;
+}
+
+extern "C" const SSL_CIPHER *ossl_quic_get_cipher_by_char(const unsigned char *p)
+{
+    const SSL_CIPHER *ciph = ssl3_get_cipher_by_char(p);
+
+    if (ciph == nullptr)
+        return nullptr;
+    if ((ciph->algorithm2 & 0x00040000U) == 0)
+        return nullptr;
+
+    return ciph;
+}
+
+/*
+ * These functions define the TLSv1.2 (and below) ciphers that are supported by
+ * the SSL_METHOD. Since QUIC only supports TLSv1.3 we don't support any.
+ */
+
+extern "C" int ossl_quic_num_ciphers(void)
+{
+    return 0;
+}
+
+extern "C" const SSL_CIPHER *ossl_quic_get_cipher([[maybe_unused]] unsigned int u)
+{
+    return nullptr;
+}
+
+/*
+ * SSL_get_shutdown()
+ * ------------------
+ */
+extern "C" int ossl_quic_get_shutdown(const SSL *s)
+{
+    QCTX ctx;
+    int shut = 0;
+
+    if (!expect_quic_conn_only(s, &ctx))
+        return 0;
+
+    if (ossl_quic_channel_is_term_any(ctx.qc->ch)) {
+        shut |= 1;
+        if (!ossl_quic_channel_is_closing(ctx.qc->ch))
+            shut |= 2;
+    }
+
+    return shut;
+}
+
+/*
+ * QUIC Polling Support APIs
+ * =========================
+ */
+
+/* Do we have the R (read) condition? */
+
+private int test_poll_event_r(QUIC_XSO *xso)
+{
+    int fin = 0;
+    size_t avail = 0;
+
+    /*
+     * If a stream has had the fin bit set on the last packet
+     * received, then we need to return a 1 here to raise
+     * SSL_POLL_EVENT_R, so that the stream can have its completion
+     * detected and closed gracefully by an application.
+     * However, if the client reads the data via SSL_read[_ex], that api
+     * provides no stream status, and as a result the stream state moves to
+     * QUIC_RSTREAM_STATE_DATA_READ, and the receive buffer is freed, which
+     * stored the fin state, so its not directly know-able here.  Instead
+     * check for the stream state being QUIC_RSTREAM_STATE_DATA_READ, which
+     * is only set if the last stream frame received had the fin bit set, and
+     * the client read the data.  This catches our poll/read/poll case
+     */
+    if (xso->stream->recv_state == 4)
+        return 1;
+
+    return ossl_quic_stream_has_recv_buffer(xso->stream)
+        && ossl_quic_rstream_available(xso->stream->rstream, &avail, &fin)
+        && (avail > 0 || (fin && !xso->retired_fin));
+}
+
+/* Do we have the ER (exception: read) condition? */
+
+private int test_poll_event_er(QUIC_XSO *xso)
+{
+    return ossl_quic_stream_has_recv(xso->stream)
+        && ossl_quic_stream_recv_is_reset(xso->stream)
+        && !xso->retired_fin;
+}
+
+/* Do we have the W (write) condition? */
+
+private int test_poll_event_w(QUIC_XSO *xso)
+{
+    return !xso->conn->shutting_down
+        && ossl_quic_stream_has_send_buffer(xso->stream)
+        && ossl_quic_sstream_get_buffer_avail(xso->stream->sstream)
+        && !ossl_quic_sstream_get_final_size(xso->stream->sstream, nullptr)
+        && ossl_quic_txfc_get_cwm(&xso->stream->txfc)
+        > ossl_quic_sstream_get_cur_size(xso->stream->sstream)
+        && quic_mutation_allowed(xso->conn, /*req_active=*/1);
+}
+
+/* Do we have the EW (exception: write) condition? */
+
+private int test_poll_event_ew(QUIC_XSO *xso)
+{
+    return ossl_quic_stream_has_send(xso->stream)
+        && xso->stream->peer_stop_sending
+        && !xso->requested_reset
+        && !xso->conn->shutting_down;
+}
+
+/* Do we have the EC (exception: connection) condition? */
+
+private int test_poll_event_ec(QUIC_CONNECTION *qc) { return ossl_quic_channel_is_term_any(qc->ch); }
+
+/* Do we have the ECD (exception: connection drained) condition? */
+
+private int test_poll_event_ecd(QUIC_CONNECTION *qc) { return ossl_quic_channel_is_terminated(qc->ch); }
+
+/* Do we have the IS (incoming: stream) condition? */
+
+private int test_poll_event_is(QUIC_CONNECTION *qc, int is_uni)
+{
+    return ossl_quic_stream_map_get_accept_queue_len(ossl_quic_channel_get_qsm(qc->ch),
+        is_uni);
+}
+
+/* Do we have the OS (outgoing: stream) condition? */
+
+private int test_poll_event_os(QUIC_CONNECTION *qc, int is_uni)
+{
+    /* Is it currently possible for us to make an outgoing stream? */
+    return quic_mutation_allowed(qc, /*req_active=*/1)
+        && ossl_quic_channel_get_local_stream_count_avail(qc->ch, is_uni) > 0;
+}
+
+/* Do we have the EL (exception: listener) condition? */
+
+private int test_poll_event_el(QUIC_LISTENER *ql) { return !ossl_quic_port_is_running(ql->port); }
+
+/* Do we have the IC (incoming: connection) condition? */
+
+private int test_poll_event_ic(QUIC_LISTENER *ql) { return ossl_quic_port_get_num_incoming_channels(ql->port) > 0; }
+
+extern "C" int ossl_quic_conn_poll_events(SSL *ssl, uint64_t events, int do_tick,
+               uint64_t *p_revents)
+{
+    QCTX ctx;
+    uint64_t revents = 0;
+
+    if (!expect_quic_csl(ssl, &ctx))
+        return 0;
+
+    qctx_lock(&ctx);
+
+    if (ctx.qc != nullptr && !ctx.qc->started) {
+        /* We can only try to write on non-started connection. */
+        if ((events & (1U << 7)) != 0)
+            revents |= (1U << 7);
+        goto end;
+    }
+
+    if (do_tick)
+        ossl_quic_reactor_tick(ossl_quic_obj_get0_reactor(ctx.obj), 0);
+
+    if (ctx.xso != nullptr) {
+        /* SSL object has a stream component. */
+
+        if ((events & (1U << 6)) != 0
+            && test_poll_event_r(ctx.xso))
+            revents |= (1U << 6);
+
+        if ((events & (1U << 4)) != 0
+            && test_poll_event_er(ctx.xso))
+            revents |= (1U << 4);
+
+        if ((events & (1U << 7)) != 0
+            && test_poll_event_w(ctx.xso))
+            revents |= (1U << 7);
+
+        if ((events & (1U << 5)) != 0
+            && test_poll_event_ew(ctx.xso))
+            revents |= (1U << 5);
+    }
+
+    if (ctx.qc != nullptr && !ctx.is_stream) {
+        if ((events & (1U << 2)) != 0
+            && test_poll_event_ec(ctx.qc))
+            revents |= (1U << 2);
+
+        if ((events & (1U << 3)) != 0
+            && test_poll_event_ecd(ctx.qc))
+            revents |= (1U << 3);
+
+        if ((events & (1U << 9)) != 0
+            && test_poll_event_is(ctx.qc, /*uni=*/0))
+            revents |= (1U << 9);
+
+        if ((events & (1U << 10)) != 0
+            && test_poll_event_is(ctx.qc, /*uni=*/1))
+            revents |= (1U << 10);
+
+        if ((events & (1U << 11)) != 0
+            && test_poll_event_os(ctx.qc, /*uni=*/0))
+            revents |= (1U << 11);
+
+        if ((events & (1U << 12)) != 0
+            && test_poll_event_os(ctx.qc, /*uni=*/1))
+            revents |= (1U << 12);
+    }
+
+    if (ctx.is_listener) {
+        if ((events & (1U << 1)) != 0
+            && test_poll_event_el(ctx.ql))
+            revents |= (1U << 1);
+
+        if ((events & (1U << 8)) != 0
+            && test_poll_event_ic(ctx.ql))
+            revents |= (1U << 8);
+    }
+
+end:
+    qctx_unlock(&ctx);
+    *p_revents = revents;
+    return 1;
+}
+
+extern "C" int ossl_quic_get_notifier_fd(SSL *ssl)
+{
+    QCTX ctx;
+    QUIC_REACTOR *rtor;
+    RIO_NOTIFIER *nfy;
+    int nfd = -1;
+
+    if (!expect_quic_csld(ssl, &ctx))
+        return -1;
+
+    qctx_lock(&ctx);
+    rtor = ossl_quic_obj_get0_reactor(ctx.obj);
+    nfy = ossl_quic_reactor_get0_notifier(rtor);
+    if (nfy == nullptr)
+        goto end;
+    nfd = ossl_rio_notifier_as_fd(nfy);
+
+end:
+    qctx_unlock(&ctx);
+    return nfd;
+}
+
+extern "C" void ossl_quic_enter_blocking_section(SSL *ssl, QUIC_REACTOR_WAIT_CTX *wctx)
+{
+    QCTX ctx;
+    QUIC_REACTOR *rtor;
+
+    if (!expect_quic_csld(ssl, &ctx))
+        return;
+
+    qctx_lock(&ctx);
+    rtor = ossl_quic_obj_get0_reactor(ctx.obj);
+    ossl_quic_reactor_wait_ctx_enter(wctx, rtor);
+    qctx_unlock(&ctx);
+}
+
+extern "C" void ossl_quic_deregister_blocking_section(SSL *ssl,
+    QUIC_REACTOR_WAIT_CTX *wctx)
+{
+    QCTX ctx;
+    QUIC_REACTOR *rtor;
+
+    if (!expect_quic_csld(ssl, &ctx))
+        return;
+
+    qctx_lock(&ctx);
+    rtor = ossl_quic_obj_get0_reactor(ctx.obj);
+    ossl_quic_reactor_wait_ctx_deregister(wctx, rtor);
+    qctx_unlock(&ctx);
+}
+
+/*
+ * Internal Testing APIs
+ * =====================
+ */
+
+extern "C" QUIC_CHANNEL *ossl_quic_conn_get_channel(SSL *s)
+{
+    QCTX ctx;
+
+    if (!expect_quic_conn_only(s, &ctx))
+        return nullptr;
+
+    return ctx.qc->ch;
+}
+
+extern "C" QUIC_PORT *ossl_quic_listener_get_port(SSL *s)
+{
+    QCTX ctx;
+
+    /*
+     * expect listerner only
+     */
+    if (!expect_quic_listener(s, &ctx))
+        return nullptr;
+
+    return ctx.ql->port;
+}
+
+extern "C" int ossl_quic_set_diag_title(SSL_CTX *ctx, const char *title)
+{
+    CRYPTO_free(ctx->qlog_title, "quic_impl.c", 5496);
+    ctx->qlog_title = nullptr;
+
+    if (title == nullptr)
+        return 1;
+
+    if ((ctx->qlog_title = CRYPTO_strdup(title, "quic_impl.c", 5502)) == nullptr)
+        return 0;
+
+    return 1;
+}

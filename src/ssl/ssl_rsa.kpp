@@ -1,0 +1,1077 @@
+/*
+ * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const auto SYNTHV1CONTEXT = (0x00010      | 0x00080                                 | 0x00100                          | 0x00040);
+
+extern "C" int SSL_use_certificate(SSL *ssl, X509 *x)
+{
+    int rv;
+    SSL_CONNECTION *sc = ((ssl) == nullptr ? nullptr : ((ssl)->type == 0 ? ( SSL_CONNECTION *)(ssl) : (((((ssl)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(ssl)) : nullptr)));
+
+    if (sc == nullptr)
+        return 0;
+
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 41, "SSL_use_certificate"),          ERR_set_error)((20), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    rv = ssl_security_cert(sc, nullptr, x, 1);
+    if (rv != 1) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 47, "SSL_use_certificate"),          ERR_set_error)((20), (rv), nullptr);
+        return 0;
+    }
+
+    return ssl_set_cert(sc->cert, x, ((sc)->ssl.ctx));
+}
+
+extern "C" int SSL_use_certificate_file(SSL *ssl, const char *file, int type)
+{
+    int j;
+    BIO *in = nullptr;
+    int ret = 0;
+    X509 *cert = nullptr, *x = nullptr;
+
+    if (file == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 62, "SSL_use_certificate_file"),          ERR_set_error)((20), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto end;
+    }
+
+    in = BIO_new(BIO_s_file());
+    if (in == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 68, "SSL_use_certificate_file"),          ERR_set_error)((20), ((7         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+
+    if ((int)BIO_ctrl(in, 108, 0x01 | 0x02, (char *)(file)) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 73, "SSL_use_certificate_file"),          ERR_set_error)((20), ((2         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+
+    x = X509_new_ex(ssl->ctx->libctx, ssl->ctx->propq);
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 79, "SSL_use_certificate_file"),          ERR_set_error)((20), ((13          | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+    if (type == 2) {
+        j = (13          | (0x2 << 18L));
+        cert = d2i_X509_bio(in, &x);
+    } else if (type == 1) {
+        SSL_CONNECTION *sc = ((ssl) == nullptr ? nullptr : ((ssl)->type == 0 ? ( SSL_CONNECTION *)(ssl) : (((((ssl)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(ssl)) : nullptr)));
+
+        if (sc == nullptr)
+            goto end;
+
+        j = (9         | (0x2 << 18L));
+        cert = PEM_read_bio_X509(in, &x, sc->default_passwd_callback,
+            sc->default_passwd_callback_userdata);
+    } else {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 95, "SSL_use_certificate_file"),          ERR_set_error)((20), (124), nullptr);
+        goto end;
+    }
+
+    if (cert == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 100, "SSL_use_certificate_file"),          ERR_set_error)((20), (j), nullptr);
+        goto end;
+    }
+
+    ret = SSL_use_certificate(ssl, x);
+end:
+    X509_free(x);
+    BIO_free(in);
+    return ret;
+}
+
+extern "C" int SSL_use_certificate_ASN1(SSL *ssl, const unsigned char *d, int len)
+{
+    X509 *x;
+    int ret;
+
+    x = X509_new_ex(ssl->ctx->libctx, ssl->ctx->propq);
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 118, "SSL_use_certificate_ASN1"),          ERR_set_error)((20), ((13          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    if (d2i_X509(&x, &d, (long)len) == nullptr) {
+        X509_free(x);
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 124, "SSL_use_certificate_ASN1"),          ERR_set_error)((20), ((13          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    ret = SSL_use_certificate(ssl, x);
+    X509_free(x);
+    return ret;
+}
+
+private int ssl_set_pkey(CERT *c, EVP_PKEY *pkey, SSL_CTX *ctx)
+{
+    size_t i;
+
+    if (ssl_cert_lookup_by_pkey(pkey, &i, ctx) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 138, "ssl_set_pkey"),          ERR_set_error)((20), (247), nullptr);
+        return 0;
+    }
+
+    if (c->pkeys[i].x509 != nullptr
+        && !X509_check_private_key(c->pkeys[i].x509, pkey))
+        return 0;
+    if (!EVP_PKEY_up_ref(pkey))
+        return 0;
+
+    EVP_PKEY_free(c->pkeys[i].privatekey);
+    c->pkeys[i].privatekey = pkey;
+    c->key = &c->pkeys[i];
+    return 1;
+}
+
+extern "C" int SSL_use_PrivateKey(SSL *ssl, EVP_PKEY *pkey)
+{
+    int ret;
+    SSL_CONNECTION *sc = ((ssl) == nullptr ? nullptr : ((ssl)->type == 0 ? ( SSL_CONNECTION *)(ssl) : (((((ssl)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(ssl)) : nullptr)));
+
+    if (sc == nullptr)
+        return 0;
+
+    if (pkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 163, "SSL_use_PrivateKey"),          ERR_set_error)((20), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    ret = ssl_set_pkey(sc->cert, pkey, ((sc)->ssl.ctx));
+    return ret;
+}
+
+extern "C" int SSL_use_PrivateKey_file(SSL *ssl, const char *file, int type)
+{
+    int j, ret = 0;
+    BIO *in = nullptr;
+    EVP_PKEY *pkey = nullptr;
+
+    if (file == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 177, "SSL_use_PrivateKey_file"),          ERR_set_error)((20), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto end;
+    }
+
+    in = BIO_new(BIO_s_file());
+    if (in == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 183, "SSL_use_PrivateKey_file"),          ERR_set_error)((20), ((7         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+
+    if ((int)BIO_ctrl(in, 108, 0x01 | 0x02, (char *)(file)) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 188, "SSL_use_PrivateKey_file"),          ERR_set_error)((20), ((2         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+    if (type == 1) {
+        SSL_CONNECTION *sc = ((ssl) == nullptr ? nullptr : ((ssl)->type == 0 ? ( SSL_CONNECTION *)(ssl) : (((((ssl)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(ssl)) : nullptr)));
+
+        if (sc == nullptr)
+            goto end;
+
+        j = (9         | (0x2 << 18L));
+        pkey = PEM_read_bio_PrivateKey_ex(in, nullptr,
+            sc->default_passwd_callback,
+            sc->default_passwd_callback_userdata,
+            ssl->ctx->libctx,
+            ssl->ctx->propq);
+    } else if (type == 2) {
+        j = (13          | (0x2 << 18L));
+        pkey = d2i_PrivateKey_ex_bio(in, nullptr, ssl->ctx->libctx,
+            ssl->ctx->propq);
+    } else {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 208, "SSL_use_PrivateKey_file"),          ERR_set_error)((20), (124), nullptr);
+        goto end;
+    }
+    if (pkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 212, "SSL_use_PrivateKey_file"),          ERR_set_error)((20), (j), nullptr);
+        goto end;
+    }
+    ret = SSL_use_PrivateKey(ssl, pkey);
+    EVP_PKEY_free(pkey);
+end:
+    BIO_free(in);
+    return ret;
+}
+
+extern "C" int SSL_use_PrivateKey_ASN1(int type, SSL *ssl, const unsigned char *d,
+               long len)
+{
+    int ret;
+    const unsigned char *p;
+    EVP_PKEY *pkey;
+
+    p = d;
+    if ((pkey = d2i_PrivateKey_ex(type, nullptr, &p, (long)len, ssl->ctx->libctx,
+             ssl->ctx->propq))
+        == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 233, "SSL_use_PrivateKey_ASN1"),          ERR_set_error)((20), ((13          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    ret = SSL_use_PrivateKey(ssl, pkey);
+    EVP_PKEY_free(pkey);
+    return ret;
+}
+
+extern "C" int SSL_CTX_use_certificate(SSL_CTX *ctx, X509 *x)
+{
+    int rv;
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 246, "SSL_CTX_use_certificate"),          ERR_set_error)((20), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    rv = ssl_security_cert(nullptr, ctx, x, 1);
+    if (rv != 1) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 252, "SSL_CTX_use_certificate"),          ERR_set_error)((20), (rv), nullptr);
+        return 0;
+    }
+    return ssl_set_cert(ctx->cert, x, ctx);
+}
+
+private int ssl_set_cert(CERT *c, X509 *x, SSL_CTX *ctx)
+{
+    EVP_PKEY *pkey;
+    size_t i;
+
+    pkey = X509_get0_pubkey(x);
+    if (pkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 265, "ssl_set_cert"),          ERR_set_error)((20), (268), nullptr);
+        return 0;
+    }
+
+    if (ssl_cert_lookup_by_pkey(pkey, &i, ctx) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 270, "ssl_set_cert"),          ERR_set_error)((20), (247), nullptr);
+        return 0;
+    }
+
+    if (i == 3 && !EVP_PKEY_can_sign(pkey)) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 275, "ssl_set_cert"),          ERR_set_error)((20), (318), nullptr);
+        return 0;
+    }
+
+    if (c->pkeys[i].privatekey != nullptr) {
+        /*
+         * The return code from EVP_PKEY_copy_parameters is deliberately
+         * ignored. Some EVP_PKEY types cannot do this.
+         * coverity[check_return]
+         */
+        EVP_PKEY_copy_parameters(pkey, c->pkeys[i].privatekey);
+        ERR_clear_error();
+
+        if (!X509_check_private_key(x, c->pkeys[i].privatekey)) {
+            /*
+             * don't fail for a cert/key mismatch, just free current private
+             * key (when switching to a different cert & key, first this
+             * function should be used, then ssl_set_pkey
+             */
+            EVP_PKEY_free(c->pkeys[i].privatekey);
+            c->pkeys[i].privatekey = nullptr;
+            /* clear error queue */
+            ERR_clear_error();
+        }
+    }
+
+    if (!X509_up_ref(x))
+        return 0;
+
+    X509_free(c->pkeys[i].x509);
+    c->pkeys[i].x509 = x;
+    c->key = &(c->pkeys[i]);
+
+    return 1;
+}
+
+extern "C" int SSL_CTX_use_certificate_file(SSL_CTX *ctx, const char *file, int type)
+{
+    int j = 384;
+    BIO *in = nullptr;
+    int ret = 0;
+    X509 *x = nullptr, *cert = nullptr;
+
+    if (file == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 319, "SSL_CTX_use_certificate_file"),          ERR_set_error)((20), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto end;
+    }
+
+    in = BIO_new(BIO_s_file());
+    if (in == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 325, "SSL_CTX_use_certificate_file"),          ERR_set_error)((20), ((7         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+
+    if ((int)BIO_ctrl(in, 108, 0x01 | 0x02, (char *)(file)) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 330, "SSL_CTX_use_certificate_file"),          ERR_set_error)((20), ((2         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+
+    x = X509_new_ex(ctx->libctx, ctx->propq);
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 336, "SSL_CTX_use_certificate_file"),          ERR_set_error)((20), ((13          | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+    if (type == 2) {
+        j = (13          | (0x2 << 18L));
+        cert = d2i_X509_bio(in, &x);
+    } else if (type == 1) {
+        j = (9         | (0x2 << 18L));
+        cert = PEM_read_bio_X509(in, &x, ctx->default_passwd_callback,
+            ctx->default_passwd_callback_userdata);
+    } else {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 347, "SSL_CTX_use_certificate_file"),          ERR_set_error)((20), (124), nullptr);
+        goto end;
+    }
+    if (cert == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 351, "SSL_CTX_use_certificate_file"),          ERR_set_error)((20), (j), nullptr);
+        goto end;
+    }
+
+    ret = SSL_CTX_use_certificate(ctx, x);
+end:
+    X509_free(x);
+    BIO_free(in);
+    return ret;
+}
+
+extern "C" int SSL_CTX_use_certificate_ASN1(SSL_CTX *ctx, int len, const unsigned char *d)
+{
+    X509 *x;
+    int ret;
+
+    x = X509_new_ex(ctx->libctx, ctx->propq);
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 369, "SSL_CTX_use_certificate_ASN1"),          ERR_set_error)((20), ((13          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    if (d2i_X509(&x, &d, (long)len) == nullptr) {
+        X509_free(x);
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 375, "SSL_CTX_use_certificate_ASN1"),          ERR_set_error)((20), ((13          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    ret = SSL_CTX_use_certificate(ctx, x);
+    X509_free(x);
+    return ret;
+}
+
+extern "C" int SSL_CTX_use_PrivateKey(SSL_CTX *ctx, EVP_PKEY *pkey)
+{
+    if (pkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 387, "SSL_CTX_use_PrivateKey"),          ERR_set_error)((20), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    return ssl_set_pkey(ctx->cert, pkey, ctx);
+}
+
+extern "C" int SSL_CTX_use_PrivateKey_file(SSL_CTX *ctx, const char *file, int type)
+{
+    int j, ret = 0;
+    BIO *in = nullptr;
+    EVP_PKEY *pkey = nullptr;
+
+    if (file == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 400, "SSL_CTX_use_PrivateKey_file"),          ERR_set_error)((20), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto end;
+    }
+
+    in = BIO_new(BIO_s_file());
+    if (in == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 406, "SSL_CTX_use_PrivateKey_file"),          ERR_set_error)((20), ((7         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+
+    if ((int)BIO_ctrl(in, 108, 0x01 | 0x02, (char *)(file)) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 411, "SSL_CTX_use_PrivateKey_file"),          ERR_set_error)((20), ((2         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+    if (type == 1) {
+        j = (9         | (0x2 << 18L));
+        pkey = PEM_read_bio_PrivateKey_ex(in, nullptr,
+            ctx->default_passwd_callback,
+            ctx->default_passwd_callback_userdata,
+            ctx->libctx, ctx->propq);
+    } else if (type == 2) {
+        j = (13          | (0x2 << 18L));
+        pkey = d2i_PrivateKey_ex_bio(in, nullptr, ctx->libctx, ctx->propq);
+    } else {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 424, "SSL_CTX_use_PrivateKey_file"),          ERR_set_error)((20), (124), nullptr);
+        goto end;
+    }
+    if (pkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 428, "SSL_CTX_use_PrivateKey_file"),          ERR_set_error)((20), (j), nullptr);
+        goto end;
+    }
+    ret = SSL_CTX_use_PrivateKey(ctx, pkey);
+    EVP_PKEY_free(pkey);
+end:
+    BIO_free(in);
+    return ret;
+}
+
+extern "C" int SSL_CTX_use_PrivateKey_ASN1(int type, SSL_CTX *ctx,
+               const unsigned char *d, long len)
+{
+    int ret;
+    const unsigned char *p;
+    EVP_PKEY *pkey;
+
+    p = d;
+    if ((pkey = d2i_PrivateKey_ex(type, nullptr, &p, (long)len, ctx->libctx,
+             ctx->propq))
+        == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 449, "SSL_CTX_use_PrivateKey_ASN1"),          ERR_set_error)((20), ((13          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    ret = SSL_CTX_use_PrivateKey(ctx, pkey);
+    EVP_PKEY_free(pkey);
+    return ret;
+}
+
+/*
+ * Read a file that contains our certificate in "PEM" format, possibly
+ * followed by a sequence of CA certificates that should be sent to the peer
+ * in the Certificate message.
+ */
+private int use_certificate_chain_file(SSL_CTX *ctx, SSL *ssl, const char *file)
+{
+    BIO *in = nullptr;
+    int ret = 0;
+    X509 *x = nullptr;
+    pem_password_cb *passwd_callback;
+    void *passwd_callback_userdata;
+    SSL_CTX *real_ctx = (ssl == nullptr) ? ctx : ssl->ctx;
+
+    if (ctx == nullptr && ssl == nullptr)
+        return 0;
+
+    ERR_clear_error(); /* clear error stack for
+                        * SSL_CTX_use_certificate() */
+
+    if (ctx != nullptr) {
+        passwd_callback = ctx->default_passwd_callback;
+        passwd_callback_userdata = ctx->default_passwd_callback_userdata;
+    } else {
+        SSL_CONNECTION *sc = ((ssl) == nullptr ? nullptr : ((ssl)->type == 0 ? ( SSL_CONNECTION *)(ssl) : (((((ssl)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(ssl)) : nullptr)));
+
+        if (sc == nullptr)
+            return 0;
+
+        passwd_callback = sc->default_passwd_callback;
+        passwd_callback_userdata = sc->default_passwd_callback_userdata;
+    }
+
+    if (file == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 492, "use_certificate_chain_file"),          ERR_set_error)((20), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto end;
+    }
+
+    in = BIO_new(BIO_s_file());
+    if (in == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 498, "use_certificate_chain_file"),          ERR_set_error)((20), ((7         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+
+    if ((int)BIO_ctrl(in, 108, 0x01 | 0x02, (char *)(file)) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 503, "use_certificate_chain_file"),          ERR_set_error)((20), ((2         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+
+    x = X509_new_ex(real_ctx->libctx, real_ctx->propq);
+    if (x == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 509, "use_certificate_chain_file"),          ERR_set_error)((20), ((13          | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+    if (PEM_read_bio_X509_AUX(in, &x, passwd_callback,
+            passwd_callback_userdata)
+        == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 515, "use_certificate_chain_file"),          ERR_set_error)((20), ((9         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+
+    if (ctx)
+        ret = SSL_CTX_use_certificate(ctx, x);
+    else
+        ret = SSL_use_certificate(ssl, x);
+
+    if (ERR_peek_error() != 0)
+        ret = 0; /* Key/certificate mismatch doesn't imply
+                  * ret==0 ... */
+    if (ret) {
+        /*
+         * If we could set up our certificate, now proceed to the CA
+         * certificates.
+         */
+        X509 *ca;
+        int r;
+        unsigned long err;
+
+        if (ctx)
+            r = SSL_CTX_ctrl(ctx, 88, 0, (char *)(nullptr));
+        else
+            r = SSL_ctrl(ssl, 88, 0, (char *)(nullptr));
+
+        if (r == 0) {
+            ret = 0;
+            goto end;
+        }
+
+        while (1) {
+            ca = X509_new_ex(real_ctx->libctx, real_ctx->propq);
+            if (ca == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 549, "use_certificate_chain_file"),          ERR_set_error)((20), ((13          | (0x2 << 18L))), nullptr);
+                goto end;
+            }
+            if (PEM_read_bio_X509(in, &ca, passwd_callback,
+                    passwd_callback_userdata)
+                != nullptr) {
+                if (ctx)
+                    r = SSL_CTX_ctrl(ctx, 89, 0, (char *)(ca));
+                else
+                    r = SSL_ctrl(ssl, 89, 0, (char *)(ca));
+                /*
+                 * Note that we must not free ca if it was successfully added to
+                 * the chain (while we must free the main certificate, since its
+                 * reference count is increased by SSL_CTX_use_certificate).
+                 */
+                if (!r) {
+                    X509_free(ca);
+                    ret = 0;
+                    goto end;
+                }
+            } else {
+                X509_free(ca);
+                break;
+            }
+        }
+        /* When the while loop ends, it's usually just EOF. */
+        err = ERR_peek_last_error();
+        if (ERR_GET_LIB(err) == 9
+            && ERR_GET_REASON(err) == 108)
+            ERR_clear_error();
+        else
+            ret = 0; /* some real error */
+    }
+
+end:
+    X509_free(x);
+    BIO_free(in);
+    return ret;
+}
+
+extern "C" int SSL_CTX_use_certificate_chain_file(SSL_CTX *ctx, const char *file)
+{
+    return use_certificate_chain_file(ctx, nullptr, file);
+}
+
+extern "C" int SSL_use_certificate_chain_file(SSL *ssl, const char *file)
+{
+    return use_certificate_chain_file(nullptr, ssl, file);
+}
+
+private int serverinfo_find_extension(const unsigned char *serverinfo,
+    size_t serverinfo_length,
+    unsigned int extension_type,
+    const unsigned char **extension_data,
+    size_t *extension_length)
+{
+    PACKET pkt, data;
+
+    *extension_data = nullptr;
+    *extension_length = 0;
+    if (serverinfo == nullptr || serverinfo_length == 0)
+        return -1;
+
+    if (!PACKET_buf_init(&pkt, serverinfo, serverinfo_length))
+        return -1;
+
+    for (;;) {
+        unsigned int type = 0;
+        unsigned long context = 0;
+
+        /* end of serverinfo */
+        if (PACKET_remaining(&pkt) == 0)
+            return 0; /* Extension not found */
+
+        if (!PACKET_get_net_4(&pkt, &context)
+            || !PACKET_get_net_2(&pkt, &type)
+            || !PACKET_get_length_prefixed_2(&pkt, &data))
+            return -1;
+
+        if (type == extension_type) {
+            *extension_data = PACKET_data(&data);
+            *extension_length = PACKET_remaining(&data);
+            return 1; /* Success */
+        }
+    }
+    /* Unreachable */
+}
+
+private int serverinfoex_srv_parse_cb([[maybe_unused]] SSL *s, [[maybe_unused]] unsigned int ext_type,
+    [[maybe_unused]] unsigned int context,
+    [[maybe_unused]] const unsigned char *in,
+    size_t inlen, [[maybe_unused]] X509 *x, [[maybe_unused]] size_t chainidx,
+    int *al, [[maybe_unused]] void *arg)
+{
+    if (inlen != 0) {
+        *al = 50;
+        return 0;
+    }
+
+    return 1;
+}
+
+private int serverinfo_srv_parse_cb(SSL *s, unsigned int ext_type,
+    const unsigned char *in,
+    size_t inlen, int *al, void *arg)
+{
+    return serverinfoex_srv_parse_cb(s, ext_type, 0, in, inlen, nullptr, 0, al,
+        arg);
+}
+
+private int serverinfoex_srv_add_cb(SSL *s, unsigned int ext_type,
+    unsigned int context,
+    const unsigned char **out,
+    size_t *outlen, [[maybe_unused]] X509 *x, size_t chainidx,
+    int *al, [[maybe_unused]] void *arg)
+{
+    const unsigned char *serverinfo = nullptr;
+    size_t serverinfo_length = 0;
+    SSL_CONNECTION *sc = ((s) == nullptr ? nullptr : ((s)->type == 0 ? ( SSL_CONNECTION *)(s) : (((((s)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(s)) : nullptr)));
+
+    if (sc == nullptr) {
+        *al = 80;
+        return -1;
+    }
+
+    /* We only support extensions for the first Certificate */
+    if ((context & 0x01000) != 0 && chainidx > 0)
+        return 0;
+
+    /* Is there serverinfo data for the chosen server cert? */
+    if ((ssl_get_server_cert_serverinfo(sc, &serverinfo,
+            &serverinfo_length))
+        != 0) {
+        /* Find the relevant extension from the serverinfo */
+        int retval = serverinfo_find_extension(serverinfo, serverinfo_length,
+            ext_type, out, outlen);
+        if (retval == -1) {
+            *al = 80;
+            return -1; /* Error */
+        }
+        if (retval == 0)
+            return 0; /* No extension found, don't send extension */
+        return 1; /* Send extension */
+    }
+    return 0; /* No serverinfo data found, don't send
+               * extension */
+}
+
+private int serverinfo_srv_add_cb(SSL *s, unsigned int ext_type,
+    const unsigned char **out, size_t *outlen,
+    int *al, void *arg)
+{
+    return serverinfoex_srv_add_cb(s, ext_type, 0, out, outlen, nullptr, 0, al,
+        arg);
+}
+
+/*
+ * With a NULL context, this function just checks that the serverinfo data
+ * parses correctly.  With a non-NULL context, it registers callbacks for
+ * the included extensions.
+ */
+private int serverinfo_process_buffer(unsigned int version,
+    const unsigned char *serverinfo,
+    size_t serverinfo_length, SSL_CTX *ctx)
+{
+    PACKET pkt;
+
+    if (serverinfo == nullptr || serverinfo_length == 0)
+        return 0;
+
+    if (version != 1 && version != 2)
+        return 0;
+
+    if (!PACKET_buf_init(&pkt, serverinfo, serverinfo_length))
+        return 0;
+
+    while (PACKET_remaining(&pkt)) {
+        unsigned long context = 0;
+        unsigned int ext_type = 0;
+        PACKET data;
+
+        if ((version == 2 && !PACKET_get_net_4(&pkt, &context))
+            || !PACKET_get_net_2(&pkt, &ext_type)
+            || !PACKET_get_length_prefixed_2(&pkt, &data))
+            return 0;
+
+        if (ctx == nullptr)
+            continue;
+
+        /*
+         * The old style custom extensions API could be set separately for
+         * server/client, i.e. you could set one custom extension for a client,
+         * and *for the same extension in the same SSL_CTX* you could set a
+         * custom extension for the server as well. It seems quite weird to be
+         * setting a custom extension for both client and server in a single
+         * SSL_CTX - but theoretically possible. This isn't possible in the
+         * new API. Therefore, if we have V1 serverinfo we use the old API. We
+         * also use the old API even if we have V2 serverinfo but the context
+         * looks like an old style <= TLSv1.2 extension.
+         */
+        if (version == 1 || context == SYNTHV1CONTEXT) {
+            if (!SSL_CTX_add_server_custom_ext(ctx, ext_type,
+                    serverinfo_srv_add_cb,
+                    nullptr, nullptr,
+                    serverinfo_srv_parse_cb,
+                    nullptr))
+                return 0;
+        } else {
+            if (!SSL_CTX_add_custom_ext(ctx, ext_type, context,
+                    serverinfoex_srv_add_cb,
+                    nullptr, nullptr,
+                    serverinfoex_srv_parse_cb,
+                    nullptr))
+                return 0;
+        }
+    }
+
+    return 1;
+}
+
+private size_t extension_contextoff(unsigned int version) { return version == 1 ? 4 : 0; }
+
+private size_t extension_append_length(unsigned int version, size_t extension_length)
+{
+    return extension_length + extension_contextoff(version);
+}
+
+private void extension_append(unsigned int version,
+    const unsigned char *extension,
+    const size_t extension_length,
+    unsigned char *serverinfo)
+{
+    const size_t contextoff = extension_contextoff(version);
+
+    if (contextoff > 0) {
+        /* We know this only uses the last 2 bytes */
+        serverinfo[0] = 0;
+        serverinfo[1] = 0;
+        serverinfo[2] = (SYNTHV1CONTEXT >> 8) & 0xff;
+        serverinfo[3] = SYNTHV1CONTEXT & 0xff;
+    }
+
+    memcpy(serverinfo + contextoff, extension, extension_length);
+}
+
+extern "C" int SSL_CTX_use_serverinfo_ex(SSL_CTX *ctx, unsigned int version,
+               const unsigned char *serverinfo,
+               size_t serverinfo_length)
+{
+    unsigned char *new_serverinfo = nullptr;
+
+    if (ctx == nullptr || serverinfo == nullptr || serverinfo_length == 0) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 805, "SSL_CTX_use_serverinfo_ex"),          ERR_set_error)((20), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    if (version == 1) {
+        /*
+         * Convert serverinfo version v1 to v2 and call yourself recursively
+         * over the converted serverinfo.
+         */
+        const size_t sinfo_length = extension_append_length(1,
+            serverinfo_length);
+        unsigned char *sinfo;
+        int ret;
+
+        sinfo = (unsigned char*)CRYPTO_malloc(sinfo_length, "ssl_rsa.c", 818);
+        if (sinfo == nullptr)
+            return 0;
+
+        extension_append(1, serverinfo, serverinfo_length, sinfo);
+
+        ret = SSL_CTX_use_serverinfo_ex(ctx, 2, sinfo,
+            sinfo_length);
+
+        CRYPTO_free(sinfo, "ssl_rsa.c", 827);
+        return ret;
+    }
+    if (!serverinfo_process_buffer(version, serverinfo, serverinfo_length,
+            nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 832, "SSL_CTX_use_serverinfo_ex"),          ERR_set_error)((20), (388), nullptr);
+        return 0;
+    }
+    if (ctx->cert->key == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 836, "SSL_CTX_use_serverinfo_ex"),          ERR_set_error)((20), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    new_serverinfo = (unsigned char*)CRYPTO_realloc(ctx->cert->key->serverinfo, serverinfo_length, "ssl_rsa.c", 839)
+;
+    if (new_serverinfo == nullptr)
+        return 0;
+    ctx->cert->key->serverinfo = new_serverinfo;
+    memcpy(ctx->cert->key->serverinfo, serverinfo, serverinfo_length);
+    ctx->cert->key->serverinfo_length = serverinfo_length;
+
+    /*
+     * Now that the serverinfo is validated and stored, go ahead and
+     * register callbacks.
+     */
+    if (!serverinfo_process_buffer(version, serverinfo, serverinfo_length,
+            ctx)) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 853, "SSL_CTX_use_serverinfo_ex"),          ERR_set_error)((20), (388), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" int SSL_CTX_use_serverinfo(SSL_CTX *ctx, const unsigned char *serverinfo,
+               size_t serverinfo_length)
+{
+    return SSL_CTX_use_serverinfo_ex(ctx, 1, serverinfo,
+        serverinfo_length);
+}
+
+extern "C" int SSL_CTX_use_serverinfo_file(SSL_CTX *ctx, const char *file)
+{
+    unsigned char *serverinfo = nullptr;
+    unsigned char *tmp;
+    size_t serverinfo_length = 0;
+    unsigned char *extension = nullptr;
+    long extension_length = 0;
+    char *name = nullptr;
+    char *header = nullptr;
+    unsigned int name_len;
+    int ret = 0;
+    BIO *bin = nullptr;
+    size_t num_extensions = 0;
+
+    if (ctx == nullptr || file == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 881, "SSL_CTX_use_serverinfo_file"),          ERR_set_error)((20), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto end;
+    }
+
+    bin = BIO_new(BIO_s_file());
+    if (bin == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 887, "SSL_CTX_use_serverinfo_file"),          ERR_set_error)((20), ((7         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+    if ((int)BIO_ctrl(bin, 108, 0x01 | 0x02, (char *)(file)) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 891, "SSL_CTX_use_serverinfo_file"),          ERR_set_error)((20), ((2         | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+
+    for (num_extensions = 0;; num_extensions++) {
+        unsigned int version;
+        size_t append_length;
+
+        if (PEM_read_bio(bin, &name, &header, &extension, &extension_length)
+            == 0) {
+            /*
+             * There must be at least one extension in this file
+             */
+            if (num_extensions == 0) {
+                (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 905, "SSL_CTX_use_serverinfo_file"),          ERR_set_error)((20), (389), nullptr);
+                goto end;
+            } else /* End of file, we're done */
+                break;
+        }
+        /* Check that PEM name starts with "BEGIN SERVERINFO FOR " */
+        name_len = strlen(name);
+        if (name_len < sizeof("SERVERINFO FOR ") - 1) {
+            (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 913, "SSL_CTX_use_serverinfo_file"),          ERR_set_error)((20), (392), nullptr);
+            goto end;
+        }
+        if ((strncmp(name, "SERVERINFO FOR " "", sizeof("SERVERINFO FOR ") - 1) == 0)) {
+            version = 1;
+        } else {
+            if (name_len < sizeof("SERVERINFOV2 FOR ") - 1) {
+                (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 920, "SSL_CTX_use_serverinfo_file"),          ERR_set_error)((20), (392), nullptr);
+                goto end;
+            }
+            if (!(strncmp(name, "SERVERINFOV2 FOR " "", sizeof("SERVERINFOV2 FOR ") - 1) == 0)) {
+                (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 924, "SSL_CTX_use_serverinfo_file"),          ERR_set_error)((20), (391), nullptr);
+                goto end;
+            }
+            version = 2;
+        }
+        /*
+         * Check that the decoded PEM data is plausible (valid length field)
+         */
+        if (version == 1) {
+            /* 4 byte header: 2 bytes type, 2 bytes len */
+            if (extension_length < 4
+                || (extension[2] << 8) + extension[3]
+                    != extension_length - 4) {
+                (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 937, "SSL_CTX_use_serverinfo_file"),          ERR_set_error)((20), (390), nullptr);
+                goto end;
+            }
+        } else {
+            /* 8 byte header: 4 bytes context, 2 bytes type, 2 bytes len */
+            if (extension_length < 8
+                || (extension[6] << 8) + extension[7]
+                    != extension_length - 8) {
+                (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 945, "SSL_CTX_use_serverinfo_file"),          ERR_set_error)((20), (390), nullptr);
+                goto end;
+            }
+        }
+        /* Append the decoded extension to the serverinfo buffer */
+        append_length = extension_append_length(version, extension_length);
+        tmp = (unsigned char*)CRYPTO_realloc(serverinfo, serverinfo_length + append_length, "ssl_rsa.c", 951);
+        if (tmp == nullptr)
+            goto end;
+        serverinfo = tmp;
+        extension_append(version, extension, extension_length,
+            serverinfo + serverinfo_length);
+        serverinfo_length += append_length;
+
+        CRYPTO_free(name, "ssl_rsa.c", 959);
+        name = nullptr;
+        CRYPTO_free(header, "ssl_rsa.c", 961);
+        header = nullptr;
+        CRYPTO_free(extension, "ssl_rsa.c", 963);
+        extension = nullptr;
+    }
+
+    ret = SSL_CTX_use_serverinfo_ex(ctx, 2, serverinfo,
+        serverinfo_length);
+end:
+    /* SSL_CTX_use_serverinfo makes a local copy of the serverinfo. */
+    CRYPTO_free(name, "ssl_rsa.c", 971);
+    CRYPTO_free(header, "ssl_rsa.c", 972);
+    CRYPTO_free(extension, "ssl_rsa.c", 973);
+    CRYPTO_free(serverinfo, "ssl_rsa.c", 974);
+    BIO_free(bin);
+    return ret;
+}
+
+private int ssl_set_cert_and_key(SSL *ssl, SSL_CTX *ctx, X509 *x509, EVP_PKEY *privatekey,
+    struct stack_st_X509 *chain, int override)
+{
+    int ret = 0;
+    size_t i;
+    int j;
+    int rv;
+    CERT *c;
+    struct stack_st_X509 *dup_chain = nullptr;
+    EVP_PKEY *pubkey = nullptr;
+    SSL_CONNECTION *sc = nullptr;
+
+    if (ctx == nullptr && (sc = ((ssl) == nullptr ? nullptr : ((ssl)->type == 0 ? ( SSL_CONNECTION *)(ssl) : (((((ssl)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(ssl)) : nullptr)))) == nullptr)
+        return 0;
+
+    c = sc != nullptr ? sc->cert : ctx->cert;
+    /* Do all security checks before anything else */
+    rv = ssl_security_cert(sc, ctx, x509, 1);
+    if (rv != 1) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 998, "ssl_set_cert_and_key"),          ERR_set_error)((20), (rv), nullptr);
+        goto out;
+    }
+    for (j = 0; j < OPENSSL_sk_num(ossl_check_const_X509_sk_type(chain)); j++) {
+        rv = ssl_security_cert(sc, ctx, ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(chain), (j))), 0);
+        if (rv != 1) {
+            (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 1004, "ssl_set_cert_and_key"),          ERR_set_error)((20), (rv), nullptr);
+            goto out;
+        }
+    }
+
+    pubkey = X509_get_pubkey(x509); /* bumps reference */
+    if (pubkey == nullptr)
+        goto out;
+    if (privatekey == nullptr) {
+        privatekey = pubkey;
+    } else {
+        /* For RSA, which has no parameters, missing returns 0 */
+        if (EVP_PKEY_missing_parameters(privatekey)) {
+            if (EVP_PKEY_missing_parameters(pubkey)) {
+                /* nobody has parameters? - error */
+                (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 1019, "ssl_set_cert_and_key"),          ERR_set_error)((20), (290), nullptr);
+                goto out;
+            } else {
+                /* copy to privatekey from pubkey */
+                if (!EVP_PKEY_copy_parameters(privatekey, pubkey)) {
+                    (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 1024, "ssl_set_cert_and_key"),          ERR_set_error)((20), (296), nullptr);
+                    goto out;
+                }
+            }
+        } else if (EVP_PKEY_missing_parameters(pubkey)) {
+            /* copy to pubkey from privatekey */
+            if (!EVP_PKEY_copy_parameters(pubkey, privatekey)) {
+                (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 1031, "ssl_set_cert_and_key"),          ERR_set_error)((20), (296), nullptr);
+                goto out;
+            }
+        } /* else both have parameters */
+
+        /* check that key <-> cert match */
+        if (EVP_PKEY_eq(pubkey, privatekey) != 1) {
+            (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 1038, "ssl_set_cert_and_key"),          ERR_set_error)((20), (288), nullptr);
+            goto out;
+        }
+    }
+    if (ssl_cert_lookup_by_pkey(pubkey, &i,
+            sc != nullptr ? ((sc)->ssl.ctx) : ctx)
+        == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 1045, "ssl_set_cert_and_key"),          ERR_set_error)((20), (247), nullptr);
+        goto out;
+    }
+
+    if (!override && (c->pkeys[i].x509 != nullptr || c->pkeys[i].privatekey != nullptr || c->pkeys[i].chain != nullptr)) {
+        /* No override, and something already there */
+        (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 1051, "ssl_set_cert_and_key"),          ERR_set_error)((20), (289), nullptr);
+        goto out;
+    }
+
+    if (chain != nullptr) {
+        dup_chain = X509_chain_up_ref(chain);
+        if (dup_chain == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("ssl_rsa.c", 1058, "ssl_set_cert_and_key"),          ERR_set_error)((20), ((11          | (0x2 << 18L))), nullptr);
+            goto out;
+        }
+    }
+
+    if (!X509_up_ref(x509)) {
+        OSSL_STACK_OF_X509_free(dup_chain);
+        goto out;
+    }
+
+    if (!EVP_PKEY_up_ref(privatekey)) {
+        OSSL_STACK_OF_X509_free(dup_chain);
+        X509_free(x509);
+        goto out;
+    }
+
+    OSSL_STACK_OF_X509_free(c->pkeys[i].chain);
+    c->pkeys[i].chain = dup_chain;
+
+    X509_free(c->pkeys[i].x509);
+    c->pkeys[i].x509 = x509;
+
+    EVP_PKEY_free(c->pkeys[i].privatekey);
+    c->pkeys[i].privatekey = privatekey;
+
+    c->key = &(c->pkeys[i]);
+
+    ret = 1;
+out:
+    EVP_PKEY_free(pubkey);
+    return ret;
+}
+
+extern "C" int SSL_use_cert_and_key(SSL *ssl, X509 *x509, EVP_PKEY *privatekey,
+               struct stack_st_X509 *chain, int override)
+{
+    return ssl_set_cert_and_key(ssl, nullptr, x509, privatekey, chain, override);
+}
+
+extern "C" int SSL_CTX_use_cert_and_key(SSL_CTX *ctx, X509 *x509, EVP_PKEY *privatekey,
+               struct stack_st_X509 *chain, int override)
+{
+    return ssl_set_cert_and_key(nullptr, ctx, x509, privatekey, chain, override);
+}

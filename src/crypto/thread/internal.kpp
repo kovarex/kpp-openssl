@@ -1,0 +1,123 @@
+/*
+ * Copyright 2019-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private inline uint64_t _ossl_get_avail_threads(OSSL_LIB_CTX_THREADS *tdata)
+{
+    /* assumes that tdata->lock is taken */
+    return tdata->max_threads - tdata->active_threads;
+}
+
+extern "C" uint64_t ossl_get_avail_threads(OSSL_LIB_CTX *ctx)
+{
+    uint64_t retval = 0;
+    OSSL_LIB_CTX_THREADS *tdata = (OSSL_LIB_CTX_THREADS*)ossl_lib_ctx_get_data(ctx, 19);;
+
+    if (tdata == nullptr)
+        return retval;
+
+    ossl_crypto_mutex_lock(tdata->lock);
+    retval = _ossl_get_avail_threads(tdata);
+    ossl_crypto_mutex_unlock(tdata->lock);
+
+    return retval;
+}
+
+extern "C" void *ossl_crypto_thread_start(OSSL_LIB_CTX *ctx, CRYPTO_THREAD_ROUTINE start,
+    void *data)
+{
+    CRYPTO_THREAD *thread;
+    OSSL_LIB_CTX_THREADS *tdata = (OSSL_LIB_CTX_THREADS*)ossl_lib_ctx_get_data(ctx, 19);;
+
+    if (tdata == nullptr)
+        return nullptr;
+
+    ossl_crypto_mutex_lock(tdata->lock);
+    if (tdata == nullptr || tdata->max_threads == 0) {
+        ossl_crypto_mutex_unlock(tdata->lock);
+        return nullptr;
+    }
+
+    while (_ossl_get_avail_threads(tdata) == 0)
+        ossl_crypto_condvar_wait(tdata->cond_finished, tdata->lock);
+    tdata->active_threads++;
+    ossl_crypto_mutex_unlock(tdata->lock);
+
+    thread = ossl_crypto_thread_native_start(start, data, 1);
+    if (thread == nullptr) {
+        ossl_crypto_mutex_lock(tdata->lock);
+        tdata->active_threads--;
+        ossl_crypto_mutex_unlock(tdata->lock);
+        goto fail;
+    }
+    thread->ctx = ctx;
+
+fail:
+    return (void *)thread;
+}
+
+extern "C" int ossl_crypto_thread_join(void *vhandle, CRYPTO_THREAD_RETVAL *retval)
+{
+    CRYPTO_THREAD *handle = (CRYPTO_THREAD*)vhandle;
+    OSSL_LIB_CTX_THREADS *tdata;
+
+    if (vhandle == nullptr)
+        return 0;
+
+    tdata = (OSSL_LIB_CTX_THREADS*)ossl_lib_ctx_get_data(handle->ctx, 19);;
+    if (tdata == nullptr)
+        return 0;
+
+    if (ossl_crypto_thread_native_join(handle, retval) == 0)
+        return 0;
+
+    ossl_crypto_mutex_lock(tdata->lock);
+    tdata->active_threads--;
+    ossl_crypto_condvar_signal(tdata->cond_finished);
+    ossl_crypto_mutex_unlock(tdata->lock);
+    return 1;
+}
+
+extern "C" int ossl_crypto_thread_clean(void *vhandle)
+{
+    CRYPTO_THREAD *handle = (CRYPTO_THREAD*)vhandle;
+
+    return ossl_crypto_thread_native_clean(handle);
+}
+
+extern "C" void *ossl_threads_ctx_new([[maybe_unused]] OSSL_LIB_CTX *ctx)
+{
+    struct openssl_threads_st *t = (openssl_threads_st*)CRYPTO_zalloc(sizeof(*t), "internal.c", 129);
+
+    if (t == nullptr)
+        return nullptr;
+
+    t->lock = ossl_crypto_mutex_new();
+    t->cond_finished = ossl_crypto_condvar_new();
+
+    if (t->lock == nullptr || t->cond_finished == nullptr)
+        goto fail;
+
+    return t;
+
+fail:
+    ossl_threads_ctx_free((void *)t);
+    return nullptr;
+}
+
+extern "C" void ossl_threads_ctx_free(void *vdata)
+{
+    OSSL_LIB_CTX_THREADS *t = (OSSL_LIB_CTX_THREADS *)vdata;
+
+    if (t == nullptr)
+        return;
+
+    ossl_crypto_mutex_free(&t->lock);
+    ossl_crypto_condvar_free(&t->cond_finished);
+    CRYPTO_free(t, "internal.c", 156);
+}

@@ -1,0 +1,170 @@
+/*
+ * Copyright 2018-2021 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright (c) 2018-2019, Oracle and/or its affiliates.  All rights reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" EVP_KDF_CTX *EVP_KDF_CTX_new(EVP_KDF *kdf)
+{
+    EVP_KDF_CTX *ctx = nullptr;
+
+    if (kdf == nullptr)
+        return nullptr;
+
+    ctx = (EVP_KDF_CTX*)CRYPTO_zalloc(sizeof(EVP_KDF_CTX), "kdf_lib.c", 30);
+    if (ctx == nullptr
+        || (ctx->algctx = kdf->newctx(ossl_provider_ctx(kdf->prov))) == nullptr
+        || !EVP_KDF_up_ref(kdf)) {
+        (ERR_new(),                                                           ERR_set_debug("kdf_lib.c", 34, "EVP_KDF_CTX_new"),          ERR_set_error)((6), ((6         | (0x2 << 18L))), nullptr);
+        if (ctx != nullptr)
+            kdf->freectx(ctx->algctx);
+        CRYPTO_free(ctx, "kdf_lib.c", 37);
+        ctx = nullptr;
+    } else {
+        ctx->meth = kdf;
+    }
+    return ctx;
+}
+
+extern "C" void EVP_KDF_CTX_free(EVP_KDF_CTX *ctx)
+{
+    if (ctx == nullptr)
+        return;
+    ctx->meth->freectx(ctx->algctx);
+    ctx->algctx = nullptr;
+    EVP_KDF_free(ctx->meth);
+    CRYPTO_free(ctx, "kdf_lib.c", 52);
+}
+
+extern "C" EVP_KDF_CTX *EVP_KDF_CTX_dup(const EVP_KDF_CTX *src)
+{
+    EVP_KDF_CTX *dst;
+
+    if (src == nullptr || src->algctx == nullptr || src->meth->dupctx == nullptr)
+        return nullptr;
+
+    dst = (EVP_KDF_CTX*)CRYPTO_malloc(sizeof(*dst), "kdf_lib.c", 62);
+    if (dst == nullptr)
+        return nullptr;
+
+    memcpy(dst, src, sizeof(*dst));
+    if (!EVP_KDF_up_ref(dst->meth)) {
+        (ERR_new(),                                                           ERR_set_debug("kdf_lib.c", 68, "EVP_KDF_CTX_dup"),          ERR_set_error)((6), ((6         | (0x2 << 18L))), nullptr);
+        CRYPTO_free(dst, "kdf_lib.c", 69);
+        return nullptr;
+    }
+
+    dst->algctx = src->meth->dupctx(src->algctx);
+    if (dst->algctx == nullptr) {
+        EVP_KDF_CTX_free(dst);
+        return nullptr;
+    }
+    return dst;
+}
+
+extern "C" int evp_kdf_get_number(const EVP_KDF *kdf)
+{
+    return kdf->name_id;
+}
+
+extern "C" const char *EVP_KDF_get0_name(const EVP_KDF *kdf)
+{
+    return kdf->type_name;
+}
+
+extern "C" const char *EVP_KDF_get0_description(const EVP_KDF *kdf)
+{
+    return kdf->description;
+}
+
+extern "C" int EVP_KDF_is_a(const EVP_KDF *kdf, const char *name)
+{
+    return kdf != nullptr && evp_is_a(kdf->prov, kdf->name_id, nullptr, name);
+}
+
+extern "C" const OSSL_PROVIDER *EVP_KDF_get0_provider(const EVP_KDF *kdf)
+{
+    return kdf->prov;
+}
+
+extern "C" const EVP_KDF *EVP_KDF_CTX_kdf(EVP_KDF_CTX *ctx)
+{
+    return ctx->meth;
+}
+
+extern "C" void EVP_KDF_CTX_reset(EVP_KDF_CTX *ctx)
+{
+    if (ctx == nullptr)
+        return;
+
+    if (ctx->meth->reset != nullptr)
+        ctx->meth->reset(ctx->algctx);
+}
+
+extern "C" size_t EVP_KDF_CTX_get_kdf_size(EVP_KDF_CTX *ctx)
+{
+    OSSL_PARAM params[2] = { { nullptr, 0, nullptr, 0, 0 }, { nullptr, 0, nullptr, 0, 0 } };
+    size_t s = 0;
+
+    if (ctx == nullptr)
+        return 0;
+
+    *params = OSSL_PARAM_construct_size_t("size", &s);
+    if (ctx->meth->get_ctx_params != nullptr
+        && ctx->meth->get_ctx_params(ctx->algctx, params))
+        return s;
+    if (ctx->meth->get_params != nullptr
+        && ctx->meth->get_params(params))
+        return s;
+    return 0;
+}
+
+extern "C" int EVP_KDF_derive(EVP_KDF_CTX *ctx, unsigned char *key, size_t keylen,
+               const OSSL_PARAM *params)
+{
+    if (ctx == nullptr)
+        return 0;
+
+    return ctx->meth->derive(ctx->algctx, key, keylen, params);
+}
+
+/*
+ * The {get,set}_params functions return 1 if there is no corresponding
+ * function in the implementation.  This is the same as if there was one,
+ * but it didn't recognise any of the given params, i.e. nothing in the
+ * bag of parameters was useful.
+ */
+extern "C" int EVP_KDF_get_params(EVP_KDF *kdf, OSSL_PARAM *params)
+{
+    if (kdf->get_params != nullptr)
+        return kdf->get_params(params);
+    return 1;
+}
+
+extern "C" int EVP_KDF_CTX_get_params(EVP_KDF_CTX *ctx, OSSL_PARAM *params)
+{
+    if (ctx->meth->get_ctx_params != nullptr)
+        return ctx->meth->get_ctx_params(ctx->algctx, params);
+    return 1;
+}
+
+extern "C" int EVP_KDF_CTX_set_params(EVP_KDF_CTX *ctx, const OSSL_PARAM *params)
+{
+    if (ctx->meth->set_ctx_params != nullptr)
+        return ctx->meth->set_ctx_params(ctx->algctx, params);
+    return 1;
+}
+
+extern "C" int EVP_KDF_names_do_all(const EVP_KDF *kdf,
+               void (*fn)(const char *name, void *data),
+               void *data)
+{
+    if (kdf->prov != nullptr)
+        return evp_names_do_all(kdf->prov, kdf->name_id, fn, data);
+
+    return 1;
+}

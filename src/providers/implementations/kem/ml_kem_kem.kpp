@@ -1,0 +1,251 @@
+/*
+ * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private typedef struct {
+    ML_KEM_KEY *key;
+    uint8_t entropy_buf[32];
+    uint8_t *entropy;
+    int op;
+    int test_entropy_used;
+} PROV_ML_KEM_CTX;
+
+private void *ml_kem_newctx([[maybe_unused]] void *provctx)
+{
+    PROV_ML_KEM_CTX *ctx;
+
+    if ((ctx = (PROV_ML_KEM_CTX*)CRYPTO_malloc(sizeof(*ctx), "ml_kem_kem.c", 45)) == nullptr)
+        return nullptr;
+
+    ctx->key = nullptr;
+    ctx->entropy = nullptr;
+    ctx->op = 0;
+    ctx->test_entropy_used = 0;
+    return ctx;
+}
+
+private void ml_kem_freectx(void *vctx)
+{
+    PROV_ML_KEM_CTX *ctx = (PROV_ML_KEM_CTX*)vctx;
+
+    if (ctx->entropy != nullptr)
+        OPENSSL_cleanse(ctx->entropy, 32);
+    CRYPTO_free(ctx, "ml_kem_kem.c", 61);
+}
+
+private int ml_kem_init(void *vctx, int op, void *key,
+    const OSSL_PARAM *params)
+{
+    PROV_ML_KEM_CTX *ctx = (PROV_ML_KEM_CTX*)vctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+    ctx->key = (ML_KEM_KEY*)key;
+    ctx->op = op;
+    ctx->test_entropy_used = 0;
+    return ml_kem_set_ctx_params(vctx, params);
+}
+
+private int ml_kem_encapsulate_init(void *vctx, void *vkey,
+    const OSSL_PARAM *params)
+{
+    ML_KEM_KEY *key = (ML_KEM_KEY*)vkey;
+
+    if (!((key)->t != nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem_kem.c", 95, "ml_kem_encapsulate_init"),          ERR_set_error)((57), (128), nullptr);
+        return 0;
+    }
+    return ml_kem_init(vctx, (1 << 12), key, params);
+}
+
+private int ml_kem_decapsulate_init(void *vctx, void *vkey,
+    const OSSL_PARAM *params)
+{
+    ML_KEM_KEY *key = (ML_KEM_KEY*)vkey;
+
+    if (!((key)->s != nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem_kem.c", 107, "ml_kem_decapsulate_init"),          ERR_set_error)((57), (128), nullptr);
+        return 0;
+    }
+    return ml_kem_init(vctx, (1 << 13), key, params);
+}
+
+private int ml_kem_set_ctx_params(void *vctx, const OSSL_PARAM *params)
+{
+    PROV_ML_KEM_CTX *ctx = (PROV_ML_KEM_CTX*)vctx;
+    const OSSL_PARAM *p;
+
+    if (ctx == nullptr)
+        return 0;
+
+    if (ctx->op == (1 << 13) && ctx->entropy != nullptr) {
+        /* Decapsulation is deterministic */
+        OPENSSL_cleanse(ctx->entropy, 32);
+        ctx->entropy = nullptr;
+    }
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    /* Encapsulation ephemeral input key material "ikmE" */
+    if (ctx->op == (1 << 12)
+        && (p = OSSL_PARAM_locate_const(params, "ikme")) != nullptr) {
+        size_t len = 32;
+
+        ctx->entropy = ctx->entropy_buf;
+        if (OSSL_PARAM_get_octet_string(p, (void **)&ctx->entropy,
+                len, &len)
+            && len == 32) {
+            ctx->test_entropy_used = 1;
+            return 1;
+        }
+
+        /* Possibly, but much less likely wrong type */
+        (ERR_new(),                                                           ERR_set_debug("ml_kem_kem.c", 144, "ml_kem_set_ctx_params"),          ERR_set_error)((57), (154), nullptr);
+        OPENSSL_cleanse((void *)ctx->entropy_buf, sizeof(ctx->entropy_buf));
+        ctx->entropy = nullptr;
+        return 0;
+    }
+
+    return 1;
+}
+
+private const OSSL_PARAM *ml_kem_settable_ctx_params( [[maybe_unused]] void *vctx,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM params[] = {
+        { (("ikme")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+
+    return params;
+}
+
+private int ml_kem_encapsulate(void *vctx, unsigned char *ctext, size_t *clen,
+    unsigned char *shsec, size_t *slen)
+{
+    PROV_ML_KEM_CTX *ctx = (PROV_ML_KEM_CTX*)vctx;
+    ML_KEM_KEY *key = ctx->key;
+    const ML_KEM_VINFO *v;
+    size_t encap_clen;
+    size_t encap_slen;
+    int ret = 0;
+
+    if (!((key)->t != nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem_kem.c", 175, "ml_kem_encapsulate"),          ERR_set_error)((57), (128), nullptr);
+        goto end;
+    }
+    v = ((key)->vinfo);
+    encap_clen = v->ctext_bytes;
+    encap_slen = 32;
+
+    if (ctext == nullptr) {
+        if (clen == nullptr && slen == nullptr)
+            return 0;
+        if (clen != nullptr)
+            *clen = encap_clen;
+        if (slen != nullptr)
+            *slen = encap_slen;
+        return 1;
+    }
+    if (shsec == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem_kem.c", 192, "ml_kem_encapsulate"),          ERR_set_error)(57, 248,
+            "NULL shared-secret buffer");
+        goto end;
+    }
+
+    if (clen == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem_kem.c", 198, "ml_kem_encapsulate"),          ERR_set_error)(57, 247,
+            "null ciphertext input/output length pointer");
+        goto end;
+    } else if (*clen < encap_clen) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem_kem.c", 202, "ml_kem_encapsulate"),          ERR_set_error)(57, 106,
+            "ciphertext buffer too small");
+        goto end;
+    } else {
+        *clen = encap_clen;
+    }
+
+    if (slen == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem_kem.c", 210, "ml_kem_encapsulate"),          ERR_set_error)(57, 247,
+            "null shared secret input/output length pointer");
+        goto end;
+    } else if (*slen < encap_slen) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem_kem.c", 214, "ml_kem_encapsulate"),          ERR_set_error)(57, 106,
+            "shared-secret buffer too small");
+        goto end;
+    } else {
+        *slen = encap_slen;
+    }
+
+    if (ctx->entropy != nullptr)
+        ret = ossl_ml_kem_encap_seed(ctext, encap_clen, shsec, encap_slen,
+            ctx->entropy, 32, key);
+    else
+        ret = ossl_ml_kem_encap_rand(ctext, encap_clen, shsec, encap_slen, key);
+
+end:
+    /*
+     * One shot entropy, each encapsulate call must either provide a new
+     * "ikmE", or else will use a random value.  If a caller sets an explicit
+     * ikmE once for testing, and later performs multiple encapsulations
+     * without again calling encapsulate_init(), these should not share the
+     * original entropy.
+     */
+    if (ctx->entropy != nullptr) {
+        OPENSSL_cleanse(ctx->entropy, 32);
+        ctx->entropy = nullptr;
+    }
+    return ret;
+}
+
+private int ml_kem_decapsulate(void *vctx, uint8_t *shsec, size_t *slen,
+    const uint8_t *ctext, size_t clen)
+{
+    PROV_ML_KEM_CTX *ctx = (PROV_ML_KEM_CTX*)vctx;
+    ML_KEM_KEY *key = ctx->key;
+    size_t decap_slen = 32;
+
+    if (!((key)->s != nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem_kem.c", 250, "ml_kem_decapsulate"),          ERR_set_error)((57), (128), nullptr);
+        return 0;
+    }
+
+    if (shsec == nullptr) {
+        if (slen == nullptr)
+            return 0;
+        *slen = 32;
+        return 1;
+    }
+
+    /* For now tolerate newly-deprecated NULL length pointers. */
+    if (slen == nullptr) {
+        slen = &decap_slen;
+    } else if (*slen < decap_slen) {
+        (ERR_new(),                                                           ERR_set_debug("ml_kem_kem.c", 265, "ml_kem_decapsulate"),          ERR_set_error)(57, 106,
+            "shared-secret buffer too small");
+        return 0;
+    } else {
+        *slen = decap_slen;
+    }
+
+    /* ML-KEM decap handles incorrect ciphertext lengths internally */
+    return ossl_ml_kem_decap(shsec, decap_slen, ctext, clen, key);
+}
+
+extern "C" const OSSL_DISPATCH ossl_ml_kem_asym_kem_functions[] = {
+    { 1, (OSSL_FUNC)ml_kem_newctx },
+    { 2, (OSSL_FUNC)ml_kem_encapsulate_init },
+    { 3, (OSSL_FUNC)ml_kem_encapsulate },
+    { 4, (OSSL_FUNC)ml_kem_decapsulate_init },
+    { 5, (OSSL_FUNC)ml_kem_decapsulate },
+    { 6, (OSSL_FUNC)ml_kem_freectx },
+    { 10, (OSSL_FUNC)ml_kem_set_ctx_params },
+    { 11, (OSSL_FUNC)ml_kem_settable_ctx_params },
+    { 0, nullptr }
+           };

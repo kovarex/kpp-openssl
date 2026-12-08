@@ -1,0 +1,290 @@
+/*
+ * Copyright 2019-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Available in cipher_fips.c, and compiled with different values depending
+ * on we're in the FIPS module or not.
+ */
+extern const int ossl_aes_xts_allow_insecure_decrypt;
+
+typedef void(*OSSL_xts_stream_fn) (const unsigned char *in, unsigned char *out, size_t len, const AES_KEY *key1, const AES_KEY *key2, const unsigned char *iv)
+
+;
+
+typedef struct prov_aes_xts_ctx_st {
+    PROV_CIPHER_CTX base; /* Must be first */
+
+    union {
+        double align;                  ossl_uintmax_t align_int;      void *align_ptr;
+        AES_KEY ks;
+    } ks1, ks2; /* AES key schedules to use */
+
+    XTS128_CONTEXT xts;
+    OSSL_xts_stream_fn stream;
+
+    /* Platform specific data */
+    union {
+        int dummy;
+    } plat;
+} PROV_AES_XTS_CTX;
+
+/*
+ * Copyright 2019-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * AES low level APIs are deprecated for public use, but still ok for internal
+ * use where we're using them to implement the higher level EVP interface, as is
+ * the case here.
+ */
+
+private const auto AES_XTS_FLAGS = 0x0002;
+private const auto AES_XTS_IV_BITS = 128;
+private const auto AES_XTS_BLOCK_BITS = 8;
+
+/* forward declarations */
+
+/*
+ * Verify that the two keys are different.
+ *
+ * This addresses the vulnerability described in Rogaway's
+ * September 2004 paper:
+ *
+ *      "Efficient Instantiations of Tweakable Blockciphers and
+ *       Refinements to Modes OCB and PMAC".
+ *      (http://web.cs.ucdavis.edu/~rogaway/papers/offsets.pdf)
+ *
+ * FIPS 140-2 IG A.9 XTS-AES Key Generation Requirements states
+ * that:
+ *      "The check for Key_1 != Key_2 shall be done at any place
+ *       BEFORE using the keys in the XTS-AES algorithm to process
+ *       data with them."
+ */
+private int aes_xts_check_keys_differ(const unsigned char *key, size_t bytes,
+    int enc)
+{
+    if ((!ossl_aes_xts_allow_insecure_decrypt || enc)
+        && CRYPTO_memcmp(key, key + bytes, bytes) == 0) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_xts.c", 59, "aes_xts_check_keys_differ"),          ERR_set_error)((57), (149), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+/*-
+ * Provider dispatch functions
+ */
+private int aes_xts_init(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params, int enc)
+{
+    PROV_AES_XTS_CTX *xctx = (PROV_AES_XTS_CTX *)vctx;
+    PROV_CIPHER_CTX *ctx = &xctx->base;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    ctx->enc = enc;
+
+    if (iv != nullptr) {
+        if (!ossl_cipher_generic_initiv((PROV_CIPHER_CTX*)vctx, iv, ivlen))
+            return 0;
+    }
+    if (key != nullptr) {
+        if (keylen != ctx->keylen) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_xts.c", 90, "aes_xts_init"),          ERR_set_error)((57), (105), nullptr);
+            return 0;
+        }
+        if (!aes_xts_check_keys_differ(key, keylen / 2, enc))
+            return 0;
+        if (!ctx->hw->init(ctx, key, keylen))
+            return 0;
+    }
+    return aes_xts_set_ctx_params(ctx, params);
+}
+
+private int aes_xts_einit(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params) { return aes_xts_init(vctx, key, keylen, iv, ivlen, params, 1); }
+
+private int aes_xts_dinit(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params) { return aes_xts_init(vctx, key, keylen, iv, ivlen, params, 0); }
+
+private void *aes_xts_newctx([[maybe_unused]] void *provctx, unsigned int mode, uint64_t flags,
+    size_t kbits, size_t blkbits, size_t ivbits)
+{
+    PROV_AES_XTS_CTX *ctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    ctx = (PROV_AES_XTS_CTX*)CRYPTO_zalloc(sizeof(*ctx), "cipher_aes_xts.c", 131);
+    if (ctx != nullptr) {
+        ossl_cipher_generic_initkey(&ctx->base, kbits, blkbits, ivbits, mode,
+            flags, ossl_prov_cipher_hw_aes_xts(kbits),
+            nullptr);
+    }
+    return ctx;
+}
+
+private void aes_xts_freectx(void *vctx)
+{
+    PROV_AES_XTS_CTX *ctx = (PROV_AES_XTS_CTX *)vctx;
+
+    ossl_cipher_generic_reset_ctx((PROV_CIPHER_CTX *)vctx);
+    CRYPTO_clear_free(ctx, sizeof(*ctx), "cipher_aes_xts.c", 145);
+}
+
+private void *aes_xts_dupctx(void *vctx)
+{
+    PROV_AES_XTS_CTX *in = (PROV_AES_XTS_CTX *)vctx;
+    PROV_AES_XTS_CTX *ret = nullptr;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    if (in->xts.key1 != nullptr) {
+        if (in->xts.key1 != &in->ks1)
+            return nullptr;
+    }
+    if (in->xts.key2 != nullptr) {
+        if (in->xts.key2 != &in->ks2)
+            return nullptr;
+    }
+    ret = (PROV_AES_XTS_CTX*)CRYPTO_malloc(sizeof(*ret), "cipher_aes_xts.c", 169);
+    if (ret == nullptr)
+        return nullptr;
+    in->base.hw->copyctx(&ret->base, &in->base);
+    return ret;
+}
+
+private int aes_xts_cipher(void *vctx, unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize, const unsigned char *in, size_t inl)
+{
+    PROV_AES_XTS_CTX *ctx = (PROV_AES_XTS_CTX *)vctx;
+
+    if (!ossl_prov_is_running()
+        || ctx->xts.key1 == nullptr
+        || ctx->xts.key2 == nullptr
+        || !ctx->base.iv_set
+        || out == nullptr
+        || in == nullptr
+        || inl < 16)
+        return 0;
+
+    /*
+     * Impose a limit of 2^20 blocks per data unit as specified by
+     * IEEE Std 1619-2018.  The earlier and obsolete IEEE Std 1619-2007
+     * indicated that this was a SHOULD NOT rather than a MUST NOT.
+     * NIST SP 800-38E mandates the same limit.
+     */
+    if (inl > (1 << 20) * 16) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_xts.c", 202, "aes_xts_cipher"),          ERR_set_error)((57), (148), nullptr);
+        return 0;
+    }
+
+    if (ctx->stream != nullptr)
+        (*ctx->stream)(in, out, inl, (const AES_KEY*)ctx->xts.key1, (const AES_KEY*)ctx->xts.key2, ctx->base.iv);
+    else if (CRYPTO_xts128_encrypt(&ctx->xts, ctx->base.iv, in, out, inl,
+                 ctx->base.enc))
+        return 0;
+
+    *outl = inl;
+    return 1;
+}
+
+private int aes_xts_stream_update(void *vctx, unsigned char *out, size_t *outl,
+    size_t outsize, const unsigned char *in,
+    size_t inl)
+{
+    PROV_AES_XTS_CTX *ctx = (PROV_AES_XTS_CTX *)vctx;
+
+    if (outsize < inl) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_xts.c", 223, "aes_xts_stream_update"),          ERR_set_error)((57), (106), nullptr);
+        return 0;
+    }
+
+    if (!aes_xts_cipher(ctx, out, outl, outsize, in, inl)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_xts.c", 228, "aes_xts_stream_update"),          ERR_set_error)((57), (102), nullptr);
+        return 0;
+    }
+
+    return 1;
+}
+
+private int aes_xts_stream_final([[maybe_unused]] void *vctx, [[maybe_unused]] unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize)
+{
+    if (!ossl_prov_is_running())
+        return 0;
+    *outl = 0;
+    return 1;
+}
+
+private const OSSL_PARAM aes_xts_known_settable_ctx_params[] = {
+    { (("keylen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *aes_xts_settable_ctx_params( [[maybe_unused]] void *cctx,
+     [[maybe_unused]] void *provctx) { return aes_xts_known_settable_ctx_params; }
+
+private int aes_xts_set_ctx_params(void *vctx, const OSSL_PARAM *params)
+{
+    PROV_CIPHER_CTX *ctx = (PROV_CIPHER_CTX *)vctx;
+    const OSSL_PARAM *p;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    p = OSSL_PARAM_locate_const(params, "keylen");
+    if (p != nullptr) {
+        size_t keylen;
+
+        if (!OSSL_PARAM_get_size_t(p, &keylen)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_xts.c", 268, "aes_xts_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        /* The key length can not be modified for xts mode */
+        if (keylen != ctx->keylen)
+            return 0;
+    }
+
+    return 1;
+}
+
+private int aes_256_xts_get_params(OSSL_PARAM *params)
+{
+  return ossl_cipher_generic_get_params(params, 0x10001, AES_XTS_FLAGS, 2 * 256, AES_XTS_BLOCK_BITS, AES_XTS_IV_BITS);
+}
+
+private void *aes_256_xts_newctx(void *provctx)
+{
+  return aes_xts_newctx(provctx, 0x10001, AES_XTS_FLAGS, 2 * 256, AES_XTS_BLOCK_BITS, AES_XTS_IV_BITS);
+}
+
+extern "C" const OSSL_DISPATCH ossl_aes256xts_functions[] = { { 1, (void (*)(void))aes_256_xts_newctx }, { 2, (void (*)(void))aes_xts_einit }, { 3, (void (*)(void))aes_xts_dinit }, { 4, (void (*)(void))aes_xts_stream_update }, { 5, (void (*)(void))aes_xts_stream_final }, { 6, (void (*)(void))aes_xts_cipher }, { 7, (void (*)(void))aes_xts_freectx }, { 8, (void (*)(void))aes_xts_dupctx }, { 9, (void (*)(void))aes_256_xts_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 11, (void (*)(void))aes_xts_set_ctx_params }, { 14, (void (*)(void))aes_xts_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_128_xts_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10001, AES_XTS_FLAGS, 2 * 128, AES_XTS_BLOCK_BITS, AES_XTS_IV_BITS);
+ }
+
+ private void *aes_128_xts_newctx(void *provctx)
+ {
+   return aes_xts_newctx(provctx, 0x10001, AES_XTS_FLAGS, 2 * 128, AES_XTS_BLOCK_BITS, AES_XTS_IV_BITS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_aes128xts_functions[] = { { 1, (void (*)(void))aes_128_xts_newctx }, { 2, (void (*)(void))aes_xts_einit }, { 3, (void (*)(void))aes_xts_dinit }, { 4, (void (*)(void))aes_xts_stream_update }, { 5, (void (*)(void))aes_xts_stream_final }, { 6, (void (*)(void))aes_xts_cipher }, { 7, (void (*)(void))aes_xts_freectx }, { 8, (void (*)(void))aes_xts_dupctx }, { 9, (void (*)(void))aes_128_xts_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 11, (void (*)(void))aes_xts_set_ctx_params }, { 14, (void (*)(void))aes_xts_settable_ctx_params }, { 0, nullptr } };

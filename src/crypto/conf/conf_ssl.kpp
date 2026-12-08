@@ -1,0 +1,172 @@
+/*
+ * Copyright 2015-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * SSL library configuration module placeholder. We load it here but defer
+ * all decisions about its contents to libssl.
+ */
+
+private struct ssl_conf_name_st {
+    /* Name of this set of commands */
+    char *name;
+    /* List of commands */
+    SSL_CONF_CMD *cmds;
+    /* Number of commands */
+    size_t cmd_count;
+};
+
+struct ssl_conf_cmd_st {
+    /* Command */
+    char *cmd;
+    /* Argument */
+    char *arg;
+};
+
+private struct ssl_conf_name_st *ssl_names;
+private size_t ssl_names_count;
+
+private void ssl_module_free([[maybe_unused]] CONF_IMODULE *md)
+{
+    size_t i, j;
+    if (ssl_names == nullptr)
+        return;
+    for (i = 0; i < ssl_names_count; i++) {
+        struct ssl_conf_name_st *tname = ssl_names + i;
+
+        CRYPTO_free(tname->name, "conf_ssl.c", 49);
+        for (j = 0; j < tname->cmd_count; j++) {
+            CRYPTO_free(tname->cmds[j].cmd, "conf_ssl.c", 51);
+            CRYPTO_free(tname->cmds[j].arg, "conf_ssl.c", 52);
+        }
+        CRYPTO_free(tname->cmds, "conf_ssl.c", 54);
+    }
+    CRYPTO_free(ssl_names, "conf_ssl.c", 56);
+    ssl_names = nullptr;
+    ssl_names_count = 0;
+}
+
+private int ssl_module_init(CONF_IMODULE *md, const CONF *cnf)
+{
+    size_t i, j, cnt;
+    int rv = 0;
+    const char *ssl_conf_section;
+    struct stack_st_CONF_VALUE *cmd_lists;
+
+    ssl_conf_section = CONF_imodule_get_value(md);
+    cmd_lists = NCONF_get_section(cnf, ssl_conf_section);
+    if (OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(cmd_lists)) <= 0) {
+        int rcode = cmd_lists == nullptr
+            ? 120
+            : 119;
+
+        (ERR_new(),                                                           ERR_set_debug("conf_ssl.c", 75, "ssl_module_init"),          ERR_set_error)(14, rcode, "section=%s", ssl_conf_section);
+        goto err;
+    }
+    cnt = OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(cmd_lists));
+    ssl_module_free(md);
+    ssl_names = (ssl_conf_name_st*)CRYPTO_zalloc(sizeof(*ssl_names) * cnt, "conf_ssl.c", 80);
+    if (ssl_names == nullptr)
+        goto err;
+    ssl_names_count = cnt;
+    for (i = 0; i < ssl_names_count; i++) {
+        struct ssl_conf_name_st *ssl_name = ssl_names + i;
+        CONF_VALUE *sect = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(cmd_lists), ((int)i)));
+        struct stack_st_CONF_VALUE *cmds = NCONF_get_section(cnf, sect->value);
+
+        if (OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(cmds)) <= 0) {
+            int rcode = cmds == nullptr
+                ? 118
+                : 117;
+
+            (ERR_new(),                                                           ERR_set_debug("conf_ssl.c", 94, "ssl_module_init"),          ERR_set_error)(14, rcode,
+                "name=%s, value=%s", sect->name, sect->value);
+            goto err;
+        }
+        ssl_name->name = CRYPTO_strdup(sect->name, "conf_ssl.c", 98);
+        if (ssl_name->name == nullptr)
+            goto err;
+        cnt = OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(cmds));
+        ssl_name->cmds = (SSL_CONF_CMD*)CRYPTO_zalloc(cnt * sizeof(struct ssl_conf_cmd_st), "conf_ssl.c", 102);
+        if (ssl_name->cmds == nullptr)
+            goto err;
+        ssl_name->cmd_count = cnt;
+        for (j = 0; j < cnt; j++) {
+            const char *name;
+            CONF_VALUE *cmd_conf = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(cmds), ((int)j)));
+            struct ssl_conf_cmd_st *cmd = ssl_name->cmds + j;
+
+            /* Skip any initial dot in name */
+            name = strchr(cmd_conf->name, '.');
+            if (name != nullptr)
+                name++;
+            else
+                name = cmd_conf->name;
+            cmd->cmd = CRYPTO_strdup(name, "conf_ssl.c", 117);
+            cmd->arg = CRYPTO_strdup(cmd_conf->value, "conf_ssl.c", 118);
+            if (cmd->cmd == nullptr || cmd->arg == nullptr)
+                goto err;
+        }
+    }
+    rv = 1;
+err:
+    if (rv == 0)
+        ssl_module_free(md);
+    return rv;
+}
+
+/*
+ * Returns the set of commands with index |idx| previously searched for via
+ * conf_ssl_name_find. Also stores the name of the set of commands in |*name|
+ * and the number of commands in the set in |*cnt|.
+ */
+extern "C" const SSL_CONF_CMD *conf_ssl_get(size_t idx, const char **name, size_t *cnt)
+{
+    *name = ssl_names[idx].name;
+    *cnt = ssl_names[idx].cmd_count;
+    return ssl_names[idx].cmds;
+}
+
+/*
+ * Search for the named set of commands given in |name|. On success return the
+ * index for the command set in |*idx|.
+ * Returns 1 on success or 0 on failure.
+ */
+extern "C" int conf_ssl_name_find(const char *name, size_t *idx)
+{
+    size_t i;
+    const struct ssl_conf_name_st *nm;
+
+    if (name == nullptr)
+        return 0;
+    for (i = 0, nm = ssl_names; i < ssl_names_count; i++, nm++) {
+        if (strcmp(nm->name, name) == 0) {
+            *idx = i;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Given a command set |cmd|, return details on the command at index |idx| which
+ * must be less than the number of commands in the set (as returned by
+ * conf_ssl_get). The name of the command will be returned in |*cmdstr| and the
+ * argument is returned in |*arg|.
+ */
+extern "C" void conf_ssl_get_cmd(const SSL_CONF_CMD *cmd, size_t idx, char **cmdstr,
+    char **arg)
+{
+    *cmdstr = cmd[idx].cmd;
+    *arg = cmd[idx].arg;
+}
+
+extern "C" void ossl_config_add_ssl_module(void)
+{
+    CONF_module_add("ssl_conf", ssl_module_init, ssl_module_free);
+}

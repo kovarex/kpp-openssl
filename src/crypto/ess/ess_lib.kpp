@@ -1,0 +1,356 @@
+/*
+ * Copyright 2019-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" ESS_SIGNING_CERT *OSSL_ESS_signing_cert_new_init(const X509 *signcert,
+    const struct stack_st_X509 *certs,
+    int set_issuer_serial)
+{
+    ESS_CERT_ID *cid = nullptr;
+    ESS_SIGNING_CERT *sc;
+    int i;
+
+    if ((sc = ESS_SIGNING_CERT_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 33, "OSSL_ESS_signing_cert_new_init"),          ERR_set_error)((54), ((54          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (sc->cert_ids == nullptr
+        && (sc->cert_ids = ((struct stack_st_ESS_CERT_ID *)OPENSSL_sk_new_null())) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 38, "OSSL_ESS_signing_cert_new_init"),          ERR_set_error)((54), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if ((cid = ESS_CERT_ID_new_init(signcert, set_issuer_serial)) == nullptr
+        || !OPENSSL_sk_push(ossl_check_ESS_CERT_ID_sk_type(sc->cert_ids), ossl_check_ESS_CERT_ID_type(cid))) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 44, "OSSL_ESS_signing_cert_new_init"),          ERR_set_error)((54), ((54          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(certs)); ++i) {
+        X509 *cert = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(certs), (i)));
+
+        if ((cid = ESS_CERT_ID_new_init(cert, 1)) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 51, "OSSL_ESS_signing_cert_new_init"),          ERR_set_error)((54), ((54          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        if (!OPENSSL_sk_push(ossl_check_ESS_CERT_ID_sk_type(sc->cert_ids), ossl_check_ESS_CERT_ID_type(cid))) {
+            (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 55, "OSSL_ESS_signing_cert_new_init"),          ERR_set_error)((54), ((15          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    }
+
+    return sc;
+err:
+    ESS_SIGNING_CERT_free(sc);
+    ESS_CERT_ID_free(cid);
+    return nullptr;
+}
+
+private ESS_CERT_ID *ESS_CERT_ID_new_init(const X509 *cert,
+    int set_issuer_serial)
+{
+    ESS_CERT_ID *cid = nullptr;
+    GENERAL_NAME *name = nullptr;
+    unsigned char cert_sha1[20];
+
+    if ((cid = ESS_CERT_ID_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 75, "ESS_CERT_ID_new_init"),          ERR_set_error)((54), ((54          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    if (!X509_digest(cert, EVP_sha1(), cert_sha1, nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 79, "ESS_CERT_ID_new_init"),          ERR_set_error)((54), ((11          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    if (!ASN1_OCTET_STRING_set(cid->hash, cert_sha1, 20)) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 83, "ESS_CERT_ID_new_init"),          ERR_set_error)((54), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    /* Setting the issuer/serial if requested. */
+    if (!set_issuer_serial)
+        return cid;
+
+    if (cid->issuer_serial == nullptr
+        && (cid->issuer_serial = ESS_ISSUER_SERIAL_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 93, "ESS_CERT_ID_new_init"),          ERR_set_error)((54), ((54          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    if ((name = GENERAL_NAME_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 97, "ESS_CERT_ID_new_init"),          ERR_set_error)((54), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    name->type = 4;
+    if ((name->d.dirn = X509_NAME_dup(X509_get_issuer_name(cert))) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 102, "ESS_CERT_ID_new_init"),          ERR_set_error)((54), ((11          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    if (!OPENSSL_sk_push(ossl_check_GENERAL_NAME_sk_type(cid->issuer_serial->issuer), ossl_check_GENERAL_NAME_type(name))) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 106, "ESS_CERT_ID_new_init"),          ERR_set_error)((54), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    name = nullptr; /* Ownership is lost. */
+    ASN1_INTEGER_free(cid->issuer_serial->serial);
+    if ((cid->issuer_serial->serial
+            = ASN1_INTEGER_dup(X509_get0_serialNumber(cert)))
+        == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 114, "ESS_CERT_ID_new_init"),          ERR_set_error)((54), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    return cid;
+err:
+    GENERAL_NAME_free(name);
+    ESS_CERT_ID_free(cid);
+    return nullptr;
+}
+
+extern "C" ESS_SIGNING_CERT_V2 *OSSL_ESS_signing_cert_v2_new_init(const EVP_MD *hash_alg,
+    const X509 *signcert,
+    const struct stack_st_X509 *certs,
+    int set_issuer_serial)
+{
+    ESS_CERT_ID_V2 *cid = nullptr;
+    ESS_SIGNING_CERT_V2 *sc;
+    int i;
+
+    if ((sc = ESS_SIGNING_CERT_V2_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 135, "OSSL_ESS_signing_cert_v2_new_init"),          ERR_set_error)((54), ((54          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    cid = ESS_CERT_ID_V2_new_init(hash_alg, signcert, set_issuer_serial);
+    if (cid == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 140, "OSSL_ESS_signing_cert_v2_new_init"),          ERR_set_error)((54), ((54          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    if (!OPENSSL_sk_push(ossl_check_ESS_CERT_ID_V2_sk_type(sc->cert_ids), ossl_check_ESS_CERT_ID_V2_type(cid))) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 144, "OSSL_ESS_signing_cert_v2_new_init"),          ERR_set_error)((54), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    cid = nullptr;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(certs)); ++i) {
+        X509 *cert = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(certs), (i)));
+
+        if ((cid = ESS_CERT_ID_V2_new_init(hash_alg, cert, 1)) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 153, "OSSL_ESS_signing_cert_v2_new_init"),          ERR_set_error)((54), ((54          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        if (!OPENSSL_sk_push(ossl_check_ESS_CERT_ID_V2_sk_type(sc->cert_ids), ossl_check_ESS_CERT_ID_V2_type(cid))) {
+            (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 157, "OSSL_ESS_signing_cert_v2_new_init"),          ERR_set_error)((54), ((15          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        cid = nullptr;
+    }
+
+    return sc;
+err:
+    ESS_SIGNING_CERT_V2_free(sc);
+    ESS_CERT_ID_V2_free(cid);
+    return nullptr;
+}
+
+private ESS_CERT_ID_V2 *ESS_CERT_ID_V2_new_init(const EVP_MD *hash_alg,
+    const X509 *cert,
+    int set_issuer_serial)
+{
+    ESS_CERT_ID_V2 *cid;
+    GENERAL_NAME *name = nullptr;
+    unsigned char hash[64];
+    unsigned int hash_len = sizeof(hash);
+    X509_ALGOR *alg = nullptr;
+
+    memset(hash, 0, sizeof(hash));
+
+    if ((cid = ESS_CERT_ID_V2_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 183, "ESS_CERT_ID_V2_new_init"),          ERR_set_error)((54), ((54          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (!EVP_MD_is_a(hash_alg, "SHA256")) {
+        alg = X509_ALGOR_new();
+        if (alg == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 190, "ESS_CERT_ID_V2_new_init"),          ERR_set_error)((54), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        X509_ALGOR_set_md(alg, hash_alg);
+        if (alg->algorithm == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 195, "ESS_CERT_ID_V2_new_init"),          ERR_set_error)((54), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        cid->hash_alg = alg;
+        alg = nullptr;
+    } else {
+        cid->hash_alg = nullptr;
+    }
+
+    if (!X509_digest(cert, hash_alg, hash, &hash_len)) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 205, "ESS_CERT_ID_V2_new_init"),          ERR_set_error)((54), ((11          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (!ASN1_OCTET_STRING_set(cid->hash, hash, hash_len)) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 210, "ESS_CERT_ID_V2_new_init"),          ERR_set_error)((54), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (!set_issuer_serial)
+        return cid;
+
+    if ((cid->issuer_serial = ESS_ISSUER_SERIAL_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 218, "ESS_CERT_ID_V2_new_init"),          ERR_set_error)((54), ((54          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    if ((name = GENERAL_NAME_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 222, "ESS_CERT_ID_V2_new_init"),          ERR_set_error)((54), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    name->type = 4;
+    if ((name->d.dirn = X509_NAME_dup(X509_get_issuer_name(cert))) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 227, "ESS_CERT_ID_V2_new_init"),          ERR_set_error)((54), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    if (!OPENSSL_sk_push(ossl_check_GENERAL_NAME_sk_type(cid->issuer_serial->issuer), ossl_check_GENERAL_NAME_type(name))) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 231, "ESS_CERT_ID_V2_new_init"),          ERR_set_error)((54), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    name = nullptr; /* Ownership is lost. */
+    ASN1_INTEGER_free(cid->issuer_serial->serial);
+    cid->issuer_serial->serial = ASN1_INTEGER_dup(X509_get0_serialNumber(cert));
+    if (cid->issuer_serial->serial == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 238, "ESS_CERT_ID_V2_new_init"),          ERR_set_error)((54), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    return cid;
+err:
+    X509_ALGOR_free(alg);
+    GENERAL_NAME_free(name);
+    ESS_CERT_ID_V2_free(cid);
+    return nullptr;
+}
+
+private int ess_issuer_serial_cmp(const ESS_ISSUER_SERIAL *is, const X509 *cert)
+{
+    GENERAL_NAME *issuer;
+
+    if (is == nullptr || cert == nullptr || OPENSSL_sk_num(ossl_check_const_GENERAL_NAME_sk_type(is->issuer)) != 1)
+        return -1;
+
+    issuer = ((GENERAL_NAME *)OPENSSL_sk_value(ossl_check_const_GENERAL_NAME_sk_type(is->issuer), (0)));
+    if (issuer->type != 4
+        || X509_NAME_cmp(issuer->d.dirn, X509_get_issuer_name(cert)) != 0)
+        return -1;
+
+    return ASN1_INTEGER_cmp(is->serial, X509_get0_serialNumber(cert));
+}
+
+/*
+ * Find the cert in |certs| referenced by |cid| if not NULL, else by |cid_v2|.
+ * The cert must be the first one in |certs| if and only if |index| is 0.
+ * Return 0 on not found, -1 on error, else 1 + the position in |certs|.
+ */
+private int findOfess_lib(const ESS_CERT_ID *cid, const ESS_CERT_ID_V2 *cid_v2,
+    int index, const struct stack_st_X509 *certs)
+{
+    const X509 *cert;
+    EVP_MD *md = nullptr;
+    char name[50];
+    unsigned char cert_digest[64];
+    unsigned int len, cid_hash_len;
+    const ESS_ISSUER_SERIAL *is;
+    int i;
+    int ret = -1;
+
+    if (cid == nullptr && cid_v2 == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 283, "find"),          ERR_set_error)((54), ((262 | (0x2 << 18L))), nullptr);
+        return -1;
+    }
+
+    if (cid != nullptr)
+        strcpy(name, "SHA1");
+    else if (cid_v2->hash_alg == nullptr)
+        strcpy(name, "SHA256");
+    else
+        OBJ_obj2txt(name, sizeof(name), cid_v2->hash_alg->algorithm, 0);
+
+    (void)ERR_set_mark();
+    md = EVP_MD_fetch(nullptr, name, nullptr);
+
+    if (md == nullptr)
+        md = (EVP_MD *)EVP_get_digestbyname(name);
+
+    if (md == nullptr) {
+        (void)ERR_clear_last_mark();
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 302, "find"),          ERR_set_error)((54), (106), nullptr);
+        goto end;
+    }
+    (void)ERR_pop_to_mark();
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(certs)); ++i) {
+        cert = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(certs), (i)));
+
+        cid_hash_len = cid != nullptr ? cid->hash->length : cid_v2->hash->length;
+        if (!X509_digest(cert, md, cert_digest, &len)
+            || cid_hash_len != len) {
+            (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 313, "find"),          ERR_set_error)((54), (103), nullptr);
+            goto end;
+        }
+
+        if (memcmp(cid != nullptr ? cid->hash->data : cid_v2->hash->data,
+                cert_digest, len)
+            == 0) {
+            is = cid != nullptr ? cid->issuer_serial : cid_v2->issuer_serial;
+            /* Well, it's not really required to match the serial numbers. */
+            if (is == nullptr || ess_issuer_serial_cmp(is, cert) == 0) {
+                if ((i == 0) == (index == 0)) {
+                    ret = i + 1;
+                    goto end;
+                }
+                (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 327, "find"),          ERR_set_error)((54), (105), nullptr);
+                goto end;
+            }
+        }
+    }
+
+    ret = 0;
+    (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 334, "find"),          ERR_set_error)((54), (104), nullptr);
+end:
+    EVP_MD_free(md);
+    return ret;
+}
+
+extern "C" int OSSL_ESS_check_signing_certs(const ESS_SIGNING_CERT *ss,
+               const ESS_SIGNING_CERT_V2 *ssv2,
+               const struct stack_st_X509 *chain,
+               int require_signing_cert)
+{
+    int n_v1 = ss == nullptr ? -1 : OPENSSL_sk_num(ossl_check_const_ESS_CERT_ID_sk_type(ss->cert_ids));
+    int n_v2 = ssv2 == nullptr ? -1 : OPENSSL_sk_num(ossl_check_const_ESS_CERT_ID_V2_sk_type(ssv2->cert_ids));
+    int i, ret;
+
+    if (require_signing_cert && ss == nullptr && ssv2 == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 350, "OSSL_ESS_check_signing_certs"),          ERR_set_error)((54), (108), nullptr);
+        return -1;
+    }
+    if (n_v1 == 0 || n_v2 == 0) {
+        (ERR_new(),                                                           ERR_set_debug("ess_lib.c", 354, "OSSL_ESS_check_signing_certs"),          ERR_set_error)((54), (107), nullptr);
+        return -1;
+    }
+    /* If both ss and ssv2 exist, as required evaluate them independently. */
+    for (i = 0; i < n_v1; i++) {
+        ret = findOfess_lib(((ESS_CERT_ID *)OPENSSL_sk_value(ossl_check_const_ESS_CERT_ID_sk_type(ss->cert_ids), (i))), nullptr, i, chain);
+        if (ret <= 0)
+            return ret;
+    }
+    for (i = 0; i < n_v2; i++) {
+        ret = findOfess_lib(nullptr, ((ESS_CERT_ID_V2 *)OPENSSL_sk_value(ossl_check_const_ESS_CERT_ID_V2_sk_type(ssv2->cert_ids), (i))), i, chain);
+        if (ret <= 0)
+            return ret;
+    }
+    return 1;
+}

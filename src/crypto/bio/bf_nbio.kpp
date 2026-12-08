@@ -1,0 +1,172 @@
+/*
+ * Copyright 1995-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * BIO_put and BIO_get both add to the digest, BIO_gets returns the digest
+ */
+
+private typedef struct nbio_test_st {
+    /* only set if we sent a 'should retry' error */
+    int lrn;
+    int lwn;
+} NBIO_TEST;
+
+private const BIO_METHOD methods_nbiof = {
+    (16 | 0x0200),
+    (char*)"non-blocking IO test filter",
+    bwrite_conv,
+    nbiof_write,
+    bread_conv,
+    nbiof_read,
+    nbiof_puts,
+    nbiof_gets,
+    nbiof_ctrl,
+    nbiof_new,
+    nbiof_free,
+    nbiof_callback_ctrl,
+};
+
+extern "C" const BIO_METHOD *BIO_f_nbio_test(void)
+{
+    return &methods_nbiof;
+}
+
+private int nbiof_new(BIO *bi)
+{
+    NBIO_TEST *nt;
+
+    if ((nt = (NBIO_TEST*)CRYPTO_zalloc(sizeof(*nt), "bf_nbio.c", 58)) == nullptr)
+        return 0;
+    nt->lrn = -1;
+    nt->lwn = -1;
+    bi->ptr = (char *)nt;
+    bi->init = 1;
+    return 1;
+}
+
+private int nbiof_free(BIO *a)
+{
+    if (a == nullptr)
+        return 0;
+    CRYPTO_free(a->ptr, "bf_nbio.c", 71);
+    a->ptr = nullptr;
+    a->init = 0;
+    a->flags = 0;
+    return 1;
+}
+
+private int nbiof_read(BIO *b, char *out, int outl)
+{
+    int ret = 0;
+    int num;
+    unsigned char n;
+
+    if (out == nullptr)
+        return 0;
+    if (b->next_bio == nullptr)
+        return 0;
+
+    BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+    if (RAND_priv_bytes(&n, 1) <= 0)
+        return -1;
+    num = (n & 0x07);
+
+    if (outl > num)
+        outl = num;
+
+    if (num == 0) {
+        ret = -1;
+        BIO_set_flags(b, (0x01 | 0x08));
+    } else {
+        ret = BIO_read(b->next_bio, out, outl);
+        if (ret < 0)
+            BIO_copy_next_retry(b);
+    }
+    return ret;
+}
+
+private int nbiof_write(BIO *b, const char *in, int inl)
+{
+    NBIO_TEST *nt;
+    int ret = 0;
+    int num;
+    unsigned char n;
+
+    if ((in == nullptr) || (inl <= 0))
+        return 0;
+    if (b->next_bio == nullptr)
+        return 0;
+    nt = (NBIO_TEST *)b->ptr;
+
+    BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+
+    if (nt->lwn > 0) {
+        num = nt->lwn;
+        nt->lwn = 0;
+    } else {
+        if (RAND_priv_bytes(&n, 1) <= 0)
+            return -1;
+        num = (n & 7);
+    }
+
+    if (inl > num)
+        inl = num;
+
+    if (num == 0) {
+        ret = -1;
+        BIO_set_flags(b, (0x02 | 0x08));
+    } else {
+        ret = BIO_write(b->next_bio, in, inl);
+        if (ret < 0) {
+            BIO_copy_next_retry(b);
+            nt->lwn = inl;
+        }
+    }
+    return ret;
+}
+
+private long nbiof_ctrl(BIO *b, int cmd, long num, void *ptr)
+{
+    long ret;
+
+    if (b->next_bio == nullptr)
+        return 0;
+    switch (cmd) {
+    case 101:
+        BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+        ret = BIO_ctrl(b->next_bio, cmd, num, ptr);
+        BIO_copy_next_retry(b);
+    case 12:
+        ret = 0L;
+    default:
+        ret = BIO_ctrl(b->next_bio, cmd, num, ptr);
+    }
+    return ret;
+}
+
+private long nbiof_callback_ctrl(BIO *b, int cmd, BIO_info_cb *fp)
+{
+    if (b->next_bio == nullptr)
+        return 0;
+    return BIO_callback_ctrl(b->next_bio, cmd, fp);
+}
+
+private int nbiof_gets(BIO *bp, char *buf, int size)
+{
+    if (bp->next_bio == nullptr)
+        return 0;
+    return BIO_gets(bp->next_bio, buf, size);
+}
+
+private int nbiof_puts(BIO *bp, const char *str)
+{
+    if (bp->next_bio == nullptr)
+        return 0;
+    return BIO_puts(bp->next_bio, str);
+}

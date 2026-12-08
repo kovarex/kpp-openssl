@@ -1,0 +1,278 @@
+/*
+ * Copyright 2019-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+typedef struct prov_cipher_hw_aes_siv_st {
+    int (*initkey)(void *ctx, const uint8_t *key, size_t keylen);
+    int (*cipher)(void *ctx, unsigned char *out, const unsigned char *in,
+        size_t len);
+    void (*setspeed)(void *ctx, int speed);
+    int (*settag)(void *ctx, const unsigned char *tag, size_t tagl);
+    void (*cleanup)(void *ctx);
+    int (*dupctx)(void *src, void *dst);
+} PROV_CIPHER_HW_AES_SIV;
+
+typedef struct prov_siv_ctx_st {
+    unsigned int mode; /* The mode that we are using */
+    unsigned int enc : 1; /* Set to 1 if we are encrypting or 0 otherwise */
+    size_t keylen; /* The input keylength (twice the alg key length) */
+    size_t taglen; /* the taglen is the same as the sivlen */
+    SIV128_CONTEXT siv;
+    EVP_CIPHER *ctr; /* These are fetched - so we need to free them */
+    EVP_CIPHER *cbc;
+    const PROV_CIPHER_HW_AES_SIV *hw;
+    OSSL_LIB_CTX *libctx;
+} PROV_AES_SIV_CTX;
+
+/*
+ * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Dispatch functions for AES SIV mode */
+
+/*
+ * This file uses the low level AES functions (which are deprecated for
+ * non-internal use) in order to implement provider AES ciphers.
+ */
+
+// macro written out at its uses: siv_stream_update
+private const auto SIV_FLAGS = (0x0001 | 0x0002);
+
+private void *aes_siv_newctx(void *provctx, size_t keybits, unsigned int mode,
+    [[maybe_unused]] uint64_t flags)
+{
+    PROV_AES_SIV_CTX *ctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    ctx = (PROV_AES_SIV_CTX*)CRYPTO_zalloc(sizeof(*ctx), "cipher_aes_siv.c", 38);
+    if (ctx != nullptr) {
+        ctx->taglen = 16;
+        ctx->mode = mode;
+        ctx->keylen = keybits / 8;
+        ctx->hw = ossl_prov_cipher_hw_aes_siv(keybits);
+        ctx->libctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+    }
+    return ctx;
+}
+
+private void aes_siv_freectx(void *vctx)
+{
+    PROV_AES_SIV_CTX *ctx = (PROV_AES_SIV_CTX *)vctx;
+
+    if (ctx != nullptr) {
+        ctx->hw->cleanup(ctx);
+        CRYPTO_clear_free(ctx, sizeof(*ctx), "cipher_aes_siv.c", 55);
+    }
+}
+
+private void *siv_dupctx(void *vctx)
+{
+    PROV_AES_SIV_CTX *in = (PROV_AES_SIV_CTX *)vctx;
+    PROV_AES_SIV_CTX *ret;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    ret = (PROV_AES_SIV_CTX*)CRYPTO_malloc(sizeof(*ret), "cipher_aes_siv.c", 67);
+    if (ret == nullptr)
+        return nullptr;
+    if (!in->hw->dupctx(in, ret)) {
+        CRYPTO_free(ret, "cipher_aes_siv.c", 71);
+        ret = nullptr;
+    }
+    return ret;
+}
+
+private int siv_init(void *vctx, const unsigned char *key, size_t keylen,
+    [[maybe_unused]] const unsigned char *iv, [[maybe_unused]] size_t ivlen,
+    const OSSL_PARAM *params, int enc)
+{
+    PROV_AES_SIV_CTX *ctx = (PROV_AES_SIV_CTX *)vctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    ctx->enc = enc;
+
+    if (key != nullptr) {
+        if (keylen != ctx->keylen) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_siv.c", 90, "siv_init"),          ERR_set_error)((57), (105), nullptr);
+            return 0;
+        }
+        if (!ctx->hw->initkey(ctx, key, ctx->keylen))
+            return 0;
+    }
+    return aes_siv_set_ctx_params(ctx, params);
+}
+
+private int siv_einit(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params) { return siv_init(vctx, key, keylen, iv, ivlen, params, 1); }
+
+private int siv_dinit(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params) { return siv_init(vctx, key, keylen, iv, ivlen, params, 0); }
+
+private int siv_cipher(void *vctx, unsigned char *out, size_t *outl,
+    size_t outsize, const unsigned char *in, size_t inl)
+{
+    PROV_AES_SIV_CTX *ctx = (PROV_AES_SIV_CTX *)vctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (out != nullptr && outsize < inl) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_siv.c", 122, "siv_cipher"),          ERR_set_error)((57), (106), nullptr);
+        return 0;
+    }
+
+    if (ctx->hw->cipher(ctx, out, in, inl) <= 0)
+        return 0;
+
+    if (outl != nullptr)
+        *outl = inl;
+    return 1;
+}
+
+private int siv_stream_final(void *vctx, unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize)
+{
+    PROV_AES_SIV_CTX *ctx = (PROV_AES_SIV_CTX *)vctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (!ctx->hw->cipher(vctx, out, nullptr, 0))
+        return 0;
+
+    if (outl != nullptr)
+        *outl = 0;
+    return 1;
+}
+
+private int aes_siv_get_ctx_params(void *vctx, OSSL_PARAM *params)
+{
+    PROV_AES_SIV_CTX *ctx = (PROV_AES_SIV_CTX *)vctx;
+    SIV128_CONTEXT *sctx = &ctx->siv;
+    OSSL_PARAM *p;
+
+    p = OSSL_PARAM_locate(params, "tag");
+    if (p != nullptr && p->data_type == 5) {
+        if (!ctx->enc
+            || p->data_size != ctx->taglen
+            || !OSSL_PARAM_set_octet_string(p, &sctx->tag.byte, ctx->taglen)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_siv.c", 161, "aes_siv_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+            return 0;
+        }
+    }
+    p = OSSL_PARAM_locate(params, "taglen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, ctx->taglen)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_siv.c", 167, "aes_siv_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+        return 0;
+    }
+    p = OSSL_PARAM_locate(params, "keylen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, ctx->keylen)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_aes_siv.c", 172, "aes_siv_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+private const OSSL_PARAM aes_siv_known_gettable_ctx_params[] = {
+    { (("keylen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("taglen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("tag")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *aes_siv_gettable_ctx_params( [[maybe_unused]] void *cctx,
+     [[maybe_unused]] void *provctx) { return aes_siv_known_gettable_ctx_params; }
+
+private int aes_siv_set_ctx_params(void *vctx, const OSSL_PARAM *params)
+{
+    PROV_AES_SIV_CTX *ctx = (PROV_AES_SIV_CTX *)vctx;
+    const OSSL_PARAM *p;
+    unsigned int speed = 0;
+    SIV128_CONTEXT *sctx = &ctx->siv;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    p = OSSL_PARAM_locate_const(params, "tag");
+    if (p != nullptr) {
+        if (ctx->enc)
+            return 1;
+        if (p->data_type != 5
+            || !ctx->hw->settag(ctx, (const unsigned char*)p->data, p->data_size)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_siv.c", 206, "aes_siv_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+    }
+    p = OSSL_PARAM_locate_const(params, "speed");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_get_uint(p, &speed)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_siv.c", 213, "aes_siv_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        ctx->hw->setspeed(ctx, (int)speed);
+    }
+    p = OSSL_PARAM_locate_const(params, "keylen");
+    if (p != nullptr) {
+        size_t keylen;
+
+        if (!OSSL_PARAM_get_size_t(p, &keylen)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_aes_siv.c", 223, "aes_siv_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        /* The key length can not be modified */
+        if (keylen != ctx->keylen)
+            return 0;
+    }
+    sctx->final_ret = -1;
+
+    return 1;
+}
+
+private const OSSL_PARAM aes_siv_known_settable_ctx_params[] = {
+    { (("keylen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("speed")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+    { (("tag")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *aes_siv_settable_ctx_params( [[maybe_unused]] void *cctx,
+     [[maybe_unused]] void *provctx) { return aes_siv_known_settable_ctx_params; }
+
+private int aes_128_siv_get_params(OSSL_PARAM *params)
+{
+  return ossl_cipher_generic_get_params(params, 0x10004, SIV_FLAGS, 2 * 128, 8, 0);
+}
+
+private void *aes128siv_newctx(void *provctx) { return aes_siv_newctx(provctx, 2 * 128, 0x10004, SIV_FLAGS); }
+extern "C" const OSSL_DISPATCH ossl_aes128siv_functions[] = { { 1, (void (*)(void))aes128siv_newctx }, { 7, (void (*)(void))aes_siv_freectx }, { 8, (void (*)(void))siv_dupctx }, { 2, (void (*)(void))siv_einit }, { 3, (void (*)(void))siv_dinit }, { 4, (void (*)(void))siv_cipher }, { 5, (void (*)(void))siv_stream_final }, { 6, (void (*)(void))siv_cipher }, { 9, (void (*)(void))aes_128_siv_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))aes_siv_get_ctx_params }, { 13, (void (*)(void))aes_siv_gettable_ctx_params }, { 11, (void (*)(void))aes_siv_set_ctx_params }, { 14, (void (*)(void))aes_siv_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_192_siv_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10004, SIV_FLAGS, 2 * 192, 8, 0);
+ }
+
+ private void *aes192siv_newctx(void *provctx) { return aes_siv_newctx(provctx, 2 * 192, 0x10004, SIV_FLAGS); }
+ extern "C" const OSSL_DISPATCH ossl_aes192siv_functions[] = { { 1, (void (*)(void))aes192siv_newctx }, { 7, (void (*)(void))aes_siv_freectx }, { 8, (void (*)(void))siv_dupctx }, { 2, (void (*)(void))siv_einit }, { 3, (void (*)(void))siv_dinit }, { 4, (void (*)(void))siv_cipher }, { 5, (void (*)(void))siv_stream_final }, { 6, (void (*)(void))siv_cipher }, { 9, (void (*)(void))aes_192_siv_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))aes_siv_get_ctx_params }, { 13, (void (*)(void))aes_siv_gettable_ctx_params }, { 11, (void (*)(void))aes_siv_set_ctx_params }, { 14, (void (*)(void))aes_siv_settable_ctx_params }, { 0, nullptr } };
+
+ private int aes_256_siv_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x10004, SIV_FLAGS, 2 * 256, 8, 0);
+ }
+
+ private void *aes256siv_newctx(void *provctx) { return aes_siv_newctx(provctx, 2 * 256, 0x10004, SIV_FLAGS); }
+ extern "C" const OSSL_DISPATCH ossl_aes256siv_functions[] = { { 1, (void (*)(void))aes256siv_newctx }, { 7, (void (*)(void))aes_siv_freectx }, { 8, (void (*)(void))siv_dupctx }, { 2, (void (*)(void))siv_einit }, { 3, (void (*)(void))siv_dinit }, { 4, (void (*)(void))siv_cipher }, { 5, (void (*)(void))siv_stream_final }, { 6, (void (*)(void))siv_cipher }, { 9, (void (*)(void))aes_256_siv_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))aes_siv_get_ctx_params }, { 13, (void (*)(void))aes_siv_gettable_ctx_params }, { 11, (void (*)(void))aes_siv_set_ctx_params }, { 14, (void (*)(void))aes_siv_settable_ctx_params }, { 0, nullptr } };

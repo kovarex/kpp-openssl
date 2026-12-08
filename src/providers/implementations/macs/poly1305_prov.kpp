@@ -1,0 +1,163 @@
+/*
+ * Copyright 2018-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Forward declaration of everything implemented here.  This is not strictly
+ * necessary for the compiler, but provides an assurance that the signatures
+ * of the functions in the dispatch table are correct.
+ */
+
+private struct poly1305_data_st {
+    void *provctx;
+    int updated;
+    int key_set;
+    POLY1305 poly1305; /* Poly1305 data */
+};
+
+private void *poly1305_new(void *provctx)
+{
+    struct poly1305_data_st *ctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+    ctx = (poly1305_data_st*)CRYPTO_zalloc(sizeof(*ctx), "poly1305_prov.c", 51);
+    if (ctx != nullptr)
+        ctx->provctx = provctx;
+    return ctx;
+}
+
+private void poly1305_free(void *vmacctx) { CRYPTO_free(vmacctx, "poly1305_prov.c", 59); }
+
+private void *poly1305_dup(void *vsrc)
+{
+    struct poly1305_data_st *src = (poly1305_data_st*)vsrc;
+    struct poly1305_data_st *dst;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+    dst = (poly1305_data_st*)CRYPTO_malloc(sizeof(*dst), "poly1305_prov.c", 69);
+    if (dst == nullptr)
+        return nullptr;
+
+    *dst = *src;
+    return dst;
+}
+
+private size_t poly1305_size(void) { return 16; }
+
+private int poly1305_setkey(struct poly1305_data_st *ctx,
+    const unsigned char *key, size_t keylen)
+{
+    if (key == nullptr || keylen != 32) {
+        (ERR_new(),                                                           ERR_set_debug("poly1305_prov.c", 86, "poly1305_setkey"),          ERR_set_error)((57), (105), nullptr);
+        return 0;
+    }
+    Poly1305_Init(&ctx->poly1305, key);
+    ctx->updated = 0;
+    ctx->key_set = 1;
+    return 1;
+}
+
+private int poly1305_init(void *vmacctx, const unsigned char *key,
+    size_t keylen, const OSSL_PARAM *params)
+{
+    struct poly1305_data_st *ctx = (poly1305_data_st*)vmacctx;
+
+    /* initialize the context in MAC_ctrl function */
+    if (!ossl_prov_is_running() || !poly1305_set_ctx_params(ctx, params))
+        return 0;
+    if (key != nullptr)
+        return poly1305_setkey(ctx, key, keylen);
+    /* no reinitialization of context with the same key is allowed */
+    return ctx->updated == 0;
+}
+
+private int poly1305_update(void *vmacctx, const unsigned char *data,
+    size_t datalen)
+{
+    struct poly1305_data_st *ctx = (poly1305_data_st*)vmacctx;
+
+    if (!ctx->key_set) {
+        (ERR_new(),                                                           ERR_set_debug("poly1305_prov.c", 115, "poly1305_update"),          ERR_set_error)((57), (114), nullptr);
+        return 0;
+    }
+    ctx->updated = 1;
+    if (datalen == 0)
+        return 1;
+
+    /* poly1305 has nothing to return in its update function */
+    Poly1305_Update(&ctx->poly1305, data, datalen);
+    return 1;
+}
+
+private int poly1305_final(void *vmacctx, unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize)
+{
+    struct poly1305_data_st *ctx = (poly1305_data_st*)vmacctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+    if (!ctx->key_set) {
+        (ERR_new(),                                                           ERR_set_debug("poly1305_prov.c", 135, "poly1305_final"),          ERR_set_error)((57), (114), nullptr);
+        return 0;
+    }
+    ctx->updated = 1;
+    Poly1305_Final(&ctx->poly1305, out);
+    *outl = poly1305_size();
+    return 1;
+}
+
+private const OSSL_PARAM known_gettable_params[] = {
+    { (("size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *poly1305_gettable_params([[maybe_unused]] void *provctx) { return known_gettable_params; }
+
+private int poly1305_get_params(OSSL_PARAM *params)
+{
+    OSSL_PARAM *p;
+
+    if ((p = OSSL_PARAM_locate(params, "size")) != nullptr)
+        return OSSL_PARAM_set_size_t(p, poly1305_size());
+
+    return 1;
+}
+
+private const OSSL_PARAM known_settable_ctx_params[] = {
+    { (("key")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *poly1305_settable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx) { return known_settable_ctx_params; }
+
+private int poly1305_set_ctx_params(void *vmacctx, const OSSL_PARAM *params)
+{
+    struct poly1305_data_st *ctx = (poly1305_data_st*)vmacctx;
+    const OSSL_PARAM *p;
+
+    if ((p = OSSL_PARAM_locate_const(params, "key")) != nullptr
+        && !poly1305_setkey(ctx, (const unsigned char*)p->data, p->data_size))
+        return 0;
+    return 1;
+}
+
+extern "C" const OSSL_DISPATCH ossl_poly1305_functions[] = {
+    { 1, (void (*)(void))poly1305_new },
+    { 2, (void (*)(void))poly1305_dup },
+    { 3, (void (*)(void))poly1305_free },
+    { 4, (void (*)(void))poly1305_init },
+    { 5, (void (*)(void))poly1305_update },
+    { 6, (void (*)(void))poly1305_final },
+    { 10, (void (*)(void))poly1305_gettable_params },
+    { 7, (void (*)(void))poly1305_get_params },
+    { 12,
+        (void (*)(void))poly1305_settable_ctx_params },
+    { 9, (void (*)(void))poly1305_set_ctx_params },
+    { 0, nullptr }
+           };

@@ -1,0 +1,623 @@
+/*
+ * Copyright 2016-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* We need to use some engine deprecated APIs */
+// macro written out at its uses: OPENSSL_SUPPRESS_DEPRECATED
+
+private int stopped = 0;
+private uint64_t optsdone = 0;
+
+private typedef struct ossl_init_stop_st OPENSSL_INIT_STOP;
+
+private struct ossl_init_stop_st {
+    void (*handler)(void);
+    OPENSSL_INIT_STOP *next;
+};
+
+private OPENSSL_INIT_STOP *stop_handlers = nullptr;
+/* Guards access to the optsdone variable on platforms without atomics */
+private CRYPTO_RWLOCK *optsdone_lock = nullptr;
+/* Guards simultaneous INIT_LOAD_CONFIG calls with non-NULL settings */
+private CRYPTO_RWLOCK *init_lock = nullptr;
+private CRYPTO_THREAD_LOCAL in_init_config_local;
+
+private CRYPTO_ONCE base = PTHREAD_ONCE_INIT;
+private int base_inited = 0;
+private int ossl_init_base_ossl_ret_ = 0;
+private void ossl_init_base_ossl_(void) { ossl_init_base_ossl_ret_ = ossl_init_base(); }
+
+private int ossl_init_base(void)
+{
+    /* no need to init trace */
+
+    ((void)0);
+
+    if ((optsdone_lock = CRYPTO_THREAD_lock_new()) == nullptr
+        || (init_lock = CRYPTO_THREAD_lock_new()) == nullptr)
+        goto err;
+
+    OPENSSL_cpuid_setup();
+
+    if (!ossl_init_thread())
+        goto err;
+
+    if (!CRYPTO_THREAD_init_local(&in_init_config_local, nullptr))
+        goto err;
+
+    base_inited = 1;
+    return 1;
+
+err:
+    ((void)0);
+    CRYPTO_THREAD_lock_free(optsdone_lock);
+    optsdone_lock = nullptr;
+    CRYPTO_THREAD_lock_free(init_lock);
+    init_lock = nullptr;
+
+    return 0;
+}
+
+private CRYPTO_ONCE register_atexit = PTHREAD_ONCE_INIT;
+
+private int ossl_init_register_atexit_ossl_ret_ = 0;
+private void ossl_init_register_atexit_ossl_(void) { ossl_init_register_atexit_ossl_ret_ = ossl_init_register_atexit(); }
+
+private int ossl_init_register_atexit(void)
+{
+    if (atexit(OPENSSL_cleanup) != 0)
+        return 0;
+
+    return 1;
+}
+
+private void ossl_init_no_register_atexit_ossl_(void) { ossl_init_register_atexit_ossl_ret_ = ossl_init_no_register_atexit(); }
+
+private int ossl_init_no_register_atexit(void)
+
+{
+    /* Do nothing in this case */
+    return 1;
+}
+
+private CRYPTO_ONCE load_crypto_nodelete = PTHREAD_ONCE_INIT;
+private int ossl_init_load_crypto_nodelete_ossl_ret_ = 0;
+
+private void ossl_init_load_crypto_nodelete_ossl_(void)
+{
+  ossl_init_load_crypto_nodelete_ossl_ret_ = ossl_init_load_crypto_nodelete();
+}
+
+private int ossl_init_load_crypto_nodelete(void)
+{
+    ((void)0);
+
+    return 1;
+}
+
+private CRYPTO_ONCE load_crypto_strings = PTHREAD_ONCE_INIT;
+
+private int ossl_init_load_crypto_strings_ossl_ret_ = 0;
+
+private void ossl_init_load_crypto_strings_ossl_(void)
+{
+  ossl_init_load_crypto_strings_ossl_ret_ = ossl_init_load_crypto_strings();
+}
+
+private int ossl_init_load_crypto_strings(void)
+{
+    int ret = 1;
+    /*
+     * OPENSSL_NO_AUTOERRINIT is provided here to prevent at compile time
+     * pulling in all the error strings during static linking
+     */
+    void *err;
+
+    if (!err_shelve_state(&err))
+        return 0;
+
+    ((void)0);
+    ret = ossl_err_load_crypto_strings();
+
+    err_unshelve_state(err);
+    return ret;
+}
+
+private void ossl_init_no_load_crypto_strings_ossl_(void)
+{
+  ossl_init_load_crypto_strings_ossl_ret_ = ossl_init_no_load_crypto_strings();
+}
+
+private int ossl_init_no_load_crypto_strings(void)
+
+{
+    /* Do nothing in this case */
+    return 1;
+}
+
+private CRYPTO_ONCE ssl_strings = PTHREAD_ONCE_INIT;
+
+private int ossl_init_load_ssl_strings_ossl_ret_ = 0;
+private void ossl_init_load_ssl_strings_ossl_(void) { ossl_init_load_ssl_strings_ossl_ret_ = ossl_init_load_ssl_strings(); }
+
+private int ossl_init_load_ssl_strings(void)
+{
+    /*
+     * OPENSSL_NO_AUTOERRINIT is provided here to prevent at compile time
+     * pulling in all the error strings during static linking
+     */
+    ((void)0);
+    ossl_err_load_SSL_strings();
+    return 1;
+}
+
+private void ossl_init_no_load_ssl_strings_ossl_(void) { ossl_init_load_ssl_strings_ossl_ret_ = ossl_init_no_load_ssl_strings(); }
+
+private int ossl_init_no_load_ssl_strings(void)
+
+{
+    /* Do nothing in this case */
+    return 1;
+}
+
+private CRYPTO_ONCE add_all_ciphers = PTHREAD_ONCE_INIT;
+private int ossl_init_add_all_ciphers_ossl_ret_ = 0;
+private void ossl_init_add_all_ciphers_ossl_(void) { ossl_init_add_all_ciphers_ossl_ret_ = ossl_init_add_all_ciphers(); }
+
+private int ossl_init_add_all_ciphers(void)
+{
+    /*
+     * OPENSSL_NO_AUTOALGINIT is provided here to prevent at compile time
+     * pulling in all the ciphers during static linking
+     */
+    ((void)0);
+    openssl_add_all_ciphers_int();
+    return 1;
+}
+
+private void ossl_init_no_add_all_ciphers_ossl_(void) { ossl_init_add_all_ciphers_ossl_ret_ = ossl_init_no_add_all_ciphers(); }
+
+private int ossl_init_no_add_all_ciphers(void)
+
+{
+    /* Do nothing */
+    return 1;
+}
+
+private CRYPTO_ONCE add_all_digests = PTHREAD_ONCE_INIT;
+private int ossl_init_add_all_digests_ossl_ret_ = 0;
+private void ossl_init_add_all_digests_ossl_(void) { ossl_init_add_all_digests_ossl_ret_ = ossl_init_add_all_digests(); }
+
+private int ossl_init_add_all_digests(void)
+{
+    /*
+     * OPENSSL_NO_AUTOALGINIT is provided here to prevent at compile time
+     * pulling in all the ciphers during static linking
+     */
+    ((void)0);
+    openssl_add_all_digests_int();
+    return 1;
+}
+
+private void ossl_init_no_add_all_digests_ossl_(void) { ossl_init_add_all_digests_ossl_ret_ = ossl_init_no_add_all_digests(); }
+
+private int ossl_init_no_add_all_digests(void)
+
+{
+    /* Do nothing */
+    return 1;
+}
+
+private CRYPTO_ONCE config_ = PTHREAD_ONCE_INIT;
+private const OPENSSL_INIT_SETTINGS *conf_settings = nullptr;
+private int ossl_init_config_ossl_ret_ = 0;
+private void ossl_init_config_ossl_(void) { ossl_init_config_ossl_ret_ = ossl_init_config(); }
+
+private int ossl_init_config(void)
+{
+    int ret = ossl_config_int(nullptr);
+
+    return ret;
+}
+
+private void ossl_init_config_settings_ossl_(void) { ossl_init_config_ossl_ret_ = ossl_init_config_settings(); }
+
+private int ossl_init_config_settings(void)
+{
+    int ret = ossl_config_int(conf_settings);
+
+    return ret;
+}
+
+private void ossl_init_no_config_ossl_(void) { ossl_init_config_ossl_ret_ = ossl_init_no_config(); }
+
+private int ossl_init_no_config(void)
+{
+    ((void)0);
+    ossl_no_config_int();
+
+    return 1;
+}
+
+private CRYPTO_ONCE async = PTHREAD_ONCE_INIT;
+private int async_inited = 0;
+private int ossl_init_async_ossl_ret_ = 0;
+private void ossl_init_async_ossl_(void) { ossl_init_async_ossl_ret_ = ossl_init_async(); }
+
+private int ossl_init_async(void)
+{
+    ((void)0);
+    if (!async_init())
+        return 0;
+    async_inited = 1;
+    return 1;
+}
+
+private CRYPTO_ONCE engine_openssl = PTHREAD_ONCE_INIT;
+private int ossl_init_engine_openssl_ossl_ret_ = 0;
+private void ossl_init_engine_openssl_ossl_(void) { ossl_init_engine_openssl_ossl_ret_ = ossl_init_engine_openssl(); }
+
+private int ossl_init_engine_openssl(void)
+{
+    ((void)0);
+    engine_load_openssl_int();
+    return 1;
+}
+
+private CRYPTO_ONCE engine_rdrand = PTHREAD_ONCE_INIT;
+private int ossl_init_engine_rdrand_ossl_ret_ = 0;
+private void ossl_init_engine_rdrand_ossl_(void) { ossl_init_engine_rdrand_ossl_ret_ = ossl_init_engine_rdrand(); }
+
+private int ossl_init_engine_rdrand(void)
+{
+    ((void)0);
+    engine_load_rdrand_int();
+    return 1;
+}
+
+private CRYPTO_ONCE engine_dynamic = PTHREAD_ONCE_INIT;
+private int ossl_init_engine_dynamic_ossl_ret_ = 0;
+private void ossl_init_engine_dynamic_ossl_(void) { ossl_init_engine_dynamic_ossl_ret_ = ossl_init_engine_dynamic(); }
+
+private int ossl_init_engine_dynamic(void)
+{
+    ((void)0);
+    engine_load_dynamic_int();
+    return 1;
+}
+
+private CRYPTO_ONCE engine_padlock = PTHREAD_ONCE_INIT;
+private int ossl_init_engine_padlock_ossl_ret_ = 0;
+private void ossl_init_engine_padlock_ossl_(void) { ossl_init_engine_padlock_ossl_ret_ = ossl_init_engine_padlock(); }
+
+private int ossl_init_engine_padlock(void)
+{
+    ((void)0);
+    engine_load_padlock_int();
+    return 1;
+}
+
+private CRYPTO_ONCE engine_afalg = PTHREAD_ONCE_INIT;
+private int ossl_init_engine_afalg_ossl_ret_ = 0;
+private void ossl_init_engine_afalg_ossl_(void) { ossl_init_engine_afalg_ossl_ret_ = ossl_init_engine_afalg(); }
+
+private int ossl_init_engine_afalg(void)
+{
+    ((void)0);
+    engine_load_afalg_int();
+    return 1;
+}
+
+extern "C" void OPENSSL_cleanup(void)
+{
+    OPENSSL_INIT_STOP *currhandler, *lasthandler;
+
+    /*
+     * At some point we should consider looking at this function with a view to
+     * moving most/all of this into onfree handlers in OSSL_LIB_CTX.
+     */
+
+    /* If we've not been inited then no need to deinit */
+    if (!base_inited)
+        return;
+
+    /* Might be explicitly called and also by atexit */
+    if (stopped)
+        return;
+    stopped = 1;
+
+    /*
+     * Thread stop may not get automatically called by the thread library for
+     * the very last thread in some situations, so call it directly.
+     */
+    OPENSSL_thread_stop();
+
+    currhandler = stop_handlers;
+    while (currhandler != nullptr) {
+        currhandler->handler();
+        lasthandler = currhandler;
+        currhandler = currhandler->next;
+        CRYPTO_free(lasthandler, "init.c", 411);
+    }
+    stop_handlers = nullptr;
+
+    CRYPTO_THREAD_lock_free(optsdone_lock);
+    optsdone_lock = nullptr;
+    CRYPTO_THREAD_lock_free(init_lock);
+    init_lock = nullptr;
+
+    CRYPTO_THREAD_cleanup_local(&in_init_config_local);
+
+    /*
+     * We assume we are single-threaded for this function, i.e. no race
+     * conditions for the various "*_inited" vars below.
+     */
+
+    ((void)0);
+    ossl_comp_zlib_cleanup();
+    ((void)0);
+    ossl_comp_brotli_cleanup();
+    ((void)0);
+    ossl_comp_zstd_cleanup();
+
+    if (async_inited) {
+        ((void)0);
+        async_deinit();
+    }
+
+    /*
+     * Note that cleanup order is important:
+     * - ossl_rand_cleanup_int could call an ENGINE's RAND cleanup function so
+     * must be called before engine_cleanup_int()
+     * - ENGINEs use CRYPTO_EX_DATA and therefore, must be cleaned up
+     * before the ex data handlers are wiped during default ossl_lib_ctx deinit.
+     * - ossl_config_modules_free() can end up in ENGINE code so must be called
+     * before engine_cleanup_int()
+     * - ENGINEs and additional EVP algorithms might use added OIDs names so
+     * ossl_obj_cleanup_int() must be called last
+     */
+    ((void)0);
+    ossl_rand_cleanup_int();
+
+    ((void)0);
+    ossl_config_modules_free();
+
+    ((void)0);
+    engine_cleanup_int();
+
+    ((void)0);
+    ossl_store_cleanup_int();
+
+    ((void)0);
+    ossl_lib_ctx_default_deinit();
+
+    ossl_cleanup_thread();
+
+    ((void)0);
+    bio_cleanup();
+
+    ((void)0);
+    evp_cleanup_int();
+
+    ((void)0);
+    ossl_obj_cleanup_int();
+
+    ((void)0);
+    err_cleanup();
+
+    ((void)0);
+    CRYPTO_secure_malloc_done();
+
+    ((void)0);
+    OSSL_CMP_log_close();
+
+    ((void)0);
+    ossl_trace_cleanup();
+
+    base_inited = 0;
+}
+
+/*
+ * If this function is called with a non NULL settings value then it must be
+ * called prior to any threads making calls to any OpenSSL functions,
+ * i.e. passing a non-null settings value is assumed to be single-threaded.
+ */
+extern "C" int OPENSSL_init_crypto(uint64_t opts, const OPENSSL_INIT_SETTINGS *settings)
+{
+    uint64_t tmp;
+    uint64_t optsdone_bits = opts;
+    int aloaddone = 0;
+
+    /* Applications depend on 0 being returned when cleanup was already done */
+    if (stopped) {
+        if (!(opts & 0x00040000L))
+            (ERR_new(),                                                           ERR_set_debug("init.c", 513, "OPENSSL_init_crypto"),          ERR_set_error)((15), ((261 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    /*
+     * We ignore failures from this function. It is probably because we are
+     * on a platform that doesn't support lockless atomic loads (we may not
+     * have created optsdone_lock yet so we can't use it). This is just an
+     * optimisation to skip the full checks in this function if we don't need
+     * to, so we carry on regardless in the event of failure.
+     *
+     * There could be a race here with other threads, so that optsdone has not
+     * been updated yet, even though the options have in fact been initialised.
+     * This doesn't matter - it just means we will run the full function
+     * unnecessarily - but all the critical code is contained in RUN_ONCE
+     * functions anyway so we are safe.
+     */
+    if (CRYPTO_atomic_load(&optsdone, &tmp, nullptr)) {
+        if ((tmp & opts) == opts)
+            return 1;
+        aloaddone = 1;
+    }
+
+    /*
+     * At some point we should look at this function with a view to moving
+     * most/all of this into OSSL_LIB_CTX.
+     *
+     * When the caller specifies OPENSSL_INIT_BASE_ONLY, that should be the
+     * *only* option specified.  With that option we return immediately after
+     * doing the requested limited initialization.  Note that
+     * err_shelve_state() called by us via ossl_init_load_crypto_nodelete()
+     * re-enters OPENSSL_init_crypto() with OPENSSL_INIT_BASE_ONLY, but with
+     * base already initialized this is a harmless NOOP.
+     *
+     * If we remain the only caller of err_shelve_state() the recursion should
+     * perhaps be removed, but if in doubt, it can be left in place.
+     */
+    if (!(CRYPTO_THREAD_run_once(&base, ossl_init_base_ossl_) ? ossl_init_base_ossl_ret_ : 0))
+        return 0;
+
+    if (opts & 0x00040000L)
+        return 1;
+
+    /*
+     * optsdone_lock should definitely be set up now, so we can now repeat the
+     * same check from above but be sure that it will work even on platforms
+     * without lockless CRYPTO_atomic_load
+     */
+    if (!aloaddone) {
+        if (!CRYPTO_atomic_load(&optsdone, &tmp, optsdone_lock))
+            return 0;
+        if ((tmp & opts) == opts)
+            return 1;
+    }
+
+    /*
+     * Now we don't always set up exit handlers, the INIT_BASE_ONLY calls
+     * should not have the side-effect of setting up exit handlers, and
+     * therefore, this code block is below the INIT_BASE_ONLY-conditioned early
+     * return above.
+     */
+    if ((opts & 0x00080000L) != 0) {
+        if (!(CRYPTO_THREAD_run_once(&register_atexit, ossl_init_no_register_atexit_ossl_) ? ossl_init_register_atexit_ossl_ret_ : 0))
+            return 0;
+    } else if (!(CRYPTO_THREAD_run_once(&register_atexit, ossl_init_register_atexit_ossl_) ? ossl_init_register_atexit_ossl_ret_ : 0)) {
+        return 0;
+    }
+
+    if (!(CRYPTO_THREAD_run_once(&load_crypto_nodelete, ossl_init_load_crypto_nodelete_ossl_) ? ossl_init_load_crypto_nodelete_ossl_ret_ : 0))
+        return 0;
+
+    if ((opts & 0x00000001L)
+        && !(CRYPTO_THREAD_run_once(&load_crypto_strings, ossl_init_no_load_crypto_strings_ossl_) ? ossl_init_load_crypto_strings_ossl_ret_ : 0))
+        return 0;
+
+    if ((opts & 0x00000002L)
+        && !(CRYPTO_THREAD_run_once(&load_crypto_strings, ossl_init_load_crypto_strings_ossl_) ? ossl_init_load_crypto_strings_ossl_ret_ : 0))
+        return 0;
+
+    if ((opts & 0x00100000L)
+        && !(CRYPTO_THREAD_run_once(&ssl_strings, ossl_init_no_load_ssl_strings_ossl_) ? ossl_init_load_ssl_strings_ossl_ret_ : 0))
+        return 0;
+
+    if ((opts & 0x00200000L)
+        && !(CRYPTO_THREAD_run_once(&ssl_strings, ossl_init_load_ssl_strings_ossl_) ? ossl_init_load_ssl_strings_ossl_ret_ : 0))
+        return 0;
+
+    if ((opts & 0x00000010L)
+        && !(CRYPTO_THREAD_run_once(&add_all_ciphers, ossl_init_no_add_all_ciphers_ossl_) ? ossl_init_add_all_ciphers_ossl_ret_ : 0))
+        return 0;
+
+    if ((opts & 0x00000004L)
+        && !(CRYPTO_THREAD_run_once(&add_all_ciphers, ossl_init_add_all_ciphers_ossl_) ? ossl_init_add_all_ciphers_ossl_ret_ : 0))
+        return 0;
+
+    if ((opts & 0x00000020L)
+        && !(CRYPTO_THREAD_run_once(&add_all_digests, ossl_init_no_add_all_digests_ossl_) ? ossl_init_add_all_digests_ossl_ret_ : 0))
+        return 0;
+
+    if ((opts & 0x00000008L)
+        && !(CRYPTO_THREAD_run_once(&add_all_digests, ossl_init_add_all_digests_ossl_) ? ossl_init_add_all_digests_ossl_ret_ : 0))
+        return 0;
+
+    if ((opts & 0x00020000L)
+        && !openssl_init_fork_handlers())
+        return 0;
+
+    if ((opts & 0x00000080L)
+        && !(CRYPTO_THREAD_run_once(&config_, ossl_init_no_config_ossl_) ? ossl_init_config_ossl_ret_ : 0))
+        return 0;
+
+    if (opts & 0x00000040L) {
+        int loading = CRYPTO_THREAD_get_local(&in_init_config_local) != nullptr;
+
+        /* If called recursively from OBJ_ calls during config loading,
+         * we have to mask OPENSSL_INIT_LOAD_CONFIG in optsdone to not
+         * advertise that config loading is complete, otherwise other
+         * threads may proceed, e.g., to fetching from a provider that
+         * is not yet loaded.
+         */
+        if (loading) {
+            optsdone_bits &= ~(uint64_t)0x00000040L;
+        } else {
+            int ret;
+
+            if (!CRYPTO_THREAD_set_local(&in_init_config_local, (void *)-1))
+                return 0;
+            if (settings == nullptr) {
+                ret = (CRYPTO_THREAD_run_once(&config_, ossl_init_config_ossl_) ? ossl_init_config_ossl_ret_ : 0);
+            } else {
+                if (!CRYPTO_THREAD_write_lock(init_lock))
+                    return 0;
+                conf_settings = settings;
+                ret = (CRYPTO_THREAD_run_once(&config_, ossl_init_config_settings_ossl_) ? ossl_init_config_ossl_ret_ : 0);
+                conf_settings = nullptr;
+                CRYPTO_THREAD_unlock(init_lock);
+            }
+
+            if (ret <= 0)
+                return 0;
+        }
+    }
+
+    if ((opts & 0x00000100L)
+        && !(CRYPTO_THREAD_run_once(&async, ossl_init_async_ossl_) ? ossl_init_async_ossl_ret_ : 0))
+        return 0;
+
+    if ((opts & 0x00000800L)
+        && !(CRYPTO_THREAD_run_once(&engine_openssl, ossl_init_engine_openssl_ossl_) ? ossl_init_engine_openssl_ossl_ret_ : 0))
+        return 0;
+    if ((opts & 0x00000200L)
+        && !(CRYPTO_THREAD_run_once(&engine_rdrand, ossl_init_engine_rdrand_ossl_) ? ossl_init_engine_rdrand_ossl_ret_ : 0))
+        return 0;
+    if ((opts & 0x00000400L)
+        && !(CRYPTO_THREAD_run_once(&engine_dynamic, ossl_init_engine_dynamic_ossl_) ? ossl_init_engine_dynamic_ossl_ret_ : 0))
+        return 0;
+    if ((opts & 0x00004000L)
+        && !(CRYPTO_THREAD_run_once(&engine_padlock, ossl_init_engine_padlock_ossl_) ? ossl_init_engine_padlock_ossl_ret_ : 0))
+        return 0;
+    if ((opts & 0x00008000L)
+        && !(CRYPTO_THREAD_run_once(&engine_afalg, ossl_init_engine_afalg_ossl_) ? ossl_init_engine_afalg_ossl_ret_ : 0))
+        return 0;
+    if (opts & ((0x00000200L | 0x00000400L          | 0x00001000L | 0x00002000L | 0x00004000L) | 0x00000800L | 0x00008000L)) {
+        ENGINE_register_all_complete();
+    }
+
+    if (!CRYPTO_atomic_or(&optsdone, optsdone_bits, &tmp, optsdone_lock))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int OPENSSL_atexit(void (*handler)(void))
+{
+    OPENSSL_INIT_STOP *newhand;
+
+    if ((newhand = (OPENSSL_INIT_STOP*)CRYPTO_malloc(sizeof(*newhand), "init.c", 766)) == nullptr)
+        return 0;
+
+    newhand->handler = handler;
+    newhand->next = stop_handlers;
+    stop_handlers = newhand;
+
+    return 1;
+}

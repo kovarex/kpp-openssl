@@ -1,0 +1,474 @@
+/*
+ * Copyright 2020-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" int OSSL_STORE_LOADER_up_ref(OSSL_STORE_LOADER *loader)
+{
+    int ref = 0;
+
+    if (loader->prov != nullptr)
+        CRYPTO_UP_REF(&loader->refcnt, &ref);
+    return 1;
+}
+
+extern "C" void OSSL_STORE_LOADER_free(OSSL_STORE_LOADER *loader)
+{
+    if (loader != nullptr && loader->prov != nullptr) {
+        int i;
+
+        CRYPTO_DOWN_REF(&loader->refcnt, &i);
+        if (i > 0)
+            return;
+        ossl_provider_free(loader->prov);
+        CRYPTO_FREE_REF(&loader->refcnt);
+    }
+    CRYPTO_free(loader, "store_meth.c", 39);
+}
+
+/*
+ * OSSL_STORE_LOADER_new() expects the scheme as a constant string,
+ * which we currently don't have, so we need an alternative allocator.
+ */
+private OSSL_STORE_LOADER *new_loader(OSSL_PROVIDER *prov)
+{
+    OSSL_STORE_LOADER *loader;
+
+    if ((loader = (OSSL_STORE_LOADER*)CRYPTO_zalloc(sizeof(*loader), "store_meth.c", 50)) == nullptr
+        || !CRYPTO_NEW_REF(&loader->refcnt, 1)
+        || !ossl_provider_up_ref(prov)) {
+        if (loader != nullptr)
+            CRYPTO_FREE_REF(&loader->refcnt);
+        CRYPTO_free(loader, "store_meth.c", 55);
+        return nullptr;
+    }
+
+    loader->prov = prov;
+
+    return loader;
+}
+
+private int up_ref_loader(void *method) { return OSSL_STORE_LOADER_up_ref((OSSL_STORE_LOADER*)method); }
+private void free_loader(void *method) { OSSL_STORE_LOADER_free((OSSL_STORE_LOADER*)method); }
+
+/* Data to be passed through ossl_method_construct() */
+private struct loader_data_st {
+    OSSL_LIB_CTX *libctx;
+    int scheme_id; /* For get_loader_from_store() */
+    const char *scheme; /* For get_loader_from_store() */
+    const char *propquery; /* For get_loader_from_store() */
+
+    OSSL_METHOD_STORE *tmp_store; /* For get_tmp_loader_store() */
+
+    unsigned int flag_construct_error_occurred : 1;
+};
+
+/*
+ * Generic routines to fetch / create OSSL_STORE methods with
+ * ossl_method_construct()
+ */
+
+/* Temporary loader method store, constructor and destructor */
+private void *get_tmp_loader_store(void *data)
+{
+    struct loader_data_st *methdata = (loader_data_st*)data;
+
+    if (methdata->tmp_store == nullptr)
+        methdata->tmp_store = ossl_method_store_new(methdata->libctx);
+    return methdata->tmp_store;
+}
+
+private void dealloc_tmp_loader_store(void *store)
+{
+    if (store != nullptr)
+        ossl_method_store_free((OSSL_METHOD_STORE*)store);
+}
+
+/* Get the permanent loader store */
+private OSSL_METHOD_STORE *get_loader_store(OSSL_LIB_CTX *libctx)
+{
+    return (OSSL_METHOD_STORE*)ossl_lib_ctx_get_data(libctx, 15);
+}
+
+private int reserve_loader_store(void *store, void *data)
+{
+    struct loader_data_st *methdata = (loader_data_st*)data;
+
+    if (store == nullptr
+        && (store = get_loader_store(methdata->libctx)) == nullptr)
+        return 0;
+
+    return ossl_method_lock_store((OSSL_METHOD_STORE*)store);
+}
+
+private int unreserve_loader_store(void *store, void *data)
+{
+    struct loader_data_st *methdata = (loader_data_st*)data;
+
+    if (store == nullptr
+        && (store = get_loader_store(methdata->libctx)) == nullptr)
+        return 0;
+
+    return ossl_method_unlock_store((OSSL_METHOD_STORE*)store);
+}
+
+/* Get loader methods from a store, or put one in */
+private void *get_loader_from_store(void *store, const OSSL_PROVIDER **prov,
+    void *data)
+{
+    struct loader_data_st *methdata = (loader_data_st*)data;
+    void *method = nullptr;
+    int id;
+
+    if ((id = methdata->scheme_id) == 0) {
+        OSSL_NAMEMAP *namemap = ossl_namemap_stored(methdata->libctx);
+
+        id = ossl_namemap_name2num(namemap, methdata->scheme);
+    }
+
+    if (store == nullptr
+        && (store = get_loader_store(methdata->libctx)) == nullptr)
+        return nullptr;
+
+    if (!ossl_method_store_fetch((OSSL_METHOD_STORE*)store, id, methdata->propquery, prov, &method))
+        return nullptr;
+    return method;
+}
+
+private int put_loader_in_store(void *store, void *method,
+    const OSSL_PROVIDER *prov,
+    const char *scheme, const char *propdef,
+    void *data)
+{
+    struct loader_data_st *methdata = (loader_data_st*)data;
+    OSSL_NAMEMAP *namemap;
+    int id;
+
+    if ((namemap = ossl_namemap_stored(methdata->libctx)) == nullptr
+        || (id = ossl_namemap_name2num(namemap, scheme)) == 0)
+        return 0;
+
+    if (store == nullptr && (store = get_loader_store(methdata->libctx)) == nullptr)
+        return 0;
+
+    return ossl_method_store_add((OSSL_METHOD_STORE*)store, prov, id, propdef, method,
+        up_ref_loader, free_loader);
+}
+
+private void *loader_from_algorithm(int scheme_id, const OSSL_ALGORITHM *algodef,
+    OSSL_PROVIDER *prov)
+{
+    OSSL_STORE_LOADER *loader = nullptr;
+    const OSSL_DISPATCH *fns = algodef->implementation;
+
+    if ((loader = new_loader(prov)) == nullptr)
+        return nullptr;
+    loader->scheme_id = scheme_id;
+    loader->propdef = algodef->property_definition;
+    loader->description = algodef->algorithm_description;
+
+    for (; fns->function_id != 0; fns++) {
+        switch (fns->function_id) {
+        case 1:
+            if (loader->p_open == nullptr)
+                loader->p_open = OSSL_FUNC_store_open(fns);
+        case 2:
+            if (loader->p_attach == nullptr)
+                loader->p_attach = OSSL_FUNC_store_attach(fns);
+        case 3:
+            if (loader->p_settable_ctx_params == nullptr)
+                loader->p_settable_ctx_params = OSSL_FUNC_store_settable_ctx_params(fns);
+        case 4:
+            if (loader->p_set_ctx_params == nullptr)
+                loader->p_set_ctx_params = OSSL_FUNC_store_set_ctx_params(fns);
+        case 5:
+            if (loader->p_load == nullptr)
+                loader->p_load = OSSL_FUNC_store_load(fns);
+        case 6:
+            if (loader->p_eof == nullptr)
+                loader->p_eof = OSSL_FUNC_store_eof(fns);
+        case 7:
+            if (loader->p_close == nullptr)
+                loader->p_close = OSSL_FUNC_store_close(fns);
+        case 8:
+            if (loader->p_export_object == nullptr)
+                loader->p_export_object = OSSL_FUNC_store_export_object(fns);
+        case 9:
+            if (loader->p_delete == nullptr)
+                loader->p_delete = OSSL_FUNC_store_delete(fns);
+        case 10:
+            if (loader->p_open_ex == nullptr)
+                loader->p_open_ex = OSSL_FUNC_store_open_ex(fns);
+        }
+    }
+
+    if ((loader->p_open == nullptr && loader->p_attach == nullptr)
+        || loader->p_load == nullptr
+        || loader->p_eof == nullptr
+        || loader->p_close == nullptr) {
+        /* Only set_ctx_params is optional */
+        OSSL_STORE_LOADER_free(loader);
+        (ERR_new(),                                                           ERR_set_debug("store_meth.c", 241, "loader_from_algorithm"),          ERR_set_error)((44), (116), nullptr);
+        return nullptr;
+    }
+    return loader;
+}
+
+/*
+ * The core fetching functionality passes the scheme of the implementation.
+ * This function is responsible to getting an identity number for them,
+ * then call loader_from_algorithm() with that identity number.
+ */
+private void *construct_loader(const OSSL_ALGORITHM *algodef,
+    OSSL_PROVIDER *prov, void *data)
+{
+    /*
+     * This function is only called if get_loader_from_store() returned
+     * NULL, so it's safe to say that of all the spots to create a new
+     * namemap entry, this is it.  Should the scheme already exist there, we
+     * know that ossl_namemap_add() will return its corresponding number.
+     */
+    struct loader_data_st *methdata = (loader_data_st*)data;
+    OSSL_LIB_CTX *libctx = ossl_provider_libctx(prov);
+    OSSL_NAMEMAP *namemap = ossl_namemap_stored(libctx);
+    const char *scheme = algodef->algorithm_names;
+    int id = ossl_namemap_add_name(namemap, 0, scheme);
+    void *method = nullptr;
+
+    if (id != 0)
+        method = loader_from_algorithm(id, algodef, prov);
+
+    /*
+     * Flag to indicate that there was actual construction errors.  This
+     * helps inner_loader_fetch() determine what error it should
+     * record on inaccessible algorithms.
+     */
+    if (method == nullptr)
+        methdata->flag_construct_error_occurred = 1;
+
+    return method;
+}
+
+/* Intermediary function to avoid ugly casts, used below */
+private void destruct_loader(void *method, [[maybe_unused]] void *data) { OSSL_STORE_LOADER_free((OSSL_STORE_LOADER*)method); }
+
+/* Fetching support.  Can fetch by numeric identity or by scheme */
+private OSSL_STORE_LOADER *
+inner_loader_fetch(struct loader_data_st *methdata,
+    const char *scheme, const char *properties)
+{
+    OSSL_METHOD_STORE *store = get_loader_store(methdata->libctx);
+    OSSL_NAMEMAP *namemap = ossl_namemap_stored(methdata->libctx);
+    const char *const propq = properties != nullptr ? properties : "";
+    void *method = nullptr;
+    int unsupported, id;
+
+    if (store == nullptr || namemap == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("store_meth.c", 300, "inner_loader_fetch"),          ERR_set_error)((44), ((262 | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    /* If we haven't received a name id yet, try to get one for the name */
+    id = scheme != nullptr ? ossl_namemap_name2num(namemap, scheme) : 0;
+
+    /*
+     * If we haven't found the name yet, chances are that the algorithm to
+     * be fetched is unsupported.
+     */
+    unsupported = id == 0;
+
+    if (id == 0
+        || !ossl_method_store_cache_get(store, nullptr, id, propq, &method)) {
+        OSSL_METHOD_CONSTRUCT_METHOD mcm = {
+            get_tmp_loader_store,
+            reserve_loader_store,
+            unreserve_loader_store,
+            get_loader_from_store,
+            put_loader_in_store,
+            construct_loader,
+            destruct_loader
+        };
+        OSSL_PROVIDER *prov = nullptr;
+
+        methdata->scheme_id = id;
+        methdata->scheme = scheme;
+        methdata->propquery = propq;
+        methdata->flag_construct_error_occurred = 0;
+        if ((method = ossl_method_construct(methdata->libctx, 22,
+                 &prov, 0 /* !force_cache */,
+                 &mcm, methdata))
+            != nullptr) {
+            /*
+             * If construction did create a method for us, we know that there
+             * is a correct scheme_id, since those have already been calculated
+             * in get_loader_from_store() and put_loader_in_store() above.
+             */
+            if (id == 0)
+                id = ossl_namemap_name2num(namemap, scheme);
+            ossl_method_store_cache_set(store, prov, id, propq, method,
+                up_ref_loader, free_loader);
+        }
+
+        /*
+         * If we never were in the constructor, the algorithm to be fetched
+         * is unsupported.
+         */
+        unsupported = !methdata->flag_construct_error_occurred;
+    }
+
+    if ((id != 0 || scheme != nullptr) && method == nullptr) {
+        int code = unsupported ? (268 | (0x2 << 18L)) : (269 | (0x2 << 18L));
+        const char *helpful_msg = unsupported
+            ? ("No store loader found. For standard store loaders you need "
+               "at least one of the default or base providers available. "
+               "Did you forget to load them? Info: ")
+            : "";
+
+        if (scheme == nullptr)
+            scheme = ossl_namemap_num2name(namemap, id, 0);
+        (ERR_new(),                                                           ERR_set_debug("store_meth.c", 362, "inner_loader_fetch"),          ERR_set_error)(44, code,
+            "%s%s, Scheme (%s : %d), Properties (%s)",
+            helpful_msg,
+            ossl_lib_ctx_get_descriptor(methdata->libctx),
+            scheme == nullptr ? "<null>" : scheme, id,
+            properties == nullptr ? "<null>" : properties);
+    }
+
+    return (OSSL_STORE_LOADER*)method;
+}
+
+extern "C" OSSL_STORE_LOADER *OSSL_STORE_LOADER_fetch(OSSL_LIB_CTX *libctx,
+    const char *scheme,
+    const char *properties)
+{
+    struct loader_data_st methdata;
+    void *method;
+
+    methdata.libctx = libctx;
+    methdata.tmp_store = nullptr;
+    method = inner_loader_fetch(&methdata, scheme, properties);
+    dealloc_tmp_loader_store(methdata.tmp_store);
+    return (OSSL_STORE_LOADER*)method;
+}
+
+extern "C" int ossl_store_loader_store_cache_flush(OSSL_LIB_CTX *libctx)
+{
+    OSSL_METHOD_STORE *store = get_loader_store(libctx);
+
+    if (store != nullptr)
+        return ossl_method_store_cache_flush_all(store);
+    return 1;
+}
+
+extern "C" int ossl_store_loader_store_remove_all_provided(const OSSL_PROVIDER *prov)
+{
+    OSSL_LIB_CTX *libctx = ossl_provider_libctx(prov);
+    OSSL_METHOD_STORE *store = get_loader_store(libctx);
+
+    if (store != nullptr)
+        return ossl_method_store_remove_all_provided(store, prov);
+    return 1;
+}
+
+/*
+ * Library of basic method functions
+ */
+
+extern "C" const OSSL_PROVIDER *OSSL_STORE_LOADER_get0_provider(const OSSL_STORE_LOADER *loader)
+{
+    if (!__builtin_expect(!!((loader != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("store_meth.c", 413, "OSSL_STORE_LOADER_get0_provider"),          ERR_set_error)((44), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+
+    return loader->prov;
+}
+
+extern "C" const char *OSSL_STORE_LOADER_get0_properties(const OSSL_STORE_LOADER *loader)
+{
+    if (!__builtin_expect(!!((loader != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("store_meth.c", 423, "OSSL_STORE_LOADER_get0_properties"),          ERR_set_error)((44), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+
+    return loader->propdef;
+}
+
+extern "C" int ossl_store_loader_get_number(const OSSL_STORE_LOADER *loader)
+{
+    if (!__builtin_expect(!!((loader != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("store_meth.c", 433, "ossl_store_loader_get_number"),          ERR_set_error)((44), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    return loader->scheme_id;
+}
+
+extern "C" const char *OSSL_STORE_LOADER_get0_description(const OSSL_STORE_LOADER *loader)
+{
+    return loader->description;
+}
+
+extern "C" int OSSL_STORE_LOADER_is_a(const OSSL_STORE_LOADER *loader, const char *name)
+{
+    if (loader->prov != nullptr) {
+        OSSL_LIB_CTX *libctx = ossl_provider_libctx(loader->prov);
+        OSSL_NAMEMAP *namemap = ossl_namemap_stored(libctx);
+
+        return ossl_namemap_name2num(namemap, name) == loader->scheme_id;
+    }
+    return 0;
+}
+
+private struct do_one_data_st {
+    void (*user_fn)(OSSL_STORE_LOADER *loader, void *arg);
+    void *user_arg;
+};
+
+private void do_one( [[maybe_unused]] int id, void *method, void *arg)
+{
+    struct do_one_data_st *data = (do_one_data_st*)arg;
+
+    data->user_fn((OSSL_STORE_LOADER*)method, data->user_arg);
+}
+
+extern "C" void OSSL_STORE_LOADER_do_all_provided(OSSL_LIB_CTX *libctx,
+    void (*user_fn)(OSSL_STORE_LOADER *loader,
+        void *arg),
+    void *user_arg)
+{
+    struct loader_data_st methdata;
+    struct do_one_data_st data;
+
+    methdata.libctx = libctx;
+    methdata.tmp_store = nullptr;
+    (void)inner_loader_fetch(&methdata, nullptr, nullptr /* properties */);
+
+    data.user_fn = user_fn;
+    data.user_arg = user_arg;
+    if (methdata.tmp_store != nullptr)
+        ossl_method_store_do_all(methdata.tmp_store, &do_one, &data);
+    ossl_method_store_do_all(get_loader_store(libctx), &do_one, &data);
+    dealloc_tmp_loader_store(methdata.tmp_store);
+}
+
+extern "C" int OSSL_STORE_LOADER_names_do_all(const OSSL_STORE_LOADER *loader,
+               void (*fn)(const char *name, void *data),
+               void *data)
+{
+    if (loader == nullptr)
+        return 0;
+
+    if (loader->prov != nullptr) {
+        OSSL_LIB_CTX *libctx = ossl_provider_libctx(loader->prov);
+        OSSL_NAMEMAP *namemap = ossl_namemap_stored(libctx);
+
+        return ossl_namemap_doall_names(namemap, loader->scheme_id, fn, data);
+    }
+
+    return 1;
+}

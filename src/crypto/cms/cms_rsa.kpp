@@ -1,0 +1,280 @@
+/*
+ * Copyright 2006-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private RSA_OAEP_PARAMS *rsa_oaep_decode(const X509_ALGOR *alg)
+{
+    RSA_OAEP_PARAMS *oaep;
+
+    oaep = (RSA_OAEP_PARAMS*)ASN1_TYPE_unpack_sequence((RSA_OAEP_PARAMS_it()),
+        alg->parameter);
+
+    if (oaep == nullptr)
+        return nullptr;
+
+    if (oaep->maskGenFunc != nullptr) {
+        oaep->maskHash = ossl_x509_algor_mgf1_decode(oaep->maskGenFunc);
+        if (oaep->maskHash == nullptr) {
+            RSA_OAEP_PARAMS_free(oaep);
+            return nullptr;
+        }
+    }
+    return oaep;
+}
+
+private int rsa_cms_decrypt(CMS_RecipientInfo *ri)
+{
+    EVP_PKEY_CTX *pkctx;
+    X509_ALGOR *cmsalg;
+    int nid;
+    int rv = -1;
+    const unsigned char *label = nullptr;
+    int labellen = 0;
+    const EVP_MD *mgf1md = nullptr, *md = nullptr;
+    RSA_OAEP_PARAMS *oaep;
+    const ASN1_OBJECT *aoid;
+    const void *parameter = nullptr;
+    int ptype = 0;
+
+    pkctx = CMS_RecipientInfo_get0_pkey_ctx(ri);
+    if (pkctx == nullptr)
+        return 0;
+    if (!CMS_RecipientInfo_ktri_get0_algs(ri, nullptr, nullptr, &cmsalg))
+        return -1;
+    nid = OBJ_obj2nid(cmsalg->algorithm);
+    if (nid == 6)
+        return 1;
+    if (nid != 919) {
+        (ERR_new(),                                                           ERR_set_debug("cms_rsa.c", 62, "rsa_cms_decrypt"),          ERR_set_error)((46), (192), nullptr);
+        return -1;
+    }
+    /* Decode OAEP parameters */
+    oaep = rsa_oaep_decode(cmsalg);
+
+    if (oaep == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_rsa.c", 69, "rsa_cms_decrypt"),          ERR_set_error)((46), (191), nullptr);
+        goto err;
+    }
+
+    mgf1md = ossl_x509_algor_get_md(oaep->maskHash);
+    if (mgf1md == nullptr)
+        goto err;
+    md = ossl_x509_algor_get_md(oaep->hashFunc);
+    if (md == nullptr)
+        goto err;
+
+    if (oaep->pSourceFunc != nullptr) {
+        X509_ALGOR_get0(&aoid, &ptype, &parameter, oaep->pSourceFunc);
+
+        if (OBJ_obj2nid(aoid) != 935) {
+            (ERR_new(),                                                           ERR_set_debug("cms_rsa.c", 84, "rsa_cms_decrypt"),          ERR_set_error)((46), (193), nullptr);
+            goto err;
+        }
+        if (ptype != 4) {
+            (ERR_new(),                                                           ERR_set_debug("cms_rsa.c", 88, "rsa_cms_decrypt"),          ERR_set_error)((46), (190), nullptr);
+            goto err;
+        }
+
+        label = ASN1_STRING_get0_data((const ASN1_STRING*)parameter);
+        labellen = ASN1_STRING_length((const ASN1_STRING*)parameter);
+    }
+
+    if (EVP_PKEY_CTX_set_rsa_padding(pkctx, 4) <= 0)
+        goto err;
+    if (EVP_PKEY_CTX_set_rsa_oaep_md(pkctx, md) <= 0)
+        goto err;
+    if (EVP_PKEY_CTX_set_rsa_mgf1_md(pkctx, mgf1md) <= 0)
+        goto err;
+    if (label != nullptr) {
+        unsigned char *dup_label = (unsigned char*)CRYPTO_memdup((label), labellen, "cms_rsa.c", 103);
+
+        if (dup_label == nullptr)
+            goto err;
+
+        if (EVP_PKEY_CTX_set0_rsa_oaep_label(pkctx, dup_label, labellen) <= 0) {
+            CRYPTO_free(dup_label, "cms_rsa.c", 109);
+            goto err;
+        }
+    }
+    /* Carry on */
+    rv = 1;
+
+err:
+    RSA_OAEP_PARAMS_free(oaep);
+    return rv;
+}
+
+private int rsa_cms_encrypt(CMS_RecipientInfo *ri)
+{
+    const EVP_MD *md, *mgf1md;
+    RSA_OAEP_PARAMS *oaep = nullptr;
+    ASN1_STRING *os = nullptr;
+    ASN1_OCTET_STRING *los = nullptr;
+    X509_ALGOR *alg;
+    EVP_PKEY_CTX *pkctx = CMS_RecipientInfo_get0_pkey_ctx(ri);
+    int pad_mode = 1, rv = 0, labellen;
+    unsigned char *label;
+
+    if (CMS_RecipientInfo_ktri_get0_algs(ri, nullptr, nullptr, &alg) <= 0)
+        return 0;
+    if (pkctx != nullptr) {
+        if (EVP_PKEY_CTX_get_rsa_padding(pkctx, &pad_mode) <= 0)
+            return 0;
+    }
+    if (pad_mode == 1)
+        return X509_ALGOR_set0(alg, OBJ_nid2obj(6),
+            5, nullptr);
+
+    /* Not supported */
+    if (pad_mode != 4)
+        return 0;
+    if (EVP_PKEY_CTX_get_rsa_oaep_md(pkctx, &md) <= 0)
+        goto err;
+    if (EVP_PKEY_CTX_get_rsa_mgf1_md(pkctx, &mgf1md) <= 0)
+        goto err;
+    labellen = EVP_PKEY_CTX_get0_rsa_oaep_label(pkctx, &label);
+    if (labellen < 0)
+        goto err;
+    oaep = RSA_OAEP_PARAMS_new();
+    if (oaep == nullptr)
+        goto err;
+    if (!ossl_x509_algor_new_from_md(&oaep->hashFunc, md))
+        goto err;
+    if (!ossl_x509_algor_md_to_mgf1(&oaep->maskGenFunc, mgf1md))
+        goto err;
+    if (labellen > 0) {
+        los = ASN1_OCTET_STRING_new();
+
+        if (los == nullptr)
+            goto err;
+        if (!ASN1_OCTET_STRING_set(los, label, labellen))
+            goto err;
+
+        oaep->pSourceFunc = ossl_X509_ALGOR_from_nid(935,
+            4, los);
+        if (oaep->pSourceFunc == nullptr)
+            goto err;
+
+        los = nullptr;
+    }
+    /* create string with oaep parameter encoding. */
+    if (!ASN1_item_pack(oaep, (RSA_OAEP_PARAMS_it()), &os))
+        goto err;
+    if (!X509_ALGOR_set0(alg, OBJ_nid2obj(919), 16, os))
+        goto err;
+    os = nullptr;
+    rv = 1;
+err:
+    RSA_OAEP_PARAMS_free(oaep);
+    ASN1_STRING_free(os);
+    ASN1_OCTET_STRING_free(los);
+    return rv;
+}
+
+extern "C" int ossl_cms_rsa_envelope(CMS_RecipientInfo *ri, int decrypt)
+{
+    assert(decrypt == 0 || decrypt == 1);
+
+    if (decrypt == 1)
+        return rsa_cms_decrypt(ri);
+
+    if (decrypt == 0)
+        return rsa_cms_encrypt(ri);
+
+    (ERR_new(),                                                           ERR_set_debug("cms_rsa.c", 198, "ossl_cms_rsa_envelope"),          ERR_set_error)((46), (125), nullptr);
+    return 0;
+}
+
+private int rsa_cms_sign(CMS_SignerInfo *si)
+{
+    int pad_mode = 1;
+    X509_ALGOR *alg;
+    EVP_PKEY_CTX *pkctx = CMS_SignerInfo_get0_pkey_ctx(si);
+    unsigned char aid[128];
+    const unsigned char *pp = aid;
+    size_t aid_len = 0;
+    OSSL_PARAM params[2];
+
+    CMS_SignerInfo_get0_algs(si, nullptr, nullptr, nullptr, &alg);
+    if (pkctx != nullptr) {
+        if (EVP_PKEY_CTX_get_rsa_padding(pkctx, &pad_mode) <= 0)
+            return 0;
+    }
+    if (pad_mode == 1)
+        return X509_ALGOR_set0(alg, OBJ_nid2obj(6),
+            5, nullptr);
+
+    /* We don't support it */
+    if (pad_mode != 6)
+        return 0;
+
+    if (((pkctx)->keymgmt == nullptr)) {
+        /* No provider -> we cannot query it for algorithm ID. */
+        ASN1_STRING *os = nullptr;
+
+        os = ossl_rsa_ctx_to_pss_string(pkctx);
+        if (os == nullptr)
+            return 0;
+        if (X509_ALGOR_set0(alg, OBJ_nid2obj(912), 16, os))
+            return 1;
+        ASN1_STRING_free(os);
+        return 0;
+    }
+
+    params[0] = OSSL_PARAM_construct_octet_string(
+        "algorithm-id", aid, sizeof(aid));
+    params[1] = OSSL_PARAM_construct_end();
+
+    if (EVP_PKEY_CTX_get_params(pkctx, params) <= 0)
+        return 0;
+    if ((aid_len = params[0].return_size) == 0)
+        return 0;
+    if (d2i_X509_ALGOR(&alg, &pp, aid_len) == nullptr)
+        return 0;
+    return 1;
+}
+
+private int rsa_cms_verify(CMS_SignerInfo *si)
+{
+    int nid, nid2;
+    X509_ALGOR *alg;
+    EVP_PKEY_CTX *pkctx = CMS_SignerInfo_get0_pkey_ctx(si);
+    EVP_PKEY *pkey = EVP_PKEY_CTX_get0_pkey(pkctx);
+
+    CMS_SignerInfo_get0_algs(si, nullptr, nullptr, nullptr, &alg);
+    nid = OBJ_obj2nid(alg->algorithm);
+    if (nid == 912)
+        return ossl_rsa_pss_to_ctx(nullptr, pkctx, alg, nullptr) > 0;
+    /* Only PSS allowed for PSS keys */
+    if (EVP_PKEY_is_a(pkey, "RSA-PSS")) {
+        (ERR_new(),                                                           ERR_set_debug("cms_rsa.c", 264, "rsa_cms_verify"),          ERR_set_error)((4), (144), nullptr);
+        return 0;
+    }
+    if (nid == 6)
+        return 1;
+    /* Workaround for some implementation that use a signature OID */
+    if (OBJ_find_sigid_algs(nid, nullptr, &nid2)) {
+        if (nid2 == 6)
+            return 1;
+    }
+    return 0;
+}
+
+extern "C" int ossl_cms_rsa_sign(CMS_SignerInfo *si, int verify)
+{
+    assert(verify == 0 || verify == 1);
+
+    if (verify == 1)
+        return rsa_cms_verify(si);
+
+    if (verify == 0)
+        return rsa_cms_sign(si);
+
+    (ERR_new(),                                                           ERR_set_debug("cms_rsa.c", 287, "ossl_cms_rsa_sign"),          ERR_set_error)((46), (125), nullptr);
+    return 0;
+}

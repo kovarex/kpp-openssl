@@ -1,0 +1,308 @@
+/*
+ * Copyright 1995-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const auto BUFSIZE = 512;
+
+extern "C" TXT_DB *TXT_DB_read(BIO *in, int num)
+{
+    TXT_DB *ret = nullptr;
+    int esc = 0;
+    int i, add, n;
+    int size = BUFSIZE;
+    int offset = 0;
+    char *p, *f;
+    OPENSSL_STRING *pp;
+    BUF_MEM *buf = nullptr;
+
+    if ((buf = BUF_MEM_new()) == nullptr)
+        goto err;
+    if (!BUF_MEM_grow(buf, size))
+        goto err;
+
+    if ((ret = (TXT_DB*)CRYPTO_malloc(sizeof(*ret), "txt_db.c", 36)) == nullptr)
+        goto err;
+    ret->num_fields = num;
+    ret->index = nullptr;
+    ret->qual = nullptr;
+    if ((ret->data = sk_OPENSSL_PSTRING_new_null()) == nullptr)
+        goto err;
+    if ((ret->index = (lhash_st_OPENSSL_STRING**)CRYPTO_malloc(sizeof(*ret->index) * num, "txt_db.c", 43)) == nullptr)
+        goto err;
+    if ((ret->qual = (decltype(ret->qual))CRYPTO_malloc(sizeof(*(ret->qual)) * num, "txt_db.c", 45)) == nullptr)
+        goto err;
+    for (i = 0; i < num; i++) {
+        ret->index[i] = nullptr;
+        ret->qual[i] = nullptr;
+    }
+
+    add = (num + 1) * sizeof(char *);
+    buf->data[size - 1] = '\0';
+    offset = 0;
+    for (;;) {
+        if (offset != 0) {
+            size += BUFSIZE;
+            if (!BUF_MEM_grow_clean(buf, size))
+                goto err;
+        }
+        buf->data[offset] = '\0';
+        BIO_gets(in, &(buf->data[offset]), size - offset);
+        if (buf->data[offset] == '\0')
+            break;
+        if ((offset == 0) && (buf->data[0] == '#'))
+            continue;
+        i = strlen(&(buf->data[offset]));
+        offset += i;
+        if (buf->data[offset - 1] != '\n')
+            continue;
+        else {
+            buf->data[offset - 1] = '\0'; /* blat the '\n' */
+            if ((p = (char*)CRYPTO_malloc(add + offset, "txt_db.c", 73)) == nullptr)
+                goto err;
+            offset = 0;
+        }
+        pp = (char **)p;
+        p += add;
+        n = 0;
+        pp[n++] = p;
+        f = buf->data;
+
+        esc = 0;
+        for (;;) {
+            if (*f == '\0')
+                break;
+            if (*f == '\t') {
+                if (esc)
+                    p--;
+                else {
+                    *(p++) = '\0';
+                    f++;
+                    if (n >= num)
+                        break;
+                    pp[n++] = p;
+                    continue;
+                }
+            }
+            esc = (*f == '\\');
+            *(p++) = *(f++);
+        }
+        *(p++) = '\0';
+        if ((n != num) || (*f != '\0')) {
+            CRYPTO_free(pp, "txt_db.c", 104);
+            ret->error = 6;
+            goto err;
+        }
+        pp[n] = p;
+        if (!sk_OPENSSL_PSTRING_push(ret->data, pp)) {
+            CRYPTO_free(pp, "txt_db.c", 110);
+            goto err;
+        }
+    }
+    BUF_MEM_free(buf);
+    return ret;
+err:
+    BUF_MEM_free(buf);
+    if (ret != nullptr) {
+        sk_OPENSSL_PSTRING_free(ret->data);
+        CRYPTO_free(ret->index, "txt_db.c", 120);
+        CRYPTO_free(ret->qual, "txt_db.c", 121);
+        CRYPTO_free(ret, "txt_db.c", 122);
+    }
+    return nullptr;
+}
+
+extern "C" OPENSSL_STRING *TXT_DB_get_by_index(TXT_DB *db, int idx,
+    OPENSSL_STRING *value)
+{
+    OPENSSL_STRING *ret;
+    struct lhash_st_OPENSSL_STRING *lh;
+
+    if (idx >= db->num_fields) {
+        db->error = 3;
+        return nullptr;
+    }
+    lh = db->index[idx];
+    if (lh == nullptr) {
+        db->error = 4;
+        return nullptr;
+    }
+    ret = ((OPENSSL_STRING *)OPENSSL_LH_retrieve(ossl_check_OPENSSL_STRING_lh_type(lh), ossl_check_const_OPENSSL_STRING_lh_plain_type(value)));
+    db->error = 0;
+    return ret;
+}
+
+extern "C" int TXT_DB_create_index(TXT_DB *db, int field, int (*qual)(OPENSSL_STRING *),
+               OPENSSL_LH_HASHFUNC hash, OPENSSL_LH_COMPFUNC cmp)
+{
+    struct lhash_st_OPENSSL_STRING *idx;
+    OPENSSL_STRING *r, *k;
+    int i, n;
+
+    if (field >= db->num_fields) {
+        db->error = 3;
+        return 0;
+    }
+
+    /* FIXME: we lose type checking at this point */
+    if ((idx = (struct lhash_st_OPENSSL_STRING *)OPENSSL_LH_new(hash, cmp)) == nullptr) {
+        db->error = 1;
+        return 0;
+    }
+
+    n = sk_OPENSSL_PSTRING_num(db->data);
+    for (i = 0; i < n; i++) {
+        r = sk_OPENSSL_PSTRING_value(db->data, i);
+        if ((qual != nullptr) && (qual(r) == 0))
+            continue;
+        if ((k = ((OPENSSL_STRING *)OPENSSL_LH_insert(ossl_check_OPENSSL_STRING_lh_type(idx), ossl_check_OPENSSL_STRING_lh_plain_type(r)))) != nullptr) {
+            db->error = 2;
+            db->arg1 = sk_OPENSSL_PSTRING_find(db->data, k);
+            db->arg2 = i;
+            OPENSSL_LH_free(ossl_check_OPENSSL_STRING_lh_type(idx));
+            return 0;
+        }
+        if (((OPENSSL_STRING *)OPENSSL_LH_retrieve(ossl_check_OPENSSL_STRING_lh_type(idx), ossl_check_const_OPENSSL_STRING_lh_plain_type(r))) == nullptr) {
+            db->error = 1;
+            OPENSSL_LH_free(ossl_check_OPENSSL_STRING_lh_type(idx));
+            return 0;
+        }
+    }
+    OPENSSL_LH_free(ossl_check_OPENSSL_STRING_lh_type(db->index[field]));
+    db->index[field] = idx;
+    db->qual[field] = qual;
+    return 1;
+}
+
+extern "C" long TXT_DB_write(BIO *out, TXT_DB *db)
+{
+    long i, j, n, nn, l, tot = 0;
+    char *p, **pp, *f;
+    BUF_MEM *buf = nullptr;
+    long ret = -1;
+
+    if ((buf = BUF_MEM_new()) == nullptr)
+        goto err;
+    n = sk_OPENSSL_PSTRING_num(db->data);
+    nn = db->num_fields;
+    for (i = 0; i < n; i++) {
+        pp = sk_OPENSSL_PSTRING_value(db->data, i);
+
+        l = 0;
+        for (j = 0; j < nn; j++) {
+            if (pp[j] != nullptr)
+                l += strlen(pp[j]);
+        }
+        if (!BUF_MEM_grow_clean(buf, (int)(l * 2 + nn)))
+            goto err;
+
+        p = buf->data;
+        for (j = 0; j < nn; j++) {
+            f = pp[j];
+            if (f != nullptr)
+                for (;;) {
+                    if (*f == '\0')
+                        break;
+                    if (*f == '\t')
+                        *(p++) = '\\';
+                    *(p++) = *(f++);
+                }
+            *(p++) = '\t';
+        }
+        p[-1] = '\n';
+        j = p - buf->data;
+        if (BIO_write(out, buf->data, (int)j) != j)
+            goto err;
+        tot += j;
+    }
+    ret = tot;
+err:
+    BUF_MEM_free(buf);
+    return ret;
+}
+
+extern "C" int TXT_DB_insert(TXT_DB *db, OPENSSL_STRING *row)
+{
+    int i;
+    OPENSSL_STRING *r;
+
+    for (i = 0; i < db->num_fields; i++) {
+        if (db->index[i] != nullptr) {
+            if ((db->qual[i] != nullptr) && (db->qual[i](row) == 0))
+                continue;
+            r = ((OPENSSL_STRING *)OPENSSL_LH_retrieve(ossl_check_OPENSSL_STRING_lh_type(db->index[i]), ossl_check_const_OPENSSL_STRING_lh_plain_type(row)));
+            if (r != nullptr) {
+                db->error = 2;
+                db->arg1 = i;
+                db->arg_row = r;
+                goto err;
+            }
+        }
+    }
+
+    for (i = 0; i < db->num_fields; i++) {
+        if (db->index[i] != nullptr) {
+            if ((db->qual[i] != nullptr) && (db->qual[i](row) == 0))
+                continue;
+            (void)((OPENSSL_STRING *)OPENSSL_LH_insert(ossl_check_OPENSSL_STRING_lh_type(db->index[i]), ossl_check_OPENSSL_STRING_lh_plain_type(row)));
+            if (((OPENSSL_STRING *)OPENSSL_LH_retrieve(ossl_check_OPENSSL_STRING_lh_type(db->index[i]), ossl_check_const_OPENSSL_STRING_lh_plain_type(row))) == nullptr)
+                goto err1;
+        }
+    }
+    if (!sk_OPENSSL_PSTRING_push(db->data, row))
+        goto err1;
+    return 1;
+
+err1:
+    db->error = 1;
+    while (i-- > 0) {
+        if (db->index[i] != nullptr) {
+            if ((db->qual[i] != nullptr) && (db->qual[i](row) == 0))
+                continue;
+            (void)((OPENSSL_STRING *)OPENSSL_LH_delete(ossl_check_OPENSSL_STRING_lh_type(db->index[i]), ossl_check_const_OPENSSL_STRING_lh_plain_type(row)));
+        }
+    }
+err:
+    return 0;
+}
+
+extern "C" void TXT_DB_free(TXT_DB *db)
+{
+    int i, n;
+    char **p, *max;
+
+    if (db == nullptr)
+        return;
+    if (db->index != nullptr) {
+        for (i = db->num_fields - 1; i >= 0; i--)
+            OPENSSL_LH_free(ossl_check_OPENSSL_STRING_lh_type(db->index[i]));
+        CRYPTO_free(db->index, "txt_db.c", 289);
+    }
+    CRYPTO_free(db->qual, "txt_db.c", 291);
+    if (db->data != nullptr) {
+        for (i = sk_OPENSSL_PSTRING_num(db->data) - 1; i >= 0; i--) {
+            /*
+             * check if any 'fields' have been allocated from outside of the
+             * initial block
+             */
+            p = sk_OPENSSL_PSTRING_value(db->data, i);
+            max = p[db->num_fields]; /* last address */
+            if (max == nullptr) { /* new row */
+                for (n = 0; n < db->num_fields; n++)
+                    CRYPTO_free(p[n], "txt_db.c", 302);
+            } else {
+                for (n = 0; n < db->num_fields; n++) {
+                    if (((p[n] < (char *)p) || (p[n] > max)))
+                        CRYPTO_free(p[n], "txt_db.c", 306);
+                }
+            }
+            CRYPTO_free(sk_OPENSSL_PSTRING_value(db->data, i), "txt_db.c", 309);
+        }
+        sk_OPENSSL_PSTRING_free(db->data);
+    }
+    CRYPTO_free(db, "txt_db.c", 313);
+}

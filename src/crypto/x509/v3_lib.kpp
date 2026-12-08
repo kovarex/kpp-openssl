@@ -1,0 +1,300 @@
+/*
+ * Copyright 1999-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* X509 v3 extension utilities */
+
+private struct stack_st_X509V3_EXT_METHOD *ext_list = nullptr;
+
+extern "C" int X509V3_EXT_add(X509V3_EXT_METHOD *ext)
+{
+    if (ext_list == nullptr
+        && (ext_list = ((struct stack_st_X509V3_EXT_METHOD *)OPENSSL_sk_new(ossl_check_X509V3_EXT_METHOD_compfunc_type(ext_cmp)))) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_lib.c", 29, "X509V3_EXT_add"),          ERR_set_error)((34), ((15          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    if (!OPENSSL_sk_push(ossl_check_X509V3_EXT_METHOD_sk_type(ext_list), ossl_check_X509V3_EXT_METHOD_type(ext))) {
+        (ERR_new(),                                                           ERR_set_debug("v3_lib.c", 33, "X509V3_EXT_add"),          ERR_set_error)((34), ((15          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+private int ext_cmp(const X509V3_EXT_METHOD *const *a,
+    const X509V3_EXT_METHOD *const *b) { return ((*a)->ext_nid - (*b)->ext_nid); }
+
+private int ext_cmp_BSEARCH_CMP_FN(const void *a_, const void *b_)
+{
+  const X509V3_EXT_METHOD * const *a = (const X509V3_EXT_METHOD* const*)a_;
+  const X509V3_EXT_METHOD * const *b = (const X509V3_EXT_METHOD* const*)b_;
+  return ext_cmp(a, b);
+}
+
+private const X509V3_EXT_METHOD * *OBJ_bsearch_ext(const X509V3_EXT_METHOD * *key, const X509V3_EXT_METHOD * const *base, int num)
+{
+  return (const X509V3_EXT_METHOD * *)OBJ_bsearch_(key, base, num, sizeof(const X509V3_EXT_METHOD *), ext_cmp_BSEARCH_CMP_FN);
+}
+
+extern "C" const X509V3_EXT_METHOD *X509V3_EXT_get_nid(int nid)
+{
+    X509V3_EXT_METHOD tmp;
+    const X509V3_EXT_METHOD *t = &tmp, *const * ret;
+    int idx;
+
+    if (nid < 0)
+        return nullptr;
+    tmp.ext_nid = nid;
+    ret = OBJ_bsearch_ext(&t, standard_exts, (sizeof(standard_exts) / sizeof((standard_exts)[0])));
+    if (ret)
+        return *ret;
+    if (!ext_list)
+        return nullptr;
+    /* Ideally, this would be done under a lock */
+    OPENSSL_sk_sort(ossl_check_X509V3_EXT_METHOD_sk_type(ext_list));
+    idx = OPENSSL_sk_find(ossl_check_X509V3_EXT_METHOD_sk_type(ext_list), ossl_check_X509V3_EXT_METHOD_type(&tmp));
+    /* A failure to locate the item is handled by the value method */
+    return ((X509V3_EXT_METHOD *)OPENSSL_sk_value(ossl_check_const_X509V3_EXT_METHOD_sk_type(ext_list), (idx)));
+}
+
+extern "C" const X509V3_EXT_METHOD *X509V3_EXT_get(X509_EXTENSION *ext)
+{
+    int nid;
+    if ((nid = OBJ_obj2nid(X509_EXTENSION_get_object(ext))) == 0)
+        return nullptr;
+    return X509V3_EXT_get_nid(nid);
+}
+
+extern "C" int X509V3_EXT_add_list(X509V3_EXT_METHOD *extlist)
+{
+    for (; extlist->ext_nid != -1; extlist++)
+        if (!X509V3_EXT_add(extlist))
+            return 0;
+    return 1;
+}
+
+extern "C" int X509V3_EXT_add_alias(int nid_to, int nid_from)
+{
+    const X509V3_EXT_METHOD *ext;
+    X509V3_EXT_METHOD *tmpext;
+
+    if ((ext = X509V3_EXT_get_nid(nid_from)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_lib.c", 95, "X509V3_EXT_add_alias"),          ERR_set_error)((34), (102), nullptr);
+        return 0;
+    }
+    if ((tmpext = (X509V3_EXT_METHOD*)CRYPTO_malloc(sizeof(*tmpext), "v3_lib.c", 98)) == nullptr)
+        return 0;
+    *tmpext = *ext;
+    tmpext->ext_nid = nid_to;
+    tmpext->ext_flags |= 0x1;
+    if (!X509V3_EXT_add(tmpext)) {
+        CRYPTO_free(tmpext, "v3_lib.c", 104);
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" void X509V3_EXT_cleanup(void)
+{
+    OPENSSL_sk_pop_free(ossl_check_X509V3_EXT_METHOD_sk_type(ext_list),ossl_check_X509V3_EXT_METHOD_freefunc_type(ext_list_free));
+    ext_list = nullptr;
+}
+
+private void ext_list_free(X509V3_EXT_METHOD *ext)
+{
+    if (ext->ext_flags & 0x1)
+        CRYPTO_free(ext, "v3_lib.c", 119);
+}
+
+/*
+ * Legacy function: we don't need to add standard extensions any more because
+ * they are now kept in ext_dat.h.
+ */
+
+extern "C" int X509V3_add_standard_extensions(void)
+{
+    return 1;
+}
+
+/* Return an extension internal structure */
+
+extern "C" void *X509V3_EXT_d2i(X509_EXTENSION *ext)
+{
+    const X509V3_EXT_METHOD *method;
+    const unsigned char *p;
+    ASN1_STRING *extvalue;
+    int extlen;
+
+    if ((method = X509V3_EXT_get(ext)) == nullptr)
+        return nullptr;
+    extvalue = X509_EXTENSION_get_data(ext);
+    p = ASN1_STRING_get0_data(extvalue);
+    extlen = ASN1_STRING_length(extvalue);
+    if (method->it)
+        return ASN1_item_d2i(nullptr, &p, extlen, (method->it()));
+    return method->d2i(nullptr, &p, extlen);
+}
+
+/*-
+ * Get critical flag and decoded version of extension from a NID.
+ * The "idx" variable returns the last found extension and can
+ * be used to retrieve multiple extensions of the same NID.
+ * However multiple extensions with the same NID is usually
+ * due to a badly encoded certificate so if idx is NULL we
+ * choke if multiple extensions exist.
+ * The "crit" variable is set to the critical value.
+ * The return value is the decoded extension or NULL on
+ * error. The actual error can have several different causes,
+ * the value of *crit reflects the cause:
+ * >= 0, extension found but not decoded (reflects critical value).
+ * -1 extension not found.
+ * -2 extension occurs more than once.
+ */
+
+extern "C" void *X509V3_get_d2i(const struct stack_st_X509_EXTENSION *x, int nid, int *crit,
+    int *idx)
+{
+    int lastpos, i;
+    X509_EXTENSION *ex, *found_ex = nullptr;
+
+    if (!x) {
+        if (idx)
+            *idx = -1;
+        if (crit)
+            *crit = -1;
+        return nullptr;
+    }
+    if (idx)
+        lastpos = *idx + 1;
+    else
+        lastpos = 0;
+    if (lastpos < 0)
+        lastpos = 0;
+    for (i = lastpos; i < OPENSSL_sk_num(ossl_check_const_X509_EXTENSION_sk_type(x)); i++) {
+        ex = ((X509_EXTENSION *)OPENSSL_sk_value(ossl_check_const_X509_EXTENSION_sk_type(x), (i)));
+        if (OBJ_obj2nid(X509_EXTENSION_get_object(ex)) == nid) {
+            if (idx) {
+                *idx = i;
+                found_ex = ex;
+                break;
+            } else if (found_ex) {
+                /* Found more than one */
+                if (crit)
+                    *crit = -2;
+                return nullptr;
+            }
+            found_ex = ex;
+        }
+    }
+    if (found_ex) {
+        /* Found it */
+        if (crit)
+            *crit = X509_EXTENSION_get_critical(found_ex);
+        return X509V3_EXT_d2i(found_ex);
+    }
+
+    /* Extension not found */
+    if (idx)
+        *idx = -1;
+    if (crit)
+        *crit = -1;
+    return nullptr;
+}
+
+/*
+ * This function is a general extension append, replace and delete utility.
+ * The precise operation is governed by the 'flags' value. The 'crit' and
+ * 'value' arguments (if relevant) are the extensions internal structure.
+ */
+
+extern "C" int X509V3_add1_i2d(struct stack_st_X509_EXTENSION **x, int nid, void *value,
+               int crit, unsigned long flags)
+{
+    int errcode, extidx = -1;
+    X509_EXTENSION *ext = nullptr, *extmp;
+    struct stack_st_X509_EXTENSION *ret = nullptr;
+    unsigned long ext_op = flags & 0xfL;
+
+    /*
+     * If appending we don't care if it exists, otherwise look for existing
+     * extension.
+     */
+    if (ext_op != 1L)
+        extidx = X509v3_get_ext_by_NID(*x, nid, -1);
+
+    /* See if extension exists */
+    if (extidx >= 0) {
+        /* If keep existing, nothing to do */
+        if (ext_op == 4L)
+            return 1;
+        /* If default then its an error */
+        if (ext_op == 0L) {
+            errcode = 145;
+            goto err;
+        }
+        /* If delete, just delete it */
+        if (ext_op == 5L) {
+            extmp = ((X509_EXTENSION *)OPENSSL_sk_delete(ossl_check_X509_EXTENSION_sk_type(*x), (extidx)));
+            if (extmp == nullptr)
+                return -1;
+            X509_EXTENSION_free(extmp);
+            return 1;
+        }
+    } else {
+        /*
+         * If replace existing or delete, error since extension must exist
+         */
+        if ((ext_op == 3L) || (ext_op == 5L)) {
+            errcode = 102;
+            goto err;
+        }
+    }
+
+    /*
+     * If we get this far then we have to create an extension: could have
+     * some flags for alternative encoding schemes...
+     */
+
+    ext = X509V3_EXT_i2d(nid, crit, value);
+
+    if (!ext) {
+        (ERR_new(),                                                           ERR_set_debug("v3_lib.c", 274, "X509V3_add1_i2d"),          ERR_set_error)((34), (144), nullptr);
+        return 0;
+    }
+
+    /* If extension exists replace it.. */
+    if (extidx >= 0) {
+        extmp = ((X509_EXTENSION *)OPENSSL_sk_value(ossl_check_const_X509_EXTENSION_sk_type(*x), (extidx)));
+        X509_EXTENSION_free(extmp);
+        if (!((X509_EXTENSION *)OPENSSL_sk_set(ossl_check_X509_EXTENSION_sk_type(*x), (extidx), ossl_check_X509_EXTENSION_type(ext))))
+            return -1;
+        return 1;
+    }
+
+    ret = *x;
+    if (*x == nullptr
+        && (ret = ((struct stack_st_X509_EXTENSION *)OPENSSL_sk_new_null())) == nullptr)
+        goto m_fail;
+    if (!OPENSSL_sk_push(ossl_check_X509_EXTENSION_sk_type(ret), ossl_check_X509_EXTENSION_type(ext)))
+        goto m_fail;
+
+    *x = ret;
+    return 1;
+
+m_fail:
+    /* ERR_raise(ERR_LIB_X509V3, ERR_R_CRYPTO_LIB); */
+    if (ret != *x)
+        OPENSSL_sk_free(ossl_check_X509_EXTENSION_sk_type(ret));
+    X509_EXTENSION_free(ext);
+    return -1;
+
+err:
+    if (!(flags & 0x10))
+        (ERR_new(),                                                           ERR_set_debug("v3_lib.c", 306, "X509V3_add1_i2d"),          ERR_set_error)((34), (errcode), nullptr);
+    return 0;
+}

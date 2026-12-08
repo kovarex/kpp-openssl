@@ -1,0 +1,260 @@
+/*
+ * Copyright 1999-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" int ossl_pkcs5_pbkdf2_hmac_ex(const char *pass, int passlen,
+               const unsigned char *salt, int saltlen, int iter,
+               const EVP_MD *digest, int keylen, unsigned char *out,
+               OSSL_LIB_CTX *libctx, const char *propq)
+{
+    const char *empty = "";
+    int rv = 1, mode = 1;
+    EVP_KDF *kdf;
+    EVP_KDF_CTX *kctx;
+    const char *mdname = EVP_MD_get0_name(digest);
+    OSSL_PARAM params[6], *p = params;
+
+    /* Keep documented behaviour. */
+    if (pass == nullptr) {
+        pass = empty;
+        passlen = 0;
+    } else if (passlen == -1) {
+        passlen = strlen(pass);
+    }
+    if (salt == nullptr && saltlen == 0)
+        salt = (unsigned char *)empty;
+
+    kdf = EVP_KDF_fetch(libctx, "PBKDF2", propq);
+    if (kdf == nullptr)
+        return 0;
+    kctx = EVP_KDF_CTX_new(kdf);
+    EVP_KDF_free(kdf);
+    if (kctx == nullptr)
+        return 0;
+    *p++ = OSSL_PARAM_construct_octet_string("pass",
+        (char *)pass, (size_t)passlen);
+    *p++ = OSSL_PARAM_construct_int("pkcs5", &mode);
+    *p++ = OSSL_PARAM_construct_octet_string("salt",
+        (unsigned char *)salt, saltlen);
+    *p++ = OSSL_PARAM_construct_int("iter", &iter);
+    *p++ = OSSL_PARAM_construct_utf8_string("digest",
+        (char *)mdname, 0);
+    *p = OSSL_PARAM_construct_end();
+    if (EVP_KDF_derive(kctx, out, keylen, params) != 1)
+        rv = 0;
+
+    EVP_KDF_CTX_free(kctx);
+
+    do { BIO *trc_out = nullptr; if (0)
+    {
+        BIO_printf(trc_out, "Password:\n");
+        BIO_hex_string(trc_out,
+            0, passlen, pass, passlen);
+        BIO_printf(trc_out, "\n");
+        BIO_printf(trc_out, "Salt:\n");
+        BIO_hex_string(trc_out,
+            0, saltlen, salt, saltlen);
+        BIO_printf(trc_out, "\n");
+        BIO_printf(trc_out, "Iteration count %d\n", iter);
+        BIO_printf(trc_out, "Key:\n");
+        BIO_hex_string(trc_out,
+            0, keylen, out, keylen);
+        BIO_printf(trc_out, "\n");
+    }
+    } while (0);
+    return rv;
+}
+
+extern "C" int PKCS5_PBKDF2_HMAC(const char *pass, int passlen, const unsigned char *salt,
+               int saltlen, int iter, const EVP_MD *digest, int keylen,
+               unsigned char *out)
+{
+    return ossl_pkcs5_pbkdf2_hmac_ex(pass, passlen, salt, saltlen, iter, digest,
+        keylen, out, nullptr, nullptr);
+}
+
+extern "C" int PKCS5_PBKDF2_HMAC_SHA1(const char *pass, int passlen,
+               const unsigned char *salt, int saltlen, int iter,
+               int keylen, unsigned char *out)
+{
+    EVP_MD *digest;
+    int r = 0;
+
+    if ((digest = EVP_MD_fetch(nullptr, "SHA1", nullptr)) != nullptr)
+        r = ossl_pkcs5_pbkdf2_hmac_ex(pass, passlen, salt, saltlen, iter,
+            digest, keylen, out, nullptr, nullptr);
+    EVP_MD_free(digest);
+    return r;
+}
+
+/*
+ * Now the key derivation function itself. This is a bit evil because it has
+ * to check the ASN1 parameters are valid: and there are quite a few of
+ * them...
+ */
+
+extern "C" int PKCS5_v2_PBE_keyivgen_ex(EVP_CIPHER_CTX *ctx, const char *pass, int passlen,
+               ASN1_TYPE *param, [[maybe_unused]] const EVP_CIPHER *c,
+               [[maybe_unused]] const EVP_MD *md, int en_de,
+               OSSL_LIB_CTX *libctx, const char *propq)
+{
+    PBE2PARAM *pbe2 = nullptr;
+    char ciph_name[80];
+    const EVP_CIPHER *cipher = nullptr;
+    EVP_CIPHER *cipher_fetch = nullptr;
+    EVP_PBE_KEYGEN_EX *kdf;
+
+    int rv = 0;
+
+    pbe2 = (PBE2PARAM*)ASN1_TYPE_unpack_sequence((PBE2PARAM_it()), param);
+    if (pbe2 == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt2.c", 128, "PKCS5_v2_PBE_keyivgen_ex"),          ERR_set_error)((6), (114), nullptr);
+        goto err;
+    }
+
+    /* See if we recognise the key derivation function */
+    if (!EVP_PBE_find_ex(0x2, OBJ_obj2nid(pbe2->keyfunc->algorithm),
+            nullptr, nullptr, nullptr, &kdf)) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt2.c", 135, "PKCS5_v2_PBE_keyivgen_ex"),          ERR_set_error)((6), (124), nullptr);
+        goto err;
+    }
+
+    /*
+     * lets see if we recognise the encryption algorithm.
+     */
+    if (OBJ_obj2txt(ciph_name, sizeof(ciph_name), pbe2->encryption->algorithm, 0) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt2.c", 143, "PKCS5_v2_PBE_keyivgen_ex"),          ERR_set_error)((6), (107), nullptr);
+        goto err;
+    }
+
+    (void)ERR_set_mark();
+    cipher = cipher_fetch = EVP_CIPHER_fetch(libctx, ciph_name, propq);
+    /* Fallback to legacy method */
+    if (cipher == nullptr)
+        cipher = EVP_get_cipherbyname(ciph_name);
+
+    if (cipher == nullptr) {
+        (void)ERR_clear_last_mark();
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt2.c", 155, "PKCS5_v2_PBE_keyivgen_ex"),          ERR_set_error)((6), (107), nullptr);
+        goto err;
+    }
+    (void)ERR_pop_to_mark();
+
+    /* Fixup cipher based on AlgorithmIdentifier */
+    if (!EVP_CipherInit_ex(ctx, cipher, nullptr, nullptr, nullptr, en_de))
+        goto err;
+    if (EVP_CIPHER_asn1_to_param(ctx, pbe2->encryption->parameter) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt2.c", 164, "PKCS5_v2_PBE_keyivgen_ex"),          ERR_set_error)((6), (122), nullptr);
+        goto err;
+    }
+    rv = kdf(ctx, pass, passlen, pbe2->keyfunc->parameter, nullptr, nullptr, en_de, libctx, propq);
+err:
+    EVP_CIPHER_free(cipher_fetch);
+    PBE2PARAM_free(pbe2);
+    return rv;
+}
+
+extern "C" int PKCS5_v2_PBE_keyivgen(EVP_CIPHER_CTX *ctx, const char *pass, int passlen,
+               ASN1_TYPE *param, const EVP_CIPHER *c,
+               const EVP_MD *md, int en_de)
+{
+    return PKCS5_v2_PBE_keyivgen_ex(ctx, pass, passlen, param, c, md, en_de, nullptr, nullptr);
+}
+
+extern "C" int PKCS5_v2_PBKDF2_keyivgen_ex(EVP_CIPHER_CTX *ctx, const char *pass,
+               int passlen, ASN1_TYPE *param,
+               [[maybe_unused]] const EVP_CIPHER *c, [[maybe_unused]] const EVP_MD *md, int en_de,
+               OSSL_LIB_CTX *libctx, const char *propq)
+{
+    unsigned char *salt, key[64];
+    int saltlen, iter, t;
+    int rv = 0;
+    unsigned int keylen = 0;
+    int prf_nid, hmac_md_nid;
+    PBKDF2PARAM *kdf = nullptr;
+    const EVP_MD *prfmd = nullptr;
+    EVP_MD *prfmd_fetch = nullptr;
+
+    if (EVP_CIPHER_CTX_get0_cipher(ctx) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt2.c", 196, "PKCS5_v2_PBKDF2_keyivgen_ex"),          ERR_set_error)((6), (131), nullptr);
+        goto err;
+    }
+    keylen = EVP_CIPHER_CTX_get_key_length(ctx);
+    (void)((keylen <= sizeof(key)) ? 0 : (OPENSSL_die("assertion failed: " "keylen <= sizeof(key)", "p5_crpt2.c", 200), 1));
+
+    /* Decode parameter */
+
+    kdf = (PBKDF2PARAM*)ASN1_TYPE_unpack_sequence((PBKDF2PARAM_it()), param);
+
+    if (kdf == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt2.c", 207, "PKCS5_v2_PBKDF2_keyivgen_ex"),          ERR_set_error)((6), (114), nullptr);
+        goto err;
+    }
+
+    t = EVP_CIPHER_CTX_get_key_length(ctx);
+    if (t < 0) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt2.c", 213, "PKCS5_v2_PBKDF2_keyivgen_ex"),          ERR_set_error)((6), (130), nullptr);
+        goto err;
+    }
+    keylen = t;
+
+    /* Now check the parameters of the kdf */
+
+    if (kdf->keylength && (ASN1_INTEGER_get(kdf->keylength) != (int)keylen)) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt2.c", 221, "PKCS5_v2_PBKDF2_keyivgen_ex"),          ERR_set_error)((6), (123), nullptr);
+        goto err;
+    }
+
+    if (kdf->prf)
+        prf_nid = OBJ_obj2nid(kdf->prf->algorithm);
+    else
+        prf_nid = 163;
+
+    if (!EVP_PBE_find(0x1, prf_nid, nullptr, &hmac_md_nid, nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt2.c", 231, "PKCS5_v2_PBKDF2_keyivgen_ex"),          ERR_set_error)((6), (125), nullptr);
+        goto err;
+    }
+
+    (void)ERR_set_mark();
+    prfmd = prfmd_fetch = EVP_MD_fetch(libctx, OBJ_nid2sn(hmac_md_nid), propq);
+    if (prfmd == nullptr)
+        prfmd = EVP_get_digestbyname(OBJ_nid2sn(hmac_md_nid));
+    if (prfmd == nullptr) {
+        (void)ERR_clear_last_mark();
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt2.c", 241, "PKCS5_v2_PBKDF2_keyivgen_ex"),          ERR_set_error)((6), (125), nullptr);
+        goto err;
+    }
+    (void)ERR_pop_to_mark();
+
+    if (kdf->salt->type != 4) {
+        (ERR_new(),                                                           ERR_set_debug("p5_crpt2.c", 247, "PKCS5_v2_PBKDF2_keyivgen_ex"),          ERR_set_error)((6), (126), nullptr);
+        goto err;
+    }
+
+    /* it seems that its all OK */
+    salt = kdf->salt->value.octet_string->data;
+    saltlen = kdf->salt->value.octet_string->length;
+    iter = ASN1_INTEGER_get(kdf->iter);
+    if (!ossl_pkcs5_pbkdf2_hmac_ex(pass, passlen, salt, saltlen, iter, prfmd,
+            keylen, key, libctx, propq))
+        goto err;
+    rv = EVP_CipherInit_ex(ctx, nullptr, nullptr, key, nullptr, en_de);
+err:
+    OPENSSL_cleanse(key, keylen);
+    PBKDF2PARAM_free(kdf);
+    EVP_MD_free(prfmd_fetch);
+    return rv;
+}
+
+extern "C" int PKCS5_v2_PBKDF2_keyivgen(EVP_CIPHER_CTX *ctx, const char *pass,
+               int passlen, ASN1_TYPE *param,
+               const EVP_CIPHER *c, const EVP_MD *md, int en_de)
+{
+    return PKCS5_v2_PBKDF2_keyivgen_ex(ctx, pass, passlen, param, c, md, en_de,
+        nullptr, nullptr);
+}

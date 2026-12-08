@@ -1,0 +1,242 @@
+/*
+ * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*-
+ * X509_ATTRIBUTE: this has the following form:
+ *
+ * typedef struct x509_attributes_st
+ *      {
+ *      ASN1_OBJECT *object;
+ *      STACK_OF(ASN1_TYPE) *set;
+ *      } X509_ATTRIBUTE;
+ *
+ */
+
+private const ASN1_TEMPLATE X509_ATTRIBUTE_seq_tt[] = {
+    { (0), (0), offsetof(X509_ATTRIBUTE, object), "object", (ASN1_OBJECT_it) },
+    { ((0x1 << 1)), (0), offsetof(X509_ATTRIBUTE, set), "set", (ASN1_ANY_it) }
+} ; extern "C" const ASN1_ITEM *X509_ATTRIBUTE_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, X509_ATTRIBUTE_seq_tt, sizeof(X509_ATTRIBUTE_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(X509_ATTRIBUTE), "X509_ATTRIBUTE" } ; return &local_it; }
+
+extern "C" X509_ATTRIBUTE *d2i_X509_ATTRIBUTE(X509_ATTRIBUTE **a, const unsigned char **in, long len)
+{
+  return (X509_ATTRIBUTE *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (X509_ATTRIBUTE_it()));
+}
+
+extern "C" int i2d_X509_ATTRIBUTE(const X509_ATTRIBUTE *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (X509_ATTRIBUTE_it()));
+}
+
+extern "C" X509_ATTRIBUTE *X509_ATTRIBUTE_new(void) { return (X509_ATTRIBUTE *)ASN1_item_new((X509_ATTRIBUTE_it())); }
+extern "C" void X509_ATTRIBUTE_free(X509_ATTRIBUTE *a) { ASN1_item_free((ASN1_VALUE *)a, (X509_ATTRIBUTE_it())); }
+extern "C" X509_ATTRIBUTE *X509_ATTRIBUTE_dup(const X509_ATTRIBUTE *x) { return (X509_ATTRIBUTE*)ASN1_item_dup((X509_ATTRIBUTE_it()), x); }
+
+extern "C" X509_ATTRIBUTE *X509_ATTRIBUTE_create(int nid, int atrtype, void *value)
+{
+    X509_ATTRIBUTE *ret = nullptr;
+    ASN1_TYPE *val = nullptr;
+    ASN1_OBJECT *oid;
+
+    if ((oid = OBJ_nid2obj(nid)) == nullptr)
+        return nullptr;
+    if ((ret = X509_ATTRIBUTE_new()) == nullptr)
+        return nullptr;
+    ret->object = oid;
+    if ((val = ASN1_TYPE_new()) == nullptr)
+        goto err;
+    if (!OPENSSL_sk_push(ossl_check_ASN1_TYPE_sk_type(ret->set), ossl_check_ASN1_TYPE_type(val)))
+        goto err;
+
+    ASN1_TYPE_set(val, atrtype, value);
+    return ret;
+err:
+    X509_ATTRIBUTE_free(ret);
+    ASN1_TYPE_free(val);
+    return nullptr;
+}
+
+private int print_oid(BIO *out, const ASN1_OBJECT *oid)
+{
+    const char *ln;
+    char objbuf[80];
+    int rc;
+
+    if (OBJ_obj2txt(objbuf, sizeof(objbuf), oid, 1) <= 0)
+        return 0;
+    ln = OBJ_nid2ln(OBJ_obj2nid(oid));
+    rc = (ln != nullptr)
+        ? BIO_printf(out, "%s (%s)", objbuf, ln)
+        : BIO_printf(out, "%s", objbuf);
+    return (rc >= 0);
+}
+
+extern "C" int ossl_print_attribute_value(BIO *out,
+               int obj_nid,
+               const ASN1_TYPE *av,
+               int indent)
+{
+    ASN1_STRING *str;
+    unsigned char *value;
+    X509_NAME *xn = nullptr;
+    int64_t int_val;
+    int ret = 1;
+
+    switch (av->type) {
+    case 1:
+        if (av->value.boolean) {
+            return BIO_printf(out, "%*sTRUE", indent, "") >= 4;
+        } else {
+            return BIO_printf(out, "%*sFALSE", indent, "") >= 5;
+        }
+
+    case 2:
+        if (BIO_printf(out, "%*s", indent, "") < 0)
+            return 0;
+        if (ASN1_INTEGER_get_int64(&int_val, av->value.integer) > 0)
+            return BIO_printf(out, "%lld", (long long int)int_val) > 0;
+        str = av->value.integer;
+        return ossl_bio_print_hex(out, str->data, str->length);
+
+    case 10:
+        if (BIO_printf(out, "%*s", indent, "") < 0)
+            return 0;
+        if (ASN1_ENUMERATED_get_int64(&int_val, av->value.enumerated) > 0)
+            return BIO_printf(out, "%lld", (long long int)int_val) > 0;
+        str = av->value.enumerated;
+        return ossl_bio_print_hex(out, str->data, str->length);
+
+    case 3:
+        if (BIO_printf(out, "%*s", indent, "") < 0)
+            return 0;
+        return ossl_bio_print_hex(out, av->value.bit_string->data,
+            av->value.bit_string->length);
+
+    case 4, 21:
+        if (BIO_printf(out, "%*s", indent, "") < 0)
+            return 0;
+        return ossl_bio_print_hex(out, av->value.octet_string->data,
+            av->value.octet_string->length);
+
+    case 5:
+        return BIO_printf(out, "%*sNULL", indent, "") >= 4;
+
+    case 6:
+        if (BIO_printf(out, "%*s", indent, "") < 0)
+            return 0;
+        return print_oid(out, av->value.object);
+
+    /*
+     * ObjectDescriptor is an IMPLICIT GraphicString, but GeneralString is a
+     * superset supported by OpenSSL, so we will use that anywhere a
+     * GraphicString is needed here.
+     */
+    case 27, 25, 7:
+        return BIO_printf(out, "%*s%.*s", indent, "",
+                   av->value.generalstring->length,
+                   av->value.generalstring->data)
+            >= 0;
+
+        /* EXTERNAL would go here. */
+        /* EMBEDDED PDV would go here. */
+
+    case 12:
+        return BIO_printf(out, "%*s%.*s", indent, "",
+                   av->value.utf8string->length,
+                   av->value.utf8string->data)
+            >= 0;
+
+    case 9:
+        return BIO_printf(out, "%*sREAL", indent, "") >= 4;
+
+        /* RELATIVE-OID would go here. */
+        /* TIME would go here. */
+
+    case 16:
+        switch (obj_nid) {
+        case 0: /* Unrecognized OID. */
+        /* Attribute types with DN syntax. */
+        case 875, 877, 878, 467, 471, 474, 485, 500, 876:
+            /*
+             * d2i_ functions increment the ppin pointer. See doc/man3/d2i_X509.pod.
+             * This preserves the original  pointer. We don't want to corrupt this
+             * value.
+             */
+            value = av->value.sequence->data;
+            xn = d2i_X509_NAME(nullptr,
+                (const unsigned char **)&value,
+                av->value.sequence->length);
+            if (xn == nullptr) {
+                BIO_puts(out, "(COULD NOT DECODE DISTINGUISHED NAME)\n");
+                return 0;
+            }
+            if (X509_NAME_print_ex(out, xn, indent, (2 << 16)) <= 0)
+                ret = 0;
+            X509_NAME_free(xn);
+            return ret;
+
+        default:
+        }
+        return ASN1_parse_dump(out, av->value.sequence->data,
+                   av->value.sequence->length, indent, 1)
+            > 0;
+
+    case 17:
+        return ASN1_parse_dump(out, av->value.set->data,
+                   av->value.set->length, indent, 1)
+            > 0;
+
+    /*
+     * UTCTime ::= [UNIVERSAL 23] IMPLICIT VisibleString
+     * GeneralizedTime ::= [UNIVERSAL 24] IMPLICIT VisibleString
+     * VisibleString is a superset for NumericString, so it will work for that.
+     */
+    case 26, 23, 24, 18:
+        return BIO_printf(out, "%*s%.*s", indent, "",
+                   av->value.visiblestring->length,
+                   av->value.visiblestring->data)
+            >= 0;
+
+    case 19:
+        return BIO_printf(out, "%*s%.*s", indent, "",
+                   av->value.printablestring->length,
+                   av->value.printablestring->data)
+            >= 0;
+
+    case 20:
+        return BIO_printf(out, "%*s%.*s", indent, "",
+                   av->value.t61string->length,
+                   av->value.t61string->data)
+            >= 0;
+
+    case 22:
+        return BIO_printf(out, "%*s%.*s", indent, "",
+                   av->value.ia5string->length,
+                   av->value.ia5string->data)
+            >= 0;
+
+    /* UniversalString would go here. */
+    /* CHARACTER STRING would go here. */
+    /* BMPString would go here. */
+    /* DATE would go here. */
+    /* TIME-OF-DAY would go here. */
+    /* DATE-TIME would go here. */
+    /* DURATION would go here. */
+    /* OID-IRI would go here. */
+    /* RELATIVE-OID-IRI would go here. */
+
+    /* Would it be appropriate to just hexdump? */
+    default:
+        return BIO_printf(out,
+                   "%*s<Unsupported tag %d>",
+                   indent,
+                   "",
+                   av->type)
+            >= 0;
+    }
+}

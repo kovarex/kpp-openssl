@@ -1,0 +1,329 @@
+/*
+ * Copyright 2024-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+// macro written out at its uses: OSSL_CRYPTO_SLH_HASH_H
+
+/*
+ * @params out is |m| bytes which ranges from (30..49) bytes
+ */
+using OSSL_SLH_HASHFUNC_H_MSG = int(SLH_DSA_HASH_CTX *ctx, const uint8_t *r,
+    const uint8_t *pk_seed, const uint8_t *pk_root,
+    const uint8_t *msg, size_t msg_len,
+    uint8_t *out, size_t out_len);
+
+using OSSL_SLH_HASHFUNC_PRF = int(SLH_DSA_HASH_CTX *ctx, const uint8_t *pk_seed,
+    const uint8_t *sk_seed, const uint8_t *adrs,
+    uint8_t *out, size_t out_len);
+
+using OSSL_SLH_HASHFUNC_PRF_MSG = int(SLH_DSA_HASH_CTX *ctx, const uint8_t *sk_prf,
+    const uint8_t *opt_rand,
+    const uint8_t *msg, size_t msg_len,
+    WPACKET *pkt);
+
+using OSSL_SLH_HASHFUNC_F = int(SLH_DSA_HASH_CTX *ctx, const uint8_t *pk_seed,
+    const uint8_t *adrs,
+    const uint8_t *m1, size_t m1_len,
+    uint8_t *out, size_t out_len);
+
+using OSSL_SLH_HASHFUNC_H = int(SLH_DSA_HASH_CTX *ctx, const uint8_t *pk_seed,
+    const uint8_t *adrs,
+    const uint8_t *m1, const uint8_t *m2,
+    uint8_t *out, size_t out_len);
+
+using OSSL_SLH_HASHFUNC_T = int(SLH_DSA_HASH_CTX *ctx, const uint8_t *pk_seed,
+    const uint8_t *adrs,
+    const uint8_t *m1, size_t m1_len,
+    uint8_t *out, size_t out_len);
+
+typedef struct slh_hash_func_st {
+    OSSL_SLH_HASHFUNC_H_MSG *H_MSG;
+    OSSL_SLH_HASHFUNC_PRF *PRF;
+    OSSL_SLH_HASHFUNC_PRF_MSG *PRF_MSG;
+    OSSL_SLH_HASHFUNC_F *F;
+    OSSL_SLH_HASHFUNC_H *H;
+    OSSL_SLH_HASHFUNC_T *T;
+} SLH_HASH_FUNC;
+
+/*
+ * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const auto MAX_DIGEST_SIZE = 64;
+
+private inline int xof_digest_3(EVP_MD_CTX *ctx,
+    const uint8_t *in1, size_t in1_len,
+    const uint8_t *in2, size_t in2_len,
+    const uint8_t *in3, size_t in3_len,
+    uint8_t *out, size_t out_len)
+{
+    return (EVP_DigestInit_ex2(ctx, nullptr, nullptr) == 1
+        && EVP_DigestUpdate(ctx, in1, in1_len) == 1
+        && EVP_DigestUpdate(ctx, in2, in2_len) == 1
+        && EVP_DigestUpdate(ctx, in3, in3_len) == 1
+        && EVP_DigestFinalXOF(ctx, out, out_len) == 1);
+}
+
+private inline int xof_digest_4(EVP_MD_CTX *ctx,
+    const uint8_t *in1, size_t in1_len,
+    const uint8_t *in2, size_t in2_len,
+    const uint8_t *in3, size_t in3_len,
+    const uint8_t *in4, size_t in4_len,
+    uint8_t *out, size_t out_len)
+{
+    return (EVP_DigestInit_ex2(ctx, nullptr, nullptr) == 1
+        && EVP_DigestUpdate(ctx, in1, in1_len) == 1
+        && EVP_DigestUpdate(ctx, in2, in2_len) == 1
+        && EVP_DigestUpdate(ctx, in3, in3_len) == 1
+        && EVP_DigestUpdate(ctx, in4, in4_len) == 1
+        && EVP_DigestFinalXOF(ctx, out, out_len) == 1);
+}
+
+/* See FIPS 205 Section 11.1 */
+private int
+slh_hmsg_shake(SLH_DSA_HASH_CTX *ctx, const uint8_t *r,
+    const uint8_t *pk_seed, const uint8_t *pk_root,
+    const uint8_t *msg, size_t msg_len,
+    uint8_t *out, [[maybe_unused]] size_t out_len)
+{
+    const SLH_DSA_PARAMS *params = ctx->key->params;
+    size_t m = params->m;
+    size_t n = params->n;
+
+    return xof_digest_4(ctx->md_ctx, r, n, pk_seed, n, pk_root, n,
+        msg, msg_len, out, m);
+}
+
+private int
+slh_prf_shake(SLH_DSA_HASH_CTX *ctx,
+    const uint8_t *pk_seed, const uint8_t *sk_seed,
+    const uint8_t *adrs, uint8_t *out, [[maybe_unused]] size_t out_len)
+{
+    const SLH_DSA_PARAMS *params = ctx->key->params;
+    size_t n = params->n;
+
+    return xof_digest_3(ctx->md_ctx, pk_seed, n, adrs, 32,
+        sk_seed, n, out, n);
+}
+
+private int
+slh_prf_msg_shake(SLH_DSA_HASH_CTX *ctx, const uint8_t *sk_prf,
+    const uint8_t *opt_rand, const uint8_t *msg, size_t msg_len,
+    WPACKET *pkt)
+{
+    int ret;
+    unsigned char out[32];
+    const SLH_DSA_PARAMS *params = ctx->key->params;
+    size_t n = params->n;
+
+    ret = xof_digest_3(ctx->md_ctx, sk_prf, n, opt_rand, n, msg, msg_len, out, n)
+        && WPACKET_memcpy(pkt, out, n);
+    OPENSSL_cleanse(out, sizeof(out));
+    return ret;
+}
+
+private int
+slh_f_shake(SLH_DSA_HASH_CTX *ctx, const uint8_t *pk_seed, const uint8_t *adrs,
+    const uint8_t *m1, size_t m1_len, uint8_t *out, [[maybe_unused]] size_t out_len)
+{
+    const SLH_DSA_PARAMS *params = ctx->key->params;
+    size_t n = params->n;
+
+    return xof_digest_3(ctx->md_ctx, pk_seed, n, adrs, 32, m1, m1_len, out, n);
+}
+
+private int
+slh_h_shake(SLH_DSA_HASH_CTX *ctx, const uint8_t *pk_seed, const uint8_t *adrs,
+    const uint8_t *m1, const uint8_t *m2, uint8_t *out, [[maybe_unused]] size_t out_len)
+{
+    const SLH_DSA_PARAMS *params = ctx->key->params;
+    size_t n = params->n;
+
+    return xof_digest_4(ctx->md_ctx, pk_seed, n, adrs, 32, m1, n, m2, n, out, n);
+}
+
+private int
+slh_t_shake(SLH_DSA_HASH_CTX *ctx, const uint8_t *pk_seed, const uint8_t *adrs,
+    const uint8_t *ml, size_t ml_len, uint8_t *out, [[maybe_unused]] size_t out_len)
+{
+    const SLH_DSA_PARAMS *params = ctx->key->params;
+    size_t n = params->n;
+
+    return xof_digest_3(ctx->md_ctx, pk_seed, n, adrs, 32, ml, ml_len, out, n);
+}
+
+private inline int
+digest_4(EVP_MD_CTX *ctx,
+    const uint8_t *in1, size_t in1_len, const uint8_t *in2, size_t in2_len,
+    const uint8_t *in3, size_t in3_len, const uint8_t *in4, size_t in4_len,
+    uint8_t *out)
+{
+    return (EVP_DigestInit_ex2(ctx, nullptr, nullptr) == 1
+        && EVP_DigestUpdate(ctx, in1, in1_len) == 1
+        && EVP_DigestUpdate(ctx, in2, in2_len) == 1
+        && EVP_DigestUpdate(ctx, in3, in3_len) == 1
+        && EVP_DigestUpdate(ctx, in4, in4_len) == 1
+        && EVP_DigestFinal_ex(ctx, out, nullptr) == 1);
+}
+
+/* FIPS 205 Section 11.2.1 and 11.2.2 */
+
+private int
+slh_hmsg_sha2(SLH_DSA_HASH_CTX *hctx, const uint8_t *r, const uint8_t *pk_seed,
+    const uint8_t *pk_root, const uint8_t *msg, size_t msg_len,
+    uint8_t *out, [[maybe_unused]] size_t out_len)
+{
+    int ret;
+    const SLH_DSA_PARAMS *params = hctx->key->params;
+    size_t m = params->m;
+    size_t n = params->n;
+    uint8_t seed[2 * 32 + MAX_DIGEST_SIZE];
+    int sz = EVP_MD_get_size(hctx->key->md_big);
+    size_t seed_len = (size_t)sz + 2 * n;
+
+    if (sz <= 0)
+        return 0;
+
+    memcpy(seed, r, n);
+    memcpy(seed + n, pk_seed, n);
+    ret = digest_4(hctx->md_big_ctx, r, n, pk_seed, n, pk_root, n, msg, msg_len,
+              seed + 2 * n)
+        && (PKCS1_MGF1(out, m, seed, seed_len, hctx->key->md_big) == 0);
+    OPENSSL_cleanse(seed, sizeof(seed));
+    return ret;
+}
+
+private int
+slh_prf_msg_sha2(SLH_DSA_HASH_CTX *hctx,
+    const uint8_t *sk_prf, const uint8_t *opt_rand,
+    const uint8_t *msg, size_t msg_len, WPACKET *pkt)
+{
+    int ret;
+    const SLH_DSA_KEY *key = hctx->key;
+    EVP_MAC_CTX *mctx = hctx->hmac_ctx;
+    const SLH_DSA_PARAMS *prms = key->params;
+    size_t n = prms->n;
+    uint8_t mac[MAX_DIGEST_SIZE] = { 0 };
+    OSSL_PARAM *p = nullptr;
+    OSSL_PARAM params[3];
+
+    /*
+     * Due to the way HMAC works, it is not possible to do this code early
+     * in hmac_ctx_new() since it requires a key in order to set the digest.
+     * So we do a lazy update here on the first call.
+     */
+    if (hctx->hmac_digest_used == 0) {
+        p = params;
+        /* The underlying digest to be used */
+        *p++ = OSSL_PARAM_construct_utf8_string("digest",
+            (char *)EVP_MD_get0_name(key->md_big), 0);
+        if (key->propq != nullptr)
+            *p++ = OSSL_PARAM_construct_utf8_string("properties",
+                (char *)key->propq, 0);
+        *p = OSSL_PARAM_construct_end();
+        p = params;
+        hctx->hmac_digest_used = 1;
+    }
+
+    ret = EVP_MAC_init(mctx, sk_prf, n, p) == 1
+        && EVP_MAC_update(mctx, opt_rand, n) == 1
+        && EVP_MAC_update(mctx, msg, msg_len) == 1
+        && EVP_MAC_final(mctx, mac, nullptr, sizeof(mac)) == 1
+        && WPACKET_memcpy(pkt, mac, n); /* Truncate output to n bytes */
+    OPENSSL_cleanse(mac, sizeof(mac));
+    return ret;
+}
+
+/*
+ * The |digest| scratch storage in the hash context is used in place of a
+ * local stack buffer, and is erased when the hash context is freed
+ * (FIPS 205 section 3.1).  On the PRF path it holds a derived chain secret.
+ */
+private inline int
+do_hash(SLH_DSA_HASH_CTX *hctx, EVP_MD_CTX *ctx, size_t n,
+    const uint8_t *pk_seed, const uint8_t *adrs,
+    const uint8_t *m, size_t m_len, size_t b, uint8_t *out, [[maybe_unused]] size_t out_len)
+{
+    int ret;
+    uint8_t zeros[128] = { 0 };
+    uint8_t *digest = hctx->scratch;
+
+    ret = digest_4(ctx, pk_seed, n, zeros, b - n, adrs, 22,
+        m, m_len, digest);
+    /* Truncated returned value is n = 16 bytes */
+    memcpy(out, digest, n);
+    return ret;
+}
+
+private int
+slh_prf_sha2(SLH_DSA_HASH_CTX *hctx, const uint8_t *pk_seed,
+    const uint8_t *sk_seed, const uint8_t *adrs,
+    uint8_t *out, size_t out_len)
+{
+    size_t n = hctx->key->params->n;
+
+    return do_hash(hctx, hctx->md_ctx, n, pk_seed, adrs, sk_seed, n,
+        64, out, out_len);
+}
+
+private int
+slh_f_sha2(SLH_DSA_HASH_CTX *hctx, const uint8_t *pk_seed, const uint8_t *adrs,
+    const uint8_t *m1, size_t m1_len, uint8_t *out, size_t out_len)
+{
+    return do_hash(hctx, hctx->md_ctx, hctx->key->params->n, pk_seed, adrs,
+        m1, m1_len, 64, out, out_len);
+}
+
+private int
+slh_h_sha2(SLH_DSA_HASH_CTX *hctx, const uint8_t *pk_seed, const uint8_t *adrs,
+    const uint8_t *m1, const uint8_t *m2, uint8_t *out, size_t out_len)
+{
+    /* The concatenated children go in the scratch after the digest */
+    uint8_t *m = hctx->scratch + MAX_DIGEST_SIZE;
+    const SLH_DSA_PARAMS *prms = hctx->key->params;
+    size_t n = prms->n;
+
+    memcpy(m, m1, n);
+    memcpy(m + n, m2, n);
+    return do_hash(hctx, hctx->md_big_ctx, n, pk_seed, adrs, m, 2 * n,
+        prms->sha2_h_and_t_bound, out, out_len);
+}
+
+private int
+slh_t_sha2(SLH_DSA_HASH_CTX *hctx, const uint8_t *pk_seed, const uint8_t *adrs,
+    const uint8_t *ml, size_t ml_len, uint8_t *out, size_t out_len)
+{
+    const SLH_DSA_PARAMS *prms = hctx->key->params;
+
+    return do_hash(hctx, hctx->md_big_ctx, prms->n, pk_seed, adrs, ml, ml_len,
+        prms->sha2_h_and_t_bound, out, out_len);
+}
+
+extern "C" const SLH_HASH_FUNC *ossl_slh_get_hash_fn(int is_shake)
+{
+    static const SLH_HASH_FUNC methods[] = {
+        { slh_hmsg_shake,
+            slh_prf_shake,
+            slh_prf_msg_shake,
+            slh_f_shake,
+            slh_h_shake,
+            slh_t_shake },
+        { slh_hmsg_sha2,
+            slh_prf_sha2,
+            slh_prf_msg_sha2,
+            slh_f_sha2,
+            slh_h_sha2,
+            slh_t_sha2 }
+    };
+    return &methods[is_shake ? 0 : 1];
+}

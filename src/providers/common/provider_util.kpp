@@ -1,0 +1,347 @@
+/*
+ * Copyright 2019-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* We need to use some engine deprecated APIs */
+// macro written out at its uses: OPENSSL_SUPPRESS_DEPRECATED
+
+extern "C" void ossl_prov_cipher_reset(PROV_CIPHER *pc)
+{
+    EVP_CIPHER_free(pc->alloc_cipher);
+    pc->alloc_cipher = nullptr;
+    pc->cipher = nullptr;
+    ENGINE_finish(pc->engine);
+    pc->engine = nullptr;
+}
+
+extern "C" int ossl_prov_cipher_copy(PROV_CIPHER *dst, const PROV_CIPHER *src)
+{
+    if (src->alloc_cipher != nullptr && !EVP_CIPHER_up_ref(src->alloc_cipher))
+        return 0;
+    if (src->engine != nullptr && !ENGINE_init(src->engine)) {
+        EVP_CIPHER_free(src->alloc_cipher);
+        return 0;
+    }
+    dst->engine = src->engine;
+    dst->cipher = src->cipher;
+    dst->alloc_cipher = src->alloc_cipher;
+    return 1;
+}
+
+private int load_common(const OSSL_PARAM *params, const char **propquery,
+    ENGINE **engine)
+{
+    const OSSL_PARAM *p;
+
+    *propquery = nullptr;
+    p = OSSL_PARAM_locate_const(params, "properties");
+    if (p != nullptr) {
+        if (p->data_type != 4)
+            return 0;
+        *propquery = (const char*)p->data;
+    }
+
+    ENGINE_finish(*engine);
+    *engine = nullptr;
+    /* Inside the FIPS module, we don't support legacy ciphers */
+    p = OSSL_PARAM_locate_const(params, "engine");
+    if (p != nullptr) {
+        if (p->data_type != 4)
+            return 0;
+        /* Get a structural reference */
+        *engine = ENGINE_by_id((const char*)p->data);
+        if (*engine == nullptr)
+            return 0;
+        /* Get a functional reference */
+        if (!ENGINE_init(*engine)) {
+            ENGINE_free(*engine);
+            *engine = nullptr;
+            return 0;
+        }
+        /* Free the structural reference */
+        ENGINE_free(*engine);
+    }
+    return 1;
+}
+
+extern "C" int ossl_prov_cipher_load_from_params(PROV_CIPHER *pc,
+               const OSSL_PARAM *params,
+               OSSL_LIB_CTX *ctx)
+{
+    const OSSL_PARAM *p;
+    const char *propquery;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if (!load_common(params, &propquery, &pc->engine))
+        return 0;
+
+    p = OSSL_PARAM_locate_const(params, "cipher");
+    if (p == nullptr)
+        return 1;
+    if (p->data_type != 4)
+        return 0;
+
+    EVP_CIPHER_free(pc->alloc_cipher);
+    ERR_set_mark();
+    pc->cipher = pc->alloc_cipher = EVP_CIPHER_fetch(ctx, (const char*)p->data, propquery);
+    if (pc->cipher == nullptr) {
+        const EVP_CIPHER *cipher;
+
+        cipher = EVP_get_cipherbyname((const char*)p->data);
+        /* Do not use global EVP_CIPHERs */
+        if (cipher != nullptr && cipher->origin != 1)
+            pc->cipher = cipher;
+    }
+    if (pc->cipher != nullptr)
+        ERR_pop_to_mark();
+    else
+        ERR_clear_last_mark();
+    return pc->cipher != nullptr;
+}
+
+extern "C" const EVP_CIPHER *ossl_prov_cipher_cipher(const PROV_CIPHER *pc)
+{
+    return pc->cipher;
+}
+
+extern "C" ENGINE *ossl_prov_cipher_engine(const PROV_CIPHER *pc)
+{
+    return pc->engine;
+}
+
+extern "C" void ossl_prov_digest_reset(PROV_DIGEST *pd)
+{
+    EVP_MD_free(pd->alloc_md);
+    pd->alloc_md = nullptr;
+    pd->md = nullptr;
+    ENGINE_finish(pd->engine);
+    pd->engine = nullptr;
+}
+
+extern "C" int ossl_prov_digest_copy(PROV_DIGEST *dst, const PROV_DIGEST *src)
+{
+    if (src->alloc_md != nullptr && !EVP_MD_up_ref(src->alloc_md))
+        return 0;
+    if (src->engine != nullptr && !ENGINE_init(src->engine)) {
+        EVP_MD_free(src->alloc_md);
+        return 0;
+    }
+    dst->engine = src->engine;
+    dst->md = src->md;
+    dst->alloc_md = src->alloc_md;
+    return 1;
+}
+
+extern "C" const EVP_MD *ossl_prov_digest_fetch(PROV_DIGEST *pd, OSSL_LIB_CTX *libctx,
+    const char *mdname, const char *propquery)
+{
+    EVP_MD_free(pd->alloc_md);
+    pd->md = pd->alloc_md = EVP_MD_fetch(libctx, mdname, propquery);
+
+    return pd->md;
+}
+
+extern "C" int ossl_prov_digest_load_from_params(PROV_DIGEST *pd,
+               const OSSL_PARAM *params,
+               OSSL_LIB_CTX *ctx)
+{
+    const OSSL_PARAM *p;
+    const char *propquery;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if (!load_common(params, &propquery, &pd->engine))
+        return 0;
+
+    p = OSSL_PARAM_locate_const(params, "digest");
+    if (p == nullptr)
+        return 1;
+    if (p->data_type != 4)
+        return 0;
+
+    ERR_set_mark();
+    ossl_prov_digest_fetch(pd, ctx, (const char*)p->data, propquery);
+    if (pd->md == nullptr) {
+        const EVP_MD *md;
+
+        md = EVP_get_digestbyname((const char*)p->data);
+        /* Do not use global EVP_MDs */
+        if (md != nullptr && md->origin != 1)
+            pd->md = md;
+    }
+    if (pd->md != nullptr)
+        ERR_pop_to_mark();
+    else
+        ERR_clear_last_mark();
+    return pd->md != nullptr;
+}
+
+extern "C" void ossl_prov_digest_set_md(PROV_DIGEST *pd, EVP_MD *md)
+{
+    ossl_prov_digest_reset(pd);
+    pd->md = pd->alloc_md = md;
+}
+
+extern "C" const EVP_MD *ossl_prov_digest_md(const PROV_DIGEST *pd)
+{
+    return pd->md;
+}
+
+extern "C" ENGINE *ossl_prov_digest_engine(const PROV_DIGEST *pd)
+{
+    return pd->engine;
+}
+
+extern "C" int ossl_prov_set_macctx(EVP_MAC_CTX *macctx,
+               const OSSL_PARAM *params,
+               const char *ciphername,
+               const char *mdname,
+               const char *engine,
+               const char *properties,
+               const unsigned char *key,
+               size_t keylen)
+{
+    const OSSL_PARAM *p;
+    OSSL_PARAM mac_params[6], *mp = mac_params;
+
+    if (params != nullptr) {
+        if (mdname == nullptr) {
+            if ((p = OSSL_PARAM_locate_const(params,
+                     "digest"))
+                != nullptr) {
+                if (p->data_type != 4)
+                    return 0;
+                mdname = (const char*)p->data;
+            }
+        }
+        if (ciphername == nullptr) {
+            if ((p = OSSL_PARAM_locate_const(params,
+                     "cipher"))
+                != nullptr) {
+                if (p->data_type != 4)
+                    return 0;
+                ciphername = (const char*)p->data;
+            }
+        }
+        if (engine == nullptr) {
+            if ((p = OSSL_PARAM_locate_const(params, "engine"))
+                != nullptr) {
+                if (p->data_type != 4)
+                    return 0;
+                engine = (const char*)p->data;
+            }
+        }
+    }
+
+    if (mdname != nullptr)
+        *mp++ = OSSL_PARAM_construct_utf8_string("digest",
+            (char *)mdname, 0);
+    if (ciphername != nullptr)
+        *mp++ = OSSL_PARAM_construct_utf8_string("cipher",
+            (char *)ciphername, 0);
+    if (properties != nullptr)
+        *mp++ = OSSL_PARAM_construct_utf8_string("properties",
+            (char *)properties, 0);
+
+    if (engine != nullptr)
+        *mp++ = OSSL_PARAM_construct_utf8_string("engine",
+            (char *)engine, 0);
+
+    if (key != nullptr)
+        *mp++ = OSSL_PARAM_construct_octet_string("key",
+            (unsigned char *)key,
+            keylen);
+
+    *mp = OSSL_PARAM_construct_end();
+
+    return EVP_MAC_CTX_set_params(macctx, mac_params);
+}
+
+extern "C" int ossl_prov_macctx_load_from_params(EVP_MAC_CTX **macctx,
+               const OSSL_PARAM *params,
+               const char *macname,
+               const char *ciphername,
+               const char *mdname,
+               OSSL_LIB_CTX *libctx)
+{
+    const OSSL_PARAM *p;
+    const char *properties = nullptr;
+
+    if (macname == nullptr
+        && (p = OSSL_PARAM_locate_const(params, "mac")) != nullptr) {
+        if (p->data_type != 4)
+            return 0;
+        macname = (const char*)p->data;
+    }
+    if ((p = OSSL_PARAM_locate_const(params,
+             "properties"))
+        != nullptr) {
+        if (p->data_type != 4)
+            return 0;
+        properties = (const char*)p->data;
+    }
+
+    /* If we got a new mac name, we make a new EVP_MAC_CTX */
+    if (macname != nullptr) {
+        EVP_MAC *mac = EVP_MAC_fetch(libctx, macname, properties);
+
+        EVP_MAC_CTX_free(*macctx);
+        *macctx = mac == nullptr ? nullptr : EVP_MAC_CTX_new(mac);
+        /* The context holds on to the MAC */
+        EVP_MAC_free(mac);
+        if (*macctx == nullptr)
+            return 0;
+    }
+
+    /*
+     * If there is no MAC yet (and therefore, no MAC context), we ignore
+     * all other parameters.
+     */
+    if (*macctx == nullptr)
+        return 1;
+
+    if (ossl_prov_set_macctx(*macctx, params, ciphername, mdname, nullptr,
+            properties, nullptr, 0))
+        return 1;
+
+    EVP_MAC_CTX_free(*macctx);
+    *macctx = nullptr;
+    return 0;
+}
+
+extern "C" void ossl_prov_cache_exported_algorithms(const OSSL_ALGORITHM_CAPABLE *in,
+    OSSL_ALGORITHM *out)
+{
+    int i, j;
+
+    if (out[0].algorithm_names == nullptr) {
+        for (i = j = 0; in[i].alg.algorithm_names != nullptr; ++i) {
+            if (in[i].capable == nullptr || in[i].capable())
+                out[j++] = in[i].alg;
+        }
+        out[j++] = in[i].alg;
+    }
+}
+
+/* Duplicate a lump of memory safely */
+extern "C" int ossl_prov_memdup(const void *src, size_t src_len,
+               unsigned char **dest, size_t *dest_len)
+{
+    if (src != nullptr) {
+        if ((*dest = (unsigned char*)CRYPTO_memdup((src), src_len, "provider_util.c", 368)) == nullptr)
+            return 0;
+        *dest_len = src_len;
+    } else {
+        *dest = nullptr;
+        *dest_len = 0;
+    }
+    return 1;
+}

@@ -1,0 +1,217 @@
+/*
+ * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Part of the code in here was originally in conf.c, which is now removed */
+
+extern "C" CONF_VALUE *_CONF_get_section(const CONF *conf, const char *section)
+{
+    CONF_VALUE vv;
+
+    if (conf == nullptr || section == nullptr)
+        return nullptr;
+    vv.name = nullptr;
+    vv.section = (char *)section;
+    return conf->data != nullptr ? ((CONF_VALUE *)OPENSSL_LH_retrieve(ossl_check_CONF_VALUE_lh_type(conf->data), ossl_check_const_CONF_VALUE_lh_plain_type(&vv))) : nullptr;
+}
+
+extern "C" struct stack_st_CONF_VALUE *_CONF_get_section_values(const CONF *conf,
+    const char *section)
+{
+    CONF_VALUE *v;
+
+    v = _CONF_get_section(conf, section);
+    if (v == nullptr)
+        return nullptr;
+    return ((struct stack_st_CONF_VALUE *)v->value);
+}
+
+extern "C" int _CONF_add_string(CONF *conf, CONF_VALUE *section, CONF_VALUE *value)
+{
+    CONF_VALUE *v = nullptr;
+    struct stack_st_CONF_VALUE *ts;
+
+    ts = (struct stack_st_CONF_VALUE *)section->value;
+
+    value->section = section->section;
+    if (!OPENSSL_sk_push(ossl_check_CONF_VALUE_sk_type(ts), ossl_check_CONF_VALUE_type(value)))
+        return 0;
+
+    v = ((CONF_VALUE *)OPENSSL_LH_insert(ossl_check_CONF_VALUE_lh_type(conf->data), ossl_check_CONF_VALUE_lh_plain_type(value)));
+    if (OPENSSL_LH_error(ossl_check_CONF_VALUE_lh_type(conf->data))) {
+        (void)((CONF_VALUE *)OPENSSL_sk_pop(ossl_check_CONF_VALUE_sk_type(ts)));
+        return 0;
+    }
+
+    if (v != nullptr) {
+        (void)((CONF_VALUE *)OPENSSL_sk_delete_ptr(ossl_check_CONF_VALUE_sk_type(ts), ossl_check_CONF_VALUE_type(v)));
+        CRYPTO_free(v->name, "conf_api.c", 64);
+        CRYPTO_free(v->value, "conf_api.c", 65);
+        CRYPTO_free(v, "conf_api.c", 66);
+    }
+    return 1;
+}
+
+extern "C" char *_CONF_get_string(const CONF *conf, const char *section,
+    const char *name)
+{
+    CONF_VALUE *v, vv;
+    char *p;
+
+    if (name == nullptr)
+        return nullptr;
+    if (conf == nullptr)
+        return ossl_safe_getenv(name);
+    if (conf->data == nullptr)
+        return nullptr;
+    if (section != nullptr) {
+        vv.name = (char *)name;
+        vv.section = (char *)section;
+        v = ((CONF_VALUE *)OPENSSL_LH_retrieve(ossl_check_CONF_VALUE_lh_type(conf->data), ossl_check_const_CONF_VALUE_lh_plain_type(&vv)));
+        if (v != nullptr)
+            return v->value;
+        if (strcmp(section, "ENV") == 0) {
+            p = ossl_safe_getenv(name);
+            if (p != nullptr)
+                return p;
+        }
+    }
+    vv.section = (char*)"default";
+    vv.name = (char *)name;
+    v = ((CONF_VALUE *)OPENSSL_LH_retrieve(ossl_check_CONF_VALUE_lh_type(conf->data), ossl_check_const_CONF_VALUE_lh_plain_type(&vv)));
+    if (v == nullptr)
+        return nullptr;
+    return v->value;
+}
+
+private unsigned long conf_value_hash(const CONF_VALUE *v)
+{
+    return (OPENSSL_LH_strhash(v->section) << 2) ^ OPENSSL_LH_strhash(v->name);
+}
+
+private int conf_value_cmp(const CONF_VALUE *a, const CONF_VALUE *b)
+{
+    int i;
+
+    if (a->section != b->section) {
+        i = strcmp(a->section, b->section);
+        if (i != 0)
+            return i;
+    }
+
+    if (a->name != nullptr && b->name != nullptr)
+        return strcmp(a->name, b->name);
+    if (a->name == b->name)
+        return 0;
+    return (a->name == nullptr) ? -1 : 1;
+}
+
+extern "C" int _CONF_new_data(CONF *conf)
+{
+    if (conf == nullptr)
+        return 0;
+    if (conf->data == nullptr) {
+        conf->data = ((struct lhash_st_CONF_VALUE *)OPENSSL_LH_set_thunks(OPENSSL_LH_new(ossl_check_CONF_VALUE_lh_hashfunc_type(conf_value_hash), ossl_check_CONF_VALUE_lh_compfunc_type(conf_value_cmp)), lh_CONF_VALUE_hash_thunk, lh_CONF_VALUE_comp_thunk, lh_CONF_VALUE_doall_thunk, lh_CONF_VALUE_doall_arg_thunk));
+        if (conf->data == nullptr)
+            return 0;
+    }
+    return 1;
+}
+
+private typedef struct lhash_st_CONF_VALUE LH_CONF_VALUE;
+
+private inline void lh_CONF_VALUE_doall_LH_CONF_VALUE_thunk(void *node, void *arg, OPENSSL_LH_DOALL_FUNCARG fn)
+{
+  void (*fn_conv)(const CONF_VALUE *, LH_CONF_VALUE *) = (void (*)(const CONF_VALUE *, LH_CONF_VALUE *))fn;
+  fn_conv((const CONF_VALUE *)node, (LH_CONF_VALUE *)arg);
+}
+
+private inline void lh_CONF_VALUE_doall_LH_CONF_VALUE(struct lhash_st_CONF_VALUE *lh, void (*fn)(const CONF_VALUE *, LH_CONF_VALUE *), LH_CONF_VALUE *arg)
+{
+  OPENSSL_LH_doall_arg_thunk((OPENSSL_LHASH *)lh, lh_CONF_VALUE_doall_LH_CONF_VALUE_thunk, (OPENSSL_LH_DOALL_FUNCARG)fn, (void *)arg);
+}
+
+extern "C" void _CONF_free_data(CONF *conf)
+{
+    if (conf == nullptr)
+        return;
+
+    CRYPTO_free(conf->includedir, "conf_api.c", 146);
+    if (conf->data == nullptr)
+        return;
+
+    /* evil thing to make sure the 'OPENSSL_free()' works as expected */
+    OPENSSL_LH_set_down_load(ossl_check_CONF_VALUE_lh_type(conf->data), 0);
+    lh_CONF_VALUE_doall_LH_CONF_VALUE(conf->data, value_free_hash, conf->data);
+
+    /*
+     * We now have only 'section' entries in the hash table. Due to problems
+     * with
+     */
+
+    OPENSSL_LH_doall(ossl_check_CONF_VALUE_lh_type(conf->data), ossl_check_CONF_VALUE_lh_doallfunc_type(value_free_stack_doall));
+    OPENSSL_LH_free(ossl_check_CONF_VALUE_lh_type(conf->data));
+}
+
+private void value_free_hash(const CONF_VALUE *a, struct lhash_st_CONF_VALUE *conf)
+{
+    if (a->name != nullptr)
+        (void)((CONF_VALUE *)OPENSSL_LH_delete(ossl_check_CONF_VALUE_lh_type(conf), ossl_check_const_CONF_VALUE_lh_plain_type(a)));
+}
+
+private void value_free_stack_doall(CONF_VALUE *a)
+{
+    CONF_VALUE *vv;
+    struct stack_st_CONF_VALUE *sk;
+    int i;
+
+    if (a->name != nullptr)
+        return;
+
+    sk = (struct stack_st_CONF_VALUE *)a->value;
+    for (i = OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(sk)) - 1; i >= 0; i--) {
+        vv = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(sk), (i)));
+        CRYPTO_free(vv->value, "conf_api.c", 181);
+        CRYPTO_free(vv->name, "conf_api.c", 182);
+        CRYPTO_free(vv, "conf_api.c", 183);
+    }
+    OPENSSL_sk_free(ossl_check_CONF_VALUE_sk_type(sk));
+    CRYPTO_free(a->section, "conf_api.c", 186);
+    CRYPTO_free(a, "conf_api.c", 187);
+}
+
+extern "C" CONF_VALUE *_CONF_new_section(CONF *conf, const char *section)
+{
+    struct stack_st_CONF_VALUE *sk = nullptr;
+    int i;
+    CONF_VALUE *v = nullptr, *vv;
+
+    if ((sk = ((struct stack_st_CONF_VALUE *)OPENSSL_sk_new_null())) == nullptr)
+        goto err;
+    if ((v = (CONF_VALUE*)CRYPTO_malloc(sizeof(*v), "conf_api.c", 198)) == nullptr)
+        goto err;
+    i = strlen(section) + 1;
+    if ((v->section = (char*)CRYPTO_malloc(i, "conf_api.c", 201)) == nullptr)
+        goto err;
+
+    memcpy(v->section, section, i);
+    v->name = nullptr;
+    v->value = (char *)sk;
+
+    vv = ((CONF_VALUE *)OPENSSL_LH_insert(ossl_check_CONF_VALUE_lh_type(conf->data), ossl_check_CONF_VALUE_lh_plain_type(v)));
+    if (vv != nullptr || OPENSSL_LH_error(ossl_check_CONF_VALUE_lh_type(conf->data)) > 0)
+        goto err;
+    return v;
+
+err:
+    OPENSSL_sk_free(ossl_check_CONF_VALUE_sk_type(sk));
+    if (v != nullptr)
+        CRYPTO_free(v->section, "conf_api.c", 216);
+    CRYPTO_free(v, "conf_api.c", 217);
+    return nullptr;
+}

@@ -1,0 +1,171 @@
+/*
+ * Copyright 2000-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * DH low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+/* Override the default free and new methods */
+private int dh_cb(int operation, ASN1_VALUE **pval, [[maybe_unused]] const ASN1_ITEM *it,
+    [[maybe_unused]] void *exarg)
+{
+    if (operation == 0) {
+        *pval = (ASN1_VALUE *)DH_new();
+        if (*pval != nullptr)
+            return 2;
+        return 0;
+    } else if (operation == 2) {
+        DH_free((DH *)*pval);
+        *pval = nullptr;
+        return 2;
+    } else if (operation == 5) {
+        DH *dh = (DH *)*pval;
+
+        DH_clear_flags(dh, 0xF000);
+        DH_set_flags(dh, 0x0000);
+        ossl_dh_cache_named_group(dh);
+        dh->dirty_cnt++;
+    }
+    return 1;
+}
+
+private const ASN1_AUX DHparams_aux = { nullptr, 0, 0, 0, dh_cb, 0, nullptr }; private const ASN1_TEMPLATE DHparams_seq_tt[] = {
+    { (0), (0), offsetof(DH, params.p), "params.p", (BIGNUM_it) },
+    { (0), (0), offsetof(DH, params.g), "params.g", (BIGNUM_it) },
+    { ((0x1) | (0x1 << 12)), (0), offsetof(DH, length), "length", (ZINT32_it) },
+} ; extern "C" const ASN1_ITEM *DHparams_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, DHparams_seq_tt, sizeof(DHparams_seq_tt) / sizeof(ASN1_TEMPLATE), &DHparams_aux, sizeof(DH), "DHparams" } ; return &local_it; }
+
+extern "C" DH *d2i_DHparams(DH **a, const unsigned char **in, long len)
+{
+  return (DH *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (DHparams_it()));
+}
+
+extern "C" int i2d_DHparams(const DH *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (DHparams_it()));
+}
+
+/*
+ * Internal only structures for handling X9.42 DH: this gets translated to or
+ * from a DH structure straight away.
+ */
+
+private typedef struct {
+    ASN1_BIT_STRING *seed;
+    BIGNUM *counter;
+} int_dhvparams;
+
+private typedef struct {
+    BIGNUM *p;
+    BIGNUM *q;
+    BIGNUM *g;
+    BIGNUM *j;
+    int_dhvparams *vparams;
+} int_dhx942_dh;
+
+private const ASN1_TEMPLATE DHvparams_seq_tt[] = {
+    { (0), (0), offsetof(int_dhvparams, seed), "seed", (ASN1_BIT_STRING_it) },
+    { (0), (0), offsetof(int_dhvparams, counter), "counter", (BIGNUM_it) }
+} ; private const ASN1_ITEM *DHvparams_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, DHvparams_seq_tt, sizeof(DHvparams_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(int_dhvparams), "int_dhvparams" } ; return &local_it; }
+
+private const ASN1_TEMPLATE DHxparams_seq_tt[]
+    = {
+          { (0), (0), offsetof(int_dhx942_dh, p), "p", (BIGNUM_it) },
+          { (0), (0), offsetof(int_dhx942_dh, g), "g", (BIGNUM_it) },
+          { (0), (0), offsetof(int_dhx942_dh, q), "q", (BIGNUM_it) },
+          { ((0x1)), (0), offsetof(int_dhx942_dh, j), "j", (BIGNUM_it) },
+          { ((0x1)), (0), offsetof(int_dhx942_dh, vparams), "vparams", (DHvparams_it) },
+      } ; private const ASN1_ITEM *DHxparams_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, DHxparams_seq_tt, sizeof(DHxparams_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(int_dhx942_dh), "int_dhx942_dh" } ; return &local_it; }
+
+private int_dhx942_dh *d2i_int_dhx(int_dhx942_dh **a, const unsigned char **in, long len)
+{
+  return (int_dhx942_dh *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (DHxparams_it()));
+}
+
+private int i2d_int_dhx(const int_dhx942_dh *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (DHxparams_it()));
+}
+
+extern "C" DH *d2i_DHxparams(DH **a, const unsigned char **pp, long length)
+{
+    FFC_PARAMS *params;
+    int_dhx942_dh *dhx = nullptr;
+    DH *dh = nullptr;
+
+    dh = DH_new();
+    if (dh == nullptr)
+        return nullptr;
+    dhx = d2i_int_dhx(nullptr, pp, length);
+    if (dhx == nullptr) {
+        DH_free(dh);
+        return nullptr;
+    }
+
+    if (a != nullptr) {
+        DH_free(*a);
+        *a = dh;
+    }
+
+    params = &dh->params;
+    DH_set0_pqg(dh, dhx->p, dhx->q, dhx->g);
+    ossl_ffc_params_set0_j(params, dhx->j);
+
+    if (dhx->vparams != nullptr) {
+        /* The counter has a maximum value of 4 * numbits(p) - 1 */
+        size_t counter = (size_t)BN_get_word(dhx->vparams->counter);
+        ossl_ffc_params_set_validate_params(params, dhx->vparams->seed->data,
+            dhx->vparams->seed->length,
+            counter);
+        ASN1_BIT_STRING_free(dhx->vparams->seed);
+        BN_free(dhx->vparams->counter);
+        CRYPTO_free(dhx->vparams, "dh_asn1.c", 125);
+        dhx->vparams = nullptr;
+    }
+
+    CRYPTO_free(dhx, "dh_asn1.c", 129);
+    DH_clear_flags(dh, 0xF000);
+    DH_set_flags(dh, 0x1000);
+    return dh;
+}
+
+extern "C" int i2d_DHxparams(const DH *dh, unsigned char **pp)
+{
+    int ret = 0;
+    int_dhx942_dh dhx;
+    int_dhvparams dhv = { nullptr, nullptr };
+    ASN1_BIT_STRING seed;
+    size_t seedlen = 0;
+    const FFC_PARAMS *params = &dh->params;
+    int counter;
+
+    ossl_ffc_params_get0_pqg(params, (const BIGNUM **)&dhx.p,
+        (const BIGNUM **)&dhx.q, (const BIGNUM **)&dhx.g);
+    dhx.j = params->j;
+    ossl_ffc_params_get_validate_params(params, &seed.data, &seedlen, &counter);
+    seed.length = (int)seedlen;
+
+    if (counter != -1 && seed.data != nullptr && seed.length > 0) {
+        seed.flags = 0x08;
+        dhv.seed = &seed;
+        dhv.counter = BN_new();
+        if (dhv.counter == nullptr)
+            return 0;
+        if (!BN_set_word(dhv.counter, (unsigned long)counter))
+            goto err;
+        dhx.vparams = &dhv;
+    } else {
+        dhx.vparams = nullptr;
+    }
+    ret = i2d_int_dhx(&dhx, pp);
+err:
+    BN_free(dhv.counter);
+    return ret;
+}

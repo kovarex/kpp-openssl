@@ -1,0 +1,323 @@
+/*
+ * Copyright 2000-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private DSO *DSO_new_method([[maybe_unused]] DSO_METHOD *meth)
+{
+    DSO *ret;
+
+    ret = (DSO*)CRYPTO_zalloc(sizeof(*ret), "dso_lib.c", 17);
+    if (ret == nullptr)
+        return nullptr;
+    ret->meth_data = ((struct stack_st_void *)OPENSSL_sk_new_null());
+    if (ret->meth_data == nullptr) {
+        /* sk_new doesn't generate any errors so we do */
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 23, "DSO_new_method"),          ERR_set_error)((37), ((15          | (0x2 << 18L))), nullptr);
+        CRYPTO_free(ret, "dso_lib.c", 24);
+        return nullptr;
+    }
+    ret->meth = DSO_METHOD_openssl();
+    if (!CRYPTO_NEW_REF(&ret->references, 1)) {
+        OPENSSL_sk_free(ossl_check_void_sk_type(ret->meth_data));
+        CRYPTO_free(ret, "dso_lib.c", 30);
+        return nullptr;
+    }
+
+    if ((ret->meth->init != nullptr) && !ret->meth->init(ret)) {
+        DSO_free(ret);
+        ret = nullptr;
+    }
+
+    return ret;
+}
+
+extern "C" DSO *DSO_new(void)
+{
+    return DSO_new_method(nullptr);
+}
+
+extern "C" int DSO_free(DSO *dso)
+{
+    int i;
+
+    if (dso == nullptr)
+        return 1;
+
+    if (CRYPTO_DOWN_REF(&dso->references, &i) <= 0)
+        return 0;
+
+    ((void)0);;
+    if (i > 0)
+        return 1;
+
+    if ((dso->flags & 0x04) == 0) {
+        if ((dso->meth->dso_unload != nullptr) && !dso->meth->dso_unload(dso)) {
+            (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 64, "DSO_free"),          ERR_set_error)((37), (107), nullptr);
+            return 0;
+        }
+    }
+
+    if ((dso->meth->finish != nullptr) && !dso->meth->finish(dso)) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 70, "DSO_free"),          ERR_set_error)((37), (102), nullptr);
+        return 0;
+    }
+
+    OPENSSL_sk_free(ossl_check_void_sk_type(dso->meth_data));
+    CRYPTO_free(dso->filename, "dso_lib.c", 75);
+    CRYPTO_free(dso->loaded_filename, "dso_lib.c", 76);
+    CRYPTO_FREE_REF(&dso->references);
+    CRYPTO_free(dso, "dso_lib.c", 78);
+    return 1;
+}
+
+extern "C" int DSO_flags(DSO *dso)
+{
+    return ((dso == nullptr) ? 0 : dso->flags);
+}
+
+extern "C" int DSO_up_ref(DSO *dso)
+{
+    int i;
+
+    if (dso == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 92, "DSO_up_ref"),          ERR_set_error)((37), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (CRYPTO_UP_REF(&dso->references, &i) <= 0)
+        return 0;
+
+    ((void)0);;
+    return ((i > 1) ? 1 : 0);
+}
+
+extern "C" DSO *DSO_load(DSO *dso, const char *filename, DSO_METHOD *meth, int flags)
+{
+    DSO *ret;
+    int allocated = 0;
+
+    if (dso == nullptr) {
+        ret = DSO_new_method(meth);
+        if (ret == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 112, "DSO_load"),          ERR_set_error)((37), ((37          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        allocated = 1;
+        /* Pass the provided flags to the new DSO object */
+        if (DSO_ctrl(ret, 2, flags, nullptr) < 0) {
+            (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 118, "DSO_load"),          ERR_set_error)((37), (100), nullptr);
+            goto err;
+        }
+    } else
+        ret = dso;
+    /* Don't load if we're currently already loaded */
+    if (ret->filename != nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 125, "DSO_load"),          ERR_set_error)((37), (110), nullptr);
+        goto err;
+    }
+    /*
+     * filename can only be NULL if we were passed a dso that already has one
+     * set.
+     */
+    if (filename != nullptr)
+        if (!DSO_set_filename(ret, filename)) {
+            (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 134, "DSO_load"),          ERR_set_error)((37), (112), nullptr);
+            goto err;
+        }
+    filename = ret->filename;
+    if (filename == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 139, "DSO_load"),          ERR_set_error)((37), (111), nullptr);
+        goto err;
+    }
+    if (ret->meth->dso_load == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 143, "DSO_load"),          ERR_set_error)((37), (108), nullptr);
+        goto err;
+    }
+    if (!ret->meth->dso_load(ret)) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 147, "DSO_load"),          ERR_set_error)((37), (103), nullptr);
+        goto err;
+    }
+    /* Load succeeded */
+    return ret;
+err:
+    if (allocated)
+        DSO_free(ret);
+    return nullptr;
+}
+
+extern "C" DSO_FUNC_TYPE DSO_bind_func(DSO *dso, const char *symname)
+{
+    DSO_FUNC_TYPE ret = nullptr;
+
+    if ((dso == nullptr) || (symname == nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 163, "DSO_bind_func"),          ERR_set_error)((37), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+    if (dso->meth->dso_bind_func == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 167, "DSO_bind_func"),          ERR_set_error)((37), (108), nullptr);
+        return nullptr;
+    }
+    if ((ret = dso->meth->dso_bind_func(dso, symname)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 171, "DSO_bind_func"),          ERR_set_error)((37), (106), nullptr);
+        return nullptr;
+    }
+    /* Success */
+    return ret;
+}
+
+/*
+ * I don't really like these *_ctrl functions very much to be perfectly
+ * honest. For one thing, I think I have to return a negative value for any
+ * error because possible DSO_ctrl() commands may return values such as
+ * "size"s that can legitimately be zero (making the standard
+ * "if (DSO_cmd(...))" form that works almost everywhere else fail at odd
+ * times. I'd prefer "output" values to be passed by reference and the return
+ * value as success/failure like usual ... but we conform when we must... :-)
+ */
+extern "C" long DSO_ctrl(DSO *dso, int cmd, long larg, void *parg)
+{
+    if (dso == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 190, "DSO_ctrl"),          ERR_set_error)((37), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return -1;
+    }
+    /*
+     * We should intercept certain generic commands and only pass control to
+     * the method-specific ctrl() function if it's something we don't handle.
+     */
+    switch (cmd) {
+    case 1:
+        return dso->flags;
+    case 2:
+        dso->flags = (int)larg;
+        return 0;
+    case 3:
+        dso->flags |= (int)larg;
+        return 0;
+    default:
+    }
+    if ((dso->meth == nullptr) || (dso->meth->dso_ctrl == nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 210, "DSO_ctrl"),          ERR_set_error)((37), (108), nullptr);
+        return -1;
+    }
+    return dso->meth->dso_ctrl(dso, cmd, larg, parg);
+}
+
+extern "C" const char *DSO_get_filename(DSO *dso)
+{
+    if (dso == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 219, "DSO_get_filename"),          ERR_set_error)((37), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+    return dso->filename;
+}
+
+extern "C" int DSO_set_filename(DSO *dso, const char *filename)
+{
+    char *copied;
+
+    if ((dso == nullptr) || (filename == nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 230, "DSO_set_filename"),          ERR_set_error)((37), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    if (dso->loaded_filename) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 234, "DSO_set_filename"),          ERR_set_error)((37), (110), nullptr);
+        return 0;
+    }
+    /* We'll duplicate filename */
+    copied = CRYPTO_strdup(filename, "dso_lib.c", 238);
+    if (copied == nullptr)
+        return 0;
+    CRYPTO_free(dso->filename, "dso_lib.c", 241);
+    dso->filename = copied;
+    return 1;
+}
+
+extern "C" char *DSO_merge(DSO *dso, const char *filespec1, const char *filespec2)
+{
+    char *result = nullptr;
+
+    if (dso == nullptr || filespec1 == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 251, "DSO_merge"),          ERR_set_error)((37), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+    if ((dso->flags & 0x01) == 0) {
+        if (dso->merger != nullptr)
+            result = dso->merger(dso, filespec1, filespec2);
+        else if (dso->meth->dso_merger != nullptr)
+            result = dso->meth->dso_merger(dso, filespec1, filespec2);
+    }
+    return result;
+}
+
+extern "C" char *DSO_convert_filename(DSO *dso, const char *filename)
+{
+    char *result = nullptr;
+
+    if (dso == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 268, "DSO_convert_filename"),          ERR_set_error)((37), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+    if (filename == nullptr)
+        filename = dso->filename;
+    if (filename == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 274, "DSO_convert_filename"),          ERR_set_error)((37), (111), nullptr);
+        return nullptr;
+    }
+    if ((dso->flags & 0x01) == 0) {
+        if (dso->name_converter != nullptr)
+            result = dso->name_converter(dso, filename);
+        else if (dso->meth->dso_name_converter != nullptr)
+            result = dso->meth->dso_name_converter(dso, filename);
+    }
+    if (result == nullptr) {
+        result = CRYPTO_strdup(filename, "dso_lib.c", 284);
+        if (result == nullptr)
+            return nullptr;
+    }
+    return result;
+}
+
+extern "C" int DSO_pathbyaddr(void *addr, char *path, int sz)
+{
+    DSO_METHOD *meth = DSO_METHOD_openssl();
+
+    if (meth->pathbyaddr == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 296, "DSO_pathbyaddr"),          ERR_set_error)((37), (108), nullptr);
+        return -1;
+    }
+    return (*meth->pathbyaddr)(addr, path, sz);
+}
+
+extern "C" DSO *DSO_dsobyaddr(void *addr, int flags)
+{
+    DSO *ret = nullptr;
+    char *filename = nullptr;
+    int len = DSO_pathbyaddr(addr, nullptr, 0);
+
+    if (len < 0)
+        return nullptr;
+
+    filename = (char*)CRYPTO_malloc(len, "dso_lib.c", 311);
+    if (filename != nullptr
+        && DSO_pathbyaddr(addr, filename, len) == len)
+        ret = DSO_load(nullptr, filename, nullptr, flags);
+
+    CRYPTO_free(filename, "dso_lib.c", 316);
+    return ret;
+}
+
+extern "C" void *DSO_global_lookup(const char *name)
+{
+    DSO_METHOD *meth = DSO_METHOD_openssl();
+
+    if (meth->globallookup == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dso_lib.c", 325, "DSO_global_lookup"),          ERR_set_error)((37), (108), nullptr);
+        return nullptr;
+    }
+    return (*meth->globallookup)(name);
+}

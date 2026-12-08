@@ -1,0 +1,892 @@
+/*
+ * Copyright 2022-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+struct quic_tls_st {
+    QUIC_TLS_ARGS args;
+
+    /*
+     * Transport parameters which client should send. Buffer lifetime must
+     * exceed the lifetime of the QUIC_TLS object.
+     */
+    const unsigned char *local_transport_params;
+    size_t local_transport_params_len;
+
+    ERR_STATE *error_state;
+
+    /*
+     * QUIC error code (usually in the TLS Alert-mapped CRYPTO_ERR range). Valid
+     * only if inerror is 1.
+     */
+    uint64_t error_code;
+
+    /*
+     * Error message with static storage duration. Valid only if inerror is 1.
+     * Should be suitable for encapsulation in a CONNECTION_CLOSE frame.
+     */
+    const char *error_msg;
+
+    /* Whether our SSL object for TLS has been configured for use in QUIC */
+    unsigned int configured : 1;
+
+    /* Set if we have hit any error state */
+    unsigned int inerror : 1;
+
+    /* Set if the handshake has completed */
+    unsigned int complete : 1;
+
+    /* Set if we have consumed the local transport parameters yet. */
+    unsigned int local_transport_params_consumed : 1;
+};
+
+struct quic_ossl_record_layer_st {
+    QUIC_TLS *qtls;
+
+    /* Protection level */
+    int level;
+
+    /* Only used for retry flags */
+    BIO *dummybio;
+
+    /* Number of bytes written so far if we are part way through a write */
+    size_t written;
+
+    /* If we are part way through a write, a copy of the template */
+    OSSL_RECORD_TEMPLATE template_;
+
+    /*
+     * If we hit an error, what alert code should be used
+     */
+    int alert;
+
+    /* Amount of crypto stream data we read in the last call to quic_read_record */
+    size_t recread;
+
+    /* Amount of crypto stream data read but not yet released */
+    size_t recunreleased;
+
+    /* Callbacks */
+    OSSL_FUNC_rlayer_msg_callback_fn *msg_callback;
+    void *cbarg;
+};
+
+private int
+quic_new_record_layer([[maybe_unused]] OSSL_LIB_CTX *libctx, [[maybe_unused]] const char *propq, [[maybe_unused]] int vers,
+    [[maybe_unused]] int role, int direction, int level, [[maybe_unused]] uint16_t epoch,
+    unsigned char *secret, size_t secretlen,
+    [[maybe_unused]] unsigned char *key, [[maybe_unused]] size_t keylen, [[maybe_unused]] unsigned char *iv,
+    [[maybe_unused]] size_t ivlen, [[maybe_unused]] unsigned char *mackey, [[maybe_unused]] size_t mackeylen,
+    const EVP_CIPHER *ciph, [[maybe_unused]] size_t taglen,
+    [[maybe_unused]] int mactype,
+    [[maybe_unused]] const EVP_MD *md, [[maybe_unused]] COMP_METHOD *comp,
+    const EVP_MD *kdfdigest, [[maybe_unused]] BIO *prev, BIO *transport,
+    [[maybe_unused]] BIO *next, [[maybe_unused]] BIO_ADDR *local, [[maybe_unused]] BIO_ADDR *peer,
+    [[maybe_unused]] const OSSL_PARAM *settings, [[maybe_unused]] const OSSL_PARAM *options,
+    const OSSL_DISPATCH *fns, void *cbarg, void *rlarg,
+    quic_ossl_record_layer_st **retrl)
+{
+    quic_ossl_record_layer_st *rl = (quic_ossl_record_layer_st*)CRYPTO_zalloc(sizeof(*rl), "quic_tls.c", 113);
+    int qdir;
+    uint32_t suite_id = 0;
+
+    if (rl == nullptr) {
+        { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 118, "quic_new_record_layer"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+        return 0;
+    }
+
+    rl->qtls = (QUIC_TLS *)rlarg;
+    rl->level = level;
+    if (!quic_set1_bio(rl, transport)) {
+        { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 125, "quic_new_record_layer"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+        goto err;
+    }
+    rl->cbarg = cbarg;
+    *retrl = rl;
+
+    if (fns != nullptr) {
+        for (; fns->function_id != 0; fns++) {
+            switch (fns->function_id) {
+            case 2:
+                rl->msg_callback = OSSL_FUNC_rlayer_msg_callback(fns);
+            default:
+                /* Just ignore anything we don't understand */
+            }
+        }
+    }
+
+    if (level == 0)
+        return 1;
+
+    if (direction == 0)
+        qdir = 0;
+    else
+        qdir = 1;
+
+    if (rl->qtls->args.ossl_quic) {
+        /*
+         * We only look up the suite_id/MD for internal callers. Not used in the
+         * public API. We assume that a 3rd party QUIC stack will want to
+         * figure this out by itself (e.g. so that they could add new
+         * ciphersuites at a different pace to us)
+         */
+        if (EVP_CIPHER_is_a(ciph, "AES-128-GCM")) {
+            suite_id = 1;
+        } else if (EVP_CIPHER_is_a(ciph, "AES-256-GCM")) {
+            suite_id = 2;
+        } else if (EVP_CIPHER_is_a(ciph, "CHACHA20-POLY1305")) {
+            suite_id = 3;
+        } else {
+            { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 168, "quic_new_record_layer"),          ERR_set_error)((20), ((249)), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+            goto err;
+        }
+
+        /* We pass a ref to the md in a successful yield_secret_cb call */
+        /* TODO(QUIC FUTURE): This cast is horrible. We should try and remove it */
+        if (!EVP_MD_up_ref((EVP_MD *)kdfdigest)) {
+            { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 175, "quic_new_record_layer"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+            goto err;
+        }
+    } else {
+        kdfdigest = nullptr;
+    }
+
+    if (!rl->qtls->args.yield_secret_cb(level, qdir, suite_id,
+            (EVP_MD *)kdfdigest, secret, secretlen,
+            rl->qtls->args.yield_secret_cb_arg)) {
+        { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 189, "quic_new_record_layer"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+        EVP_MD_free((EVP_MD *)kdfdigest);
+        goto err;
+    }
+
+    return 1;
+err:
+    *retrl = nullptr;
+    quic_free(rl);
+    return 0;
+}
+
+private int quic_free(quic_ossl_record_layer_st *rl)
+{
+    if (rl == nullptr)
+        return 1;
+
+    BIO_free(rl->dummybio);
+    CRYPTO_free(rl, "quic_tls.c", 207);
+    return 1;
+}
+
+private int quic_unprocessed_read_pending([[maybe_unused]] quic_ossl_record_layer_st *rl)
+{
+    /*
+     * Read ahead isn't really a thing for QUIC so we never have unprocessed
+     * data pending
+     */
+    return 0;
+}
+
+private int quic_processed_read_pending([[maybe_unused]] quic_ossl_record_layer_st *rl)
+{
+    /*
+     * This is currently only ever used by:
+     * - SSL_has_pending()
+     * - to check whether we have more records that we want to supply to the
+     *   upper layers
+     *
+     * We only ever supply 1 record at a time to the upper layers, and
+     * SSL_has_pending() will go via the QUIC method not the TLS method so that
+     * use case doesn't apply here.
+     * Therefore we can ignore this for now and always return 0. We might
+     * eventually want to change this to check in the receive buffers to see if
+     * we have any more data pending.
+     */
+    return 0;
+}
+
+private size_t quic_get_max_records([[maybe_unused]] quic_ossl_record_layer_st *rl, [[maybe_unused]] uint8_t type,
+    [[maybe_unused]] size_t len,
+    [[maybe_unused]] size_t maxfrag, [[maybe_unused]] size_t *preffrag) { return 1; }
+
+private int quic_write_records(quic_ossl_record_layer_st *rl,
+    OSSL_RECORD_TEMPLATE *template_,
+    size_t numtempl)
+{
+    size_t consumed;
+    unsigned char alert;
+
+    if (!__builtin_expect(!!((numtempl == 1) != 0), 1)) {
+        /* How could this be? quic_get_max_records() always returns 1 */
+        { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 254, "quic_write_records"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+        return -2;
+    }
+
+    BIO_clear_flags(rl->dummybio, ((0x01 | 0x02 | 0x04) | 0x08));
+
+    if (rl->msg_callback != nullptr) {
+        unsigned char dummyrec[5];
+
+        /*
+         * For the purposes of the callback we "pretend" to be normal TLS,
+         * and manufacture a dummy record header
+         */
+        dummyrec[0] = (rl->level == 0)
+            ? template_->type
+            : 23;
+        dummyrec[1] = (unsigned char)((template_->version >> 8) & 0xff);
+        dummyrec[2] = (unsigned char)(template_->version & 0xff);
+        /*
+         * We assume that buflen is always <= UINT16_MAX. Since this is
+         * generated by libssl itself we actually expect it to never
+         * exceed SSL3_RT_MAX_PLAIN_LENGTH - so it should be a safe
+         * assumption
+         */
+        dummyrec[3] = (unsigned char)((template_->buflen >> 8) & 0xff);
+        dummyrec[4] = (unsigned char)(template_->buflen & 0xff);
+
+        rl->msg_callback(1, 0x0304, 0x100, dummyrec,
+            5, rl->cbarg);
+
+        if (rl->level != 0) {
+            rl->msg_callback(1, 0x0304, 0x101,
+                &template_->type, 1, rl->cbarg);
+        }
+    }
+
+    switch (template_->type) {
+    case 21:
+        if (template_->buflen != 2) {
+            /*
+             * We assume that libssl always sends both bytes of an alert to
+             * us in one go, and never fragments it. If we ever get more
+             * or less bytes than exactly 2 then this is very unexpected.
+             */
+            { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 298, "quic_write_records"),          ERR_set_error)((20), ((384)), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+            return -2;
+        }
+        /*
+         * Byte 0 is the alert level (we ignore it) and byte 1 is the alert
+         * description that we are actually interested in.
+         */
+        alert = template_->buf[1];
+
+        if (!rl->qtls->args.alert_cb(rl->qtls->args.alert_cb_arg, alert)) {
+            { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 308, "quic_write_records"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+            return -2;
+        }
+
+    case 22:
+        /*
+         * We expect this to only fail on some fatal error (e.g. malloc
+         * failure)
+         */
+        if (!rl->qtls->args.crypto_send_cb(template_->buf + rl->written,
+                template_->buflen - rl->written,
+                &consumed,
+                rl->qtls->args.crypto_send_cb_arg)) {
+            { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 322, "quic_write_records"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+            return -2;
+        }
+        /*
+         * We might have written less than we wanted to if we have filled the
+         * send stream buffer.
+         */
+        if (consumed + rl->written != template_->buflen) {
+            if (!__builtin_expect(!!((consumed + rl->written < template_->buflen) != 0), 1)) {
+                { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 331, "quic_write_records"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+                return -2;
+            }
+
+            /*
+             * We've not written everything we wanted to. Take a copy of the
+             * template, remember how much we wrote so far and signal a retry.
+             * The buffer supplied in the template is guaranteed to be the same
+             * on a retry for handshake data
+             */
+            rl->written += consumed;
+            rl->template_ = *template_;
+            BIO_set_flags(rl->dummybio, (0x02 | 0x08));
+
+            return 0;
+        }
+        rl->written = 0;
+
+    default:
+        /* Anything else is unexpected and an error */
+        { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 352, "quic_write_records"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+        return -2;
+    }
+
+    return 1;
+}
+
+private int quic_retry_write_records(quic_ossl_record_layer_st *rl) { return quic_write_records(rl, &rl->template_, 1); }
+
+private int quic_read_record(quic_ossl_record_layer_st *rl, void **rechandle,
+    int *rversion, uint8_t *type, const unsigned char **data,
+    size_t *datalen, [[maybe_unused]] uint16_t *epoch,
+    [[maybe_unused]] unsigned char *seq_num)
+{
+    if (rl->recread != 0 || rl->recunreleased != 0)
+        return -2;
+
+    BIO_clear_flags(rl->dummybio, ((0x01 | 0x02 | 0x04) | 0x08));
+
+    if (!rl->qtls->args.crypto_recv_rcd_cb(data, datalen,
+            rl->qtls->args.crypto_recv_rcd_cb_arg)) {
+        { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 376, "quic_read_record"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+        return -2;
+    }
+
+    if (*datalen == 0) {
+        BIO_set_flags(rl->dummybio, (0x01 | 0x08));
+        return 0;
+    }
+
+    *rechandle = rl;
+    *rversion = 0x0304;
+    *type = 22;
+    rl->recread = rl->recunreleased = *datalen;
+    /* epoch/seq_num are not relevant for TLS */
+
+    if (rl->msg_callback != nullptr) {
+        unsigned char dummyrec[5];
+
+        /*
+         * For the purposes of the callback we "pretend" to be normal TLS,
+         * and manufacture a dummy record header
+         */
+        dummyrec[0] = (rl->level == 0)
+            ? 22
+            : 23;
+        dummyrec[1] = (unsigned char)((0x0303 >> 8) & 0xff);
+        dummyrec[2] = (unsigned char)(0x0303 & 0xff);
+        /*
+         * *datalen will always fit into 2 bytes because our original buffer
+         * size is less than that.
+         */
+        dummyrec[3] = (unsigned char)((*datalen >> 8) & 0xff);
+        dummyrec[4] = (unsigned char)(*datalen & 0xff);
+
+        rl->msg_callback(0, 0x0304, 0x100, dummyrec,
+            5, rl->cbarg);
+        rl->msg_callback(0, 0x0304, 0x101, type, 1,
+            rl->cbarg);
+    }
+
+    return 1;
+}
+
+private int quic_release_record(quic_ossl_record_layer_st *rl, void *rechandle,
+    size_t length)
+{
+    if (!__builtin_expect(!!((rl->recread > 0) != 0), 1)
+        || !__builtin_expect(!!((rl->recunreleased <= rl->recread) != 0), 1)
+        || !__builtin_expect(!!((rl == rechandle) != 0), 1)
+        || !__builtin_expect(!!((length <= rl->recunreleased) != 0), 1)) {
+        { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 426, "quic_release_record"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+        return -2;
+    }
+
+    if (rl->recunreleased == length) {
+        if (!rl->qtls->args.crypto_release_rcd_cb(rl->recread,
+                rl->qtls->args.crypto_release_rcd_cb_arg)) {
+            { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 433, "quic_release_record"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+            return -2;
+        }
+        rl->recread = 0;
+    }
+    rl->recunreleased -= length;
+    return 1;
+}
+
+private int quic_get_alert_code(quic_ossl_record_layer_st *rl) { return rl->alert; }
+
+private int quic_set_protocol_version(quic_ossl_record_layer_st *rl, int version)
+{
+    /* We only support TLSv1.3, so its bad if we negotiate anything else */
+    if (!__builtin_expect(!!((version == 0x0304) != 0), 1)) {
+        { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 451, "quic_set_protocol_version"),          ERR_set_error)((20), (((259 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+        return 0;
+    }
+
+    return 1;
+}
+
+private void quic_set_plain_alerts(quic_ossl_record_layer_st *rl, int allow)
+{
+    /* We don't care */
+}
+
+private void quic_set_first_handshake(quic_ossl_record_layer_st *rl, int first)
+{
+    /* We don't care */
+}
+
+private void quic_set_max_pipelines(quic_ossl_record_layer_st *rl, size_t max_pipelines)
+{
+    /* We don't care */
+}
+
+private void quic_get_state(quic_ossl_record_layer_st *rl, const char **shortstr,
+    const char **longstr)
+{
+    /*
+     * According to the docs, valid read state strings are: "RH"/"read header",
+     * "RB"/"read body", and "unknown"/"unknown". We don't read records in quite
+     * that way, so we report every "normal" state as "read header". In the
+     * event of error then we report "unknown".
+     */
+
+    if (rl->qtls->inerror) {
+        if (shortstr != nullptr)
+            *shortstr = "unknown";
+        if (longstr != nullptr)
+            *longstr = "unknown";
+    } else {
+        if (shortstr != nullptr)
+            *shortstr = "RH";
+        if (longstr != nullptr)
+            *longstr = "read header";
+    }
+}
+
+private int quic_set_options([[maybe_unused]] quic_ossl_record_layer_st *rl, [[maybe_unused]] const OSSL_PARAM *options)
+{
+    /*
+     * We don't support any options yet - but we might do at some point so
+     * this could be useful.
+     */
+    return 1;
+}
+
+private const COMP_METHOD *quic_get_compression([[maybe_unused]] quic_ossl_record_layer_st *rl)
+{
+    /* We only support TLSv1.3 which doesn't have compression */
+    return nullptr;
+}
+
+private void quic_set_max_frag_len(quic_ossl_record_layer_st *rl, size_t max_frag_len)
+{
+    /* This really doesn't make any sense for QUIC. Ignore it */
+}
+
+private int quic_alloc_buffers([[maybe_unused]] quic_ossl_record_layer_st *rl)
+{
+    /*
+     * This is a hint only. We don't support it (yet), so just ignore the
+     * request
+     */
+    return 1;
+}
+
+private int quic_free_buffers([[maybe_unused]] quic_ossl_record_layer_st *rl)
+{
+    /*
+     * This is a hint only. We don't support it (yet), so just ignore the
+     * request
+     */
+    return 1;
+}
+
+private int quic_set1_bio(quic_ossl_record_layer_st *rl, BIO *bio)
+{
+    if (bio != nullptr && !BIO_up_ref(bio))
+        return 0;
+    BIO_free(rl->dummybio);
+    rl->dummybio = bio;
+
+    return 1;
+}
+
+/*
+ * Never called functions
+ *
+ * Due to the way we are configured and used we never expect any of the next set
+ * of functions to be called. Therefore we set them to always fail.
+ */
+
+private size_t quic_app_data_pending(quic_ossl_record_layer_st *rl)
+{
+    { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 553, "quic_app_data_pending"),          ERR_set_error)((20), (((257 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+    return (size_t)__builtin_expect(!!((0) != 0), 1);
+}
+
+private size_t quic_get_max_record_overhead(quic_ossl_record_layer_st *rl)
+{
+    { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 559, "quic_get_max_record_overhead"),          ERR_set_error)((20), (((257 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+    return (size_t)__builtin_expect(!!((0) != 0), 1);
+}
+
+private int quic_increment_sequence_ctr(quic_ossl_record_layer_st *rl)
+{
+    { if ((rl) != nullptr) (rl)->alert = (80); (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 565, "quic_increment_sequence_ctr"),          ERR_set_error)((20), (((257 | ((0x1 << 18L) | (0x2 << 18L))))), nullptr); if ((rl) != nullptr) (rl)->qtls->inerror = 1; }
+    return __builtin_expect(!!((0) != 0), 1);
+}
+
+/* End of never called functions */
+
+private const OSSL_RECORD_METHOD quic_tls_record_method = {
+    (decltype(((ossl_record_method_st*)nullptr)->new_record_layer))quic_new_record_layer,
+    (decltype(((ossl_record_method_st*)nullptr)->free))quic_free,
+    (decltype(((ossl_record_method_st*)nullptr)->unprocessed_read_pending))quic_unprocessed_read_pending,
+    (decltype(((ossl_record_method_st*)nullptr)->processed_read_pending))quic_processed_read_pending,
+    (decltype(((ossl_record_method_st*)nullptr)->app_data_pending))quic_app_data_pending, /* Never called */
+    (decltype(((ossl_record_method_st*)nullptr)->get_max_records))quic_get_max_records,
+    (decltype(((ossl_record_method_st*)nullptr)->write_records))quic_write_records,
+    (decltype(((ossl_record_method_st*)nullptr)->retry_write_records))quic_retry_write_records,
+    (decltype(((ossl_record_method_st*)nullptr)->read_record))quic_read_record,
+    (decltype(((ossl_record_method_st*)nullptr)->release_record))quic_release_record,
+    (decltype(((ossl_record_method_st*)nullptr)->get_alert_code))quic_get_alert_code,
+    (decltype(((ossl_record_method_st*)nullptr)->set1_bio))quic_set1_bio,
+    (decltype(((ossl_record_method_st*)nullptr)->set_protocol_version))quic_set_protocol_version,
+    (decltype(((ossl_record_method_st*)nullptr)->set_plain_alerts))quic_set_plain_alerts,
+    (decltype(((ossl_record_method_st*)nullptr)->set_first_handshake))quic_set_first_handshake,
+    (decltype(((ossl_record_method_st*)nullptr)->set_max_pipelines))quic_set_max_pipelines,
+    nullptr, /* set_in_init: Optional - we don't need it */
+    (decltype(((ossl_record_method_st*)nullptr)->get_state))quic_get_state,
+    (decltype(((ossl_record_method_st*)nullptr)->set_options))quic_set_options,
+    (decltype(((ossl_record_method_st*)nullptr)->get_compression))quic_get_compression,
+    (decltype(((ossl_record_method_st*)nullptr)->set_max_frag_len))quic_set_max_frag_len,
+    (decltype(((ossl_record_method_st*)nullptr)->get_max_record_overhead))quic_get_max_record_overhead, /* Never called */
+    (decltype(((ossl_record_method_st*)nullptr)->increment_sequence_ctr))quic_increment_sequence_ctr, /* Never called */
+    (decltype(((ossl_record_method_st*)nullptr)->alloc_buffers))quic_alloc_buffers,
+    (decltype(((ossl_record_method_st*)nullptr)->free_buffers))quic_free_buffers
+};
+
+private int add_transport_params_cb([[maybe_unused]] SSL *s, [[maybe_unused]] unsigned int ext_type,
+    [[maybe_unused]] unsigned int context,
+    const unsigned char **out, size_t *outlen,
+    [[maybe_unused]] X509 *x, [[maybe_unused]] size_t chainidx, [[maybe_unused]] int *al,
+    void *add_arg)
+{
+    QUIC_TLS *qtls = (QUIC_TLS*)add_arg;
+
+    *out = qtls->local_transport_params;
+    *outlen = qtls->local_transport_params_len;
+    qtls->local_transport_params_consumed = 1;
+    return 1;
+}
+
+private void free_transport_params_cb(SSL *s, unsigned int ext_type,
+    unsigned int context,
+    const unsigned char *out,
+    void *add_arg)
+{
+}
+
+private int parse_transport_params_cb([[maybe_unused]] SSL *s, [[maybe_unused]] unsigned int ext_type,
+    [[maybe_unused]] unsigned int context,
+    const unsigned char *in,
+    size_t inlen, [[maybe_unused]] X509 *x,
+    [[maybe_unused]] size_t chainidx,
+    [[maybe_unused]] int *al, void *parse_arg)
+{
+    QUIC_TLS *qtls = (QUIC_TLS*)parse_arg;
+
+    return qtls->args.got_transport_params_cb(in, inlen,
+        qtls->args.got_transport_params_cb_arg);
+}
+
+extern "C" QUIC_TLS *ossl_quic_tls_new(const QUIC_TLS_ARGS *args)
+{
+    QUIC_TLS *qtls;
+
+    if (args->crypto_send_cb == nullptr
+        || args->crypto_recv_rcd_cb == nullptr
+        || args->crypto_release_rcd_cb == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("quic_tls.c", 640, "ossl_quic_tls_new"),          ERR_set_error)((20), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+
+    qtls = (QUIC_TLS*)CRYPTO_zalloc(sizeof(*qtls), "quic_tls.c", 644);
+    if (qtls == nullptr)
+        return nullptr;
+
+    if (args->ossl_quic && (qtls->error_state = OSSL_ERR_STATE_new()) == nullptr) {
+        CRYPTO_free(qtls, "quic_tls.c", 649);
+        return nullptr;
+    }
+
+    qtls->args = *args;
+    return qtls;
+}
+
+extern "C" void ossl_quic_tls_free(QUIC_TLS *qtls)
+{
+    if (qtls == nullptr)
+        return;
+    OSSL_ERR_STATE_free(qtls->error_state);
+    CRYPTO_free(qtls, "quic_tls.c", 662);
+}
+
+private int raise_error(QUIC_TLS *qtls, uint64_t error_code,
+    const char *error_msg,
+    const char *src_file,
+    int src_line,
+    const char *src_func)
+{
+    /*
+     * When QTLS fails, add a "cover letter" error with information, potentially
+     * with any underlying libssl errors underneath it (but our cover error may
+     * be the only error in some cases). Then capture this into an ERR_STATE so
+     * we can report it later if need be when the QUIC_CHANNEL asks for it.
+     * For external QUIC TLS we just raise the error.
+     */
+    ERR_new();
+    ERR_set_debug(src_file, src_line, src_func);
+    ERR_set_error(20, 393,
+        "handshake layer error, error code %llu (0x%llx) (\"%s\")",
+        error_code, error_code, error_msg);
+
+    if (qtls->args.ossl_quic) {
+        OSSL_ERR_STATE_save_to_mark(qtls->error_state);
+
+        /*
+         * We record the error information reported via the QUIC protocol
+         * separately.
+         */
+        qtls->error_code = error_code;
+        qtls->error_msg = error_msg;
+        qtls->inerror = 1;
+
+        ERR_pop_to_mark();
+    }
+    return 0;
+}
+
+extern "C" int ossl_quic_tls_configure(QUIC_TLS *qtls)
+{
+    SSL_CONNECTION *sc = ((qtls->args.s) == nullptr ? nullptr : ((qtls->args.s)->type == 0 ? ( SSL_CONNECTION *)(qtls->args.s) : (((((qtls->args.s)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(qtls->args.s)) : nullptr)));
+    BIO *nullbio;
+
+    if (sc == nullptr || !SSL_ctrl(qtls->args.s, 123, 0x0304, nullptr))
+        return raise_error(((qtls)), (0x01), ("internal error"), "quic_tls.c", 718, "ossl_quic_tls_configure");
+
+    nullbio = BIO_new(BIO_s_null());
+    if (nullbio == nullptr)
+        return raise_error(((qtls)), (0x01), ("internal error"), "quic_tls.c", 722, "ossl_quic_tls_configure");
+
+    /*
+     * Our custom record layer doesn't use the BIO - but libssl generally
+     * expects one to be present.
+     */
+    SSL_set_bio(qtls->args.s, nullbio, nullbio);
+
+    SSL_clear_options(qtls->args.s, ((uint64_t)1 << (uint64_t)20));
+    ossl_ssl_set_custom_record_layer(sc, &quic_tls_record_method, qtls);
+
+    if (!ossl_tls_add_custom_ext_intern(nullptr, &sc->cert->custext,
+            qtls->args.is_server ? ENDPOINT_SERVER
+                                 : ENDPOINT_CLIENT,
+            57,
+            0x00020
+                | 0x00080
+                | 0x00400,
+            add_transport_params_cb,
+            free_transport_params_cb, qtls,
+            parse_transport_params_cb, qtls))
+        return 0;
+
+    sc->s3.flags |= 0x2000;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_tls_tick(QUIC_TLS *qtls)
+{
+    int ret, err;
+    const unsigned char *alpn;
+    unsigned int alpnlen;
+
+    if (qtls->inerror)
+        return 0;
+
+    /*
+     * SSL_get_error does not truly know what the cause of an SSL_read failure
+     * is and to some extent guesses based on contextual information. In
+     * particular, if there is _any_ ERR on the error stack, SSL_ERROR_SSL or
+     * SSL_ERROR_SYSCALL will be returned no matter what and there is no
+     * possibility of SSL_ERROR_WANT_READ/WRITE being returned, even if that was
+     * the actual cause of the SSL_read() failure.
+     *
+     * This means that ordinarily, the below code might not work right if the
+     * application has any ERR on the error stack. In order to make this code
+     * perform correctly regardless of prior ERR state, we use a variant of
+     * SSL_get_error() which ignores the error stack. However, some ERRs are
+     * raised by SSL_read() and actually indicate that something has gone wrong
+     * during the call to SSL_read(). We therefore adopt a strategy of marking
+     * the ERR stack and seeing if any errors get appended during the call to
+     * SSL_read(). If they are, we assume SSL_read() has raised an error and
+     * that we should use normal SSL_get_error() handling.
+     *
+     * NOTE: Ensure all escape paths from this function call
+     * ERR_clear_to_mark(). The RAISE macros handle this in failure cases.
+     */
+    ERR_set_mark();
+
+    if (!qtls->configured) {
+        SSL_CONNECTION *sc = ((qtls->args.s) == nullptr ? nullptr : ((qtls->args.s)->type == 0 ? ( SSL_CONNECTION *)(qtls->args.s) : (((((qtls->args.s)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(qtls->args.s)) : nullptr)));
+        SSL_CTX *sctx;
+
+        if (sc == nullptr)
+            return raise_error(((qtls)), (0x01), ("internal error"), "quic_tls.c", 788, "ossl_quic_tls_tick");
+        sctx = ((sc)->ssl.ctx);
+
+        /*
+         * No matter how the user has configured us, there are certain
+         * requirements for QUIC-TLS that we enforce
+         */
+
+        /* ALPN is a requirement for QUIC and must be set */
+        if (qtls->args.is_server) {
+            if (sctx->ext.alpn_select_cb == nullptr)
+                return raise_error(((qtls)), (0x01), ("internal error"), "quic_tls.c", 799, "ossl_quic_tls_tick");
+        } else {
+            if (sc->ext.alpn == nullptr || sc->ext.alpn_len == 0)
+                return raise_error((qtls), ((0x0100 + (120))), ("ALPN must be configured when using QUIC"), "quic_tls.c", 802, "ossl_quic_tls_tick");
+        }
+
+        if (!ossl_quic_tls_configure(qtls))
+            return raise_error(((qtls)), (0x01), ("internal error"), "quic_tls.c", 807, "ossl_quic_tls_tick");
+
+        sc->s3.flags |= 0x4000;
+
+        if (qtls->args.is_server)
+            SSL_set_accept_state(qtls->args.s);
+        else
+            SSL_set_connect_state(qtls->args.s);
+
+        qtls->configured = 1;
+    }
+
+    if (qtls->complete)
+        /*
+         * There should never be app data to read, but calling SSL_read() will
+         * ensure any post-handshake messages are processed.
+         */
+        ret = SSL_read(qtls->args.s, nullptr, 0);
+    else
+        ret = SSL_do_handshake(qtls->args.s);
+
+    if (ret <= 0) {
+        err = ossl_ssl_get_error(qtls->args.s, ret,
+            /*check_err=*/ERR_count_to_mark() > 0);
+
+        switch (err) {
+        case 2, 3, 11, 4, 12:
+            ERR_pop_to_mark();
+            return 1;
+
+        default:
+            return raise_error(((qtls)), (0x01), ("internal error"), "quic_tls.c", 842, "ossl_quic_tls_tick");
+        }
+    }
+
+    if (!qtls->complete) {
+        /* Validate that we have ALPN */
+        SSL_get0_alpn_selected(qtls->args.s, &alpn, &alpnlen);
+        if (alpn == nullptr || alpnlen == 0)
+            return raise_error((qtls), ((0x0100 + (120))), ("no application protocol negotiated"), "quic_tls.c", 850, "ossl_quic_tls_tick");
+
+        qtls->complete = 1;
+        ERR_pop_to_mark();
+        return qtls->args.handshake_complete_cb(qtls->args.handshake_complete_cb_arg);
+    }
+
+    ERR_pop_to_mark();
+    return 1;
+}
+
+extern "C" void ossl_quic_tls_clear(QUIC_TLS *qtls)
+{
+    if (qtls == nullptr)
+        return;
+    qtls->local_transport_params_consumed = 0;
+}
+
+extern "C" int ossl_quic_tls_set_transport_params(QUIC_TLS *qtls,
+               const unsigned char *transport_params,
+               size_t transport_params_len)
+{
+    if (qtls->local_transport_params_consumed)
+        return 0;
+
+    qtls->local_transport_params = transport_params;
+    qtls->local_transport_params_len = transport_params_len;
+    return 1;
+}
+
+extern "C" int ossl_quic_tls_get_error(QUIC_TLS *qtls,
+               uint64_t *error_code,
+               const char **error_msg,
+               ERR_STATE **error_state)
+{
+    if (qtls->inerror) {
+        *error_code = qtls->error_code;
+        *error_msg = qtls->error_msg;
+        *error_state = qtls->error_state;
+    }
+
+    return qtls->inerror;
+}
+
+/*
+ * Returns true if the last handshake record message we processed was a
+ * CertificateRequest
+ */
+extern "C" int ossl_quic_tls_is_cert_request(QUIC_TLS *qtls)
+{
+    SSL_CONNECTION *sc = ((qtls->args.s) == nullptr ? nullptr : ((qtls->args.s)->type == 0 ? ( SSL_CONNECTION *)(qtls->args.s) : (((((qtls->args.s)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(qtls->args.s)) : nullptr)));
+
+    if (sc == nullptr)
+        return 0;
+
+    return sc->s3.tmp.message_type == 13;
+}
+
+/*
+ * Returns true if the last session associated with the connection has an
+ * invalid max_early_data value for QUIC.
+ */
+extern "C" int ossl_quic_tls_has_bad_max_early_data(QUIC_TLS *qtls)
+{
+    uint32_t max_early_data = SSL_get_session(qtls->args.s)->ext.max_early_data;
+
+    /*
+     * If max_early_data was present we always ensure a non-zero value is
+     * stored in the session for QUIC. Therefore if max_early_data == 0 here
+     * we can be confident that it was not present in the NewSessionTicket
+     */
+    return max_early_data != 0xffffffff && max_early_data != 0;
+}
+
+extern "C" int ossl_quic_tls_set_early_data_enabled(QUIC_TLS *qtls, int enabled)
+{
+    SSL_CONNECTION *sc = ((qtls->args.s) == nullptr ? nullptr : ((qtls->args.s)->type == 0 ? ( SSL_CONNECTION *)(qtls->args.s) : (((((qtls->args.s)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(qtls->args.s)) : nullptr)));
+
+    if (sc == nullptr || !(((sc)->s3.flags & 0x2000) != 0) || !SSL_in_before(qtls->args.s))
+        return 0;
+
+    if (!enabled) {
+        sc->max_early_data = 0;
+        sc->early_data_state = SSL_EARLY_DATA_NONE;
+        return 1;
+    }
+
+    if (sc->server) {
+        sc->max_early_data = 0xffffffff;
+        sc->early_data_state = SSL_EARLY_DATA_ACCEPTING;
+        return 1;
+    }
+
+    if ((sc->session == nullptr || sc->session->ext.max_early_data != 0xffffffff)
+        && sc->psk_use_session_cb == nullptr)
+        return 0;
+
+    sc->early_data_state = SSL_EARLY_DATA_CONNECTING;
+    return 1;
+}

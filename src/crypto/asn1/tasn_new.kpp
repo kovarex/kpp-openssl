@@ -1,0 +1,306 @@
+/*
+ * Copyright 2000-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" ASN1_VALUE *ASN1_item_new(const ASN1_ITEM *it)
+{
+    ASN1_VALUE *ret = nullptr;
+    if (ASN1_item_ex_new(&ret, it) > 0)
+        return ret;
+    return nullptr;
+}
+
+extern "C" ASN1_VALUE *ASN1_item_new_ex(const ASN1_ITEM *it, OSSL_LIB_CTX *libctx,
+    const char *propq)
+{
+    ASN1_VALUE *ret = nullptr;
+    if (asn1_item_embed_new(&ret, it, 0, libctx, propq) > 0)
+        return ret;
+    return nullptr;
+}
+
+/* Allocate an ASN1 structure */
+
+extern "C" int ossl_asn1_item_ex_new_intern(ASN1_VALUE **pval, const ASN1_ITEM *it,
+               OSSL_LIB_CTX *libctx, const char *propq) { return asn1_item_embed_new(pval, it, 0, libctx, propq); }
+
+extern "C" int ASN1_item_ex_new(ASN1_VALUE **pval, const ASN1_ITEM *it)
+{
+    return asn1_item_embed_new(pval, it, 0, nullptr, nullptr);
+}
+
+private int asn1_item_embed_new(ASN1_VALUE **pval, const ASN1_ITEM *it, int embed,
+            OSSL_LIB_CTX *libctx, const char *propq)
+{
+    const ASN1_TEMPLATE *tt = nullptr;
+    const ASN1_EXTERN_FUNCS *ef;
+    const ASN1_AUX *aux = (const ASN1_AUX*)it->funcs;
+    ASN1_aux_cb *asn1_cb;
+    ASN1_VALUE **pseqval;
+    int i;
+    if (aux && aux->asn1_cb)
+        asn1_cb = aux->asn1_cb;
+    else
+        asn1_cb = nullptr;
+
+    switch (it->itype) {
+    case 0x4:
+        ef = (const ASN1_EXTERN_FUNCS*)it->funcs;
+        if (ef != nullptr) {
+            if (ef->asn1_ex_new_ex != nullptr) {
+                if (!ef->asn1_ex_new_ex(pval, it, libctx, propq))
+                    goto asn1err;
+            } else if (ef->asn1_ex_new != nullptr) {
+                if (!ef->asn1_ex_new(pval, it))
+                    goto asn1err;
+            }
+        }
+
+    case 0x0:
+        if (it->templates) {
+            if (!asn1_template_new(pval, it->templates, libctx, propq))
+                goto asn1err;
+        } else if (!asn1_primitive_new(pval, it, embed))
+            goto asn1err;
+
+    case 0x5:
+        if (!asn1_primitive_new(pval, it, embed))
+            goto asn1err;
+
+    case 0x2:
+        if (asn1_cb) {
+            i = asn1_cb(0, pval, it, nullptr);
+            if (!i)
+                goto auxerr;
+            if (i == 2) {
+                return 1;
+            }
+        }
+        if (embed) {
+            memset(*pval, 0, it->size);
+        } else {
+            *pval = (ASN1_VALUE*)CRYPTO_zalloc(it->size, "tasn_new.c", 113);
+            if (*pval == nullptr)
+                return 0;
+        }
+        ossl_asn1_set_choice_selector(pval, -1, it);
+        if (asn1_cb && !asn1_cb(1, pval, it, nullptr))
+            goto auxerr2;
+
+    case 0x6, 0x1:
+        if (asn1_cb) {
+            i = asn1_cb(0, pval, it, nullptr);
+            if (!i)
+                goto auxerr;
+            if (i == 2) {
+                return 1;
+            }
+        }
+        if (embed) {
+            memset(*pval, 0, it->size);
+        } else {
+            *pval = (ASN1_VALUE*)CRYPTO_zalloc(it->size, "tasn_new.c", 135);
+            if (*pval == nullptr)
+                return 0;
+        }
+        /* 0 : init. lock */
+        if (ossl_asn1_do_lock(pval, 0, it) < 0) {
+            if (!embed) {
+                CRYPTO_free(*pval, "tasn_new.c", 142);
+                *pval = nullptr;
+            }
+            goto asn1err;
+        }
+        ossl_asn1_enc_init(pval, it);
+        for (i = 0, tt = it->templates; i < it->tcount; tt++, i++) {
+            pseqval = ossl_asn1_get_field_ptr(pval, tt);
+            if (!asn1_template_new(pseqval, tt, libctx, propq))
+                goto asn1err2;
+        }
+        if (asn1_cb && !asn1_cb(1, pval, it, nullptr))
+            goto auxerr2;
+    }
+    return 1;
+
+asn1err2:
+    ossl_asn1_item_embed_free(pval, it, embed);
+asn1err:
+    (ERR_new(),                                                           ERR_set_debug("tasn_new.c", 162, "asn1_item_embed_new"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+    return 0;
+
+auxerr2:
+    ossl_asn1_item_embed_free(pval, it, embed);
+auxerr:
+    (ERR_new(),                                                           ERR_set_debug("tasn_new.c", 168, "asn1_item_embed_new"),          ERR_set_error)((13), (100), nullptr);
+    return 0;
+}
+
+private void asn1_item_clear(ASN1_VALUE **pval, const ASN1_ITEM *it)
+{
+    const ASN1_EXTERN_FUNCS *ef;
+
+    switch (it->itype) {
+    case 0x4:
+        ef = (const ASN1_EXTERN_FUNCS*)it->funcs;
+        if (ef && ef->asn1_ex_clear)
+            ef->asn1_ex_clear(pval, it);
+        else
+            *pval = nullptr;
+
+    case 0x0:
+        if (it->templates)
+            asn1_template_clear(pval, it->templates);
+        else
+            asn1_primitive_clear(pval, it);
+
+    case 0x5:
+        asn1_primitive_clear(pval, it);
+
+    case 0x2, 0x1, 0x6:
+        *pval = nullptr;
+    }
+}
+
+private int asn1_template_new(ASN1_VALUE **pval, const ASN1_TEMPLATE *tt,
+    OSSL_LIB_CTX *libctx, const char *propq)
+{
+    const ASN1_ITEM *it = (tt->item());
+    int embed = tt->flags & (0x1 << 12);
+    ASN1_VALUE *tval;
+    int ret;
+    if (embed) {
+        tval = (ASN1_VALUE *)pval;
+        pval = &tval;
+    }
+    if (tt->flags & (0x1)) {
+        asn1_template_clear(pval, tt);
+        return 1;
+    }
+    /* If ANY DEFINED BY nothing to do */
+
+    if (tt->flags & (0x3 << 8)) {
+        *pval = nullptr;
+        return 1;
+    }
+    /* If SET OF or SEQUENCE OF, its a STACK */
+    if (tt->flags & (0x3 << 1)) {
+        struct stack_st_ASN1_VALUE *skval;
+        skval = ((struct stack_st_ASN1_VALUE *)OPENSSL_sk_new_null());
+        if (!skval) {
+            (ERR_new(),                                                           ERR_set_debug("tasn_new.c", 231, "asn1_template_new"),          ERR_set_error)((13), ((15          | (0x2 << 18L))), nullptr);
+            ret = 0;
+            goto done;
+        }
+        *pval = (ASN1_VALUE *)skval;
+        ret = 1;
+        goto done;
+    }
+    /* Otherwise pass it back to the item routine */
+    ret = asn1_item_embed_new(pval, it, embed, libctx, propq);
+done:
+    return ret;
+}
+
+private void asn1_template_clear(ASN1_VALUE **pval, const ASN1_TEMPLATE *tt)
+{
+    /* If ADB or STACK just NULL the field */
+    if (tt->flags & ((0x3 << 8) | (0x3 << 1)))
+        *pval = nullptr;
+    else
+        asn1_item_clear(pval, (tt->item()));
+}
+
+/*
+ * NB: could probably combine most of the real XXX_new() behaviour and junk
+ * all the old functions.
+ */
+
+private int asn1_primitive_new(ASN1_VALUE **pval, const ASN1_ITEM *it,
+    int embed)
+{
+    ASN1_TYPE *typ;
+    ASN1_STRING *str;
+    int utype;
+
+    if (!it)
+        return 0;
+
+    if (it->funcs) {
+        const ASN1_PRIMITIVE_FUNCS *pf = (const ASN1_PRIMITIVE_FUNCS*)it->funcs;
+        if (embed) {
+            if (pf->prim_clear) {
+                pf->prim_clear(pval, it);
+                return 1;
+            }
+        } else if (pf->prim_new) {
+            return pf->prim_new(pval, it);
+        }
+    }
+
+    if (it->itype == 0x5)
+        utype = -1;
+    else
+        utype = it->utype;
+    switch (utype) {
+    case 6:
+        *pval = (ASN1_VALUE *)OBJ_nid2obj(0);
+        return 1;
+
+    case 1:
+        *(ASN1_BOOLEAN *)pval = it->size;
+        return 1;
+
+    case 5:
+        *pval = (ASN1_VALUE *)1;
+        return 1;
+
+    case -4:
+        if ((typ = (ASN1_TYPE*)CRYPTO_malloc(sizeof(*typ), "tasn_new.c", 299)) == nullptr)
+            return 0;
+        typ->value.ptr = nullptr;
+        typ->type = -1;
+        *pval = (ASN1_VALUE *)typ;
+
+    default:
+        if (embed) {
+            str = *(ASN1_STRING **)pval;
+            memset(str, 0, sizeof(*str));
+            str->type = utype;
+            str->flags = 0x080;
+        } else {
+            str = ASN1_STRING_type_new(utype);
+            *pval = (ASN1_VALUE *)str;
+        }
+        if (it->itype == 0x5 && str)
+            str->flags |= 0x040;
+    }
+    if (*pval)
+        return 1;
+    return 0;
+}
+
+private void asn1_primitive_clear(ASN1_VALUE **pval, const ASN1_ITEM *it)
+{
+    int utype;
+    if (it && it->funcs) {
+        const ASN1_PRIMITIVE_FUNCS *pf = (const ASN1_PRIMITIVE_FUNCS*)it->funcs;
+        if (pf->prim_clear)
+            pf->prim_clear(pval, it);
+        else
+            *pval = nullptr;
+        return;
+    }
+    if (!it || (it->itype == 0x5))
+        utype = -1;
+    else
+        utype = it->utype;
+    if (utype == 1)
+        *(ASN1_BOOLEAN *)pval = it->size;
+    else
+        *pval = nullptr;
+}

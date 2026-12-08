@@ -1,0 +1,512 @@
+/*
+ * Copyright 2006-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * DH & DSA low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+/* DH pkey context structure */
+
+private typedef struct {
+    /* Parameter gen parameters */
+    int prime_len;
+    int generator;
+    int paramgen_type;
+    int subprime_len;
+    int pad;
+    /* message digest used for parameter generation */
+    const EVP_MD *md;
+    int param_nid;
+    /* Keygen callback info */
+    int gentmp[2];
+    /* KDF (if any) to use for DH */
+    char kdf_type;
+    /* OID to use for KDF */
+    ASN1_OBJECT *kdf_oid;
+    /* Message digest to use for key derivation */
+    const EVP_MD *kdf_md;
+    /* User key material */
+    unsigned char *kdf_ukm;
+    size_t kdf_ukmlen;
+    /* KDF output length */
+    size_t kdf_outlen;
+} DH_PKEY_CTX;
+
+private int pkey_dh_init(EVP_PKEY_CTX *ctx)
+{
+    DH_PKEY_CTX *dctx;
+
+    if ((dctx = (DH_PKEY_CTX*)CRYPTO_zalloc(sizeof(*dctx), "dh_pmeth.c", 58)) == nullptr)
+        return 0;
+    dctx->prime_len = 2048;
+    dctx->subprime_len = -1;
+    dctx->generator = 2;
+    dctx->kdf_type = 1;
+
+    ctx->data = dctx;
+    ctx->keygen_info = dctx->gentmp;
+    ctx->keygen_info_count = 2;
+
+    return 1;
+}
+
+private void pkey_dh_cleanup(EVP_PKEY_CTX *ctx)
+{
+    DH_PKEY_CTX *dctx = (DH_PKEY_CTX*)ctx->data;
+
+    if (dctx != nullptr) {
+        CRYPTO_free(dctx->kdf_ukm, "dh_pmeth.c", 77);
+        ASN1_OBJECT_free(dctx->kdf_oid);
+        CRYPTO_free(dctx, "dh_pmeth.c", 79);
+    }
+}
+
+private int pkey_dh_copy(EVP_PKEY_CTX *dst, const EVP_PKEY_CTX *src)
+{
+    DH_PKEY_CTX *dctx, *sctx;
+
+    if (!pkey_dh_init(dst))
+        return 0;
+    sctx = (DH_PKEY_CTX*)src->data;
+    dctx = (DH_PKEY_CTX*)dst->data;
+    dctx->prime_len = sctx->prime_len;
+    dctx->subprime_len = sctx->subprime_len;
+    dctx->generator = sctx->generator;
+    dctx->paramgen_type = sctx->paramgen_type;
+    dctx->pad = sctx->pad;
+    dctx->md = sctx->md;
+    dctx->param_nid = sctx->param_nid;
+
+    dctx->kdf_type = sctx->kdf_type;
+    dctx->kdf_oid = OBJ_dup(sctx->kdf_oid);
+    if (dctx->kdf_oid == nullptr)
+        return 0;
+    dctx->kdf_md = sctx->kdf_md;
+    if (sctx->kdf_ukm != nullptr) {
+        dctx->kdf_ukm = (unsigned char*)CRYPTO_memdup((sctx->kdf_ukm), sctx->kdf_ukmlen, "dh_pmeth.c", 105);
+        if (dctx->kdf_ukm == nullptr)
+            return 0;
+        dctx->kdf_ukmlen = sctx->kdf_ukmlen;
+    }
+    dctx->kdf_outlen = sctx->kdf_outlen;
+    return 1;
+}
+
+private int pkey_dh_ctrl(EVP_PKEY_CTX *ctx, int type, int p1, void *p2)
+{
+    DH_PKEY_CTX *dctx = (DH_PKEY_CTX*)ctx->data;
+    switch (type) {
+    case (0x1000 + 1):
+        if (p1 < 256)
+            return -2;
+        dctx->prime_len = p1;
+        return 1;
+
+    case (0x1000 + 4):
+        if (dctx->paramgen_type == 0)
+            return -2;
+        dctx->subprime_len = p1;
+        return 1;
+
+    case (0x1000 + 16):
+        dctx->pad = p1;
+        return 1;
+
+    case (0x1000 + 2):
+        if (dctx->paramgen_type != 0)
+            return -2;
+        dctx->generator = p1;
+        return 1;
+
+    case (0x1000 + 5):
+        if (p1 < 0 || p1 > 2)
+            return -2;
+        dctx->paramgen_type = p1;
+        return 1;
+
+    case (0x1000 + 3):
+        if (p1 < 1 || p1 > 3 || dctx->param_nid != 0)
+            return -2;
+        dctx->param_nid = p1;
+        return 1;
+
+    case (0x1000 + 15):
+        if (p1 <= 0 || dctx->param_nid != 0)
+            return -2;
+        dctx->param_nid = p1;
+        return 1;
+
+    case 2:
+        /* Default behaviour is OK */
+        return 1;
+
+    case (0x1000 + 6):
+        if (p1 == -2)
+            return dctx->kdf_type;
+        if (p1 != 1 && p1 != 2)
+            return -2;
+        dctx->kdf_type = p1;
+        return 1;
+
+    case (0x1000 + 7):
+        dctx->kdf_md = (const EVP_MD*)p2;
+        return 1;
+
+    case (0x1000 + 8):
+        *(const EVP_MD **)p2 = dctx->kdf_md;
+        return 1;
+
+    case (0x1000 + 9):
+        if (p1 <= 0)
+            return -2;
+        dctx->kdf_outlen = (size_t)p1;
+        return 1;
+
+    case (0x1000 + 10):
+        *(int *)p2 = dctx->kdf_outlen;
+        return 1;
+
+    case (0x1000 + 11):
+        CRYPTO_free(dctx->kdf_ukm, "dh_pmeth.c", 194);
+        dctx->kdf_ukm = (unsigned char*)p2;
+        if (p2)
+            dctx->kdf_ukmlen = p1;
+        else
+            dctx->kdf_ukmlen = 0;
+        return 1;
+
+    case (0x1000 + 12):
+        *(unsigned char **)p2 = dctx->kdf_ukm;
+        return dctx->kdf_ukmlen;
+
+    case (0x1000 + 13):
+        ASN1_OBJECT_free(dctx->kdf_oid);
+        dctx->kdf_oid = (ASN1_OBJECT*)p2;
+        return 1;
+
+    case (0x1000 + 14):
+        *(ASN1_OBJECT **)p2 = dctx->kdf_oid;
+        return 1;
+
+    default:
+        return -2;
+    }
+}
+
+private int pkey_dh_ctrl_str(EVP_PKEY_CTX *ctx,
+    const char *type, const char *value)
+{
+    if (strcmp(type, "dh_paramgen_prime_len") == 0) {
+        int len;
+        len = atoi(value);
+        return EVP_PKEY_CTX_set_dh_paramgen_prime_len(ctx, len);
+    }
+    if (strcmp(type, "dh_rfc5114") == 0) {
+        DH_PKEY_CTX *dctx = (DH_PKEY_CTX*)ctx->data;
+        int id;
+
+        id = atoi(value);
+        if (id < 0 || id > 3)
+            return -2;
+        dctx->param_nid = id;
+        return 1;
+    }
+    if (strcmp(type, "dh_param") == 0) {
+        DH_PKEY_CTX *dctx = (DH_PKEY_CTX*)ctx->data;
+        int nid = OBJ_sn2nid(value);
+
+        if (nid == 0) {
+            (ERR_new(),                                                           ERR_set_debug("dh_pmeth.c", 243, "pkey_dh_ctrl_str"),          ERR_set_error)((5), (110), nullptr);
+            return -2;
+        }
+        dctx->param_nid = nid;
+        return 1;
+    }
+    if (strcmp(type, "dh_paramgen_generator") == 0) {
+        int len;
+        len = atoi(value);
+        return EVP_PKEY_CTX_set_dh_paramgen_generator(ctx, len);
+    }
+    if (strcmp(type, "dh_paramgen_subprime_len") == 0) {
+        int len;
+        len = atoi(value);
+        return EVP_PKEY_CTX_set_dh_paramgen_subprime_len(ctx, len);
+    }
+    if (strcmp(type, "dh_paramgen_type") == 0) {
+        int typ;
+        typ = atoi(value);
+        return EVP_PKEY_CTX_set_dh_paramgen_type(ctx, typ);
+    }
+    if (strcmp(type, "dh_pad") == 0) {
+        int pad;
+        pad = atoi(value);
+        return EVP_PKEY_CTX_set_dh_pad(ctx, pad);
+    }
+    return -2;
+}
+
+private DH *ffc_params_generate(OSSL_LIB_CTX *libctx, DH_PKEY_CTX *dctx,
+    BN_GENCB *pcb)
+{
+    DH *ret;
+    int rv = 0;
+    int res;
+    int prime_len = dctx->prime_len;
+    int subprime_len = dctx->subprime_len;
+
+    if (dctx->paramgen_type > 2)
+        return nullptr;
+    ret = DH_new();
+    if (ret == nullptr)
+        return nullptr;
+
+    if (subprime_len == -1) {
+        if (prime_len >= 2048)
+            subprime_len = 256;
+        else
+            subprime_len = 160;
+    }
+
+    if (dctx->md != nullptr)
+        ossl_ffc_set_digest(&ret->params, EVP_MD_get0_name(dctx->md), nullptr);
+
+    if (dctx->paramgen_type == 1)
+        rv = ossl_ffc_params_FIPS186_2_generate(libctx, &ret->params,
+            1,
+            prime_len, subprime_len, &res,
+            pcb);
+    else
+        /* For FIPS we always use the DH_PARAMGEN_TYPE_FIPS_186_4 generator */
+        if (dctx->paramgen_type >= 1)
+            rv = ossl_ffc_params_FIPS186_4_generate(libctx, &ret->params,
+                1,
+                prime_len, subprime_len, &res,
+                pcb);
+    if (rv <= 0) {
+        DH_free(ret);
+        return nullptr;
+    }
+    return ret;
+}
+
+private int pkey_dh_paramgen(EVP_PKEY_CTX *ctx,
+    EVP_PKEY *pkey)
+{
+    DH *dh = nullptr;
+    DH_PKEY_CTX *dctx = (DH_PKEY_CTX*)ctx->data;
+    BN_GENCB *pcb = nullptr;
+    int ret;
+
+    /*
+     * Look for a safe prime group for key establishment. Which uses
+     * either RFC_3526 (modp_XXXX) or RFC_7919 (ffdheXXXX).
+     * RFC_5114 is also handled here for param_nid = (1..3)
+     */
+    if (dctx->param_nid != 0) {
+        int type = dctx->param_nid <= 3 ? 920 : 28;
+
+        if ((dh = DH_new_by_nid(dctx->param_nid)) == nullptr)
+            return 0;
+        EVP_PKEY_assign(pkey, type, dh);
+        return 1;
+    }
+
+    if (ctx->pkey_gencb != nullptr) {
+        pcb = BN_GENCB_new();
+        if (pcb == nullptr)
+            return 0;
+        evp_pkey_set_cb_translate(pcb, ctx);
+    }
+    if (dctx->paramgen_type >= 1) {
+        dh = ffc_params_generate(nullptr, dctx, pcb);
+        BN_GENCB_free(pcb);
+        if (dh == nullptr)
+            return 0;
+        EVP_PKEY_assign(pkey, 920, dh);
+        return 1;
+    }
+    dh = DH_new();
+    if (dh == nullptr) {
+        BN_GENCB_free(pcb);
+        return 0;
+    }
+    ret = DH_generate_parameters_ex(dh,
+        dctx->prime_len, dctx->generator, pcb);
+    BN_GENCB_free(pcb);
+    if (ret)
+        EVP_PKEY_assign((pkey), 28, (dh));
+    else
+        DH_free(dh);
+    return ret;
+}
+
+private int pkey_dh_keygen(EVP_PKEY_CTX *ctx, EVP_PKEY *pkey)
+{
+    DH_PKEY_CTX *dctx = (DH_PKEY_CTX*)ctx->data;
+    DH *dh = nullptr;
+
+    if (ctx->pkey == nullptr && dctx->param_nid == 0) {
+        (ERR_new(),                                                           ERR_set_debug("dh_pmeth.c", 378, "pkey_dh_keygen"),          ERR_set_error)((5), (107), nullptr);
+        return 0;
+    }
+    if (dctx->param_nid != 0)
+        dh = DH_new_by_nid(dctx->param_nid);
+    else
+        dh = DH_new();
+    if (dh == nullptr)
+        return 0;
+    EVP_PKEY_assign(pkey, ctx->pmeth->pkey_id, dh);
+    /* Note: if error return, pkey is freed by parent routine */
+    if (ctx->pkey != nullptr && !EVP_PKEY_copy_parameters(pkey, ctx->pkey))
+        return 0;
+    return DH_generate_key((DH *)EVP_PKEY_get0_DH(pkey));
+}
+
+private int pkey_dh_derive(EVP_PKEY_CTX *ctx, unsigned char *key,
+    size_t *keylen)
+{
+    int ret;
+    DH *dh;
+    const DH *dhpub;
+    DH_PKEY_CTX *dctx = (DH_PKEY_CTX*)ctx->data;
+    BIGNUM *dhpubbn;
+
+    if (ctx->pkey == nullptr || ctx->peerkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dh_pmeth.c", 404, "pkey_dh_derive"),          ERR_set_error)((5), (108), nullptr);
+        return 0;
+    }
+    dh = (DH *)EVP_PKEY_get0_DH(ctx->pkey);
+    dhpub = EVP_PKEY_get0_DH(ctx->peerkey);
+    if (dhpub == nullptr || dh == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dh_pmeth.c", 410, "pkey_dh_derive"),          ERR_set_error)((5), (108), nullptr);
+        return 0;
+    }
+    dhpubbn = dhpub->pub_key;
+    if (dctx->kdf_type == 1) {
+        if (key == nullptr) {
+            *keylen = DH_size(dh);
+            return 1;
+        }
+        if (dctx->pad)
+            ret = DH_compute_key_padded(key, dhpubbn, dh);
+        else
+            ret = DH_compute_key(key, dhpubbn, dh);
+        if (ret <= 0)
+            return ret;
+        *keylen = ret;
+        return 1;
+    } else if (dctx->kdf_type == 2) {
+        unsigned char *Z = nullptr;
+        int Zlen = 0;
+
+        if (!dctx->kdf_outlen || !dctx->kdf_oid)
+            return 0;
+        if (key == nullptr) {
+            *keylen = dctx->kdf_outlen;
+            return 1;
+        }
+        if (*keylen != dctx->kdf_outlen)
+            return 0;
+        ret = 0;
+        if ((Zlen = DH_size(dh)) <= 0)
+            return 0;
+        if ((Z = (unsigned char*)CRYPTO_malloc(Zlen, "dh_pmeth.c", 443)) == nullptr)
+            return 0;
+        if (DH_compute_key_padded(Z, dhpubbn, dh) <= 0)
+            goto err;
+        if (!DH_KDF_X9_42(key, *keylen, Z, Zlen, dctx->kdf_oid,
+                dctx->kdf_ukm, dctx->kdf_ukmlen, dctx->kdf_md))
+            goto err;
+        *keylen = dctx->kdf_outlen;
+        ret = 1;
+    err:
+        CRYPTO_clear_free(Z, Zlen, "dh_pmeth.c", 453);
+        return ret;
+    }
+    return 0;
+}
+
+private const EVP_PKEY_METHOD dh_pkey_meth = {
+    28,
+    0,
+    pkey_dh_init,
+    pkey_dh_copy,
+    pkey_dh_cleanup,
+
+    nullptr,
+    pkey_dh_paramgen,
+
+    nullptr,
+    pkey_dh_keygen,
+
+    nullptr,
+    nullptr,
+
+    nullptr,
+    nullptr,
+
+    nullptr, nullptr,
+
+    nullptr, nullptr, nullptr, nullptr,
+
+    nullptr, nullptr,
+
+    nullptr, nullptr,
+
+    nullptr,
+    pkey_dh_derive,
+
+    pkey_dh_ctrl,
+    pkey_dh_ctrl_str
+};
+
+extern "C" const EVP_PKEY_METHOD *ossl_dh_pkey_method(void)
+{
+    return &dh_pkey_meth;
+}
+
+private const EVP_PKEY_METHOD dhx_pkey_meth = {
+    920,
+    0,
+    pkey_dh_init,
+    pkey_dh_copy,
+    pkey_dh_cleanup,
+
+    nullptr,
+    pkey_dh_paramgen,
+
+    nullptr,
+    pkey_dh_keygen,
+
+    nullptr,
+    nullptr,
+
+    nullptr,
+    nullptr,
+
+    nullptr, nullptr,
+
+    nullptr, nullptr, nullptr, nullptr,
+
+    nullptr, nullptr,
+
+    nullptr, nullptr,
+
+    nullptr,
+    pkey_dh_derive,
+
+    pkey_dh_ctrl,
+    pkey_dh_ctrl_str
+};
+
+extern "C" const EVP_PKEY_METHOD *ossl_dhx_pkey_method(void)
+{
+    return &dhx_pkey_meth;
+}

@@ -1,0 +1,162 @@
+/*
+ * Copyright 2016-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Decodes the base64 string |in| into |out|.
+ * A new string will be malloc'd and assigned to |out|. This will be owned by
+ * the caller. Do not provide a pre-allocated string in |out|.
+ */
+private int ct_base64_decode(const char *in, unsigned char **out)
+{
+    size_t inlen = strlen(in);
+    int outlen, i;
+    unsigned char *outbuf = nullptr;
+
+    if (inlen == 0) {
+        *out = nullptr;
+        return 0;
+    }
+
+    outlen = (inlen / 4) * 3;
+    outbuf = (unsigned char*)CRYPTO_malloc(outlen, "ct_b64.c", 36);
+    if (outbuf == nullptr)
+        goto err;
+
+    outlen = EVP_DecodeBlock(outbuf, (unsigned char *)in, inlen);
+    if (outlen < 0) {
+        (ERR_new(),                                                           ERR_set_debug("ct_b64.c", 42, "ct_base64_decode"),          ERR_set_error)((50), (108), nullptr);
+        goto err;
+    }
+
+    /* Subtract padding bytes from |outlen|.  Any more than 2 is malformed. */
+    i = 0;
+    while (in[--inlen] == '=') {
+        --outlen;
+        if (++i > 2)
+            goto err;
+    }
+
+    *out = outbuf;
+    return outlen;
+err:
+    CRYPTO_free(outbuf, "ct_b64.c", 57);
+    return -1;
+}
+
+extern "C" SCT *SCT_new_from_base64(unsigned char version, const char *logid_base64,
+               ct_log_entry_type_t entry_type, uint64_t timestamp,
+               const char *extensions_base64,
+               const char *signature_base64)
+{
+    SCT *sct = SCT_new();
+    unsigned char *dec = nullptr;
+    const unsigned char *p = nullptr;
+    int declen;
+
+    if (sct == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ct_b64.c", 72, "SCT_new_from_base64"),          ERR_set_error)((50), ((50          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    /*
+     * RFC6962 section 4.1 says we "MUST NOT expect this to be 0", but we
+     * can only construct SCT versions that have been defined.
+     */
+    if (!SCT_set_version(sct, (sct_version_t)version)) {
+        (ERR_new(),                                                           ERR_set_debug("ct_b64.c", 81, "SCT_new_from_base64"),          ERR_set_error)((50), (115), nullptr);
+        goto err;
+    }
+
+    declen = ct_base64_decode(logid_base64, &dec);
+    if (declen < 0) {
+        (ERR_new(),                                                           ERR_set_debug("ct_b64.c", 87, "SCT_new_from_base64"),          ERR_set_error)((50), (108), nullptr);
+        goto err;
+    }
+    if (!SCT_set0_log_id(sct, dec, declen))
+        goto err;
+    dec = nullptr;
+
+    declen = ct_base64_decode(extensions_base64, &dec);
+    if (declen < 0) {
+        (ERR_new(),                                                           ERR_set_debug("ct_b64.c", 96, "SCT_new_from_base64"),          ERR_set_error)((50), (108), nullptr);
+        goto err;
+    }
+    SCT_set0_extensions(sct, dec, declen);
+    dec = nullptr;
+
+    declen = ct_base64_decode(signature_base64, &dec);
+    if (declen < 0) {
+        (ERR_new(),                                                           ERR_set_debug("ct_b64.c", 104, "SCT_new_from_base64"),          ERR_set_error)((50), (108), nullptr);
+        goto err;
+    }
+
+    p = dec;
+    if (o2i_SCT_signature(sct, &p, declen) <= 0)
+        goto err;
+    CRYPTO_free(dec, "ct_b64.c", 111);
+    dec = nullptr;
+
+    SCT_set_timestamp(sct, timestamp);
+
+    if (!SCT_set_log_entry_type(sct, entry_type))
+        goto err;
+
+    return sct;
+
+err:
+    CRYPTO_free(dec, "ct_b64.c", 122);
+    SCT_free(sct);
+    return nullptr;
+}
+
+/*
+ * Allocate, build and returns a new |ct_log| from input |pkey_base64|
+ * It returns 1 on success,
+ * 0 on decoding failure, or invalid parameter if any
+ * -1 on internal (malloc) failure
+ */
+extern "C" int CTLOG_new_from_base64_ex(CTLOG **ct_log, const char *pkey_base64,
+               const char *name, OSSL_LIB_CTX *libctx,
+               const char *propq)
+{
+    unsigned char *pkey_der = nullptr;
+    int pkey_der_len;
+    const unsigned char *p;
+    EVP_PKEY *pkey = nullptr;
+
+    if (ct_log == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ct_b64.c", 143, "CTLOG_new_from_base64_ex"),          ERR_set_error)((50), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    pkey_der_len = ct_base64_decode(pkey_base64, &pkey_der);
+    if (pkey_der_len < 0) {
+        (ERR_new(),                                                           ERR_set_debug("ct_b64.c", 149, "CTLOG_new_from_base64_ex"),          ERR_set_error)((50), (110), nullptr);
+        return 0;
+    }
+
+    p = pkey_der;
+    pkey = d2i_PUBKEY_ex(nullptr, &p, pkey_der_len, libctx, propq);
+    CRYPTO_free(pkey_der, "ct_b64.c", 155);
+    if (pkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ct_b64.c", 157, "CTLOG_new_from_base64_ex"),          ERR_set_error)((50), (110), nullptr);
+        return 0;
+    }
+
+    *ct_log = CTLOG_new_ex(pkey, name, libctx, propq);
+    if (*ct_log == nullptr) {
+        EVP_PKEY_free(pkey);
+        return 0;
+    }
+
+    return 1;
+}
+
+extern "C" int CTLOG_new_from_base64(CTLOG **ct_log, const char *pkey_base64,
+               const char *name) { return CTLOG_new_from_base64_ex(ct_log, pkey_base64, name, nullptr, nullptr); }

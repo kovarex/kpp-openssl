@@ -1,0 +1,578 @@
+/*
+ * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * RSA low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+/* Just for SSL_MAX_MASTER_KEY_LENGTH */
+
+private OSSL_ITEM padding_item[] = {
+    { 1, (void*)"pkcs1" },
+    { 3, (void*)"none" },
+    { 4, (void*)"oaep" }, /* Correct spelling first */
+    { 4, (void*)"oeap" },
+    { 0, nullptr }
+};
+
+/*
+ * What's passed as an actual key is defined by the KEYMGMT interface.
+ * We happen to know that our KEYMGMT simply passes RSA structures, so
+ * we use that here too.
+ */
+
+private typedef struct {
+    OSSL_LIB_CTX *libctx;
+    RSA *rsa;
+    int pad_mode;
+    int operation;
+    /* OAEP message digest */
+    EVP_MD *oaep_md;
+    /* message digest for MGF1 */
+    EVP_MD *mgf1_md;
+    /* OAEP label */
+    unsigned char *oaep_label;
+    size_t oaep_labellen;
+    /* TLS padding */
+    unsigned int client_version;
+    unsigned int alt_version;
+    /* PKCS#1 v1.5 decryption mode */
+    unsigned int implicit_rejection;
+} PROV_RSA_CTX;
+
+private void *rsa_newctx(void *provctx)
+{
+    PROV_RSA_CTX *prsactx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+    prsactx = (PROV_RSA_CTX*)CRYPTO_zalloc(sizeof(PROV_RSA_CTX), "rsa_enc.c", 87);
+    if (prsactx == nullptr)
+        return nullptr;
+    prsactx->libctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+
+    return prsactx;
+}
+
+private int rsa_init(void *vprsactx, void *vrsa, const OSSL_PARAM *params,
+    int operation, [[maybe_unused]] const char *desc)
+{
+    PROV_RSA_CTX *prsactx = (PROV_RSA_CTX *)vprsactx;
+    int protect = 0;
+
+    if (!ossl_prov_is_running() || prsactx == nullptr || vrsa == nullptr)
+        return 0;
+
+    if (!ossl_rsa_key_op_get_protect((const RSA*)vrsa, operation, &protect))
+        return 0;
+    if (!RSA_up_ref((RSA*)vrsa))
+        return 0;
+    RSA_free(prsactx->rsa);
+    prsactx->rsa = (RSA*)vrsa;
+    prsactx->operation = operation;
+    prsactx->implicit_rejection = 1;
+
+    switch (RSA_test_flags(prsactx->rsa, 0xF000)) {
+    case 0x0000:
+        prsactx->pad_mode = 1;
+    default:
+        /* This should not happen due to the check above */
+        (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 120, "rsa_init"),          ERR_set_error)((57), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (!rsa_set_ctx_params(prsactx, params))
+        return 0;
+    return 1;
+}
+
+private int rsa_encrypt_init(void *vprsactx, void *vrsa,
+    const OSSL_PARAM *params)
+{
+    return rsa_init(vprsactx, vrsa, params, (1 << 9),
+        "RSA Encrypt Init");
+}
+
+private int rsa_decrypt_init(void *vprsactx, void *vrsa,
+    const OSSL_PARAM *params)
+{
+    return rsa_init(vprsactx, vrsa, params, (1 << 10),
+        "RSA Decrypt Init");
+}
+
+private int rsa_encrypt(void *vprsactx, unsigned char *out, size_t *outlen,
+    size_t outsize, const unsigned char *in, size_t inlen)
+{
+    PROV_RSA_CTX *prsactx = (PROV_RSA_CTX *)vprsactx;
+    size_t len = RSA_size(prsactx->rsa);
+    int ret;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (len == 0) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 173, "rsa_encrypt"),          ERR_set_error)((57), (158), nullptr);
+        return 0;
+    }
+
+    if (out == nullptr) {
+        *outlen = len;
+        return 1;
+    }
+
+    if (outsize < len) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 183, "rsa_encrypt"),          ERR_set_error)((57), (106), nullptr);
+        return 0;
+    }
+
+    if (prsactx->pad_mode == 4) {
+        int rsasize = RSA_size(prsactx->rsa);
+        unsigned char *tbuf;
+
+        if ((tbuf = (unsigned char*)CRYPTO_malloc(rsasize, "rsa_enc.c", 191)) == nullptr)
+            return 0;
+        if (prsactx->oaep_md == nullptr) {
+            prsactx->oaep_md = EVP_MD_fetch(prsactx->libctx, "SHA-1", nullptr);
+            if (prsactx->oaep_md == nullptr) {
+                CRYPTO_free(tbuf, "rsa_enc.c", 196);
+                (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 197, "rsa_encrypt"),          ERR_set_error)((57), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                return 0;
+            }
+        }
+        ret = ossl_rsa_padding_add_PKCS1_OAEP_mgf1_ex(prsactx->libctx, tbuf,
+            rsasize, in, inlen,
+            prsactx->oaep_label,
+            prsactx->oaep_labellen,
+            prsactx->oaep_md,
+            prsactx->mgf1_md);
+
+        if (!ret) {
+            CRYPTO_free(tbuf, "rsa_enc.c", 209);
+            return 0;
+        }
+        ret = RSA_public_encrypt(rsasize, tbuf, out, prsactx->rsa,
+            3);
+        CRYPTO_free(tbuf, "rsa_enc.c", 214);
+    } else {
+        ret = RSA_public_encrypt(inlen, in, out, prsactx->rsa,
+            prsactx->pad_mode);
+    }
+    /* A ret value of 0 is not an error */
+    if (ret < 0)
+        return ret;
+    *outlen = ret;
+    return 1;
+}
+
+private int rsa_decrypt(void *vprsactx, unsigned char *out, size_t *outlen,
+    size_t outsize, const unsigned char *in, size_t inlen)
+{
+    PROV_RSA_CTX *prsactx = (PROV_RSA_CTX *)vprsactx;
+    int ret;
+    int pad_mode;
+    size_t len = RSA_size(prsactx->rsa);
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (prsactx->pad_mode == 7) {
+        if (out == nullptr) {
+            *outlen = 48;
+            return 1;
+        }
+        if (outsize < 48) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 243, "rsa_decrypt"),          ERR_set_error)((57), (142), nullptr);
+            return 0;
+        }
+    } else {
+        if (out == nullptr) {
+            if (len == 0) {
+                (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 249, "rsa_decrypt"),          ERR_set_error)((57), (158), nullptr);
+                return 0;
+            }
+            *outlen = len;
+            return 1;
+        }
+
+        if (outsize < len) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 257, "rsa_decrypt"),          ERR_set_error)((57), (142), nullptr);
+            return 0;
+        }
+    }
+
+    if (prsactx->pad_mode == 4
+        || prsactx->pad_mode == 7) {
+        unsigned char *tbuf;
+
+        if ((tbuf = (unsigned char*)CRYPTO_malloc(len, "rsa_enc.c", 266)) == nullptr)
+            return 0;
+        ret = RSA_private_decrypt(inlen, in, tbuf, prsactx->rsa,
+            3);
+        /*
+         * With no padding then, on success ret should be len, otherwise an
+         * error occurred (non-constant time)
+         */
+        if (ret != (int)len) {
+            CRYPTO_free(tbuf, "rsa_enc.c", 275);
+            (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 276, "rsa_decrypt"),          ERR_set_error)((57), (162), nullptr);
+            return 0;
+        }
+        if (prsactx->pad_mode == 4) {
+            if (prsactx->oaep_md == nullptr) {
+                prsactx->oaep_md = EVP_MD_fetch(prsactx->libctx, "SHA-1", nullptr);
+                if (prsactx->oaep_md == nullptr) {
+                    CRYPTO_free(tbuf, "rsa_enc.c", 283);
+                    (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 284, "rsa_decrypt"),          ERR_set_error)((57), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                    return 0;
+                }
+            }
+            ret = RSA_padding_check_PKCS1_OAEP_mgf1(out, outsize, tbuf,
+                len, len,
+                prsactx->oaep_label,
+                prsactx->oaep_labellen,
+                prsactx->oaep_md,
+                prsactx->mgf1_md);
+        } else {
+            /* RSA_PKCS1_WITH_TLS_PADDING */
+            if (prsactx->client_version <= 0) {
+                (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 297, "rsa_decrypt"),          ERR_set_error)((57), (161), nullptr);
+                CRYPTO_free(tbuf, "rsa_enc.c", 298);
+                return 0;
+            }
+            ret = ossl_rsa_padding_check_PKCS1_type_2_TLS(
+                prsactx->libctx, out, outsize, tbuf, len,
+                prsactx->client_version, prsactx->alt_version);
+        }
+        CRYPTO_free(tbuf, "rsa_enc.c", 305);
+    } else {
+        if ((prsactx->implicit_rejection == 0) && (prsactx->pad_mode == 1))
+            pad_mode = 8;
+        else
+            pad_mode = prsactx->pad_mode;
+        ret = RSA_private_decrypt(inlen, in, out, prsactx->rsa, pad_mode);
+    }
+    *outlen = constant_time_select_s(constant_time_msb_s(ret), *outlen, ret);
+    ret = constant_time_select_int(constant_time_msb(ret), 0, 1);
+    return ret;
+}
+
+private void rsa_freectx(void *vprsactx)
+{
+    PROV_RSA_CTX *prsactx = (PROV_RSA_CTX *)vprsactx;
+
+    RSA_free(prsactx->rsa);
+
+    EVP_MD_free(prsactx->oaep_md);
+    EVP_MD_free(prsactx->mgf1_md);
+    CRYPTO_free(prsactx->oaep_label, "rsa_enc.c", 326);
+
+    CRYPTO_free(prsactx, "rsa_enc.c", 328);
+}
+
+private void *rsa_dupctx(void *vprsactx)
+{
+    PROV_RSA_CTX *srcctx = (PROV_RSA_CTX *)vprsactx;
+    PROV_RSA_CTX *dstctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    dstctx = (PROV_RSA_CTX*)CRYPTO_zalloc(sizeof(*srcctx), "rsa_enc.c", 339);
+    if (dstctx == nullptr)
+        return nullptr;
+
+    *dstctx = *srcctx;
+    if (dstctx->rsa != nullptr && !RSA_up_ref(dstctx->rsa)) {
+        CRYPTO_free(dstctx, "rsa_enc.c", 345);
+        return nullptr;
+    }
+
+    if (dstctx->oaep_md != nullptr && !EVP_MD_up_ref(dstctx->oaep_md)) {
+        RSA_free(dstctx->rsa);
+        CRYPTO_free(dstctx, "rsa_enc.c", 351);
+        return nullptr;
+    }
+
+    if (dstctx->mgf1_md != nullptr && !EVP_MD_up_ref(dstctx->mgf1_md)) {
+        RSA_free(dstctx->rsa);
+        EVP_MD_free(dstctx->oaep_md);
+        CRYPTO_free(dstctx, "rsa_enc.c", 358);
+        return nullptr;
+    }
+
+    if (dstctx->oaep_label != nullptr
+        && (dstctx->oaep_label = (unsigned char*)CRYPTO_memdup((dstctx->oaep_label), dstctx->oaep_labellen, "rsa_enc.c", 363)) == nullptr) {
+        rsa_freectx(dstctx);
+        return nullptr;
+    }
+
+    return dstctx;
+}
+
+private int rsa_get_ctx_params(void *vprsactx, OSSL_PARAM *params)
+{
+    PROV_RSA_CTX *prsactx = (PROV_RSA_CTX *)vprsactx;
+    OSSL_PARAM *p;
+
+    if (prsactx == nullptr)
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "pad-mode");
+    if (p != nullptr)
+        switch (p->data_type) {
+        case 1: /* Support for legacy pad mode number */
+            if (!OSSL_PARAM_set_int(p, prsactx->pad_mode))
+                return 0;
+        case 4: {
+            int i;
+            const char *word = nullptr;
+
+            for (i = 0; padding_item[i].id != 0; i++) {
+                if (prsactx->pad_mode == (int)padding_item[i].id) {
+                    word = (const char*)padding_item[i].ptr;
+                    break;
+                }
+            }
+
+            if (word != nullptr) {
+                if (!OSSL_PARAM_set_utf8_string(p, word))
+                    return 0;
+            } else {
+                (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 401, "rsa_get_ctx_params"),          ERR_set_error)((57), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            }
+        }
+        default:
+            return 0;
+        }
+
+    p = OSSL_PARAM_locate(params, "digest");
+    if (p != nullptr && !OSSL_PARAM_set_utf8_string(p, prsactx->oaep_md == nullptr ? "" : EVP_MD_get0_name(prsactx->oaep_md)))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "mgf1-digest");
+    if (p != nullptr) {
+        EVP_MD *mgf1_md = prsactx->mgf1_md == nullptr ? prsactx->oaep_md
+                                                   : prsactx->mgf1_md;
+
+        if (!OSSL_PARAM_set_utf8_string(p, mgf1_md == nullptr ? "" : EVP_MD_get0_name(mgf1_md)))
+            return 0;
+    }
+
+    p = OSSL_PARAM_locate(params, "oaep-label");
+    if (p != nullptr && !OSSL_PARAM_set_octet_ptr(p, prsactx->oaep_label, prsactx->oaep_labellen))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "tls-client-version");
+    if (p != nullptr && !OSSL_PARAM_set_uint(p, prsactx->client_version))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "tls-negotiated-version");
+    if (p != nullptr && !OSSL_PARAM_set_uint(p, prsactx->alt_version))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "implicit-rejection");
+    if (p != nullptr && !OSSL_PARAM_set_uint(p, prsactx->implicit_rejection))
+        return 0;
+    if (!1)
+        return 0;
+    return 1;
+}
+
+private const OSSL_PARAM known_gettable_ctx_params[] = {
+    { (("digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("pad-mode")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("mgf1-digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { ("oaep-label"), (7), (nullptr), (0), ((size_t)-1) },
+    { (("tls-client-version")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+    { (("tls-negotiated-version")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+    { (("implicit-rejection")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+
+        { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *rsa_gettable_ctx_params( [[maybe_unused]] void *vprsactx,
+     [[maybe_unused]] void *provctx) { return known_gettable_ctx_params; }
+
+private int rsa_set_ctx_params(void *vprsactx, const OSSL_PARAM *params)
+{
+    PROV_RSA_CTX *prsactx = (PROV_RSA_CTX *)vprsactx;
+    const OSSL_PARAM *p;
+    char mdname[50];
+    char mdprops[256] = { '\0' };
+    char *str = nullptr;
+
+    if (prsactx == nullptr)
+        return 0;
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if (!1)
+        return 0;
+    if (!1)
+        return 0;
+
+    p = OSSL_PARAM_locate_const(params, "digest");
+    if (p != nullptr) {
+        str = mdname;
+        if (!OSSL_PARAM_get_utf8_string(p, &str, sizeof(mdname)))
+            return 0;
+
+        p = OSSL_PARAM_locate_const(params,
+            "digest-props");
+        if (p != nullptr) {
+            str = mdprops;
+            if (!OSSL_PARAM_get_utf8_string(p, &str, sizeof(mdprops)))
+                return 0;
+        }
+
+        EVP_MD_free(prsactx->oaep_md);
+        prsactx->oaep_md = EVP_MD_fetch(prsactx->libctx, mdname, mdprops);
+
+        if (prsactx->oaep_md == nullptr)
+            return 0;
+    }
+
+    p = OSSL_PARAM_locate_const(params, "pad-mode");
+    if (p != nullptr) {
+        int pad_mode = 0;
+
+        switch (p->data_type) {
+        case 1: /* Support for legacy pad mode number */
+            if (!OSSL_PARAM_get_int(p, &pad_mode))
+                return 0;
+        case 4: {
+            int i;
+
+            if (p->data == nullptr)
+                return 0;
+
+            for (i = 0; padding_item[i].id != 0; i++) {
+                if (strcmp((const char*)p->data, (const char*)padding_item[i].ptr) == 0) {
+                    pad_mode = padding_item[i].id;
+                    break;
+                }
+            }
+        }
+        default:
+            return 0;
+        }
+
+        /*
+         * PSS padding is for signatures only so is not compatible with
+         * asymmetric cipher use.
+         */
+        if (pad_mode == 6)
+            return 0;
+        if (pad_mode == 4 && prsactx->oaep_md == nullptr) {
+            prsactx->oaep_md = EVP_MD_fetch(prsactx->libctx, "SHA1", mdprops);
+            if (prsactx->oaep_md == nullptr)
+                return 0;
+        }
+        prsactx->pad_mode = pad_mode;
+    }
+
+    p = OSSL_PARAM_locate_const(params, "mgf1-digest");
+    if (p != nullptr) {
+        str = mdname;
+        if (!OSSL_PARAM_get_utf8_string(p, &str, sizeof(mdname)))
+            return 0;
+
+        p = OSSL_PARAM_locate_const(params,
+            "mgf1-properties");
+        if (p != nullptr) {
+            str = mdprops;
+            if (!OSSL_PARAM_get_utf8_string(p, &str, sizeof(mdprops)))
+                return 0;
+        } else {
+            str = nullptr;
+        }
+
+        EVP_MD_free(prsactx->mgf1_md);
+        prsactx->mgf1_md = EVP_MD_fetch(prsactx->libctx, mdname, str);
+
+        if (prsactx->mgf1_md == nullptr)
+            return 0;
+    }
+
+    p = OSSL_PARAM_locate_const(params, "oaep-label");
+    if (p != nullptr) {
+        void *tmp_label = nullptr;
+        size_t tmp_labellen;
+
+        if (!OSSL_PARAM_get_octet_string(p, &tmp_label, 0, &tmp_labellen))
+            return 0;
+        CRYPTO_free(prsactx->oaep_label, "rsa_enc.c", 571);
+        prsactx->oaep_label = (unsigned char *)tmp_label;
+        prsactx->oaep_labellen = tmp_labellen;
+    }
+
+    p = OSSL_PARAM_locate_const(params, "tls-client-version");
+    if (p != nullptr) {
+        unsigned int client_version;
+
+        if (!OSSL_PARAM_get_uint(p, &client_version))
+            return 0;
+        prsactx->client_version = client_version;
+    }
+
+    p = OSSL_PARAM_locate_const(params, "tls-negotiated-version");
+    if (p != nullptr) {
+        unsigned int alt_version;
+
+        if (!OSSL_PARAM_get_uint(p, &alt_version))
+            return 0;
+        prsactx->alt_version = alt_version;
+    }
+    p = OSSL_PARAM_locate_const(params, "implicit-rejection");
+    if (p != nullptr) {
+        unsigned int implicit_rejection;
+
+        if (!OSSL_PARAM_get_uint(p, &implicit_rejection))
+            return 0;
+        prsactx->implicit_rejection = implicit_rejection;
+    }
+    return 1;
+}
+
+private const OSSL_PARAM known_settable_ctx_params[] = {
+    { (("digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("digest-props")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("pad-mode")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("mgf1-digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("mgf1-properties")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("oaep-label")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { (("tls-client-version")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+    { (("tls-negotiated-version")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+    { (("implicit-rejection")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+
+            { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *rsa_settable_ctx_params( [[maybe_unused]] void *vprsactx,
+     [[maybe_unused]] void *provctx) { return known_settable_ctx_params; }
+
+extern "C" const OSSL_DISPATCH ossl_rsa_asym_cipher_functions[] = {
+    { 1, (void (*)(void))rsa_newctx },
+    { 2, (void (*)(void))rsa_encrypt_init },
+    { 3, (void (*)(void))rsa_encrypt },
+    { 4, (void (*)(void))rsa_decrypt_init },
+    { 5, (void (*)(void))rsa_decrypt },
+    { 6, (void (*)(void))rsa_freectx },
+    { 7, (void (*)(void))rsa_dupctx },
+    { 8,
+        (void (*)(void))rsa_get_ctx_params },
+    { 9,
+        (void (*)(void))rsa_gettable_ctx_params },
+    { 10,
+        (void (*)(void))rsa_set_ctx_params },
+    { 11,
+        (void (*)(void))rsa_settable_ctx_params },
+    { 0, nullptr }
+           };

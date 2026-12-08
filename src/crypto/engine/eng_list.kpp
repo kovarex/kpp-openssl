@@ -1,0 +1,476 @@
+/*
+ * Copyright 2001-2024 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright (c) 2002, Oracle and/or its affiliates. All rights reserved
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* We need to use some engine deprecated APIs */
+// macro written out at its uses: OPENSSL_SUPPRESS_DEPRECATED
+
+/*
+ * The linked-list of pointers to engine types. engine_list_head incorporates
+ * an implicit structural reference but engine_list_tail does not - the
+ * latter is a computational optimization and only points to something that
+ * is already pointed to by its predecessor in the list (or engine_list_head
+ * itself). In the same way, the use of the "prev" pointer in each ENGINE is
+ * to save excessive list iteration, it doesn't correspond to an extra
+ * structural reference. Hence, engine_list_head, and each non-null "next"
+ * pointer account for the list itself assuming exactly 1 structural
+ * reference on each list member.
+ */
+private ENGINE *engine_list_head = nullptr;
+private ENGINE *engine_list_tail = nullptr;
+
+/*
+ * The linked list of currently loaded dynamic engines.
+ */
+private ENGINE *engine_dyn_list_head = nullptr;
+private ENGINE *engine_dyn_list_tail = nullptr;
+
+/*
+ * This cleanup function is only needed internally. If it should be called,
+ * we register it with the "engine_cleanup_int()" stack to be called during
+ * cleanup.
+ */
+
+private void engine_list_cleanup(void)
+{
+    ENGINE *iterator = engine_list_head;
+
+    while (iterator != nullptr) {
+        ENGINE_remove(iterator);
+        iterator = engine_list_head;
+    }
+    return;
+}
+
+/*
+ * These static functions starting with a lower case "engine_" always take
+ * place when global_engine_lock has been locked up.
+ */
+private int engine_list_add(ENGINE *e)
+{
+    int conflict = 0;
+    ENGINE *iterator = nullptr;
+    int ref;
+
+    if (e == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 64, "engine_list_add"),          ERR_set_error)((38), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    iterator = engine_list_head;
+    while (iterator && !conflict) {
+        conflict = (strcmp(iterator->id, e->id) == 0);
+        iterator = iterator->next;
+    }
+    if (conflict) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 73, "engine_list_add"),          ERR_set_error)((38), (103), nullptr);
+        return 0;
+    }
+
+    /*
+     * Having the engine in the list assumes a structural reference.
+     */
+    if (!CRYPTO_UP_REF(&e->struct_ref, &ref)) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 81, "engine_list_add"),          ERR_set_error)((38), (110), nullptr);
+        return 0;
+    }
+    ((void)0);
+    if (engine_list_head == nullptr) {
+        /* We are adding to an empty list. */
+        if (engine_list_tail != nullptr) {
+            CRYPTO_DOWN_REF(&e->struct_ref, &ref);
+            (ERR_new(),                                                           ERR_set_debug("eng_list.c", 89, "engine_list_add"),          ERR_set_error)((38), (110), nullptr);
+            return 0;
+        }
+        /*
+         * The first time the list allocates, we should register the cleanup.
+         */
+        if (!engine_cleanup_add_last(engine_list_cleanup)) {
+            CRYPTO_DOWN_REF(&e->struct_ref, &ref);
+            (ERR_new(),                                                           ERR_set_debug("eng_list.c", 97, "engine_list_add"),          ERR_set_error)((38), (110), nullptr);
+            return 0;
+        }
+        engine_list_head = e;
+        e->prev = nullptr;
+    } else {
+        /* We are adding to the tail of an existing list. */
+        if ((engine_list_tail == nullptr) || (engine_list_tail->next != nullptr)) {
+            CRYPTO_DOWN_REF(&e->struct_ref, &ref);
+            (ERR_new(),                                                           ERR_set_debug("eng_list.c", 106, "engine_list_add"),          ERR_set_error)((38), (110), nullptr);
+            return 0;
+        }
+        engine_list_tail->next = e;
+        e->prev = engine_list_tail;
+    }
+
+    /* However it came to be, e is the last item in the list. */
+    engine_list_tail = e;
+    e->next = nullptr;
+    return 1;
+}
+
+private int engine_list_remove(ENGINE *e)
+{
+    ENGINE *iterator;
+
+    if (e == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 124, "engine_list_remove"),          ERR_set_error)((38), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    /* We need to check that e is in our linked list! */
+    iterator = engine_list_head;
+    while (iterator && (iterator != e))
+        iterator = iterator->next;
+    if (iterator == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 132, "engine_list_remove"),          ERR_set_error)((38), (105), nullptr);
+        return 0;
+    }
+    /* un-link e from the chain. */
+    if (e->next)
+        e->next->prev = e->prev;
+    if (e->prev)
+        e->prev->next = e->next;
+    /* Correct our head/tail if necessary. */
+    if (engine_list_head == e)
+        engine_list_head = e->next;
+    if (engine_list_tail == e)
+        engine_list_tail = e->prev;
+    engine_free_util(e, 0);
+    return 1;
+}
+
+/* Add engine to dynamic engine list. */
+extern "C" int engine_add_dynamic_id(ENGINE *e, ENGINE_DYNAMIC_ID dynamic_id,
+               int not_locked)
+{
+    int result = 0;
+    ENGINE *iterator = nullptr;
+
+    if (e == nullptr)
+        return 0;
+
+    if (e->dynamic_id == nullptr && dynamic_id == nullptr)
+        return 0;
+
+    if (not_locked && !CRYPTO_THREAD_write_lock(global_engine_lock))
+        return 0;
+
+    if (dynamic_id != nullptr) {
+        iterator = engine_dyn_list_head;
+        while (iterator != nullptr) {
+            if (iterator->dynamic_id == dynamic_id)
+                goto err;
+            iterator = iterator->next;
+        }
+        if (e->dynamic_id != nullptr)
+            goto err;
+        e->dynamic_id = dynamic_id;
+    }
+
+    if (engine_dyn_list_head == nullptr) {
+        /* We are adding to an empty list. */
+        if (engine_dyn_list_tail != nullptr)
+            goto err;
+        engine_dyn_list_head = e;
+        e->prev_dyn = nullptr;
+    } else {
+        /* We are adding to the tail of an existing list. */
+        if (engine_dyn_list_tail == nullptr
+            || engine_dyn_list_tail->next_dyn != nullptr)
+            goto err;
+        engine_dyn_list_tail->next_dyn = e;
+        e->prev_dyn = engine_dyn_list_tail;
+    }
+
+    engine_dyn_list_tail = e;
+    e->next_dyn = nullptr;
+    result = 1;
+
+err:
+    if (not_locked)
+        CRYPTO_THREAD_unlock(global_engine_lock);
+    return result;
+}
+
+/* Remove engine from dynamic engine list. */
+extern "C" void engine_remove_dynamic_id(ENGINE *e, int not_locked)
+{
+    if (e == nullptr || e->dynamic_id == nullptr)
+        return;
+
+    if (not_locked && !CRYPTO_THREAD_write_lock(global_engine_lock))
+        return;
+
+    e->dynamic_id = nullptr;
+
+    /* un-link e from the chain. */
+    if (e->next_dyn != nullptr)
+        e->next_dyn->prev_dyn = e->prev_dyn;
+    if (e->prev_dyn != nullptr)
+        e->prev_dyn->next_dyn = e->next_dyn;
+    /* Correct our head/tail if necessary. */
+    if (engine_dyn_list_head == e)
+        engine_dyn_list_head = e->next_dyn;
+    if (engine_dyn_list_tail == e)
+        engine_dyn_list_tail = e->prev_dyn;
+
+    if (not_locked)
+        CRYPTO_THREAD_unlock(global_engine_lock);
+}
+
+/* Get the first/last "ENGINE" type available. */
+extern "C" ENGINE *ENGINE_get_first(void)
+{
+    ENGINE *ret;
+
+    if (!(CRYPTO_THREAD_run_once(&engine_lock_init, do_engine_lock_init_ossl_) ? do_engine_lock_init_ossl_ret_ : 0)) {
+        /* Maybe this should be raised in do_engine_lock_init() */
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 235, "ENGINE_get_first"),          ERR_set_error)((38), ((15          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    if (!CRYPTO_THREAD_write_lock(global_engine_lock))
+        return nullptr;
+    ret = engine_list_head;
+    if (ret) {
+        int ref;
+
+        if (!CRYPTO_UP_REF(&ret->struct_ref, &ref)) {
+            CRYPTO_THREAD_unlock(global_engine_lock);
+            (ERR_new(),                                                           ERR_set_debug("eng_list.c", 247, "ENGINE_get_first"),          ERR_set_error)((38), ((15          | (0x2 << 18L))), nullptr);
+            return nullptr;
+        }
+        ((void)0);
+    }
+    CRYPTO_THREAD_unlock(global_engine_lock);
+    return ret;
+}
+
+extern "C" ENGINE *ENGINE_get_last(void)
+{
+    ENGINE *ret;
+
+    if (!(CRYPTO_THREAD_run_once(&engine_lock_init, do_engine_lock_init_ossl_) ? do_engine_lock_init_ossl_ret_ : 0)) {
+        /* Maybe this should be raised in do_engine_lock_init() */
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 262, "ENGINE_get_last"),          ERR_set_error)((38), ((15          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    if (!CRYPTO_THREAD_write_lock(global_engine_lock))
+        return nullptr;
+    ret = engine_list_tail;
+    if (ret) {
+        int ref;
+
+        if (!CRYPTO_UP_REF(&ret->struct_ref, &ref)) {
+            CRYPTO_THREAD_unlock(global_engine_lock);
+            (ERR_new(),                                                           ERR_set_debug("eng_list.c", 274, "ENGINE_get_last"),          ERR_set_error)((38), ((15          | (0x2 << 18L))), nullptr);
+            return nullptr;
+        }
+        ((void)0);
+    }
+    CRYPTO_THREAD_unlock(global_engine_lock);
+    return ret;
+}
+
+/* Iterate to the next/previous "ENGINE" type (NULL = end of the list). */
+extern "C" ENGINE *ENGINE_get_next(ENGINE *e)
+{
+    ENGINE *ret = nullptr;
+    if (e == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 288, "ENGINE_get_next"),          ERR_set_error)((38), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+    if (!CRYPTO_THREAD_write_lock(global_engine_lock))
+        return nullptr;
+    ret = e->next;
+    if (ret) {
+        int ref;
+
+        /* Return a valid structural reference to the next ENGINE */
+        if (!CRYPTO_UP_REF(&ret->struct_ref, &ref)) {
+            CRYPTO_THREAD_unlock(global_engine_lock);
+            (ERR_new(),                                                           ERR_set_debug("eng_list.c", 300, "ENGINE_get_next"),          ERR_set_error)((38), ((15          | (0x2 << 18L))), nullptr);
+            return nullptr;
+        }
+        ((void)0);
+    }
+    CRYPTO_THREAD_unlock(global_engine_lock);
+    /* Release the structural reference to the previous ENGINE */
+    ENGINE_free(e);
+    return ret;
+}
+
+extern "C" ENGINE *ENGINE_get_prev(ENGINE *e)
+{
+    ENGINE *ret = nullptr;
+    if (e == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 315, "ENGINE_get_prev"),          ERR_set_error)((38), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+    if (!CRYPTO_THREAD_write_lock(global_engine_lock))
+        return nullptr;
+    ret = e->prev;
+    if (ret) {
+        int ref;
+
+        /* Return a valid structural reference to the next ENGINE */
+        if (!CRYPTO_UP_REF(&ret->struct_ref, &ref)) {
+            CRYPTO_THREAD_unlock(global_engine_lock);
+            (ERR_new(),                                                           ERR_set_debug("eng_list.c", 327, "ENGINE_get_prev"),          ERR_set_error)((38), ((15          | (0x2 << 18L))), nullptr);
+            return nullptr;
+        }
+        ((void)0);
+    }
+    CRYPTO_THREAD_unlock(global_engine_lock);
+    /* Release the structural reference to the previous ENGINE */
+    ENGINE_free(e);
+    return ret;
+}
+
+/* Add another "ENGINE" type into the list. */
+extern "C" int ENGINE_add(ENGINE *e)
+{
+    int to_return = 1;
+    if (e == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 343, "ENGINE_add"),          ERR_set_error)((38), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    if ((e->id == nullptr) || (e->name == nullptr)) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 347, "ENGINE_add"),          ERR_set_error)((38), (108), nullptr);
+        return 0;
+    }
+    if (!CRYPTO_THREAD_write_lock(global_engine_lock))
+        return 0;
+    if (!engine_list_add(e)) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 353, "ENGINE_add"),          ERR_set_error)((38), (110), nullptr);
+        to_return = 0;
+    }
+    CRYPTO_THREAD_unlock(global_engine_lock);
+    return to_return;
+}
+
+/* Remove an existing "ENGINE" type from the array. */
+extern "C" int ENGINE_remove(ENGINE *e)
+{
+    int to_return = 1;
+    if (e == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 365, "ENGINE_remove"),          ERR_set_error)((38), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    if (!CRYPTO_THREAD_write_lock(global_engine_lock))
+        return 0;
+    if (!engine_list_remove(e)) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 371, "ENGINE_remove"),          ERR_set_error)((38), (110), nullptr);
+        to_return = 0;
+    }
+    CRYPTO_THREAD_unlock(global_engine_lock);
+    return to_return;
+}
+
+private void engine_cpy(ENGINE *dest, const ENGINE *src)
+{
+    dest->id = src->id;
+    dest->name = src->name;
+    dest->rsa_meth = src->rsa_meth;
+    dest->dsa_meth = src->dsa_meth;
+    dest->dh_meth = src->dh_meth;
+    dest->ec_meth = src->ec_meth;
+    dest->rand_meth = src->rand_meth;
+    dest->ciphers = src->ciphers;
+    dest->digests = src->digests;
+    dest->pkey_meths = src->pkey_meths;
+    dest->destroy = src->destroy;
+    dest->init = src->init;
+    dest->finish = src->finish;
+    dest->ctrl = src->ctrl;
+    dest->load_privkey = src->load_privkey;
+    dest->load_pubkey = src->load_pubkey;
+    dest->cmd_defns = src->cmd_defns;
+    dest->flags = src->flags;
+    dest->dynamic_id = src->dynamic_id;
+    engine_add_dynamic_id(dest, nullptr, 0);
+}
+
+extern "C" ENGINE *ENGINE_by_id(const char *id)
+{
+    ENGINE *iterator;
+    const char *load_dir = nullptr;
+    if (id == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 413, "ENGINE_by_id"),          ERR_set_error)((38), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+    ENGINE_load_builtin_engines();
+
+    if (!(CRYPTO_THREAD_run_once(&engine_lock_init, do_engine_lock_init_ossl_) ? do_engine_lock_init_ossl_ret_ : 0)) {
+        /* Maybe this should be raised in do_engine_lock_init() */
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 420, "ENGINE_by_id"),          ERR_set_error)((38), ((15          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    if (!CRYPTO_THREAD_write_lock(global_engine_lock))
+        return nullptr;
+    iterator = engine_list_head;
+    while (iterator && (strcmp(id, iterator->id) != 0))
+        iterator = iterator->next;
+    if (iterator != nullptr) {
+        /*
+         * We need to return a structural reference. If this is an ENGINE
+         * type that returns copies, make a duplicate - otherwise increment
+         * the existing ENGINE's reference count.
+         */
+        if (iterator->flags & (int)0x0004) {
+            ENGINE *cp = ENGINE_new();
+            if (cp == nullptr)
+                iterator = nullptr;
+            else {
+                engine_cpy(cp, iterator);
+                iterator = cp;
+            }
+        } else {
+            int ref;
+
+            if (!CRYPTO_UP_REF(&iterator->struct_ref, &ref)) {
+                CRYPTO_THREAD_unlock(global_engine_lock);
+                (ERR_new(),                                                           ERR_set_debug("eng_list.c", 448, "ENGINE_by_id"),          ERR_set_error)((38), ((15          | (0x2 << 18L))), nullptr);
+                return nullptr;
+            }
+            ((void)0);
+        }
+    }
+    CRYPTO_THREAD_unlock(global_engine_lock);
+    if (iterator != nullptr)
+        return iterator;
+    /*
+     * Prevent infinite recursion if we're looking for the dynamic engine.
+     */
+    if (strcmp(id, "dynamic")) {
+        if ((load_dir = ossl_safe_getenv("OPENSSL_ENGINES")) == nullptr)
+            load_dir = ossl_get_enginesdir();
+        iterator = ENGINE_by_id("dynamic");
+        if (!iterator || !ENGINE_ctrl_cmd_string(iterator, "ID", id, 0) || !ENGINE_ctrl_cmd_string(iterator, "DIR_LOAD", "2", 0) || !ENGINE_ctrl_cmd_string(iterator, "DIR_ADD", load_dir, 0) || !ENGINE_ctrl_cmd_string(iterator, "LIST_ADD", "1", 0) || !ENGINE_ctrl_cmd_string(iterator, "LOAD", nullptr, 0))
+            goto notfound;
+        return iterator;
+    }
+notfound:
+    ENGINE_free(iterator);
+    (ERR_new(),                                                           ERR_set_debug("eng_list.c", 470, "ENGINE_by_id"),          ERR_set_error)(38, 116, "id=%s", id);
+    return nullptr;
+    /* EEK! Experimental code ends */
+}
+
+extern "C" int ENGINE_up_ref(ENGINE *e)
+{
+    int i;
+    if (e == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("eng_list.c", 479, "ENGINE_up_ref"),          ERR_set_error)((38), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    CRYPTO_UP_REF(&e->struct_ref, &i);
+    return 1;
+}

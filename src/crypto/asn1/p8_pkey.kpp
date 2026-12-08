@@ -1,0 +1,113 @@
+/*
+ * Copyright 1999-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Minor tweak to operation: zero private key data */
+private int pkey_cb(int operation, ASN1_VALUE **pval, [[maybe_unused]] const ASN1_ITEM *it,
+    [[maybe_unused]] void *exarg)
+{
+    PKCS8_PRIV_KEY_INFO *key;
+    int version;
+
+    switch (operation) {
+    case 2:
+        /* The structure is still valid during ASN1_OP_FREE_PRE */
+        key = (PKCS8_PRIV_KEY_INFO *)*pval;
+        if (key->pkey)
+            OPENSSL_cleanse(key->pkey->data, key->pkey->length);
+    case 5:
+        /* Insist on a valid version now that the structure is decoded */
+        key = (PKCS8_PRIV_KEY_INFO *)*pval;
+        version = ASN1_INTEGER_get(key->version);
+        if (version < 0 || version > 1)
+            return 0;
+        if (version == 0 && key->kpub != nullptr)
+            return 0;
+    }
+    return 1;
+}
+
+private const ASN1_AUX PKCS8_PRIV_KEY_INFO_aux = { nullptr, 0, 0, 0, pkey_cb, 0, nullptr }; private const ASN1_TEMPLATE PKCS8_PRIV_KEY_INFO_seq_tt[] = {
+    { (0), (0), offsetof(PKCS8_PRIV_KEY_INFO, version), "version", (ASN1_INTEGER_it) },
+    { (0), (0), offsetof(PKCS8_PRIV_KEY_INFO, pkeyalg), "pkeyalg", (X509_ALGOR_it) },
+    { (0), (0), offsetof(PKCS8_PRIV_KEY_INFO, pkey), "pkey", (ASN1_OCTET_STRING_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1 << 1) | (0x1))), (0), offsetof(PKCS8_PRIV_KEY_INFO, attributes), "attributes", (X509_ATTRIBUTE_it) },
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1))), (1), offsetof(PKCS8_PRIV_KEY_INFO, kpub), "kpub", (ASN1_BIT_STRING_it) }
+} ; extern "C" const ASN1_ITEM *PKCS8_PRIV_KEY_INFO_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, PKCS8_PRIV_KEY_INFO_seq_tt, sizeof(PKCS8_PRIV_KEY_INFO_seq_tt) / sizeof(ASN1_TEMPLATE), &PKCS8_PRIV_KEY_INFO_aux, sizeof(PKCS8_PRIV_KEY_INFO), "PKCS8_PRIV_KEY_INFO" } ; return &local_it; }
+
+extern "C" PKCS8_PRIV_KEY_INFO *d2i_PKCS8_PRIV_KEY_INFO(PKCS8_PRIV_KEY_INFO **a, const unsigned char **in, long len)
+{
+  return (PKCS8_PRIV_KEY_INFO *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (PKCS8_PRIV_KEY_INFO_it()));
+}
+
+extern "C" int i2d_PKCS8_PRIV_KEY_INFO(const PKCS8_PRIV_KEY_INFO *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (PKCS8_PRIV_KEY_INFO_it()));
+}
+
+extern "C" PKCS8_PRIV_KEY_INFO *PKCS8_PRIV_KEY_INFO_new(void)
+{
+  return (PKCS8_PRIV_KEY_INFO *)ASN1_item_new((PKCS8_PRIV_KEY_INFO_it()));
+}
+
+extern "C" void PKCS8_PRIV_KEY_INFO_free(PKCS8_PRIV_KEY_INFO *a) { ASN1_item_free((ASN1_VALUE *)a, (PKCS8_PRIV_KEY_INFO_it())); }
+
+extern "C" int PKCS8_pkey_set0(PKCS8_PRIV_KEY_INFO *priv, ASN1_OBJECT *aobj,
+               int version,
+               int ptype, void *pval, unsigned char *penc, int penclen)
+{
+    if (version >= 0) {
+        /* We only support PKCS#8 v1 (0) and v2 (1). */
+        if (version > 1)
+            return 0;
+        if (!ASN1_INTEGER_set(priv->version, version))
+            return 0;
+    }
+    if (!X509_ALGOR_set0(priv->pkeyalg, aobj, ptype, pval))
+        return 0;
+    if (penc)
+        ASN1_STRING_set0(priv->pkey, penc, penclen);
+    return 1;
+}
+
+extern "C" int PKCS8_pkey_get0(const ASN1_OBJECT **ppkalg,
+               const unsigned char **pk, int *ppklen,
+               const X509_ALGOR **pa, const PKCS8_PRIV_KEY_INFO *p8)
+{
+    if (ppkalg)
+        *ppkalg = p8->pkeyalg->algorithm;
+    if (pk) {
+        *pk = ASN1_STRING_get0_data(p8->pkey);
+        *ppklen = ASN1_STRING_length(p8->pkey);
+    }
+    if (pa)
+        *pa = p8->pkeyalg;
+    return 1;
+}
+
+extern "C" const struct stack_st_X509_ATTRIBUTE *
+PKCS8_pkey_get0_attrs(const PKCS8_PRIV_KEY_INFO *p8) { return p8->attributes; }
+
+extern "C" int PKCS8_pkey_add1_attr_by_NID(PKCS8_PRIV_KEY_INFO *p8, int nid, int type,
+               const unsigned char *bytes, int len)
+{
+    if (X509at_add1_attr_by_NID(&p8->attributes, nid, type, bytes, len) != nullptr)
+        return 1;
+    return 0;
+}
+
+extern "C" int PKCS8_pkey_add1_attr_by_OBJ(PKCS8_PRIV_KEY_INFO *p8, const ASN1_OBJECT *obj, int type,
+               const unsigned char *bytes, int len)
+{
+    return (X509at_add1_attr_by_OBJ(&p8->attributes, obj, type, bytes, len) != nullptr);
+}
+
+extern "C" int PKCS8_pkey_add1_attr(PKCS8_PRIV_KEY_INFO *p8, X509_ATTRIBUTE *attr)
+{
+    return (X509at_add1_attr(&p8->attributes, attr) != nullptr);
+}

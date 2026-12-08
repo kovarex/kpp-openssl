@@ -1,0 +1,226 @@
+/*
+ * Copyright 2022-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private typedef struct quic_txpim_pkt_ex_st QUIC_TXPIM_PKT_EX;
+
+private struct quic_txpim_pkt_ex_st {
+    QUIC_TXPIM_PKT public_;
+    QUIC_TXPIM_PKT_EX *prev, *next;
+    QUIC_TXPIM_CHUNK *chunks;
+    size_t num_chunks, alloc_chunks;
+    unsigned int chunks_need_sort : 1;
+};
+
+private typedef struct quic_txpim_pkt_ex_list {
+    QUIC_TXPIM_PKT_EX *head, *tail;
+} QUIC_TXPIM_PKT_EX_LIST;
+
+struct quic_txpim_st {
+    QUIC_TXPIM_PKT_EX_LIST free_list;
+    size_t in_use;
+};
+
+private const auto MAX_ALLOC_CHUNKS = 512;
+
+extern "C" QUIC_TXPIM *ossl_quic_txpim_new(void)
+{
+    QUIC_TXPIM *txpim = (QUIC_TXPIM*)CRYPTO_zalloc(sizeof(*txpim), "quic_txpim.c", 36);
+
+    if (txpim == nullptr)
+        return nullptr;
+
+    return txpim;
+}
+
+private void free_list(QUIC_TXPIM_PKT_EX_LIST *l)
+{
+    QUIC_TXPIM_PKT_EX *n, *nnext;
+
+    for (n = l->head; n != nullptr; n = nnext) {
+        nnext = n->next;
+
+        CRYPTO_free(n->chunks, "quic_txpim.c", 51);
+        CRYPTO_free(n, "quic_txpim.c", 52);
+    }
+
+    l->head = l->tail = nullptr;
+}
+
+extern "C" void ossl_quic_txpim_free(QUIC_TXPIM *txpim)
+{
+    if (txpim == nullptr)
+        return;
+
+    assert(txpim->in_use == 0);
+    free_list(&txpim->free_list);
+    CRYPTO_free(txpim, "quic_txpim.c", 65);
+}
+
+private void list_remove(QUIC_TXPIM_PKT_EX_LIST *l, QUIC_TXPIM_PKT_EX *n)
+{
+    if (l->head == n)
+        l->head = n->next;
+    if (l->tail == n)
+        l->tail = n->prev;
+    if (n->prev != nullptr)
+        n->prev->next = n->next;
+    if (n->next != nullptr)
+        n->next->prev = n->prev;
+    n->prev = n->next = nullptr;
+}
+
+private void list_insert_tail(QUIC_TXPIM_PKT_EX_LIST *l, QUIC_TXPIM_PKT_EX *n)
+{
+    n->prev = l->tail;
+    n->next = nullptr;
+    l->tail = n;
+    if (n->prev != nullptr)
+        n->prev->next = n;
+    if (l->head == nullptr)
+        l->head = n;
+}
+
+private QUIC_TXPIM_PKT_EX *txpim_get_free(QUIC_TXPIM *txpim)
+{
+    QUIC_TXPIM_PKT_EX *ex = txpim->free_list.head;
+
+    if (ex != nullptr)
+        return ex;
+
+    ex = (QUIC_TXPIM_PKT_EX*)CRYPTO_zalloc(sizeof(*ex), "quic_txpim.c", 99);
+    if (ex == nullptr)
+        return nullptr;
+
+    list_insert_tail(&txpim->free_list, ex);
+    return ex;
+}
+
+private void txpim_clear(QUIC_TXPIM_PKT_EX *ex)
+{
+    memset(&ex->public_.ackm_pkt, 0, sizeof(ex->public_.ackm_pkt));
+    ossl_quic_txpim_pkt_clear_chunks(&ex->public_);
+    ex->public_.retx_head = nullptr;
+    ex->public_.fifd = nullptr;
+    ex->public_.had_handshake_done_frame = 0;
+    ex->public_.had_max_data_frame = 0;
+    ex->public_.had_max_streams_bidi_frame = 0;
+    ex->public_.had_max_streams_uni_frame = 0;
+    ex->public_.had_ack_frame = 0;
+    ex->public_.had_conn_close = 0;
+}
+
+extern "C" QUIC_TXPIM_PKT *ossl_quic_txpim_pkt_alloc(QUIC_TXPIM *txpim)
+{
+    QUIC_TXPIM_PKT_EX *ex = txpim_get_free(txpim);
+
+    if (ex == nullptr)
+        return nullptr;
+
+    txpim_clear(ex);
+    list_remove(&txpim->free_list, ex);
+    ++txpim->in_use;
+    return &ex->public_;
+}
+
+extern "C" void ossl_quic_txpim_pkt_release(QUIC_TXPIM *txpim, QUIC_TXPIM_PKT *fpkt)
+{
+    QUIC_TXPIM_PKT_EX *ex = (QUIC_TXPIM_PKT_EX *)fpkt;
+
+    assert(txpim->in_use > 0);
+    --txpim->in_use;
+    list_insert_tail(&txpim->free_list, ex);
+}
+
+extern "C" void ossl_quic_txpim_pkt_add_cfq_item(QUIC_TXPIM_PKT *fpkt,
+    QUIC_CFQ_ITEM *item)
+{
+    item->pkt_next = fpkt->retx_head;
+    item->pkt_prev = nullptr;
+    fpkt->retx_head = item;
+}
+
+extern "C" void ossl_quic_txpim_pkt_clear_chunks(QUIC_TXPIM_PKT *fpkt)
+{
+    QUIC_TXPIM_PKT_EX *ex = (QUIC_TXPIM_PKT_EX *)fpkt;
+
+    ex->num_chunks = 0;
+}
+
+extern "C" int ossl_quic_txpim_pkt_append_chunk(QUIC_TXPIM_PKT *fpkt,
+               const QUIC_TXPIM_CHUNK *chunk)
+{
+    QUIC_TXPIM_PKT_EX *ex = (QUIC_TXPIM_PKT_EX *)fpkt;
+    QUIC_TXPIM_CHUNK *new_chunk;
+    size_t new_alloc_chunks = ex->alloc_chunks;
+
+    if (ex->num_chunks == ex->alloc_chunks) {
+        new_alloc_chunks = (ex->alloc_chunks == 0) ? 4 : ex->alloc_chunks * 8 / 5;
+        if (new_alloc_chunks > MAX_ALLOC_CHUNKS)
+            new_alloc_chunks = MAX_ALLOC_CHUNKS;
+        if (ex->num_chunks == new_alloc_chunks)
+            return 0;
+
+        new_chunk = (QUIC_TXPIM_CHUNK*)CRYPTO_realloc(ex->chunks, new_alloc_chunks * sizeof(QUIC_TXPIM_CHUNK), "quic_txpim.c", 172)
+;
+        if (new_chunk == nullptr)
+            return 0;
+
+        ex->chunks = new_chunk;
+        ex->alloc_chunks = new_alloc_chunks;
+    }
+
+    ex->chunks[ex->num_chunks++] = *chunk;
+    ex->chunks_need_sort = 1;
+    return 1;
+}
+
+private int compare(const void *a, const void *b)
+{
+    const QUIC_TXPIM_CHUNK *ac = (const QUIC_TXPIM_CHUNK*)a, *bc = (const QUIC_TXPIM_CHUNK*)b;
+
+    if (ac->stream_id < bc->stream_id)
+        return -1;
+    else if (ac->stream_id > bc->stream_id)
+        return 1;
+
+    if (ac->start < bc->start)
+        return -1;
+    else if (ac->start > bc->start)
+        return 1;
+
+    return 0;
+}
+
+extern "C" const QUIC_TXPIM_CHUNK *ossl_quic_txpim_pkt_get_chunks(const QUIC_TXPIM_PKT *fpkt)
+{
+    QUIC_TXPIM_PKT_EX *ex = (QUIC_TXPIM_PKT_EX *)fpkt;
+
+    if (ex->chunks_need_sort) {
+        /*
+         * List of chunks will generally be very small so there is no issue
+         * simply sorting here.
+         */
+        qsort(ex->chunks, ex->num_chunks, sizeof(QUIC_TXPIM_CHUNK), compare);
+        ex->chunks_need_sort = 0;
+    }
+
+    return ex->chunks;
+}
+
+extern "C" size_t ossl_quic_txpim_pkt_get_num_chunks(const QUIC_TXPIM_PKT *fpkt)
+{
+    QUIC_TXPIM_PKT_EX *ex = (QUIC_TXPIM_PKT_EX *)fpkt;
+
+    return ex->num_chunks;
+}
+
+extern "C" size_t ossl_quic_txpim_get_in_use(const QUIC_TXPIM *txpim)
+{
+    return txpim->in_use;
+}

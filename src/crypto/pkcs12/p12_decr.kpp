@@ -1,0 +1,221 @@
+/*
+ * Copyright 1999-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Encrypt/Decrypt a buffer based on password and algor, result in a
+ * OPENSSL_malloc'ed buffer
+ */
+extern "C" unsigned char *PKCS12_pbe_crypt_ex(const X509_ALGOR *algor,
+    const char *pass, int passlen,
+    const unsigned char *in, int inlen,
+    unsigned char **data, int *datalen, int en_de,
+    OSSL_LIB_CTX *libctx, const char *propq)
+{
+    unsigned char *out = nullptr;
+    int outlen, i;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    int max_out_len, mac_len = 0;
+    int block_size;
+
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 32, "PKCS12_pbe_crypt_ex"),          ERR_set_error)((35), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    /* Process data */
+    if (!EVP_PBE_CipherInit_ex(algor->algorithm, pass, passlen,
+            algor->parameter, ctx, en_de, libctx, propq))
+        goto err;
+
+    /*
+     * GOST algorithm specifics:
+     * OMAC algorithm calculate and encrypt MAC of the encrypted objects
+     * It's appended to encrypted text on encrypting
+     * MAC should be processed on decrypting separately from plain text
+     */
+    block_size = EVP_CIPHER_CTX_get_block_size(ctx);
+
+    if (block_size == 0) {
+        (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 50, "PKCS12_pbe_crypt_ex"),          ERR_set_error)((35), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    max_out_len = inlen + block_size;
+    if ((EVP_CIPHER_get_flags(EVP_CIPHER_CTX_get0_cipher(ctx))
+            & 0x2000000)
+        != 0) {
+        if (EVP_CIPHER_CTX_ctrl(ctx, 0x16, 0, &mac_len)
+            <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 60, "PKCS12_pbe_crypt_ex"),          ERR_set_error)((35), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            goto err;
+        }
+
+        if (EVP_CIPHER_CTX_is_encrypting(ctx)) {
+            max_out_len += mac_len;
+        } else {
+            if (inlen < mac_len) {
+                (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 68, "PKCS12_pbe_crypt_ex"),          ERR_set_error)((35), (119), nullptr);
+                goto err;
+            }
+            inlen -= mac_len;
+            if (EVP_CIPHER_CTX_ctrl(ctx, 0x11,
+                    (int)mac_len, (unsigned char *)in + inlen)
+                <= 0) {
+                (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 75, "PKCS12_pbe_crypt_ex"),          ERR_set_error)((35), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                goto err;
+            }
+        }
+    }
+
+    if ((out = (unsigned char*)CRYPTO_zalloc(max_out_len, "p12_decr.c", 81)) == nullptr)
+        goto err;
+
+    if (!EVP_CipherUpdate(ctx, out, &i, in, inlen)) {
+        CRYPTO_free(out, "p12_decr.c", 85);
+        out = nullptr;
+        (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 87, "PKCS12_pbe_crypt_ex"),          ERR_set_error)((35), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    outlen = i;
+    if (!EVP_CipherFinal_ex(ctx, out + i, &i)) {
+        CRYPTO_free(out, "p12_decr.c", 93);
+        out = nullptr;
+        (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 95, "PKCS12_pbe_crypt_ex"),          ERR_set_error)(35, 116,
+            passlen == 0 ? "empty password"
+                         : "maybe wrong password");
+        goto err;
+    }
+    outlen += i;
+    if ((EVP_CIPHER_get_flags(EVP_CIPHER_CTX_get0_cipher(ctx))
+            & 0x2000000)
+        != 0) {
+        if (EVP_CIPHER_CTX_is_encrypting(ctx)) {
+            if (EVP_CIPHER_CTX_ctrl(ctx, 0x10,
+                    (int)mac_len, out + outlen)
+                <= 0) {
+                CRYPTO_free(out, "p12_decr.c", 108);
+                out = nullptr;
+                (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 110, "PKCS12_pbe_crypt_ex"),          ERR_set_error)((35), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                goto err;
+            }
+            outlen += mac_len;
+        }
+    }
+    if (datalen)
+        *datalen = outlen;
+    if (data)
+        *data = out;
+err:
+    EVP_CIPHER_CTX_free(ctx);
+    return out;
+}
+
+extern "C" unsigned char *PKCS12_pbe_crypt(const X509_ALGOR *algor,
+    const char *pass, int passlen,
+    const unsigned char *in, int inlen,
+    unsigned char **data, int *datalen, int en_de)
+{
+    return PKCS12_pbe_crypt_ex(algor, pass, passlen, in, inlen, data, datalen,
+        en_de, nullptr, nullptr);
+}
+
+/*
+ * Decrypt an OCTET STRING and decode ASN1 structure if zbuf set zero buffer
+ * after use.
+ */
+
+extern "C" void *PKCS12_item_decrypt_d2i_ex(const X509_ALGOR *algor, const ASN1_ITEM *it,
+    const char *pass, int passlen,
+    const ASN1_OCTET_STRING *oct, int zbuf,
+    OSSL_LIB_CTX *libctx,
+    const char *propq)
+{
+    unsigned char *out = nullptr;
+    const unsigned char *p;
+    void *ret;
+    int outlen = 0;
+
+    if (oct == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 151, "PKCS12_item_decrypt_d2i_ex"),          ERR_set_error)((35), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+
+    if (!PKCS12_pbe_crypt_ex(algor, pass, passlen, oct->data, oct->length,
+            &out, &outlen, 0, libctx, propq))
+        return nullptr;
+    p = out;
+    do { BIO *trc_out = nullptr; if (0)
+    {
+        BIO_printf(trc_out, "\n");
+        BIO_dump(trc_out, out, outlen);
+        BIO_printf(trc_out, "\n");
+    }
+    } while (0);
+    ret = ASN1_item_d2i(nullptr, &p, outlen, it);
+    if (zbuf)
+        OPENSSL_cleanse(out, outlen);
+    if (!ret)
+        (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 170, "PKCS12_item_decrypt_d2i_ex"),          ERR_set_error)((35), (101), nullptr);
+    CRYPTO_free(out, "p12_decr.c", 171);
+    return ret;
+}
+
+extern "C" void *PKCS12_item_decrypt_d2i(const X509_ALGOR *algor, const ASN1_ITEM *it,
+    const char *pass, int passlen,
+    const ASN1_OCTET_STRING *oct, int zbuf)
+{
+    return PKCS12_item_decrypt_d2i_ex(algor, it, pass, passlen, oct, zbuf,
+        nullptr, nullptr);
+}
+
+/*
+ * Encode ASN1 structure and encrypt, return OCTET STRING if zbuf set zero
+ * encoding.
+ */
+
+extern "C" ASN1_OCTET_STRING *PKCS12_item_i2d_encrypt_ex(X509_ALGOR *algor,
+    const ASN1_ITEM *it,
+    const char *pass, int passlen,
+    void *obj, int zbuf,
+    OSSL_LIB_CTX *ctx,
+    const char *propq)
+{
+    ASN1_OCTET_STRING *oct = nullptr;
+    unsigned char *in = nullptr;
+    int inlen;
+
+    if ((oct = ASN1_OCTET_STRING_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 200, "PKCS12_item_i2d_encrypt_ex"),          ERR_set_error)((35), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    inlen = ASN1_item_i2d((const ASN1_VALUE*)obj, &in, it);
+    if (!in) {
+        (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 205, "PKCS12_item_i2d_encrypt_ex"),          ERR_set_error)((35), (102), nullptr);
+        goto err;
+    }
+    if (!PKCS12_pbe_crypt_ex(algor, pass, passlen, in, inlen, &oct->data,
+            &oct->length, 1, ctx, propq)) {
+        (ERR_new(),                                                           ERR_set_debug("p12_decr.c", 210, "PKCS12_item_i2d_encrypt_ex"),          ERR_set_error)((35), (103), nullptr);
+        CRYPTO_free(in, "p12_decr.c", 211);
+        goto err;
+    }
+    if (zbuf)
+        OPENSSL_cleanse(in, inlen);
+    CRYPTO_free(in, "p12_decr.c", 216);
+    return oct;
+err:
+    ASN1_OCTET_STRING_free(oct);
+    return nullptr;
+}
+
+extern "C" ASN1_OCTET_STRING *PKCS12_item_i2d_encrypt(X509_ALGOR *algor,
+    const ASN1_ITEM *it,
+    const char *pass, int passlen,
+    void *obj, int zbuf) { return PKCS12_item_i2d_encrypt_ex(algor, it, pass, passlen, obj, zbuf, nullptr, nullptr); }

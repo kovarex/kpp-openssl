@@ -1,0 +1,195 @@
+/*
+ * Copyright 2000-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Free up an ASN1 structure */
+
+extern "C" void ASN1_item_free(ASN1_VALUE *val, const ASN1_ITEM *it)
+{
+    ossl_asn1_item_embed_free(&val, it, 0);
+}
+
+extern "C" void ASN1_item_ex_free(ASN1_VALUE **pval, const ASN1_ITEM *it)
+{
+    ossl_asn1_item_embed_free(pval, it, 0);
+}
+
+extern "C" void ossl_asn1_item_embed_free(ASN1_VALUE **pval, const ASN1_ITEM *it, int embed)
+{
+    const ASN1_TEMPLATE *tt = nullptr, *seqtt;
+    const ASN1_EXTERN_FUNCS *ef;
+    const ASN1_AUX *aux = (const ASN1_AUX*)it->funcs;
+    ASN1_aux_cb *asn1_cb;
+    int i;
+
+    if (pval == nullptr)
+        return;
+    if ((it->itype != 0x0) && *pval == nullptr)
+        return;
+    if (aux && aux->asn1_cb)
+        asn1_cb = aux->asn1_cb;
+    else
+        asn1_cb = nullptr;
+
+    switch (it->itype) {
+    case 0x0:
+        if (it->templates)
+            ossl_asn1_template_free(pval, it->templates);
+        else
+            ossl_asn1_primitive_free(pval, it, embed);
+
+    case 0x5:
+        ossl_asn1_primitive_free(pval, it, embed);
+
+    case 0x2:
+        if (asn1_cb) {
+            i = asn1_cb(2, pval, it, nullptr);
+            if (i == 2)
+                return;
+        }
+        i = ossl_asn1_get_choice_selector(pval, it);
+        if ((i >= 0) && (i < it->tcount)) {
+            ASN1_VALUE **pchval;
+
+            tt = it->templates + i;
+            pchval = ossl_asn1_get_field_ptr(pval, tt);
+            ossl_asn1_template_free(pchval, tt);
+        }
+        if (asn1_cb)
+            asn1_cb(3, pval, it, nullptr);
+        if (embed == 0) {
+            CRYPTO_free(*pval, "tasn_fre.c", 75);
+            *pval = nullptr;
+        }
+
+    case 0x4:
+        ef = (const ASN1_EXTERN_FUNCS*)it->funcs;
+        if (ef && ef->asn1_ex_free)
+            ef->asn1_ex_free(pval, it);
+
+    case 0x6, 0x1:
+        if (ossl_asn1_do_lock(pval, -1, it) != 0) {
+            /* if error or ref-counter > 0 */
+            (void)((embed == 0) ? 0 : (OPENSSL_die("assertion failed: " "embed == 0", "tasn_fre.c", 90), 1));
+            *pval = nullptr;
+            return;
+        }
+        if (asn1_cb) {
+            i = asn1_cb(2, pval, it, nullptr);
+            if (i == 2)
+                return;
+        }
+        ossl_asn1_enc_free(pval, it);
+        /*
+         * If we free up as normal we will invalidate any ANY DEFINED BY
+         * field and we won't be able to determine the type of the field it
+         * defines. So free up in reverse order.
+         */
+        tt = it->templates + it->tcount;
+        for (i = 0; i < it->tcount; i++) {
+            ASN1_VALUE **pseqval;
+
+            tt--;
+            seqtt = ossl_asn1_do_adb(*pval, tt, 0);
+            if (!seqtt)
+                continue;
+            pseqval = ossl_asn1_get_field_ptr(pval, seqtt);
+            ossl_asn1_template_free(pseqval, seqtt);
+        }
+        if (asn1_cb)
+            asn1_cb(3, pval, it, nullptr);
+        if (embed == 0) {
+            CRYPTO_free(*pval, "tasn_fre.c", 119);
+            *pval = nullptr;
+        }
+    }
+}
+
+extern "C" void ossl_asn1_template_free(ASN1_VALUE **pval, const ASN1_TEMPLATE *tt)
+{
+    int embed = tt->flags & (0x1 << 12);
+    ASN1_VALUE *tval;
+    if (embed) {
+        tval = (ASN1_VALUE *)pval;
+        pval = &tval;
+    }
+    if (tt->flags & (0x3 << 1)) {
+        struct stack_st_ASN1_VALUE *sk = (struct stack_st_ASN1_VALUE *)*pval;
+        int i;
+
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_ASN1_VALUE_sk_type(sk)); i++) {
+            ASN1_VALUE *vtmp = ((ASN1_VALUE *)OPENSSL_sk_value(ossl_check_const_ASN1_VALUE_sk_type(sk), (i)));
+
+            ossl_asn1_item_embed_free(&vtmp, (tt->item()), embed);
+        }
+        OPENSSL_sk_free(ossl_check_ASN1_VALUE_sk_type(sk));
+        *pval = nullptr;
+    } else {
+        ossl_asn1_item_embed_free(pval, (tt->item()), embed);
+    }
+}
+
+extern "C" void ossl_asn1_primitive_free(ASN1_VALUE **pval, const ASN1_ITEM *it, int embed)
+{
+    int utype;
+
+    /* Special case: if 'it' is a primitive with a free_func, use that. */
+    if (it) {
+        const ASN1_PRIMITIVE_FUNCS *pf = (const ASN1_PRIMITIVE_FUNCS*)it->funcs;
+
+        if (embed) {
+            if (pf && pf->prim_clear) {
+                pf->prim_clear(pval, it);
+                return;
+            }
+        } else if (pf && pf->prim_free) {
+            pf->prim_free(pval, it);
+            return;
+        }
+    }
+
+    /* Special case: if 'it' is NULL, free contents of ASN1_TYPE */
+    if (!it) {
+        ASN1_TYPE *typ = (ASN1_TYPE *)*pval;
+
+        utype = typ->type;
+        pval = &typ->value.asn1_value;
+        if (*pval == nullptr)
+            return;
+    } else if (it->itype == 0x5) {
+        utype = -1;
+        if (*pval == nullptr)
+            return;
+    } else {
+        utype = it->utype;
+        if ((utype != 1) && *pval == nullptr)
+            return;
+    }
+
+    switch (utype) {
+    case 6:
+        ASN1_OBJECT_free((ASN1_OBJECT *)*pval);
+
+    case 1:
+        if (it)
+            *(ASN1_BOOLEAN *)pval = it->size;
+        else
+            *(ASN1_BOOLEAN *)pval = -1;
+        return;
+
+    case 5:
+
+    case -4:
+        ossl_asn1_primitive_free(pval, nullptr, 0);
+        CRYPTO_free(*pval, "tasn_fre.c", 204);
+
+    default:
+        ossl_asn1_string_embed_free((ASN1_STRING *)*pval, embed);
+    }
+    *pval = nullptr;
+}

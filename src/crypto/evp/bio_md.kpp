@@ -1,0 +1,200 @@
+/*
+ * Copyright 1995-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * BIO_put and BIO_get both add to the digest, BIO_gets returns the digest
+ */
+
+private const BIO_METHOD methods_md = {
+    (8 | 0x0200),
+    (char*)"message digest",
+    bwrite_conv,
+    md_write,
+    bread_conv,
+    md_read,
+    nullptr, /* md_puts, */
+    md_gets,
+    md_ctrl,
+    md_new,
+    md_free,
+    md_callback_ctrl,
+};
+
+extern "C" const BIO_METHOD *BIO_f_md(void)
+{
+    return &methods_md;
+}
+
+private int md_new(BIO *bi)
+{
+    EVP_MD_CTX *ctx;
+
+    ctx = EVP_MD_CTX_new();
+    if (ctx == nullptr)
+        return 0;
+
+    BIO_set_init(bi, 1);
+    BIO_set_data(bi, ctx);
+
+    return 1;
+}
+
+private int md_free(BIO *a)
+{
+    if (a == nullptr)
+        return 0;
+    EVP_MD_CTX_free((EVP_MD_CTX*)BIO_get_data(a));
+    BIO_set_data(a, nullptr);
+    BIO_set_init(a, 0);
+
+    return 1;
+}
+
+private int md_read(BIO *b, char *out, int outl)
+{
+    int ret = 0;
+    EVP_MD_CTX *ctx;
+    BIO *next;
+
+    if (out == nullptr)
+        return 0;
+
+    ctx = (EVP_MD_CTX*)BIO_get_data(b);
+    next = BIO_next(b);
+
+    if ((ctx == nullptr) || (next == nullptr))
+        return 0;
+
+    ret = BIO_read(next, out, outl);
+    if (BIO_get_init(b)) {
+        if (ret > 0) {
+            if (EVP_DigestUpdate(ctx, (unsigned char *)out,
+                    (unsigned int)ret)
+                <= 0)
+                return -1;
+        }
+    }
+    BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+    BIO_copy_next_retry(b);
+    return ret;
+}
+
+private int md_write(BIO *b, const char *in, int inl)
+{
+    int ret = 0;
+    EVP_MD_CTX *ctx;
+    BIO *next;
+
+    if ((in == nullptr) || (inl <= 0))
+        return 0;
+
+    ctx = (EVP_MD_CTX*)BIO_get_data(b);
+    next = BIO_next(b);
+    if ((ctx != nullptr) && (next != nullptr))
+        ret = BIO_write(next, in, inl);
+
+    if (BIO_get_init(b)) {
+        if (ret > 0) {
+            if (!EVP_DigestUpdate(ctx, (const unsigned char *)in,
+                    (unsigned int)ret)) {
+                BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+                return 0;
+            }
+        }
+    }
+    if (next != nullptr) {
+        BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+        BIO_copy_next_retry(b);
+    }
+    return ret;
+}
+
+private long md_ctrl(BIO *b, int cmd, long num, void *ptr)
+{
+    EVP_MD_CTX *ctx, *dctx, **pctx;
+    const EVP_MD **ppmd;
+    EVP_MD *md;
+    long ret = 1;
+    BIO *dbio, *next;
+
+    ctx = (EVP_MD_CTX*)BIO_get_data(b);
+    next = BIO_next(b);
+
+    switch (cmd) {
+    case 1:
+        if (BIO_get_init(b))
+            ret = EVP_DigestInit_ex(ctx, EVP_MD_CTX_get0_md(ctx), nullptr);
+        else
+            ret = 0;
+        if (ret > 0)
+            ret = BIO_ctrl(next, cmd, num, ptr);
+    case 112:
+        if (BIO_get_init(b)) {
+            ppmd = (const EVP_MD**)ptr;
+            *ppmd = EVP_MD_CTX_get0_md(ctx);
+        } else
+            ret = 0;
+    case 120:
+        pctx = (EVP_MD_CTX**)ptr;
+        *pctx = ctx;
+        BIO_set_init(b, 1);
+    case 148:
+        if (BIO_get_init(b))
+            BIO_set_data(b, ptr);
+        else
+            ret = 0;
+    case 101:
+        BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
+        ret = BIO_ctrl(next, cmd, num, ptr);
+        BIO_copy_next_retry(b);
+
+    case 111:
+        md = (EVP_MD*)ptr;
+        ret = EVP_DigestInit_ex(ctx, md, nullptr);
+        if (ret > 0)
+            BIO_set_init(b, 1);
+    case 12:
+        dbio = (BIO*)ptr;
+        dctx = (EVP_MD_CTX*)BIO_get_data(dbio);
+        if (!EVP_MD_CTX_copy_ex(dctx, ctx))
+            return 0;
+        BIO_set_init(b, 1);
+    default:
+        ret = BIO_ctrl(next, cmd, num, ptr);
+    }
+    return ret;
+}
+
+private long md_callback_ctrl(BIO *b, int cmd, BIO_info_cb *fp)
+{
+    BIO *next;
+
+    next = BIO_next(b);
+
+    if (next == nullptr)
+        return 0;
+
+    return BIO_callback_ctrl(next, cmd, fp);
+}
+
+private int md_gets(BIO *bp, char *buf, int size)
+{
+    EVP_MD_CTX *ctx;
+    unsigned int ret;
+
+    ctx = (EVP_MD_CTX*)BIO_get_data(bp);
+
+    if (size < EVP_MD_CTX_get_size_ex(ctx))
+        return 0;
+
+    if (EVP_DigestFinal_ex(ctx, (unsigned char *)buf, &ret) <= 0)
+        return -1;
+
+    return (int)ret;
+}

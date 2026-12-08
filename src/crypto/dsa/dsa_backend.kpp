@@ -1,0 +1,178 @@
+/*
+ * Copyright 2020-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * DSA low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+/*
+ * The intention with the "backend" source file is to offer backend support
+ * for legacy backends (EVP_PKEY_ASN1_METHOD and EVP_PKEY_METHOD) and provider
+ * implementations alike.
+ */
+
+extern "C" int ossl_dsa_key_fromdata(DSA *dsa, const OSSL_PARAM *params,
+               int include_private)
+{
+    const OSSL_PARAM *param_priv_key = nullptr, *param_pub_key;
+    BIGNUM *priv_key = nullptr, *pub_key = nullptr;
+
+    if (dsa == nullptr)
+        return 0;
+
+    if (include_private) {
+        param_priv_key = OSSL_PARAM_locate_const(params, "priv");
+    }
+    param_pub_key = OSSL_PARAM_locate_const(params, "pub");
+
+    /* It's ok if neither half is present */
+    if (param_priv_key == nullptr && param_pub_key == nullptr)
+        return 1;
+
+    if (param_pub_key != nullptr && !OSSL_PARAM_get_BN(param_pub_key, &pub_key))
+        goto err;
+    if (param_priv_key != nullptr && !OSSL_PARAM_get_BN(param_priv_key, &priv_key))
+        goto err;
+
+    if (!DSA_set0_key(dsa, pub_key, priv_key))
+        goto err;
+
+    return 1;
+
+err:
+    BN_clear_free(priv_key);
+    BN_free(pub_key);
+    return 0;
+}
+
+extern "C" int ossl_dsa_is_foreign(const DSA *dsa)
+{
+    if (dsa->engine != nullptr || DSA_get_method((DSA *)dsa) != DSA_OpenSSL())
+        return 1;
+    return 0;
+}
+
+private inline int dsa_bn_dup_check(BIGNUM **out, const BIGNUM *f)
+{
+    if (f != nullptr && (*out = BN_dup(f)) == nullptr)
+        return 0;
+    return 1;
+}
+
+extern "C" DSA *ossl_dsa_dup(const DSA *dsa, int selection)
+{
+    DSA *dupkey = nullptr;
+
+    /* Do not try to duplicate foreign DSA keys */
+    if (ossl_dsa_is_foreign(dsa))
+        return nullptr;
+
+    if ((dupkey = ossl_dsa_new(dsa->libctx)) == nullptr)
+        return nullptr;
+
+    if ((selection & 0x04) != 0
+        && !ossl_ffc_params_copy(&dupkey->params, &dsa->params))
+        goto err;
+
+    dupkey->flags = dsa->flags;
+
+    if ((selection & 0x02) != 0
+        && ((selection & 0x04) == 0
+            || !dsa_bn_dup_check(&dupkey->pub_key, dsa->pub_key)))
+        goto err;
+
+    if ((selection & 0x01) != 0
+        && ((selection & 0x04) == 0
+            || !dsa_bn_dup_check(&dupkey->priv_key, dsa->priv_key)))
+        goto err;
+
+    if (!CRYPTO_dup_ex_data(7,
+            &dupkey->ex_data, &dsa->ex_data))
+        goto err;
+
+    return dupkey;
+
+err:
+    DSA_free(dupkey);
+    return nullptr;
+}
+
+extern "C" DSA *ossl_dsa_key_from_pkcs8(const PKCS8_PRIV_KEY_INFO *p8inf,
+               [[maybe_unused]] OSSL_LIB_CTX *libctx, [[maybe_unused]] const char *propq)
+{
+    const unsigned char *p, *pm;
+    int pklen, pmlen;
+    int ptype;
+    const void *pval;
+    const ASN1_STRING *pstr;
+    const X509_ALGOR *palg;
+    ASN1_INTEGER *privkey = nullptr;
+    const BIGNUM *dsa_p, *dsa_g;
+    BIGNUM *dsa_pubkey = nullptr, *dsa_privkey = nullptr;
+    BN_CTX *ctx = nullptr;
+
+    DSA *dsa = nullptr;
+
+    if (!PKCS8_pkey_get0(nullptr, &p, &pklen, &palg, p8inf))
+        return nullptr;
+    X509_ALGOR_get0(nullptr, &ptype, &pval, palg);
+
+    if ((privkey = d2i_ASN1_INTEGER(nullptr, &p, pklen)) == nullptr)
+        goto decerr;
+    if (privkey->type == (2 | 0x100) || ptype != 16)
+        goto decerr;
+
+    pstr = (const ASN1_STRING*)pval;
+    pm = pstr->data;
+    pmlen = pstr->length;
+    if ((dsa = d2i_DSAparams(nullptr, &pm, pmlen)) == nullptr)
+        goto decerr;
+    /* We have parameters now set private key */
+    if ((dsa_privkey = BN_secure_new()) == nullptr
+        || !ASN1_INTEGER_to_BN(privkey, dsa_privkey)) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_backend.c", 154, "ossl_dsa_key_from_pkcs8"),          ERR_set_error)((10), (109), nullptr);
+        goto dsaerr;
+    }
+    /* Calculate public key */
+    if ((dsa_pubkey = BN_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_backend.c", 159, "ossl_dsa_key_from_pkcs8"),          ERR_set_error)((10), ((3         | (0x2 << 18L))), nullptr);
+        goto dsaerr;
+    }
+    if ((ctx = BN_CTX_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_backend.c", 163, "ossl_dsa_key_from_pkcs8"),          ERR_set_error)((10), ((3         | (0x2 << 18L))), nullptr);
+        goto dsaerr;
+    }
+
+    dsa_p = DSA_get0_p(dsa);
+    dsa_g = DSA_get0_g(dsa);
+    BN_set_flags(dsa_privkey, 0x04);
+    if (!BN_mod_exp(dsa_pubkey, dsa_g, dsa_privkey, dsa_p, ctx)) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_backend.c", 171, "ossl_dsa_key_from_pkcs8"),          ERR_set_error)((10), (109), nullptr);
+        goto dsaerr;
+    }
+    if (!DSA_set0_key(dsa, dsa_pubkey, dsa_privkey)) {
+        (ERR_new(),                                                           ERR_set_debug("dsa_backend.c", 175, "ossl_dsa_key_from_pkcs8"),          ERR_set_error)((10), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto dsaerr;
+    }
+
+    goto done;
+
+decerr:
+    (ERR_new(),                                                           ERR_set_debug("dsa_backend.c", 182, "ossl_dsa_key_from_pkcs8"),          ERR_set_error)((10), (104), nullptr);
+dsaerr:
+    BN_free(dsa_privkey);
+    BN_free(dsa_pubkey);
+    DSA_free(dsa);
+    dsa = nullptr;
+done:
+    BN_CTX_free(ctx);
+    ASN1_STRING_clear_free(privkey);
+    return dsa;
+}

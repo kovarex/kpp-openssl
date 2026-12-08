@@ -1,0 +1,106 @@
+/*
+ * Copyright 2012-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Multi string module: add table entries from a given section */
+
+private int stbl_module_init(CONF_IMODULE *md, const CONF *cnf)
+{
+    int i;
+    const char *stbl_section;
+    struct stack_st_CONF_VALUE *sktmp;
+    CONF_VALUE *mval;
+
+    stbl_section = CONF_imodule_get_value(md);
+    if ((sktmp = NCONF_get_section(cnf, stbl_section)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("asn_mstbl.c", 29, "stbl_module_init"),          ERR_set_error)((13), (172), nullptr);
+        return 0;
+    }
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(sktmp)); i++) {
+        mval = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(sktmp), (i)));
+        if (!do_tcreate(mval->value, mval->name)) {
+            (ERR_new(),                                                           ERR_set_debug("asn_mstbl.c", 35, "stbl_module_init"),          ERR_set_error)((13), (219), nullptr);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+private void stbl_module_finish([[maybe_unused]] CONF_IMODULE *md) { ASN1_STRING_TABLE_cleanup(); }
+
+extern "C" void ASN1_add_stable_module(void)
+{
+    CONF_module_add("stbl_section", stbl_module_init, stbl_module_finish);
+}
+
+/*
+ * Create an table entry based on a name value pair. format is oid_name =
+ * n1:v1, n2:v2,... where name is "min", "max", "mask" or "flags".
+ */
+
+private int do_tcreate(const char *value, const char *name)
+{
+    char *eptr;
+    int nid, i, rv = 0;
+    long tbl_min = -1, tbl_max = -1;
+    unsigned long tbl_mask = 0, tbl_flags = 0;
+    struct stack_st_CONF_VALUE *lst = nullptr;
+    CONF_VALUE *cnf = nullptr;
+    nid = OBJ_sn2nid(name);
+    if (nid == 0)
+        nid = OBJ_ln2nid(name);
+    if (nid == 0)
+        goto err;
+    lst = X509V3_parse_list(value);
+    if (!lst)
+        goto err;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(lst)); i++) {
+        cnf = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(lst), (i)));
+        if (cnf->value == nullptr)
+            goto err;
+        if (strcmp(cnf->name, "min") == 0) {
+            tbl_min = strtoul(cnf->value, &eptr, 0);
+            if (*eptr)
+                goto err;
+        } else if (strcmp(cnf->name, "max") == 0) {
+            tbl_max = strtoul(cnf->value, &eptr, 0);
+            if (*eptr)
+                goto err;
+        } else if (strcmp(cnf->name, "mask") == 0) {
+            if (!ASN1_str2mask(cnf->value, &tbl_mask) || !tbl_mask)
+                goto err;
+        } else if (strcmp(cnf->name, "flags") == 0) {
+            if (strcmp(cnf->value, "nomask") == 0)
+                tbl_flags = 0x02;
+            else if (strcmp(cnf->value, "none") == 0)
+                tbl_flags = 0x01;
+            else
+                goto err;
+        } else
+            goto err;
+    }
+    rv = 1;
+err:
+    if (rv == 0) {
+        if (cnf)
+            (ERR_new(),                                                           ERR_set_debug("asn_mstbl.c", 102, "do_tcreate"),          ERR_set_error)(13, 218,
+                "field=%s, value=%s", cnf->name,
+                cnf->value != nullptr ? cnf->value
+                                      : value);
+        else
+            (ERR_new(),                                                           ERR_set_debug("asn_mstbl.c", 107, "do_tcreate"),          ERR_set_error)(13, 218,
+                "name=%s, value=%s", name, value);
+    } else {
+        rv = ASN1_STRING_TABLE_add(nid, tbl_min, tbl_max,
+            tbl_mask, tbl_flags);
+        if (!rv)
+            (ERR_new(),                                                           ERR_set_debug("asn_mstbl.c", 113, "do_tcreate"),          ERR_set_error)((13), ((13          | (0x2 << 18L))), nullptr);
+    }
+    OPENSSL_sk_pop_free(ossl_check_CONF_VALUE_sk_type(lst),ossl_check_CONF_VALUE_freefunc_type(X509V3_conf_free));
+    return rv;
+}

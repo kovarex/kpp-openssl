@@ -1,0 +1,364 @@
+/*
+ * Copyright 2001-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Utility functions related to sending OCSP requests and extracting relevant
+ * information from the response.
+ */
+
+/*
+ * Add an OCSP_CERTID to an OCSP request. Return new OCSP_ONEREQ pointer:
+ * useful if we want to add extensions.
+ */
+extern "C" OCSP_ONEREQ *OCSP_request_add0_id(OCSP_REQUEST *req, OCSP_CERTID *cid)
+{
+    OCSP_ONEREQ *one = nullptr;
+
+    if ((one = OCSP_ONEREQ_new()) == nullptr)
+        return nullptr;
+    OCSP_CERTID_free(one->reqCert);
+    one->reqCert = cid;
+    if (req && !OPENSSL_sk_push(ossl_check_OCSP_ONEREQ_sk_type(req->tbsRequest.requestList), ossl_check_OCSP_ONEREQ_type(one))) {
+        one->reqCert = nullptr; /* do not free on error */
+        OCSP_ONEREQ_free(one);
+        return nullptr;
+    }
+    return one;
+}
+
+/* Set requestorName from an X509_NAME structure */
+extern "C" int OCSP_request_set1_name(OCSP_REQUEST *req, const X509_NAME *nm)
+{
+    GENERAL_NAME *gen = GENERAL_NAME_new();
+
+    if (gen == nullptr)
+        return 0;
+    if (!X509_NAME_set(&gen->d.directoryName, nm)) {
+        GENERAL_NAME_free(gen);
+        return 0;
+    }
+    gen->type = 4;
+    GENERAL_NAME_free(req->tbsRequest.requestorName);
+    req->tbsRequest.requestorName = gen;
+    return 1;
+}
+
+/* Add a certificate to an OCSP request */
+extern "C" int OCSP_request_add1_cert(OCSP_REQUEST *req, X509 *cert)
+{
+    if (req->optionalSignature == nullptr
+        && (req->optionalSignature = OCSP_SIGNATURE_new()) == nullptr)
+        return 0;
+    if (cert == nullptr)
+        return 1;
+    return ossl_x509_add_cert_new(&req->optionalSignature->certs, cert,
+        0x1);
+}
+
+/*
+ * Sign an OCSP request set the requestorName to the subject name of an
+ * optional signers certificate and include one or more optional certificates
+ * in the request. Behaves like PKCS7_sign().
+ */
+extern "C" int OCSP_request_sign(OCSP_REQUEST *req,
+               X509 *signer,
+               EVP_PKEY *key,
+               const EVP_MD *dgst,
+               struct stack_st_X509 *certs, unsigned long flags)
+{
+    if (!OCSP_request_set1_name(req, X509_get_subject_name(signer)))
+        goto err;
+
+    if ((req->optionalSignature = OCSP_SIGNATURE_new()) == nullptr)
+        goto err;
+    if (key != nullptr) {
+        if (!X509_check_private_key(signer, key)) {
+            (ERR_new(),                                                           ERR_set_debug("ocsp_cl.c", 93, "OCSP_request_sign"),          ERR_set_error)((39), (110), nullptr);
+            goto err;
+        }
+        if (!ASN1_item_sign_ex((OCSP_REQINFO_it()), &(req)->optionalSignature->signatureAlgorithm, nullptr, (req)->optionalSignature->signature, &(req)->tbsRequest, nullptr, key, dgst, signer->libctx, signer->propq))
+            goto err;
+    }
+
+    if ((flags & 0x1) == 0) {
+        if (!OCSP_request_add1_cert(req, signer)
+            || !X509_add_certs(req->optionalSignature->certs, certs,
+                0x1))
+            goto err;
+    }
+
+    return 1;
+err:
+    OCSP_SIGNATURE_free(req->optionalSignature);
+    req->optionalSignature = nullptr;
+    return 0;
+}
+
+/* Get response status */
+extern "C" int OCSP_response_status(OCSP_RESPONSE *resp)
+{
+    return ASN1_ENUMERATED_get(resp->responseStatus);
+}
+
+/*
+ * Extract basic response from OCSP_RESPONSE or NULL if no basic response
+ * present.
+ */
+extern "C" OCSP_BASICRESP *OCSP_response_get1_basic(OCSP_RESPONSE *resp)
+{
+    OCSP_RESPBYTES *rb = resp->responseBytes;
+
+    if (rb == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_cl.c", 130, "OCSP_response_get1_basic"),          ERR_set_error)((39), (108), nullptr);
+        return nullptr;
+    }
+    if (OBJ_obj2nid(rb->responseType) != 365) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_cl.c", 134, "OCSP_response_get1_basic"),          ERR_set_error)((39), (104), nullptr);
+        return nullptr;
+    }
+
+    return (OCSP_BASICRESP*)ASN1_item_unpack(rb->response, (OCSP_BASICRESP_it()));
+}
+
+extern "C" const ASN1_OCTET_STRING *OCSP_resp_get0_signature(const OCSP_BASICRESP *bs)
+{
+    return bs->signature;
+}
+
+extern "C" const X509_ALGOR *OCSP_resp_get0_tbs_sigalg(const OCSP_BASICRESP *bs)
+{
+    return &bs->signatureAlgorithm;
+}
+
+extern "C" const OCSP_RESPDATA *OCSP_resp_get0_respdata(const OCSP_BASICRESP *bs)
+{
+    return &bs->tbsResponseData;
+}
+
+/* Return number of OCSP_SINGLERESP responses present in a basic response */
+
+extern "C" int OCSP_resp_count(OCSP_BASICRESP *bs)
+{
+    if (bs == nullptr)
+        return -1;
+    return OPENSSL_sk_num(ossl_check_const_OCSP_SINGLERESP_sk_type(bs->tbsResponseData.responses));
+}
+
+/* Extract an OCSP_SINGLERESP response with a given index */
+extern "C" OCSP_SINGLERESP *OCSP_resp_get0(OCSP_BASICRESP *bs, int idx)
+{
+    if (bs == nullptr)
+        return nullptr;
+    return ((OCSP_SINGLERESP *)OPENSSL_sk_value(ossl_check_const_OCSP_SINGLERESP_sk_type(bs->tbsResponseData.responses), (idx)));
+}
+
+extern "C" const ASN1_GENERALIZEDTIME *OCSP_resp_get0_produced_at(const OCSP_BASICRESP *bs)
+{
+    return bs->tbsResponseData.producedAt;
+}
+
+extern "C" const struct stack_st_X509 *OCSP_resp_get0_certs(const OCSP_BASICRESP *bs)
+{
+    return bs->certs;
+}
+
+extern "C" int OCSP_resp_get0_id(const OCSP_BASICRESP *bs,
+               const ASN1_OCTET_STRING **pid,
+               const X509_NAME **pname)
+{
+    const OCSP_RESPID *rid = &bs->tbsResponseData.responderId;
+
+    if (rid->type == 0) {
+        *pname = rid->value.byName;
+        *pid = nullptr;
+    } else if (rid->type == 1) {
+        *pid = rid->value.byKey;
+        *pname = nullptr;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" int OCSP_resp_get1_id(const OCSP_BASICRESP *bs,
+               ASN1_OCTET_STRING **pid,
+               X509_NAME **pname)
+{
+    const OCSP_RESPID *rid = &bs->tbsResponseData.responderId;
+
+    if (rid->type == 0) {
+        *pname = X509_NAME_dup(rid->value.byName);
+        *pid = nullptr;
+    } else if (rid->type == 1) {
+        *pid = ASN1_OCTET_STRING_dup(rid->value.byKey);
+        *pname = nullptr;
+    } else {
+        return 0;
+    }
+    if (*pname == nullptr && *pid == nullptr)
+        return 0;
+    return 1;
+}
+
+/* Look single response matching a given certificate ID */
+extern "C" int OCSP_resp_find(OCSP_BASICRESP *bs, OCSP_CERTID *id, int last)
+{
+    int i;
+    struct stack_st_OCSP_SINGLERESP *sresp;
+    OCSP_SINGLERESP *single;
+
+    if (bs == nullptr)
+        return -1;
+    if (last < 0)
+        last = 0;
+    else
+        last++;
+    sresp = bs->tbsResponseData.responses;
+    for (i = last; i < OPENSSL_sk_num(ossl_check_const_OCSP_SINGLERESP_sk_type(sresp)); i++) {
+        single = ((OCSP_SINGLERESP *)OPENSSL_sk_value(ossl_check_const_OCSP_SINGLERESP_sk_type(sresp), (i)));
+        if (!OCSP_id_cmp(id, single->certId))
+            return i;
+    }
+    return -1;
+}
+
+/*
+ * Extract status information from an OCSP_SINGLERESP structure. Note: the
+ * revtime and reason values are only set if the certificate status is
+ * revoked. Returns numerical value of status.
+ */
+extern "C" int OCSP_single_get0_status(OCSP_SINGLERESP *single, int *reason,
+               ASN1_GENERALIZEDTIME **revtime,
+               ASN1_GENERALIZEDTIME **thisupd,
+               ASN1_GENERALIZEDTIME **nextupd)
+{
+    int ret;
+    OCSP_CERTSTATUS *cst;
+
+    if (single == nullptr)
+        return -1;
+    cst = single->certStatus;
+    ret = cst->type;
+    if (ret == 1) {
+        OCSP_REVOKEDINFO *rev = cst->value.revoked;
+
+        if (revtime)
+            *revtime = rev->revocationTime;
+        if (reason) {
+            if (rev->revocationReason)
+                *reason = ASN1_ENUMERATED_get(rev->revocationReason);
+            else
+                *reason = -1;
+        }
+    }
+    if (thisupd != nullptr)
+        *thisupd = single->thisUpdate;
+    if (nextupd != nullptr)
+        *nextupd = single->nextUpdate;
+    return ret;
+}
+
+/*
+ * This function combines the previous ones: look up a certificate ID and if
+ * found extract status information. Return 0 is successful.
+ */
+extern "C" int OCSP_resp_find_status(OCSP_BASICRESP *bs, OCSP_CERTID *id, int *status,
+               int *reason,
+               ASN1_GENERALIZEDTIME **revtime,
+               ASN1_GENERALIZEDTIME **thisupd,
+               ASN1_GENERALIZEDTIME **nextupd)
+{
+    int i = OCSP_resp_find(bs, id, -1);
+    OCSP_SINGLERESP *single;
+
+    /* Maybe check for multiple responses and give an error? */
+    if (i < 0)
+        return 0;
+    single = OCSP_resp_get0(bs, i);
+    i = OCSP_single_get0_status(single, reason, revtime, thisupd, nextupd);
+    if (status != nullptr)
+        *status = i;
+    return 1;
+}
+
+/*
+ * Check validity of thisUpdate and nextUpdate fields. It is possible that
+ * the request will take a few seconds to process and/or the time won't be
+ * totally accurate. Therefore to avoid rejecting otherwise valid time we
+ * allow the times to be within 'nsec' of the current time. Also to avoid
+ * accepting very old responses without a nextUpdate field an optional maxage
+ * parameter specifies the maximum age the thisUpdate field can be.
+ */
+extern "C" int OCSP_check_validity(ASN1_GENERALIZEDTIME *thisupd,
+               ASN1_GENERALIZEDTIME *nextupd, long nsec, long maxsec)
+{
+    int ret = 1, cmp;
+    time_t t_now, t_tmp;
+
+    time(&t_now);
+    /* Check thisUpdate is valid and not more than nsec in the future */
+    if (!ASN1_GENERALIZEDTIME_check(thisupd)) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_cl.c", 319, "OCSP_check_validity"),          ERR_set_error)((39), (123), nullptr);
+        ret = 0;
+    } else {
+        t_tmp = t_now + nsec;
+        cmp = X509_cmp_time(thisupd, &t_tmp);
+        if (cmp == 0) {
+            (ERR_new(),                                                           ERR_set_debug("ocsp_cl.c", 325, "OCSP_check_validity"),          ERR_set_error)((39), (123), nullptr);
+            ret = 0;
+        } else if (cmp > 0) {
+            (ERR_new(),                                                           ERR_set_debug("ocsp_cl.c", 328, "OCSP_check_validity"),          ERR_set_error)((39), (126), nullptr);
+            ret = 0;
+        }
+
+        /*
+         * If maxsec specified check thisUpdate is not more than maxsec in
+         * the past. Skip this check if thisUpdate could not be compared above.
+         */
+        if (cmp != 0 && maxsec >= 0) {
+            t_tmp = t_now - maxsec;
+            if (X509_cmp_time(thisupd, &t_tmp) < 0) {
+                (ERR_new(),                                                           ERR_set_debug("ocsp_cl.c", 339, "OCSP_check_validity"),          ERR_set_error)((39), (127), nullptr);
+                ret = 0;
+            }
+        }
+    }
+
+    if (nextupd == nullptr)
+        return ret;
+
+    /* Check nextUpdate is valid and not more than nsec in the past */
+    if (!ASN1_GENERALIZEDTIME_check(nextupd)) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_cl.c", 350, "OCSP_check_validity"),          ERR_set_error)((39), (122), nullptr);
+        ret = 0;
+    } else {
+        t_tmp = t_now - nsec;
+        cmp = X509_cmp_time(nextupd, &t_tmp);
+        if (cmp == 0) {
+            (ERR_new(),                                                           ERR_set_debug("ocsp_cl.c", 356, "OCSP_check_validity"),          ERR_set_error)((39), (122), nullptr);
+            ret = 0;
+        } else if (cmp < 0) {
+            (ERR_new(),                                                           ERR_set_debug("ocsp_cl.c", 359, "OCSP_check_validity"),          ERR_set_error)((39), (125), nullptr);
+            ret = 0;
+        }
+    }
+
+    /* Also don't allow nextUpdate to precede thisUpdate */
+    if (ASN1_STRING_cmp(nextupd, thisupd) < 0) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_cl.c", 366, "OCSP_check_validity"),          ERR_set_error)((39), (124), nullptr);
+        ret = 0;
+    }
+
+    return ret;
+}
+
+extern "C" const OCSP_CERTID *OCSP_SINGLERESP_get0_id(const OCSP_SINGLERESP *single)
+{
+    return single->certId;
+}

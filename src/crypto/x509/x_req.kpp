@@ -1,0 +1,182 @@
+/*
+ * Copyright 1995-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*-
+ * X509_REQ_INFO is handled in an unusual way to get round
+ * invalid encodings. Some broken certificate requests don't
+ * encode the attributes field if it is empty. This is in
+ * violation of PKCS#10 but we need to tolerate it. We do
+ * this by making the attributes field OPTIONAL then using
+ * the callback to initialise it to an empty STACK.
+ *
+ * This means that the field will be correctly encoded unless
+ * we NULL out the field.
+ *
+ * As a result we no longer need the req_kludge field because
+ * the information is now contained in the attributes field:
+ * 1. If it is NULL then it's the invalid omission.
+ * 2. If it is empty it is the correct encoding.
+ * 3. If it is not empty then some attributes are present.
+ *
+ */
+
+private int rinf_cb(int operation, ASN1_VALUE **pval, [[maybe_unused]] const ASN1_ITEM *it,
+    [[maybe_unused]] void *exarg)
+{
+    X509_REQ_INFO *rinf = (X509_REQ_INFO *)*pval;
+
+    if (operation == 1) {
+        rinf->attributes = ((struct stack_st_X509_ATTRIBUTE *)OPENSSL_sk_new_null());
+        if (!rinf->attributes)
+            return 0;
+    }
+    return 1;
+}
+
+private int req_cb(int operation, ASN1_VALUE **pval, [[maybe_unused]] const ASN1_ITEM *it,
+    void *exarg)
+{
+    X509_REQ *ret = (X509_REQ *)*pval;
+
+    switch (operation) {
+    case 4:
+        ASN1_OCTET_STRING_free(ret->distinguishing_id);
+        /* fall through */
+        fallthrough;
+    case 1:
+        ret->distinguishing_id = nullptr;
+
+    case 3:
+        ASN1_OCTET_STRING_free(ret->distinguishing_id);
+        CRYPTO_free(ret->propq, "x_req.c", 63);
+    case 15: {
+        X509_REQ *old = (X509_REQ*)exarg;
+
+        if (!ossl_x509_req_set0_libctx(ret, old->libctx, old->propq))
+            return 0;
+        if (old->req_info.pubkey != nullptr) {
+            EVP_PKEY *pkey = X509_PUBKEY_get0(old->req_info.pubkey);
+
+            if (pkey != nullptr) {
+                pkey = EVP_PKEY_dup(pkey);
+                if (pkey == nullptr) {
+                    (ERR_new(),                                                           ERR_set_debug("x_req.c", 76, "req_cb"),          ERR_set_error)((11), ((6         | (0x2 << 18L))), nullptr);
+                    return 0;
+                }
+                if (!X509_PUBKEY_set(&ret->req_info.pubkey, pkey)) {
+                    EVP_PKEY_free(pkey);
+                    (ERR_new(),                                                           ERR_set_debug("x_req.c", 81, "req_cb"),          ERR_set_error)((11), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                    return 0;
+                }
+                EVP_PKEY_free(pkey);
+            }
+        }
+    }
+    case 16: {
+        OSSL_LIB_CTX **libctx = (OSSL_LIB_CTX**)exarg;
+
+        *libctx = ret->libctx;
+    }
+    case 17: {
+        const char **propq = (const char**)exarg;
+
+        *propq = ret->propq;
+    }
+    }
+
+    return 1;
+}
+
+private const ASN1_AUX X509_REQ_INFO_aux = { nullptr, 2, 0, 0, rinf_cb, (int)(offsetof(X509_REQ_INFO, enc)), nullptr }; private const ASN1_TEMPLATE X509_REQ_INFO_seq_tt[] = {
+    { (0), (0), offsetof(X509_REQ_INFO, version), "version", (ASN1_INTEGER_it) },
+    { (0), (0), offsetof(X509_REQ_INFO, subject), "subject", (X509_NAME_it) },
+    { (0), (0), offsetof(X509_REQ_INFO, pubkey), "pubkey", (X509_PUBKEY_it) },
+    /* This isn't really OPTIONAL but it gets round invalid
+     * encodings
+     */
+    { (((0x1 << 3) | (0x2 << 6)) | ((0x1 << 1) | (0x1))), (0), offsetof(X509_REQ_INFO, attributes), "attributes", (X509_ATTRIBUTE_it) }
+} ; extern "C" const ASN1_ITEM *X509_REQ_INFO_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, X509_REQ_INFO_seq_tt, sizeof(X509_REQ_INFO_seq_tt) / sizeof(ASN1_TEMPLATE), &X509_REQ_INFO_aux, sizeof(X509_REQ_INFO), "X509_REQ_INFO" } ; return &local_it; }
+
+extern "C" X509_REQ_INFO *d2i_X509_REQ_INFO(X509_REQ_INFO **a, const unsigned char **in, long len)
+{
+  return (X509_REQ_INFO *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (X509_REQ_INFO_it()));
+}
+
+extern "C" int i2d_X509_REQ_INFO(const X509_REQ_INFO *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (X509_REQ_INFO_it()));
+}
+
+extern "C" X509_REQ_INFO *X509_REQ_INFO_new(void) { return (X509_REQ_INFO *)ASN1_item_new((X509_REQ_INFO_it())); }
+extern "C" void X509_REQ_INFO_free(X509_REQ_INFO *a) { ASN1_item_free((ASN1_VALUE *)a, (X509_REQ_INFO_it())); }
+
+private const ASN1_AUX X509_REQ_aux = { nullptr, 1, (int)(offsetof(X509_REQ, references)), (int)(offsetof(X509_REQ, lock)), req_cb, 0, nullptr }; private const ASN1_TEMPLATE X509_REQ_seq_tt[] = {
+    { ((0x1 << 12)), (0), offsetof(X509_REQ, req_info), "req_info", (X509_REQ_INFO_it) },
+    { ((0x1 << 12)), (0), offsetof(X509_REQ, sig_alg), "sig_alg", (X509_ALGOR_it) },
+    { (0), (0), offsetof(X509_REQ, signature), "signature", (ASN1_BIT_STRING_it) }
+} ; extern "C" const ASN1_ITEM *X509_REQ_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, X509_REQ_seq_tt, sizeof(X509_REQ_seq_tt) / sizeof(ASN1_TEMPLATE), &X509_REQ_aux, sizeof(X509_REQ), "X509_REQ" } ; return &local_it; }
+
+extern "C" X509_REQ *d2i_X509_REQ(X509_REQ **a, const unsigned char **in, long len)
+{
+  return (X509_REQ *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (X509_REQ_it()));
+}
+
+extern "C" int i2d_X509_REQ(const X509_REQ *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (X509_REQ_it()));
+}
+
+extern "C" X509_REQ *X509_REQ_new(void) { return (X509_REQ *)ASN1_item_new((X509_REQ_it())); }
+extern "C" void X509_REQ_free(X509_REQ *a) { ASN1_item_free((ASN1_VALUE *)a, (X509_REQ_it())); }
+
+extern "C" X509_REQ *X509_REQ_dup(const X509_REQ *x) { return (X509_REQ*)ASN1_item_dup((X509_REQ_it()), x); }
+
+extern "C" void X509_REQ_set0_distinguishing_id(X509_REQ *x, ASN1_OCTET_STRING *d_id)
+{
+    ASN1_OCTET_STRING_free(x->distinguishing_id);
+    x->distinguishing_id = d_id;
+}
+
+extern "C" ASN1_OCTET_STRING *X509_REQ_get0_distinguishing_id(X509_REQ *x)
+{
+    return x->distinguishing_id;
+}
+
+/*
+ * This should only be used if the X509_REQ object was embedded inside another
+ * asn1 object and it needs a libctx to operate.
+ * Use X509_REQ_new_ex() instead if possible.
+ */
+extern "C" int ossl_x509_req_set0_libctx(X509_REQ *x, OSSL_LIB_CTX *libctx,
+               const char *propq)
+{
+    if (x != nullptr) {
+        x->libctx = libctx;
+        CRYPTO_free(x->propq, "x_req.c", 146);
+        x->propq = nullptr;
+        if (propq != nullptr) {
+            x->propq = CRYPTO_strdup(propq, "x_req.c", 149);
+            if (x->propq == nullptr)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+extern "C" X509_REQ *X509_REQ_new_ex(OSSL_LIB_CTX *libctx, const char *propq)
+{
+    X509_REQ *req = nullptr;
+
+    req = (X509_REQ *)ASN1_item_new((X509_REQ_it()));
+    if (!ossl_x509_req_set0_libctx(req, libctx, propq)) {
+        X509_REQ_free(req);
+        req = nullptr;
+    }
+    return req;
+}

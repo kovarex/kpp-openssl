@@ -1,0 +1,223 @@
+/*
+ * Copyright 2006-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Camellia low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+/* Camellia subkey Structure */
+private typedef struct {
+    CAMELLIA_KEY ks;
+    block128_f block;
+
+    union {
+        cbc128_f cbc;
+        ctr128_f ctr;
+    } stream;
+} EVP_CAMELLIA_KEY;
+
+/* Attribute operation for Camellia */
+
+/* The subkey for Camellia is generated. */
+private int camellia_init_key(EVP_CIPHER_CTX *ctx, const unsigned char *key,
+    [[maybe_unused]] const unsigned char *iv, int enc)
+{
+    int ret, mode;
+    EVP_CAMELLIA_KEY *dat = ((EVP_CAMELLIA_KEY *)EVP_CIPHER_CTX_get_cipher_data(ctx));
+
+    ret = Camellia_set_key(key, EVP_CIPHER_CTX_get_key_length(ctx) * 8,
+        &dat->ks);
+    if (ret < 0) {
+        (ERR_new(),                                                           ERR_set_debug("e_camellia.c", 205, "camellia_init_key"),          ERR_set_error)((6), (157), nullptr);
+        return 0;
+    }
+
+    mode = EVP_CIPHER_get_mode(EVP_CIPHER_CTX_get0_cipher(ctx));
+    if ((mode == 0x1 || mode == 0x2)
+        && !enc) {
+        dat->block = (block128_f)Camellia_decrypt;
+        dat->stream.cbc = mode == 0x2 ? (cbc128_f)Camellia_cbc_encrypt : nullptr;
+    } else {
+        dat->block = (block128_f)Camellia_encrypt;
+        dat->stream.cbc = mode == 0x2 ? (cbc128_f)Camellia_cbc_encrypt : nullptr;
+    }
+
+    return 1;
+}
+
+private int camellia_cbc_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t len)
+{
+    EVP_CAMELLIA_KEY *dat = ((EVP_CAMELLIA_KEY *)EVP_CIPHER_CTX_get_cipher_data(ctx));
+
+    if (dat->stream.cbc)
+        (*dat->stream.cbc)(in, out, len, &dat->ks, ctx->iv,
+            EVP_CIPHER_CTX_is_encrypting(ctx));
+    else if (EVP_CIPHER_CTX_is_encrypting(ctx))
+        CRYPTO_cbc128_encrypt(in, out, len, &dat->ks, ctx->iv, dat->block);
+    else
+        CRYPTO_cbc128_decrypt(in, out, len, &dat->ks, ctx->iv, dat->block);
+
+    return 1;
+}
+
+private int camellia_ecb_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t len)
+{
+    size_t bl = EVP_CIPHER_CTX_get_block_size(ctx);
+    size_t i;
+    EVP_CAMELLIA_KEY *dat = ((EVP_CAMELLIA_KEY *)EVP_CIPHER_CTX_get_cipher_data(ctx));
+
+    if (len < bl)
+        return 1;
+
+    for (i = 0, len -= bl; i <= len; i += bl)
+        (*dat->block)(in + i, out + i, &dat->ks);
+
+    return 1;
+}
+
+private int camellia_ofb_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t len)
+{
+    EVP_CAMELLIA_KEY *dat = ((EVP_CAMELLIA_KEY *)EVP_CIPHER_CTX_get_cipher_data(ctx));
+
+    int num = EVP_CIPHER_CTX_get_num(ctx);
+    CRYPTO_ofb128_encrypt(in, out, len, &dat->ks, ctx->iv, &num, dat->block);
+    EVP_CIPHER_CTX_set_num(ctx, num);
+    return 1;
+}
+
+private int camellia_cfb_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t len)
+{
+    EVP_CAMELLIA_KEY *dat = ((EVP_CAMELLIA_KEY *)EVP_CIPHER_CTX_get_cipher_data(ctx));
+
+    int num = EVP_CIPHER_CTX_get_num(ctx);
+    CRYPTO_cfb128_encrypt(in, out, len, &dat->ks, ctx->iv, &num,
+        EVP_CIPHER_CTX_is_encrypting(ctx), dat->block);
+    EVP_CIPHER_CTX_set_num(ctx, num);
+    return 1;
+}
+
+private int camellia_cfb8_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t len)
+{
+    EVP_CAMELLIA_KEY *dat = ((EVP_CAMELLIA_KEY *)EVP_CIPHER_CTX_get_cipher_data(ctx));
+
+    int num = EVP_CIPHER_CTX_get_num(ctx);
+    CRYPTO_cfb128_8_encrypt(in, out, len, &dat->ks, ctx->iv, &num,
+        EVP_CIPHER_CTX_is_encrypting(ctx), dat->block);
+    EVP_CIPHER_CTX_set_num(ctx, num);
+    return 1;
+}
+
+private int camellia_cfb1_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t len)
+{
+    EVP_CAMELLIA_KEY *dat = ((EVP_CAMELLIA_KEY *)EVP_CIPHER_CTX_get_cipher_data(ctx));
+
+    if (EVP_CIPHER_CTX_test_flags(ctx, 0x2000)) {
+        int num = EVP_CIPHER_CTX_get_num(ctx);
+        CRYPTO_cfb128_1_encrypt(in, out, len, &dat->ks, ctx->iv, &num,
+            EVP_CIPHER_CTX_is_encrypting(ctx),
+            dat->block);
+        EVP_CIPHER_CTX_set_num(ctx, num);
+        return 1;
+    }
+
+    while (len >= ((size_t)1 << (sizeof(size_t) * 8 - 4))) {
+        int num = EVP_CIPHER_CTX_get_num(ctx);
+        CRYPTO_cfb128_1_encrypt(in, out, ((size_t)1 << (sizeof(size_t) * 8 - 4)) * 8, &dat->ks,
+            ctx->iv, &num,
+            EVP_CIPHER_CTX_is_encrypting(ctx),
+            dat->block);
+        EVP_CIPHER_CTX_set_num(ctx, num);
+        len -= ((size_t)1 << (sizeof(size_t) * 8 - 4));
+        out += ((size_t)1 << (sizeof(size_t) * 8 - 4));
+        in += ((size_t)1 << (sizeof(size_t) * 8 - 4));
+    }
+    if (len) {
+        int num = EVP_CIPHER_CTX_get_num(ctx);
+        CRYPTO_cfb128_1_encrypt(in, out, len * 8, &dat->ks,
+            ctx->iv, &num,
+            EVP_CIPHER_CTX_is_encrypting(ctx),
+            dat->block);
+        EVP_CIPHER_CTX_set_num(ctx, num);
+    }
+
+    return 1;
+}
+
+private int camellia_ctr_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
+    const unsigned char *in, size_t len)
+{
+    int snum = EVP_CIPHER_CTX_get_num(ctx);
+    unsigned int num;
+    EVP_CAMELLIA_KEY *dat = ((EVP_CAMELLIA_KEY *)EVP_CIPHER_CTX_get_cipher_data(ctx));
+
+    if (snum < 0)
+        return 0;
+    num = snum;
+    if (dat->stream.ctr)
+        CRYPTO_ctr128_encrypt_ctr32(in, out, len, &dat->ks, ctx->iv,
+            EVP_CIPHER_CTX_buf_noconst(ctx),
+            &num,
+            dat->stream.ctr);
+    else
+        CRYPTO_ctr128_encrypt(in, out, len, &dat->ks, ctx->iv,
+            EVP_CIPHER_CTX_buf_noconst(ctx), &num,
+            dat->block);
+    EVP_CIPHER_CTX_set_num(ctx, num);
+    return 1;
+}
+
+private const EVP_CIPHER camellia_128_cbc = { 751, 16, 128 / 8, 16, 0 | 0 | 0x2, 1, camellia_init_key, camellia_cbc_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_128_cbc(void) { return &camellia_128_cbc; }
+private const EVP_CIPHER camellia_128_ecb = { 754, 16, 128 / 8, 0, 0 | 0 | 0x1, 1, camellia_init_key, camellia_ecb_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_128_ecb(void) { return &camellia_128_ecb; }
+private const EVP_CIPHER camellia_128_ofb = { 766, 1, 128 / 8, 16, 0 | 0 | 0x4, 1, camellia_init_key, camellia_ofb_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_128_ofb(void) { return &camellia_128_ofb; }
+private const EVP_CIPHER camellia_128_cfb = { 757, 1, 128 / 8, 16, 0 | 0 | 0x3, 1, camellia_init_key, camellia_cfb_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_128_cfb128(void) { return &camellia_128_cfb; }
+private const EVP_CIPHER camellia_128_cfb1 = { 760, 1, 128 / 8, 16, 0 | 0x3, 1, camellia_init_key, camellia_cfb1_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_128_cfb1(void) { return &camellia_128_cfb1; }
+private const EVP_CIPHER camellia_128_cfb8 = { 763, 1, 128 / 8, 16, 0 | 0x3, 1, camellia_init_key, camellia_cfb8_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_128_cfb8(void) { return &camellia_128_cfb8; }
+private const EVP_CIPHER camellia_128_ctr = { 963, 1, 128 / 8, 16, 0 | 0x5, 1, camellia_init_key, camellia_ctr_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_128_ctr(void) { return &camellia_128_ctr; }
+private const EVP_CIPHER camellia_192_cbc = { 752, 16, 192 / 8, 16, 0 | 0 | 0x2, 1, camellia_init_key, camellia_cbc_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_192_cbc(void) { return &camellia_192_cbc; }
+private const EVP_CIPHER camellia_192_ecb = { 755, 16, 192 / 8, 0, 0 | 0 | 0x1, 1, camellia_init_key, camellia_ecb_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_192_ecb(void) { return &camellia_192_ecb; }
+private const EVP_CIPHER camellia_192_ofb = { 767, 1, 192 / 8, 16, 0 | 0 | 0x4, 1, camellia_init_key, camellia_ofb_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_192_ofb(void) { return &camellia_192_ofb; }
+private const EVP_CIPHER camellia_192_cfb = { 758, 1, 192 / 8, 16, 0 | 0 | 0x3, 1, camellia_init_key, camellia_cfb_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_192_cfb128(void) { return &camellia_192_cfb; }
+private const EVP_CIPHER camellia_192_cfb1 = { 761, 1, 192 / 8, 16, 0 | 0x3, 1, camellia_init_key, camellia_cfb1_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_192_cfb1(void) { return &camellia_192_cfb1; }
+private const EVP_CIPHER camellia_192_cfb8 = { 764, 1, 192 / 8, 16, 0 | 0x3, 1, camellia_init_key, camellia_cfb8_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_192_cfb8(void) { return &camellia_192_cfb8; }
+private const EVP_CIPHER camellia_192_ctr = { 967, 1, 192 / 8, 16, 0 | 0x5, 1, camellia_init_key, camellia_ctr_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_192_ctr(void) { return &camellia_192_ctr; }
+private const EVP_CIPHER camellia_256_cbc = { 753, 16, 256 / 8, 16, 0 | 0 | 0x2, 1, camellia_init_key, camellia_cbc_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_256_cbc(void) { return &camellia_256_cbc; }
+private const EVP_CIPHER camellia_256_ecb = { 756, 16, 256 / 8, 0, 0 | 0 | 0x1, 1, camellia_init_key, camellia_ecb_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_256_ecb(void) { return &camellia_256_ecb; }
+private const EVP_CIPHER camellia_256_ofb = { 768, 1, 256 / 8, 16, 0 | 0 | 0x4, 1, camellia_init_key, camellia_ofb_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_256_ofb(void) { return &camellia_256_ofb; }
+private const EVP_CIPHER camellia_256_cfb = { 759, 1, 256 / 8, 16, 0 | 0 | 0x3, 1, camellia_init_key, camellia_cfb_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_256_cfb128(void) { return &camellia_256_cfb; }
+private const EVP_CIPHER camellia_256_cfb1 = { 762, 1, 256 / 8, 16, 0 | 0x3, 1, camellia_init_key, camellia_cfb1_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_256_cfb1(void) { return &camellia_256_cfb1; }
+private const EVP_CIPHER camellia_256_cfb8 = { 765, 1, 256 / 8, 16, 0 | 0x3, 1, camellia_init_key, camellia_cfb8_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_256_cfb8(void) { return &camellia_256_cfb8; }
+private const EVP_CIPHER camellia_256_ctr = { 971, 1, 256 / 8, 16, 0 | 0x5, 1, camellia_init_key, camellia_ctr_cipher, nullptr, sizeof(EVP_CAMELLIA_KEY), nullptr, nullptr, nullptr, nullptr };
+const EVP_CIPHER *EVP_camellia_256_ctr(void) { return &camellia_256_ctr; }

@@ -1,0 +1,448 @@
+/*
+ * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private struct ml_dsa_gen_ctx {
+    PROV_CTX *provctx;
+    char *propq;
+    uint8_t entropy[32];
+    size_t entropy_len;
+};
+
+extern "C" ML_DSA_KEY *ossl_prov_ml_dsa_new(PROV_CTX *ctx, const char *propq, int evp_type)
+{
+    ML_DSA_KEY *key;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    key = ossl_ml_dsa_key_new(ossl_prov_ctx_get0_libctx((ctx)), propq, evp_type);
+    /*
+     * When decoding, if the key ends up "loaded" into the same provider, these
+     * are the correct config settings, otherwise, new values will be assigned
+     * on import into a different provider.  The "load" API does not pass along
+     * the provider context.
+     */
+    if (key != nullptr) {
+        int flags_set = 0, flags_clr = 0;
+
+        if (ossl_prov_ctx_get_bool_param(
+                ctx, "ml-dsa.retain_seed", 1))
+            flags_set |= (1 << 1);
+        else
+            flags_clr = (1 << 1);
+
+        if (ossl_prov_ctx_get_bool_param(
+                ctx, "ml-dsa.prefer_seed", 1))
+            flags_set |= (1 << 0);
+        else
+            flags_clr |= (1 << 0);
+
+        ossl_ml_dsa_set_prekey(key, flags_set, flags_clr, nullptr, 0, nullptr, 0);
+    }
+    return key;
+}
+
+private void ml_dsa_free_key(void *keydata) { ossl_ml_dsa_key_free((ML_DSA_KEY *)keydata); }
+
+private void *ml_dsa_dup_key(const void *keydata_from, int selection)
+{
+    if (ossl_prov_is_running())
+        return ossl_ml_dsa_key_dup((const ML_DSA_KEY*)keydata_from, selection);
+    return nullptr;
+}
+
+private int ml_dsa_has(const void *keydata, int selection)
+{
+    const ML_DSA_KEY *key = (const ML_DSA_KEY*)keydata;
+
+    if (!ossl_prov_is_running() || key == nullptr)
+        return 0;
+    if ((selection & (0x01 | 0x02)) == 0)
+        return 1; /* the selection is not missing */
+
+    return ossl_ml_dsa_key_has(key, selection);
+}
+
+private int ml_dsa_match(const void *keydata1, const void *keydata2, int selection)
+{
+    const ML_DSA_KEY *key1 = (const ML_DSA_KEY*)keydata1;
+    const ML_DSA_KEY *key2 = (const ML_DSA_KEY*)keydata2;
+
+    if (!ossl_prov_is_running())
+        return 0;
+    if (key1 == nullptr || key2 == nullptr)
+        return 0;
+    return ossl_ml_dsa_key_equal(key1, key2, selection);
+}
+
+private int ml_dsa_validate(const void *key_data, int selection, [[maybe_unused]] int check_type)
+{
+    const ML_DSA_KEY *key = (const ML_DSA_KEY*)key_data;
+
+    if (!ml_dsa_has(key, selection))
+        return 0;
+
+    if ((selection & (0x01 | 0x02)) == (0x01 | 0x02))
+        return ossl_ml_dsa_key_pairwise_check(key);
+    return 1;
+}
+
+/**
+ * @brief Load a ML_DSA key from raw data.
+ *
+ * @param key An ML_DSA key to load into
+ * @param params An array of parameters containing key data.
+ * @param include_private Set to 1 to optionally include the private key data
+ *                        if it exists.
+ * @returns 1 on success, or 0 on failure.
+ */
+private int ml_dsa_key_fromdata(ML_DSA_KEY *key, const OSSL_PARAM *params,
+    int include_private)
+{
+    const OSSL_PARAM *p = nullptr;
+    const ML_DSA_PARAMS *key_params = ossl_ml_dsa_key_params(key);
+    const uint8_t *pk = nullptr, *sk = nullptr, *seed = nullptr;
+    size_t pk_len = 0, sk_len = 0, seed_len = 0;
+
+    p = OSSL_PARAM_locate_const(params, "pub");
+    if (p != nullptr
+        && !OSSL_PARAM_get_octet_string_ptr(p, (const void **)&pk, &pk_len))
+        return 0;
+    if (pk != nullptr && pk_len != key_params->pk_len) {
+        (ERR_new(),                                                           ERR_set_debug("ml_dsa_kmgmt.c", 209, "ml_dsa_key_fromdata"),          ERR_set_error)(57, 105,
+            "Invalid %s public key length", key_params->alg);
+        return 0;
+    }
+
+    /* Private key is optional */
+    if (include_private) {
+        p = OSSL_PARAM_locate_const(params, "seed");
+        if (p != nullptr
+            && !OSSL_PARAM_get_octet_string_ptr(p, (const void **)&seed,
+                &seed_len))
+            return 0;
+        if (seed != nullptr && seed_len != 32) {
+            (ERR_new(),                                                           ERR_set_debug("ml_dsa_kmgmt.c", 222, "ml_dsa_key_fromdata"),          ERR_set_error)((57), (154), nullptr);
+            return 0;
+        }
+        p = OSSL_PARAM_locate_const(params, "priv");
+        if (p != nullptr
+            && !OSSL_PARAM_get_octet_string_ptr(p, (const void **)&sk, &sk_len))
+            return 0;
+        if (sk != nullptr && sk_len != key_params->sk_len) {
+            (ERR_new(),                                                           ERR_set_debug("ml_dsa_kmgmt.c", 230, "ml_dsa_key_fromdata"),          ERR_set_error)(57, 105,
+                "Invalid %s private key length", key_params->alg);
+            return 0;
+        }
+    }
+
+    /* The caller MUST specify at least one of seed, private or public keys. */
+    if (seed_len == 0 && pk_len == 0 && sk_len == 0) {
+        (ERR_new(),                                                           ERR_set_debug("ml_dsa_kmgmt.c", 238, "ml_dsa_key_fromdata"),          ERR_set_error)((57), (128), nullptr);
+        return 0;
+    }
+
+    if (seed_len != 0
+        && (sk_len == 0
+            || (ossl_ml_dsa_key_get_prov_flags(key) & (1 << 0)))) {
+        if (!ossl_ml_dsa_set_prekey(key, 0, 0, seed, seed_len, sk, sk_len))
+            return 0;
+        if (!ossl_ml_dsa_generate_key(key)) {
+            (ERR_new(),                                                           ERR_set_debug("ml_dsa_kmgmt.c", 248, "ml_dsa_key_fromdata"),          ERR_set_error)((57), (121), nullptr);
+            return 0;
+        }
+    } else if (sk_len > 0) {
+        if (!ossl_ml_dsa_sk_decode(key, sk, sk_len))
+            return 0;
+    } else if (pk_len > 0) {
+        if (!ossl_ml_dsa_pk_decode(key, pk, pk_len))
+            return 0;
+    }
+
+    /* Error if the supplied public key does not match the generated key */
+    if (pk_len == 0
+        || seed_len + sk_len == 0
+        || memcmp(ossl_ml_dsa_key_get_pub(key), pk, pk_len) == 0)
+        return 1;
+    (ERR_new(),                                                           ERR_set_debug("ml_dsa_kmgmt.c", 264, "ml_dsa_key_fromdata"),          ERR_set_error)(57, 158,
+        "explicit %s public key does not match private",
+        key_params->alg);
+    ossl_ml_dsa_key_reset(key);
+    return 0;
+}
+
+private int ml_dsa_import(void *keydata, int selection, const OSSL_PARAM *params)
+{
+    ML_DSA_KEY *key = (ML_DSA_KEY*)keydata;
+    int include_priv;
+    int res;
+
+    if (!ossl_prov_is_running() || key == nullptr)
+        return 0;
+
+    if ((selection & (0x01 | 0x02)) == 0)
+        return 0;
+
+    include_priv = ((selection & 0x01) != 0);
+    res = ml_dsa_key_fromdata(key, params, include_priv);
+    return res;
+}
+
+// macro written out at its uses: ML_DSA_IMEXPORTABLE_PARAMETERS
+
+private const OSSL_PARAM ml_dsa_key_types[] = {
+    { (("seed")), (5), ((nullptr)), (0), ((size_t)-1) },          { (("pub")), (5), ((nullptr)), (0), ((size_t)-1) },          { (("priv")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *ml_dsa_imexport_types(int selection)
+{
+    if ((selection & (0x01 | 0x02)) == 0)
+        return nullptr;
+    return ml_dsa_key_types;
+}
+
+private const OSSL_PARAM ml_dsa_params[] = {
+    { (("bits")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("security-bits")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("max-size")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("mandatory-digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("seed")), (5), ((nullptr)), (0), ((size_t)-1) },          { (("pub")), (5), ((nullptr)), (0), ((size_t)-1) },          { (("priv")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *ml_dsa_gettable_params([[maybe_unused]] void *provctx) { return ml_dsa_params; }
+
+private int ml_dsa_get_params(void *keydata, OSSL_PARAM *params)
+{
+    ML_DSA_KEY *key = (ML_DSA_KEY*)keydata;
+    OSSL_PARAM *p;
+    const uint8_t *pub, *priv, *seed;
+
+    if ((p = OSSL_PARAM_locate(params, "bits")) != nullptr
+        && !OSSL_PARAM_set_int(p, 8 * ossl_ml_dsa_key_get_pub_len(key)))
+        return 0;
+    if ((p = OSSL_PARAM_locate(params, "security-bits")) != nullptr
+        && !OSSL_PARAM_set_int(p, ossl_ml_dsa_key_get_collision_strength_bits(key)))
+        return 0;
+    if ((p = OSSL_PARAM_locate(params, "max-size")) != nullptr
+        && !OSSL_PARAM_set_int(p, ossl_ml_dsa_key_get_sig_len(key)))
+        return 0;
+
+    pub = ossl_ml_dsa_key_get_pub(key);
+    priv = ossl_ml_dsa_key_get_priv(key);
+    seed = ossl_ml_dsa_key_get_seed(key);
+
+    if (seed != nullptr
+        && (p = OSSL_PARAM_locate(params, "seed")) != nullptr
+        && !OSSL_PARAM_set_octet_string(p, seed, 32))
+        return 0;
+    if (priv != nullptr
+        && (p = OSSL_PARAM_locate(params, "priv")) != nullptr
+        && !OSSL_PARAM_set_octet_string(p, priv,
+            ossl_ml_dsa_key_get_priv_len(key)))
+        return 0;
+    if (pub != nullptr
+        && (p = OSSL_PARAM_locate(params, "pub")) != nullptr
+        && !OSSL_PARAM_set_octet_string(p, pub,
+            ossl_ml_dsa_key_get_pub_len(key)))
+        return 0;
+    /*
+     * This allows apps to use an empty digest, so that the old API
+     * for digest signing can be used.
+     */
+    p = OSSL_PARAM_locate(params, "mandatory-digest");
+    if (p != nullptr && !OSSL_PARAM_set_utf8_string(p, ""))
+        return 0;
+
+    return 1;
+}
+
+private int ml_dsa_export(void *keydata, int selection,
+    OSSL_CALLBACK *param_cb, void *cbarg)
+{
+    ML_DSA_KEY *key = (ML_DSA_KEY*)keydata;
+    OSSL_PARAM params[4];
+    const uint8_t *buf;
+    int include_private, pnum = 0;
+
+    if (!ossl_prov_is_running() || key == nullptr)
+        return 0;
+
+    if ((selection & (0x01 | 0x02)) == 0)
+        return 0;
+
+    include_private = ((selection & 0x01) != 0);
+
+    /*
+     * Note that if the seed is present, both the seed and the private key are
+     * exported.  The recipient will have a choice.
+     */
+    if (include_private) {
+        if ((buf = ossl_ml_dsa_key_get_seed(key)) != nullptr) {
+            params[pnum++] = OSSL_PARAM_construct_octet_string("seed", (void *)buf, 32);
+        }
+        if ((buf = ossl_ml_dsa_key_get_priv(key)) != nullptr) {
+            params[pnum++] = OSSL_PARAM_construct_octet_string("priv", (void *)buf,
+                ossl_ml_dsa_key_get_priv_len(key));
+        }
+    }
+    if (((selection & 0x02) != 0)
+        && ((buf = ossl_ml_dsa_key_get_pub(key)) != nullptr)) {
+        params[pnum++] = OSSL_PARAM_construct_octet_string("pub", (void *)buf,
+            ossl_ml_dsa_key_get_pub_len(key));
+    }
+    if (pnum == 0)
+        return 0;
+    params[pnum] = OSSL_PARAM_construct_end();
+    return param_cb(params, cbarg);
+}
+
+private void *ml_dsa_load(const void *reference, size_t reference_sz)
+{
+    ML_DSA_KEY *key = nullptr;
+    const ML_DSA_PARAMS *key_params;
+    const uint8_t *sk, *seed;
+
+    if (ossl_prov_is_running() && reference_sz == sizeof(key)) {
+        /* The contents of the reference is the address to our object */
+        key = *(ML_DSA_KEY **)reference;
+        /* We grabbed, so we detach it */
+        *(ML_DSA_KEY **)reference = nullptr;
+        /* All done, if the pubkey is present. */
+        if (key == nullptr || ossl_ml_dsa_key_get_pub(key) != nullptr)
+            return key;
+        /* Handle private prekey inputs. */
+        sk = ossl_ml_dsa_key_get_priv(key);
+        seed = ossl_ml_dsa_key_get_seed(key);
+        if (seed != nullptr
+            && (sk == nullptr || (ossl_ml_dsa_key_get_prov_flags(key) & (1 << 0)))) {
+            if (ossl_ml_dsa_generate_key(key))
+                return key;
+        } else if (sk != nullptr) {
+            if (ossl_ml_dsa_sk_decode(key, sk,
+                    ossl_ml_dsa_key_get_priv_len(key)))
+                return key;
+            key_params = ossl_ml_dsa_key_params(key);
+            (ERR_new(),                                                           ERR_set_debug("ml_dsa_kmgmt.c", 436, "ml_dsa_load"),          ERR_set_error)(57, 158,
+                "error parsing %s private key",
+                key_params->alg);
+        } else {
+            return key;
+        }
+    }
+
+    ossl_ml_dsa_key_free(key);
+    return nullptr;
+}
+
+private void *ml_dsa_gen_init(void *provctx, [[maybe_unused]] int selection,
+    const OSSL_PARAM *params)
+{
+    struct ml_dsa_gen_ctx *gctx = nullptr;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    if ((gctx = (ml_dsa_gen_ctx*)CRYPTO_zalloc(sizeof(*gctx), "ml_dsa_kmgmt.c", 457)) != nullptr) {
+        gctx->provctx = (PROV_CTX*)provctx;
+        if (!ml_dsa_gen_set_params(gctx, params)) {
+            CRYPTO_free(gctx, "ml_dsa_kmgmt.c", 460);
+            gctx = nullptr;
+        }
+    }
+    return gctx;
+}
+
+private void *ml_dsa_gen(void *genctx, int evp_type)
+{
+    struct ml_dsa_gen_ctx *gctx = (ml_dsa_gen_ctx*)genctx;
+    ML_DSA_KEY *key = nullptr;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+    key = ossl_prov_ml_dsa_new(gctx->provctx, gctx->propq, evp_type);
+    if (key == nullptr)
+        return nullptr;
+    if (gctx->entropy_len != 0
+        && !ossl_ml_dsa_set_prekey(key, 0, 0,
+            gctx->entropy, gctx->entropy_len, nullptr, 0))
+        goto err;
+    if (!ossl_ml_dsa_generate_key(key)) {
+        (ERR_new(),                                                           ERR_set_debug("ml_dsa_kmgmt.c", 482, "ml_dsa_gen"),          ERR_set_error)((57), (121), nullptr);
+        goto err;
+    }
+    return key;
+err:
+    ossl_ml_dsa_key_free(key);
+    return nullptr;
+}
+
+private int ml_dsa_gen_set_params(void *genctx, const OSSL_PARAM *params)
+{
+    struct ml_dsa_gen_ctx *gctx = (ml_dsa_gen_ctx*)genctx;
+    const OSSL_PARAM *p;
+
+    if (gctx == nullptr)
+        return 0;
+
+    p = OSSL_PARAM_locate_const(params, "seed");
+    if (p != nullptr) {
+        void *vp = gctx->entropy;
+        size_t len = sizeof(gctx->entropy);
+
+        if (!OSSL_PARAM_get_octet_string(p, &vp, len, &(gctx->entropy_len))) {
+            gctx->entropy_len = 0;
+            return 0;
+        }
+    }
+
+    p = OSSL_PARAM_locate_const(params, "properties");
+    if (p != nullptr) {
+        CRYPTO_free(gctx->propq, "ml_dsa_kmgmt.c", 516);
+        gctx->propq = nullptr;
+        if (!OSSL_PARAM_get_utf8_string(p, &gctx->propq, 0))
+            return 0;
+    }
+    return 1;
+}
+
+private const OSSL_PARAM *ml_dsa_gen_settable_params( [[maybe_unused]] void *genctx,
+     [[maybe_unused]] void *provctx)
+{
+    static OSSL_PARAM settable[] = {
+        { (("properties")), (4), ((nullptr)), (0), ((size_t)-1) },
+        { (("seed")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+    return settable;
+}
+
+private void ml_dsa_gen_cleanup(void *genctx)
+{
+    struct ml_dsa_gen_ctx *gctx = (ml_dsa_gen_ctx*)genctx;
+
+    if (gctx == nullptr)
+        return;
+
+    OPENSSL_cleanse(gctx->entropy, sizeof(gctx->entropy));
+    CRYPTO_free(gctx->propq, "ml_dsa_kmgmt.c", 543);
+    CRYPTO_free(gctx, "ml_dsa_kmgmt.c", 544);
+}
+
+// macro written out at its uses: DISPATCH_LOAD_FN
+
+private void *ml_dsa_44_new_key(void *provctx) { return ossl_prov_ml_dsa_new((PROV_CTX*)provctx, nullptr, 1457); }
+private void *ml_dsa_44_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg) { return ml_dsa_gen(genctx, 1457); }
+extern "C" const OSSL_DISPATCH ossl_ml_dsa_44_keymgmt_functions[] = { { 1, (void (*)(void))ml_dsa_44_new_key }, { 10, (void (*)(void))ml_dsa_free_key }, { 21, (void (*)(void))ml_dsa_has }, { 23, (void (*)(void))ml_dsa_match }, { 40, (void (*)(void))ml_dsa_import }, { 41, (void (*)(void))ml_dsa_imexport_types }, { 42, (void (*)(void))ml_dsa_export }, { 43, (void (*)(void))ml_dsa_imexport_types }, { 8, (OSSL_FUNC)ml_dsa_load }, { 11, (void (*)(void))ml_dsa_get_params }, { 12, (void (*)(void))ml_dsa_gettable_params }, { 22, (void (*)(void))ml_dsa_validate }, { 2, (void (*)(void))ml_dsa_gen_init }, { 6, (void (*)(void))ml_dsa_44_gen }, { 7, (void (*)(void))ml_dsa_gen_cleanup }, { 4, (void (*)(void))ml_dsa_gen_set_params }, { 5, (void (*)(void))ml_dsa_gen_settable_params }, { 44, (void (*)(void))ml_dsa_dup_key }, { 0, nullptr } };
+ private void *ml_dsa_65_new_key(void *provctx) { return ossl_prov_ml_dsa_new((PROV_CTX*)provctx, nullptr, 1458); }
+ private void *ml_dsa_65_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg) { return ml_dsa_gen(genctx, 1458); }
+ extern "C" const OSSL_DISPATCH ossl_ml_dsa_65_keymgmt_functions[] = { { 1, (void (*)(void))ml_dsa_65_new_key }, { 10, (void (*)(void))ml_dsa_free_key }, { 21, (void (*)(void))ml_dsa_has }, { 23, (void (*)(void))ml_dsa_match }, { 40, (void (*)(void))ml_dsa_import }, { 41, (void (*)(void))ml_dsa_imexport_types }, { 42, (void (*)(void))ml_dsa_export }, { 43, (void (*)(void))ml_dsa_imexport_types }, { 8, (OSSL_FUNC)ml_dsa_load }, { 11, (void (*)(void))ml_dsa_get_params }, { 12, (void (*)(void))ml_dsa_gettable_params }, { 22, (void (*)(void))ml_dsa_validate }, { 2, (void (*)(void))ml_dsa_gen_init }, { 6, (void (*)(void))ml_dsa_65_gen }, { 7, (void (*)(void))ml_dsa_gen_cleanup }, { 4, (void (*)(void))ml_dsa_gen_set_params }, { 5, (void (*)(void))ml_dsa_gen_settable_params }, { 44, (void (*)(void))ml_dsa_dup_key }, { 0, nullptr } };
+ private void *ml_dsa_87_new_key(void *provctx) { return ossl_prov_ml_dsa_new((PROV_CTX*)provctx, nullptr, 1459); }
+ private void *ml_dsa_87_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg) { return ml_dsa_gen(genctx, 1459); }
+ extern "C" const OSSL_DISPATCH ossl_ml_dsa_87_keymgmt_functions[] = { { 1, (void (*)(void))ml_dsa_87_new_key }, { 10, (void (*)(void))ml_dsa_free_key }, { 21, (void (*)(void))ml_dsa_has }, { 23, (void (*)(void))ml_dsa_match }, { 40, (void (*)(void))ml_dsa_import }, { 41, (void (*)(void))ml_dsa_imexport_types }, { 42, (void (*)(void))ml_dsa_export }, { 43, (void (*)(void))ml_dsa_imexport_types }, { 8, (OSSL_FUNC)ml_dsa_load }, { 11, (void (*)(void))ml_dsa_get_params }, { 12, (void (*)(void))ml_dsa_gettable_params }, { 22, (void (*)(void))ml_dsa_validate }, { 2, (void (*)(void))ml_dsa_gen_init }, { 6, (void (*)(void))ml_dsa_87_gen }, { 7, (void (*)(void))ml_dsa_gen_cleanup }, { 4, (void (*)(void))ml_dsa_gen_set_params }, { 5, (void (*)(void))ml_dsa_gen_settable_params }, { 44, (void (*)(void))ml_dsa_dup_key }, { 0, nullptr } };

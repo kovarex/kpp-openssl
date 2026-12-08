@@ -1,0 +1,157 @@
+/*
+ * Copyright 1995-2020 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * LIMIT_BEFORE_EXPANSION is the maximum n such that (n+3)/3*4 < 2**31. That
+ * function is applied in several functions in this file and this limit
+ * ensures that the result fits in an int.
+ */
+private const auto LIMIT_BEFORE_EXPANSION = 0x5ffffffc;
+
+extern "C" BUF_MEM *BUF_MEM_new_ex(unsigned long flags)
+{
+    BUF_MEM *ret;
+
+    ret = BUF_MEM_new();
+    if (ret != nullptr)
+        ret->flags = flags;
+    return ret;
+}
+
+extern "C" BUF_MEM *BUF_MEM_new(void)
+{
+    BUF_MEM *ret;
+
+    ret = (BUF_MEM*)CRYPTO_zalloc(sizeof(*ret), "buffer.c", 35);
+    if (ret == nullptr)
+        return nullptr;
+    return ret;
+}
+
+extern "C" void BUF_MEM_free(BUF_MEM *a)
+{
+    if (a == nullptr)
+        return;
+    if (a->data != nullptr) {
+        if (a->flags & 0x01)
+            CRYPTO_secure_clear_free(a->data, a->max, "buffer.c", 47);
+        else
+            CRYPTO_clear_free(a->data, a->max, "buffer.c", 49);
+    }
+    CRYPTO_free(a, "buffer.c", 51);
+}
+
+/* Allocate a block of secure memory; copy over old data if there
+ * was any, and then free it. */
+private char *sec_alloc_realloc(BUF_MEM *str, size_t len)
+{
+    char *ret;
+
+    ret = (char*)CRYPTO_secure_malloc(len, "buffer.c", 60);
+    if (str->data != nullptr) {
+        if (ret != nullptr) {
+            memcpy(ret, str->data, str->length);
+            CRYPTO_secure_clear_free(str->data, str->length, "buffer.c", 64);
+            str->data = nullptr;
+        }
+    }
+    return ret;
+}
+
+extern "C" size_t BUF_MEM_grow(BUF_MEM *str, size_t len)
+{
+    char *ret;
+    size_t n;
+
+    if (str->length >= len) {
+        str->length = len;
+        return len;
+    }
+    if (str->max >= len) {
+        if (str->data != nullptr)
+            memset(&str->data[str->length], 0, len - str->length);
+        str->length = len;
+        return len;
+    }
+    /* This limit is sufficient to ensure (len+3)/3*4 < 2**31 */
+    if (len > LIMIT_BEFORE_EXPANSION) {
+        (ERR_new(),                                                           ERR_set_debug("buffer.c", 88, "BUF_MEM_grow"),          ERR_set_error)((7), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    n = (len + 3) / 3 * 4;
+    if ((str->flags & 0x01))
+        ret = sec_alloc_realloc(str, n);
+    else
+        ret = (char*)CRYPTO_realloc(str->data, n, "buffer.c", 95);
+    if (ret == nullptr) {
+        len = 0;
+    } else {
+        str->data = ret;
+        str->max = n;
+        memset(&str->data[str->length], 0, len - str->length);
+        str->length = len;
+    }
+    return len;
+}
+
+extern "C" size_t BUF_MEM_grow_clean(BUF_MEM *str, size_t len)
+{
+    char *ret;
+    size_t n;
+
+    if (str->length >= len) {
+        if (str->data != nullptr)
+            memset(&str->data[len], 0, str->length - len);
+        str->length = len;
+        return len;
+    }
+    if (str->max >= len) {
+        memset(&str->data[str->length], 0, len - str->length);
+        str->length = len;
+        return len;
+    }
+    /* This limit is sufficient to ensure (len+3)/3*4 < 2**31 */
+    if (len > LIMIT_BEFORE_EXPANSION) {
+        (ERR_new(),                                                           ERR_set_debug("buffer.c", 125, "BUF_MEM_grow_clean"),          ERR_set_error)((7), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    n = (len + 3) / 3 * 4;
+    if ((str->flags & 0x01))
+        ret = sec_alloc_realloc(str, n);
+    else
+        ret = (char*)CRYPTO_clear_realloc(str->data, str->max, n, "buffer.c", 132);
+    if (ret == nullptr) {
+        len = 0;
+    } else {
+        str->data = ret;
+        str->max = n;
+        memset(&str->data[str->length], 0, len - str->length);
+        str->length = len;
+    }
+    return len;
+}
+
+extern "C" void BUF_reverse(unsigned char *out, const unsigned char *in, size_t size)
+{
+    size_t i;
+    if (in) {
+        out += size - 1;
+        for (i = 0; i < size; i++)
+            *out-- = *in++;
+    } else {
+        unsigned char *q;
+        char c;
+        q = out + size - 1;
+        for (i = 0; i < size / 2; i++) {
+            c = *q;
+            *q-- = *out;
+            *out++ = c;
+        }
+    }
+}

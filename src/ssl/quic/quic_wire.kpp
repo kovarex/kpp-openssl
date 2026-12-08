@@ -1,0 +1,1183 @@
+/*
+ * Copyright 2022-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private inline __attribute__((unused)) uint64_t safe_add_uint64_t(uint64_t a, uint64_t b, int *err)
+{
+  uint64_t r;
+  if (!__builtin_add_overflow(a, b, &r))
+    return r;
+  *err |= 1;
+  return a + b;
+}
+
+private inline __attribute__((unused)) uint64_t safe_sub_uint64_t(uint64_t a, uint64_t b, int *err)
+{
+  if (b > a)
+    *err |= 1;
+  return a - b;
+}
+
+private inline __attribute__((unused)) uint64_t safe_mul_uint64_t(uint64_t a, uint64_t b, int *err)
+{
+  uint64_t r;
+  if (!__builtin_mul_overflow(a, b, &r))
+    return r;
+  *err |= 1;
+  return r;
+}
+
+private inline __attribute__((unused)) uint64_t safe_div_uint64_t(uint64_t a, uint64_t b, int *err)
+{
+  if (b != 0)
+    return a / b;
+  *err |= 1;
+  return ((uint64_t) ~(uint64_t)0);
+}
+
+private inline __attribute__((unused)) uint64_t safe_mod_uint64_t(uint64_t a, uint64_t b, int *err)
+{
+  if (b != 0)
+    return a % b;
+  *err |= 1;
+  return 0;
+}
+
+private inline __attribute__((unused)) uint64_t safe_div_round_up_uint64_t(uint64_t a, uint64_t b, int *errp)
+{
+  uint64_t x;
+  int *err, err_local = 0;
+  err = errp != nullptr ? errp : &err_local;
+  if (b > 0 && a > 0)
+  {
+    if (a < ((uint64_t) ~(uint64_t)0) - b)
+      return (a + b - 1) / b;
+    return a / b + (a % b != 0);
+  }
+  if (b == 0)
+  {
+    *err |= 1;
+    return a == 0 ? 0 : ((uint64_t) ~(uint64_t)0);
+  }
+  if (a == 0)
+    return 0;
+  x = safe_mod_uint64_t(a, b, err);
+  return safe_add_uint64_t(safe_div_uint64_t(a, b, err), x != 0, err);
+}
+
+private inline __attribute__((unused)) uint64_t safe_muldiv_uint64_t(uint64_t a, uint64_t b, uint64_t c, int *err)
+{
+  int e2 = 0;
+  uint64_t q, r, x, y;
+  if (c == 0)
+  {
+    *err |= 1;
+    return a == 0 || b == 0 ? 0 : ((uint64_t) ~(uint64_t)0);
+  }
+  x = safe_mul_uint64_t(a, b, &e2);
+  if (!e2)
+    return x / c;
+  x = a / c;
+  y = a % c;
+  q = r = 0;
+  e2 = 0;
+  while (b != 0)
+  {
+    if (b % 2 != 0)
+    {
+      q = safe_add_uint64_t(q, x, &e2);
+      if (r >= c - y)
+      {
+        r -= c - y;
+        q = safe_add_uint64_t(q, 1, &e2);
+      }
+      else
+      {
+        r += y;
+      }
+      if (e2)
+        goto overflow;
+    }
+    b /= 2;
+    if (b == 0)
+      break;
+    x = safe_add_uint64_t(x, x, &e2);
+    if (y >= c - y)
+    {
+      y -= c - y;
+      x = safe_add_uint64_t(x, 1, &e2);
+    }
+    else
+    {
+      y += y;
+    }
+    if (e2)
+      goto overflow;
+  }
+  return q;
+  overflow: *err |= 1;
+  return ((uint64_t) ~(uint64_t)0);
+}
+
+private inline __attribute__((unused)) uint64_t safe_neg_uint64_t(uint64_t a, int *err)
+{
+  if (a == 0)
+    return a;
+  *err |= 1;
+  return 1 + ~a;
+}
+
+private inline __attribute__((unused)) uint64_t safe_abs_uint64_t(uint64_t a, [[maybe_unused]] int *err) { return a; }
+
+extern "C" int ossl_quic_frame_ack_contains_pn(const OSSL_QUIC_FRAME_ACK *ack, QUIC_PN pn)
+{
+    size_t i;
+
+    for (i = 0; i < ack->num_ack_ranges; ++i)
+        if (pn >= ack->ack_ranges[i].start
+            && pn <= ack->ack_ranges[i].end)
+            return 1;
+
+    return 0;
+}
+
+/*
+ * QUIC Wire Format Encoding
+ * =========================
+ */
+
+extern "C" int ossl_quic_wire_encode_padding(WPACKET *pkt, size_t num_bytes)
+{
+    /*
+     * PADDING is frame type zero, which as a variable-length integer is
+     * represented as a single zero byte. As an optimisation, just use memset.
+     */
+    return WPACKET_memset(pkt, 0, num_bytes);
+}
+
+private int encode_frame_hdr(WPACKET *pkt, uint64_t frame_type) { return WPACKET_quic_write_vlint(pkt, frame_type); }
+
+extern "C" int ossl_quic_wire_encode_frame_ping(WPACKET *pkt)
+{
+    return encode_frame_hdr(pkt, 0x01);
+}
+
+extern "C" int ossl_quic_wire_encode_frame_ack(WPACKET *pkt,
+               uint32_t ack_delay_exponent,
+               const OSSL_QUIC_FRAME_ACK *ack)
+{
+    uint64_t frame_type = ack->ecn_present ? 0x03
+                                           : 0x02;
+
+    uint64_t largest_ackd, first_ack_range, ack_delay_enc;
+    uint64_t i, num_ack_ranges = ack->num_ack_ranges;
+    OSSL_TIME delay;
+
+    if (num_ack_ranges == 0)
+        return 0;
+
+    delay = ossl_time_divide(ossl_time_divide(ack->delay_time, ((((uint64_t)1000000000) / 1000) / 1000)),
+        (uint64_t)1 << ack_delay_exponent);
+    ack_delay_enc = ossl_time2ticks(delay);
+
+    largest_ackd = ack->ack_ranges[0].end;
+    first_ack_range = ack->ack_ranges[0].end - ack->ack_ranges[0].start;
+
+    if (!encode_frame_hdr(pkt, frame_type)
+        || !WPACKET_quic_write_vlint(pkt, largest_ackd)
+        || !WPACKET_quic_write_vlint(pkt, ack_delay_enc)
+        || !WPACKET_quic_write_vlint(pkt, num_ack_ranges - 1)
+        || !WPACKET_quic_write_vlint(pkt, first_ack_range))
+        return 0;
+
+    for (i = 1; i < num_ack_ranges; ++i) {
+        uint64_t gap, range_len;
+
+        gap = ack->ack_ranges[i - 1].start - ack->ack_ranges[i].end - 2;
+        range_len = ack->ack_ranges[i].end - ack->ack_ranges[i].start;
+
+        if (!WPACKET_quic_write_vlint(pkt, gap)
+            || !WPACKET_quic_write_vlint(pkt, range_len))
+            return 0;
+    }
+
+    if (ack->ecn_present)
+        if (!WPACKET_quic_write_vlint(pkt, ack->ect0)
+            || !WPACKET_quic_write_vlint(pkt, ack->ect1)
+            || !WPACKET_quic_write_vlint(pkt, ack->ecnce))
+            return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_reset_stream(WPACKET *pkt,
+               const OSSL_QUIC_FRAME_RESET_STREAM *f)
+{
+    if (!encode_frame_hdr(pkt, 0x04)
+        || !WPACKET_quic_write_vlint(pkt, f->stream_id)
+        || !WPACKET_quic_write_vlint(pkt, f->app_error_code)
+        || !WPACKET_quic_write_vlint(pkt, f->final_size))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_stop_sending(WPACKET *pkt,
+               const OSSL_QUIC_FRAME_STOP_SENDING *f)
+{
+    if (!encode_frame_hdr(pkt, 0x05)
+        || !WPACKET_quic_write_vlint(pkt, f->stream_id)
+        || !WPACKET_quic_write_vlint(pkt, f->app_error_code))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_crypto_hdr(WPACKET *pkt,
+               const OSSL_QUIC_FRAME_CRYPTO *f)
+{
+    if (!encode_frame_hdr(pkt, 0x06)
+        || !WPACKET_quic_write_vlint(pkt, f->offset)
+        || !WPACKET_quic_write_vlint(pkt, f->len))
+        return 0;
+
+    return 1;
+}
+
+extern "C" size_t ossl_quic_wire_get_encoded_frame_len_crypto_hdr(const OSSL_QUIC_FRAME_CRYPTO *f)
+{
+    size_t a, b, c;
+
+    a = ossl_quic_vlint_encode_len(0x06);
+    b = ossl_quic_vlint_encode_len(f->offset);
+    c = ossl_quic_vlint_encode_len(f->len);
+    if (a == 0 || b == 0 || c == 0)
+        return 0;
+
+    return a + b + c;
+}
+
+extern "C" void *ossl_quic_wire_encode_frame_crypto(WPACKET *pkt,
+    const OSSL_QUIC_FRAME_CRYPTO *f)
+{
+    unsigned char *p = nullptr;
+
+    if (!ossl_quic_wire_encode_frame_crypto_hdr(pkt, f)
+        || f->len > SIZE_MAX /* sizeof(uint64_t) > sizeof(size_t)? */
+        || !WPACKET_allocate_bytes(pkt, (size_t)f->len, &p))
+        return nullptr;
+
+    if (f->data != nullptr)
+        memcpy(p, f->data, (size_t)f->len);
+
+    return p;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_new_token(WPACKET *pkt,
+               const unsigned char *token,
+               size_t token_len)
+{
+    if (!encode_frame_hdr(pkt, 0x07)
+        || !WPACKET_quic_write_vlint(pkt, token_len)
+        || !WPACKET_memcpy(pkt, token, token_len))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_stream_hdr(WPACKET *pkt,
+               const OSSL_QUIC_FRAME_STREAM *f)
+{
+    uint64_t frame_type = 0x08;
+
+    if (f->offset != 0)
+        frame_type |= 0x04;
+    if (f->has_explicit_len)
+        frame_type |= 0x02;
+    if (f->is_fin)
+        frame_type |= 0x01;
+
+    if (!encode_frame_hdr(pkt, frame_type)
+        || !WPACKET_quic_write_vlint(pkt, f->stream_id))
+        return 0;
+
+    if (f->offset != 0 && !WPACKET_quic_write_vlint(pkt, f->offset))
+        return 0;
+
+    if (f->has_explicit_len && !WPACKET_quic_write_vlint(pkt, f->len))
+        return 0;
+
+    return 1;
+}
+
+extern "C" size_t ossl_quic_wire_get_encoded_frame_len_stream_hdr(const OSSL_QUIC_FRAME_STREAM *f)
+{
+    size_t a, b, c, d;
+
+    a = ossl_quic_vlint_encode_len(0x08);
+    b = ossl_quic_vlint_encode_len(f->stream_id);
+    if (a == 0 || b == 0)
+        return 0;
+
+    if (f->offset > 0) {
+        c = ossl_quic_vlint_encode_len(f->offset);
+        if (c == 0)
+            return 0;
+    } else {
+        c = 0;
+    }
+
+    if (f->has_explicit_len) {
+        d = ossl_quic_vlint_encode_len(f->len);
+        if (d == 0)
+            return 0;
+    } else {
+        d = 0;
+    }
+
+    return a + b + c + d;
+}
+
+extern "C" void *ossl_quic_wire_encode_frame_stream(WPACKET *pkt,
+    const OSSL_QUIC_FRAME_STREAM *f)
+{
+    unsigned char *p = nullptr;
+
+    if (!ossl_quic_wire_encode_frame_stream_hdr(pkt, f)
+        || f->len > SIZE_MAX /* sizeof(uint64_t) > sizeof(size_t)? */)
+        return nullptr;
+
+    if (!WPACKET_allocate_bytes(pkt, (size_t)f->len, &p))
+        return nullptr;
+
+    if (f->data != nullptr)
+        memcpy(p, f->data, (size_t)f->len);
+
+    return p;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_max_data(WPACKET *pkt,
+               uint64_t max_data)
+{
+    if (!encode_frame_hdr(pkt, 0x10)
+        || !WPACKET_quic_write_vlint(pkt, max_data))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_max_stream_data(WPACKET *pkt,
+               uint64_t stream_id,
+               uint64_t max_data)
+{
+    if (!encode_frame_hdr(pkt, 0x11)
+        || !WPACKET_quic_write_vlint(pkt, stream_id)
+        || !WPACKET_quic_write_vlint(pkt, max_data))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_max_streams(WPACKET *pkt,
+               char is_uni,
+               uint64_t max_streams)
+{
+    if (!encode_frame_hdr(pkt, is_uni ? 0x13 : 0x12)
+        || !WPACKET_quic_write_vlint(pkt, max_streams))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_data_blocked(WPACKET *pkt,
+               uint64_t max_data)
+{
+    if (!encode_frame_hdr(pkt, 0x14)
+        || !WPACKET_quic_write_vlint(pkt, max_data))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_stream_data_blocked(WPACKET *pkt,
+               uint64_t stream_id,
+               uint64_t max_stream_data)
+{
+    if (!encode_frame_hdr(pkt, 0x15)
+        || !WPACKET_quic_write_vlint(pkt, stream_id)
+        || !WPACKET_quic_write_vlint(pkt, max_stream_data))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_streams_blocked(WPACKET *pkt,
+               char is_uni,
+               uint64_t max_streams)
+{
+    if (!encode_frame_hdr(pkt, is_uni ? 0x17 : 0x16)
+        || !WPACKET_quic_write_vlint(pkt, max_streams))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_new_conn_id(WPACKET *pkt,
+               const OSSL_QUIC_FRAME_NEW_CONN_ID *f)
+{
+    if (f->conn_id.id_len < 1
+        || f->conn_id.id_len > 20)
+        return 0;
+
+    if (!encode_frame_hdr(pkt, 0x18)
+        || !WPACKET_quic_write_vlint(pkt, f->seq_num)
+        || !WPACKET_quic_write_vlint(pkt, f->retire_prior_to)
+        || !WPACKET_put_bytes__((pkt), (f->conn_id.id_len), 1)
+        || !WPACKET_memcpy(pkt, f->conn_id.id, f->conn_id.id_len)
+        || !WPACKET_memcpy(pkt, f->stateless_reset.token,
+            sizeof(f->stateless_reset.token)))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_retire_conn_id(WPACKET *pkt,
+               uint64_t seq_num)
+{
+    if (!encode_frame_hdr(pkt, 0x19)
+        || !WPACKET_quic_write_vlint(pkt, seq_num))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_path_challenge(WPACKET *pkt,
+               uint64_t data)
+{
+    if (!encode_frame_hdr(pkt, 0x1A)
+        || !WPACKET_put_bytes__((pkt), (data), 8))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_path_response(WPACKET *pkt,
+               uint64_t data)
+{
+    if (!encode_frame_hdr(pkt, 0x1B)
+        || !WPACKET_put_bytes__((pkt), (data), 8))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_conn_close(WPACKET *pkt,
+               const OSSL_QUIC_FRAME_CONN_CLOSE *f)
+{
+    if (!encode_frame_hdr(pkt, f->is_app ? 0x1D : 0x1C)
+        || !WPACKET_quic_write_vlint(pkt, f->error_code))
+        return 0;
+
+    /*
+     * RFC 9000 s. 19.19: The application-specific variant of CONNECTION_CLOSE
+     * (type 0x1d) does not include this field.
+     */
+    if (!f->is_app && !WPACKET_quic_write_vlint(pkt, f->frame_type))
+        return 0;
+
+    if (!WPACKET_quic_write_vlint(pkt, f->reason_len)
+        || !WPACKET_memcpy(pkt, f->reason, f->reason_len))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_frame_handshake_done(WPACKET *pkt)
+{
+    return encode_frame_hdr(pkt, 0x1E);
+}
+
+extern "C" unsigned char *ossl_quic_wire_encode_transport_param_bytes(WPACKET *pkt,
+    uint64_t id,
+    const unsigned char *value,
+    size_t value_len)
+{
+    unsigned char *b = nullptr;
+
+    if (!WPACKET_quic_write_vlint(pkt, id)
+        || !WPACKET_quic_write_vlint(pkt, value_len))
+        return nullptr;
+
+    if (value_len == 0)
+        b = WPACKET_get_curr(pkt);
+    else if (!WPACKET_allocate_bytes(pkt, value_len, (unsigned char **)&b))
+        return nullptr;
+
+    if (value != nullptr)
+        memcpy(b, value, value_len);
+
+    return b;
+}
+
+extern "C" int ossl_quic_wire_encode_transport_param_int(WPACKET *pkt,
+               uint64_t id,
+               uint64_t value)
+{
+    if (!WPACKET_quic_write_vlint(pkt, id)
+        || !WPACKET_quic_write_vlint(pkt, ossl_quic_vlint_encode_len(value))
+        || !WPACKET_quic_write_vlint(pkt, value))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_encode_transport_param_cid(WPACKET *wpkt,
+               uint64_t id,
+               const QUIC_CONN_ID *cid)
+{
+    if (cid->id_len > 20)
+        return 0;
+
+    if (ossl_quic_wire_encode_transport_param_bytes(wpkt, id,
+            cid->id,
+            cid->id_len)
+        == nullptr)
+        return 0;
+
+    return 1;
+}
+
+/*
+ * QUIC Wire Format Decoding
+ * =========================
+ */
+extern "C" int ossl_quic_wire_peek_frame_header(PACKET *pkt, uint64_t *type,
+               int *was_minimal) { return PACKET_peek_quic_vlint_ex(pkt, type, was_minimal); }
+
+extern "C" int ossl_quic_wire_skip_frame_header(PACKET *pkt, uint64_t *type)
+{
+    return PACKET_get_quic_vlint(pkt, type);
+}
+
+private int expect_frame_header_mask(PACKET *pkt,
+    uint64_t expected_frame_type,
+    uint64_t mask_bits,
+    uint64_t *actual_frame_type)
+{
+    uint64_t actual_frame_type_;
+
+    if (!ossl_quic_wire_skip_frame_header(pkt, &actual_frame_type_)
+        || (actual_frame_type_ & ~mask_bits) != expected_frame_type)
+        return 0;
+
+    if (actual_frame_type != nullptr)
+        *actual_frame_type = actual_frame_type_;
+
+    return 1;
+}
+
+private int expect_frame_header(PACKET *pkt, uint64_t expected_frame_type)
+{
+    uint64_t actual_frame_type;
+
+    if (!ossl_quic_wire_skip_frame_header(pkt, &actual_frame_type)
+        || actual_frame_type != expected_frame_type)
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_peek_frame_ack_num_ranges(const PACKET *orig_pkt,
+               uint64_t *total_ranges)
+{
+    PACKET pkt = *orig_pkt;
+    uint64_t ack_range_count, i;
+
+    if (!expect_frame_header_mask(&pkt, 0x02,
+            1, nullptr)
+        || !PACKET_skip_quic_vlint(&pkt)
+        || !PACKET_skip_quic_vlint(&pkt)
+        || !PACKET_get_quic_vlint(&pkt, &ack_range_count))
+        return 0;
+
+    /*
+     * Ensure the specified number of ack ranges listed in the ACK frame header
+     * actually are available in the frame data. This naturally bounds the
+     * number of ACK ranges which can be requested by the MDPL, and therefore by
+     * the MTU. This ensures we do not allocate memory for an excessive number
+     * of ACK ranges.
+     */
+    for (i = 0; i < ack_range_count; ++i)
+        if (!PACKET_skip_quic_vlint(&pkt)
+            || !PACKET_skip_quic_vlint(&pkt))
+            return 0;
+
+    /* (cannot overflow because QUIC vlints can only encode up to 2**62-1) */
+    *total_ranges = ack_range_count + 1;
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_ack(PACKET *pkt,
+               uint32_t ack_delay_exponent,
+               OSSL_QUIC_FRAME_ACK *ack,
+               uint64_t *total_ranges)
+{
+    uint64_t frame_type, largest_ackd, ack_delay_raw;
+    uint64_t ack_range_count, first_ack_range, start, end, i;
+
+    /* This call matches both ACK_WITHOUT_ECN and ACK_WITH_ECN. */
+    if (!expect_frame_header_mask(pkt, 0x02,
+            1, &frame_type)
+        || !PACKET_get_quic_vlint(pkt, &largest_ackd)
+        || !PACKET_get_quic_vlint(pkt, &ack_delay_raw)
+        || !PACKET_get_quic_vlint(pkt, &ack_range_count)
+        || !PACKET_get_quic_vlint(pkt, &first_ack_range))
+        return 0;
+
+    if (first_ack_range > largest_ackd)
+        return 0;
+
+    if (ack_range_count > SIZE_MAX /* sizeof(uint64_t) > sizeof(size_t)? */)
+        return 0;
+
+    start = largest_ackd - first_ack_range;
+
+    if (ack != nullptr) {
+        int err = 0;
+        ack->delay_time
+            = ossl_time_multiply(ossl_ticks2time(((((uint64_t)1000000000) / 1000) / 1000)),
+                safe_mul_uint64_t(ack_delay_raw,
+                    (uint64_t)1 << ack_delay_exponent,
+                    &err));
+        if (err)
+            ack->delay_time = ossl_time_infinite();
+
+        if (ack->num_ack_ranges > 0) {
+            ack->ack_ranges[0].end = largest_ackd;
+            ack->ack_ranges[0].start = start;
+        }
+    }
+
+    for (i = 0; i < ack_range_count; ++i) {
+        uint64_t gap, len;
+
+        if (!PACKET_get_quic_vlint(pkt, &gap)
+            || !PACKET_get_quic_vlint(pkt, &len))
+            return 0;
+
+        end = start - gap - 2;
+        if (start < gap + 2 || len > end)
+            return 0;
+
+        if (ack != nullptr && i + 1 < ack->num_ack_ranges) {
+            ack->ack_ranges[i + 1].start = start = end - len;
+            ack->ack_ranges[i + 1].end = end;
+        }
+    }
+
+    if (ack != nullptr && ack_range_count + 1 < ack->num_ack_ranges)
+        ack->num_ack_ranges = (size_t)ack_range_count + 1;
+
+    if (total_ranges != nullptr)
+        *total_ranges = ack_range_count + 1;
+
+    if (frame_type == 0x03) {
+        uint64_t ect0, ect1, ecnce;
+
+        if (!PACKET_get_quic_vlint(pkt, &ect0)
+            || !PACKET_get_quic_vlint(pkt, &ect1)
+            || !PACKET_get_quic_vlint(pkt, &ecnce))
+            return 0;
+
+        if (ack != nullptr) {
+            ack->ect0 = ect0;
+            ack->ect1 = ect1;
+            ack->ecnce = ecnce;
+            ack->ecn_present = 1;
+        }
+    } else if (ack != nullptr) {
+        ack->ecn_present = 0;
+    }
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_reset_stream(PACKET *pkt,
+               OSSL_QUIC_FRAME_RESET_STREAM *f)
+{
+    if (!expect_frame_header(pkt, 0x04)
+        || !PACKET_get_quic_vlint(pkt, &f->stream_id)
+        || !PACKET_get_quic_vlint(pkt, &f->app_error_code)
+        || !PACKET_get_quic_vlint(pkt, &f->final_size))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_stop_sending(PACKET *pkt,
+               OSSL_QUIC_FRAME_STOP_SENDING *f)
+{
+    if (!expect_frame_header(pkt, 0x05)
+        || !PACKET_get_quic_vlint(pkt, &f->stream_id)
+        || !PACKET_get_quic_vlint(pkt, &f->app_error_code))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_crypto(PACKET *pkt,
+               int nodata,
+               OSSL_QUIC_FRAME_CRYPTO *f)
+{
+    if (!expect_frame_header(pkt, 0x06)
+        || !PACKET_get_quic_vlint(pkt, &f->offset)
+        || !PACKET_get_quic_vlint(pkt, &f->len)
+        || f->len > SIZE_MAX /* sizeof(uint64_t) > sizeof(size_t)? */)
+        return 0;
+
+    if (f->offset + f->len > (((uint64_t)1) << 62) - 1)
+        /* RFC 9000 s. 19.6 */
+        return 0;
+
+    if (nodata) {
+        f->data = nullptr;
+    } else {
+        if (PACKET_remaining(pkt) < f->len)
+            return 0;
+
+        f->data = PACKET_data(pkt);
+
+        if (!PACKET_forward(pkt, (size_t)f->len))
+            return 0;
+    }
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_new_token(PACKET *pkt,
+               const unsigned char **token,
+               size_t *token_len)
+{
+    uint64_t token_len_;
+
+    if (!expect_frame_header(pkt, 0x07)
+        || !PACKET_get_quic_vlint(pkt, &token_len_))
+        return 0;
+
+    if (token_len_ > SIZE_MAX)
+        return 0;
+
+    *token = PACKET_data(pkt);
+    *token_len = (size_t)token_len_;
+
+    if (!PACKET_forward(pkt, (size_t)token_len_))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_stream(PACKET *pkt,
+               int nodata,
+               OSSL_QUIC_FRAME_STREAM *f)
+{
+    uint64_t frame_type;
+
+    /* This call matches all STREAM values (low 3 bits are masked). */
+    if (!expect_frame_header_mask(pkt, 0x08,
+            ((uint64_t)0x07),
+            &frame_type)
+        || !PACKET_get_quic_vlint(pkt, &f->stream_id))
+        return 0;
+
+    if ((frame_type & 0x04) != 0) {
+        if (!PACKET_get_quic_vlint(pkt, &f->offset))
+            return 0;
+    } else {
+        f->offset = 0;
+    }
+
+    f->has_explicit_len = ((frame_type & 0x02) != 0);
+    f->is_fin = ((frame_type & 0x01) != 0);
+
+    if (f->has_explicit_len) {
+        if (!PACKET_get_quic_vlint(pkt, &f->len))
+            return 0;
+    } else {
+        if (nodata)
+            f->len = 0;
+        else
+            f->len = PACKET_remaining(pkt);
+    }
+
+    /*
+     * RFC 9000 s. 19.8: "The largest offset delivered on a stream -- the sum of
+     * the offset and data length -- cannot exceed 2**62 - 1, as it is not
+     * possible to provide flow control credit for that data."
+     */
+    if (f->offset + f->len > (((uint64_t)1) << 62) - 1)
+        return 0;
+
+    if (nodata) {
+        f->data = nullptr;
+    } else {
+        f->data = PACKET_data(pkt);
+
+        if (f->len > SIZE_MAX /* sizeof(uint64_t) > sizeof(size_t)? */
+            || !PACKET_forward(pkt, (size_t)f->len))
+            return 0;
+    }
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_max_data(PACKET *pkt,
+               uint64_t *max_data)
+{
+    if (!expect_frame_header(pkt, 0x10)
+        || !PACKET_get_quic_vlint(pkt, max_data))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_max_stream_data(PACKET *pkt,
+               uint64_t *stream_id,
+               uint64_t *max_stream_data)
+{
+    if (!expect_frame_header(pkt, 0x11)
+        || !PACKET_get_quic_vlint(pkt, stream_id)
+        || !PACKET_get_quic_vlint(pkt, max_stream_data))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_max_streams(PACKET *pkt,
+               uint64_t *max_streams)
+{
+    /* This call matches both MAX_STREAMS_BIDI and MAX_STREAMS_UNI. */
+    if (!expect_frame_header_mask(pkt, 0x12,
+            1, nullptr)
+        || !PACKET_get_quic_vlint(pkt, max_streams))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_data_blocked(PACKET *pkt,
+               uint64_t *max_data)
+{
+    if (!expect_frame_header(pkt, 0x14)
+        || !PACKET_get_quic_vlint(pkt, max_data))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_stream_data_blocked(PACKET *pkt,
+               uint64_t *stream_id,
+               uint64_t *max_stream_data)
+{
+    if (!expect_frame_header(pkt, 0x15)
+        || !PACKET_get_quic_vlint(pkt, stream_id)
+        || !PACKET_get_quic_vlint(pkt, max_stream_data))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_streams_blocked(PACKET *pkt,
+               uint64_t *max_streams)
+{
+    /* This call matches both STREAMS_BLOCKED_BIDI and STREAMS_BLOCKED_UNI. */
+    if (!expect_frame_header_mask(pkt, 0x16,
+            1, nullptr)
+        || !PACKET_get_quic_vlint(pkt, max_streams))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_new_conn_id(PACKET *pkt,
+               OSSL_QUIC_FRAME_NEW_CONN_ID *f)
+{
+    unsigned int len;
+
+    if (!expect_frame_header(pkt, 0x18)
+        || !PACKET_get_quic_vlint(pkt, &f->seq_num)
+        || !PACKET_get_quic_vlint(pkt, &f->retire_prior_to)
+        || f->seq_num < f->retire_prior_to
+        || !PACKET_get_1(pkt, &len)
+        || len < 1
+        || len > 20)
+        return 0;
+
+    f->conn_id.id_len = (unsigned char)len;
+    if (!PACKET_copy_bytes(pkt, f->conn_id.id, len))
+        return 0;
+
+    /* Clear unused bytes to allow consistent memcmp. */
+    if (len < 20)
+        memset(f->conn_id.id + len, 0, 20 - len);
+
+    if (!PACKET_copy_bytes(pkt, f->stateless_reset.token,
+            sizeof(f->stateless_reset.token)))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_retire_conn_id(PACKET *pkt,
+               uint64_t *seq_num)
+{
+    if (!expect_frame_header(pkt, 0x19)
+        || !PACKET_get_quic_vlint(pkt, seq_num))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_path_challenge(PACKET *pkt,
+               uint64_t *data)
+{
+    if (!expect_frame_header(pkt, 0x1A)
+        || !PACKET_get_net_8(pkt, data))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_path_response(PACKET *pkt,
+               uint64_t *data)
+{
+    if (!expect_frame_header(pkt, 0x1B)
+        || !PACKET_get_net_8(pkt, data))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_conn_close(PACKET *pkt,
+               OSSL_QUIC_FRAME_CONN_CLOSE *f)
+{
+    uint64_t frame_type, reason_len;
+
+    /* This call matches both CONN_CLOSE_TRANSPORT and CONN_CLOSE_APP. */
+    if (!expect_frame_header_mask(pkt, 0x1C,
+            1, &frame_type)
+        || !PACKET_get_quic_vlint(pkt, &f->error_code))
+        return 0;
+
+    f->is_app = ((frame_type & 1) != 0);
+
+    if (!f->is_app) {
+        if (!PACKET_get_quic_vlint(pkt, &f->frame_type))
+            return 0;
+    } else {
+        f->frame_type = 0;
+    }
+
+    if (!PACKET_get_quic_vlint(pkt, &reason_len)
+        || reason_len > SIZE_MAX)
+        return 0;
+
+    if (!PACKET_get_bytes(pkt, (const unsigned char **)&f->reason,
+            (size_t)reason_len))
+        return 0;
+
+    f->reason_len = (size_t)reason_len;
+    return 1;
+}
+
+extern "C" size_t ossl_quic_wire_decode_padding(PACKET *pkt)
+{
+    const unsigned char *start = PACKET_data(pkt), *end = PACKET_end(pkt),
+                        *p = start;
+
+    while (p < end && *p == 0)
+        ++p;
+
+    if (!PACKET_forward(pkt, p - start))
+        return 0;
+
+    return p - start;
+}
+
+extern "C" int ossl_quic_wire_decode_frame_ping(PACKET *pkt)
+{
+    return expect_frame_header(pkt, 0x01);
+}
+
+extern "C" int ossl_quic_wire_decode_frame_handshake_done(PACKET *pkt)
+{
+    return expect_frame_header(pkt, 0x1E);
+}
+
+extern "C" int ossl_quic_wire_peek_transport_param(PACKET *pkt, uint64_t *id)
+{
+    return PACKET_peek_quic_vlint(pkt, id);
+}
+
+extern "C" const unsigned char *ossl_quic_wire_decode_transport_param_bytes(PACKET *pkt,
+    uint64_t *id,
+    size_t *len)
+{
+    uint64_t len_;
+    const unsigned char *b = nullptr;
+    uint64_t id_;
+
+    if (!PACKET_get_quic_vlint(pkt, &id_)
+        || !PACKET_get_quic_vlint(pkt, &len_))
+        return nullptr;
+
+    if (len_ > SIZE_MAX
+        || !PACKET_get_bytes(pkt, (const unsigned char **)&b, (size_t)len_))
+        return nullptr;
+
+    *len = (size_t)len_;
+    if (id != nullptr)
+        *id = id_;
+    return b;
+}
+
+extern "C" int ossl_quic_wire_decode_transport_param_int(PACKET *pkt,
+               uint64_t *id,
+               uint64_t *value)
+{
+    PACKET sub;
+
+    sub.curr = ossl_quic_wire_decode_transport_param_bytes(pkt,
+        id, &sub.remaining);
+    if (sub.curr == nullptr)
+        return 0;
+
+    if (!PACKET_get_quic_vlint(&sub, value))
+        return 0;
+
+    if (PACKET_remaining(&sub) > 0)
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_transport_param_cid(PACKET *pkt,
+               uint64_t *id,
+               QUIC_CONN_ID *cid)
+{
+    const unsigned char *body;
+    size_t len = 0;
+
+    body = ossl_quic_wire_decode_transport_param_bytes(pkt, id, &len);
+    if (body == nullptr || len > 20)
+        return 0;
+
+    cid->id_len = (unsigned char)len;
+    memcpy(cid->id, body, cid->id_len);
+    return 1;
+}
+
+extern "C" int ossl_quic_wire_decode_transport_param_preferred_addr(PACKET *pkt,
+               QUIC_PREFERRED_ADDR *p)
+{
+    const unsigned char *body;
+    uint64_t id;
+    size_t len = 0;
+    PACKET pkt2;
+    unsigned int ipv4_port, ipv6_port, cidl;
+
+    body = ossl_quic_wire_decode_transport_param_bytes(pkt, &id, &len);
+    if (body == nullptr
+        || len < 41
+        || len > 61
+        || id != 0x0D)
+        return 0;
+
+    if (!PACKET_buf_init(&pkt2, body, len))
+        return 0;
+
+    if (!PACKET_copy_bytes(&pkt2, p->ipv4, sizeof(p->ipv4))
+        || !PACKET_get_net_2(&pkt2, &ipv4_port)
+        || !PACKET_copy_bytes(&pkt2, p->ipv6, sizeof(p->ipv6))
+        || !PACKET_get_net_2(&pkt2, &ipv6_port)
+        || !PACKET_get_1(&pkt2, &cidl)
+        || cidl > 20
+        || !PACKET_copy_bytes(&pkt2, p->cid.id, cidl)
+        || !PACKET_copy_bytes(&pkt2, p->stateless_reset.token,
+            sizeof(p->stateless_reset.token)))
+        return 0;
+
+    p->ipv4_port = (uint16_t)ipv4_port;
+    p->ipv6_port = (uint16_t)ipv6_port;
+    p->cid.id_len = (unsigned char)cidl;
+    return 1;
+}
+
+extern "C" const char *
+ossl_quic_frame_type_to_string(uint64_t frame_type)
+{
+    switch (frame_type) {
+        case 0x00: return "PADDING";
+        case 0x01: return "PING";
+        case 0x02: return "ACK_WITHOUT_ECN";
+        case 0x03: return "ACK_WITH_ECN";
+        case 0x04: return "RESET_STREAM";
+        case 0x05: return "STOP_SENDING";
+        case 0x06: return "CRYPTO";
+        case 0x07: return "NEW_TOKEN";
+        case 0x10: return "MAX_DATA";
+        case 0x11: return "MAX_STREAM_DATA";
+        case 0x12: return "MAX_STREAMS_BIDI";
+        case 0x13: return "MAX_STREAMS_UNI";
+        case 0x14: return "DATA_BLOCKED";
+        case 0x15: return "STREAM_DATA_BLOCKED";
+        case 0x16: return "STREAMS_BLOCKED_BIDI";
+        case 0x17: return "STREAMS_BLOCKED_UNI";
+        case 0x18: return "NEW_CONN_ID";
+        case 0x19: return "RETIRE_CONN_ID";
+        case 0x1A: return "PATH_CHALLENGE";
+        case 0x1B: return "PATH_RESPONSE";
+        case 0x1C: return "CONN_CLOSE_TRANSPORT";
+        case 0x1D: return "CONN_CLOSE_APP";
+        case 0x1E: return "HANDSHAKE_DONE";
+        case 0x08: return "STREAM";
+        case (0x08 | 0x01): return "STREAM_FIN";
+        case (0x08 | 0x02): return "STREAM_LEN";
+        case (0x08 | 0x02 | 0x01): return "STREAM_LEN_FIN";
+        case (0x08 | 0x04): return "STREAM_OFF";
+        case (0x08 | 0x04 | 0x01): return "STREAM_OFF_FIN";
+        case (0x08 | 0x04 | 0x02): return "STREAM_OFF_LEN";
+        case (0x08 | 0x04 | 0x02 | 0x01): return "STREAM_OFF_LEN_FIN";
+    default:
+        return nullptr;
+    }
+}
+
+extern "C" const char *ossl_quic_err_to_string(uint64_t error_code)
+{
+    switch (error_code) {
+        case 0x00: return "NO_ERROR";
+        case 0x01: return "INTERNAL_ERROR";
+        case 0x02: return "CONNECTION_REFUSED";
+        case 0x03: return "FLOW_CONTROL_ERROR";
+        case 0x04: return "STREAM_LIMIT_ERROR";
+        case 0x05: return "STREAM_STATE_ERROR";
+        case 0x06: return "FINAL_SIZE_ERROR";
+        case 0x07: return "FRAME_ENCODING_ERROR";
+        case 0x08: return "TRANSPORT_PARAMETER_ERROR";
+        case 0x09: return "CONNECTION_ID_LIMIT_ERROR";
+        case 0x0A: return "PROTOCOL_VIOLATION";
+        case 0x0B: return "INVALID_TOKEN";
+        case 0x0C: return "APPLICATION_ERROR";
+        case 0x0D: return "CRYPTO_BUFFER_EXCEEDED";
+        case 0x0E: return "KEY_UPDATE_ERROR";
+        case 0x0F: return "AEAD_LIMIT_REACHED";
+        case 0x10: return "NO_VIABLE_PATH";
+    default:
+        return nullptr;
+    }
+}

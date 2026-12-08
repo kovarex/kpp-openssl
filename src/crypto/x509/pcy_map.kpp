@@ -1,0 +1,69 @@
+/*
+ * Copyright 2004-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Set policy mapping entries in cache. Note: this modifies the passed
+ * POLICY_MAPPINGS structure
+ */
+
+extern "C" int ossl_policy_cache_set_mapping(X509 *x, POLICY_MAPPINGS *maps)
+{
+    POLICY_MAPPING *map;
+    X509_POLICY_DATA *data;
+    X509_POLICY_CACHE *cache = x->policy_cache;
+    int i;
+    int ret = 0;
+    if (OPENSSL_sk_num(ossl_check_const_POLICY_MAPPING_sk_type(maps)) == 0) {
+        ret = -1;
+        goto bad_mapping;
+    }
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_POLICY_MAPPING_sk_type(maps)); i++) {
+        map = ((POLICY_MAPPING *)OPENSSL_sk_value(ossl_check_const_POLICY_MAPPING_sk_type(maps), (i)));
+        /* Reject if map to or from anyPolicy */
+        if ((OBJ_obj2nid(map->subjectDomainPolicy) == 746)
+            || (OBJ_obj2nid(map->issuerDomainPolicy) == 746)) {
+            ret = -1;
+            goto bad_mapping;
+        }
+
+        /* Attempt to find matching policy data */
+        data = ossl_policy_cache_find_data(cache, map->issuerDomainPolicy);
+        /* If we don't have anyPolicy can't map */
+        if (data == nullptr && !cache->anyPolicy)
+            continue;
+
+        /* Create a NODE from anyPolicy */
+        if (data == nullptr) {
+            data = ossl_policy_data_new(nullptr, map->issuerDomainPolicy,
+                cache->anyPolicy->flags
+                    & 0x10);
+            if (data == nullptr)
+                goto bad_mapping;
+            data->qualifier_set = cache->anyPolicy->qualifier_set;
+            /*
+             * map->issuerDomainPolicy = NULL;
+             */
+            data->flags |= 0x2;
+            data->flags |= 0x4;
+            if (!sk_X509_POLICY_DATA_push(cache->data, data)) {
+                ossl_policy_data_free(data);
+                goto bad_mapping;
+            }
+        } else
+            data->flags |= 0x1;
+        if (!OPENSSL_sk_push(ossl_check_ASN1_OBJECT_sk_type(data->expected_policy_set), ossl_check_ASN1_OBJECT_type(map->subjectDomainPolicy)))
+            goto bad_mapping;
+        map->subjectDomainPolicy = nullptr;
+    }
+
+    ret = 1;
+bad_mapping:
+    OPENSSL_sk_pop_free(ossl_check_POLICY_MAPPING_sk_type(maps),ossl_check_POLICY_MAPPING_freefunc_type(POLICY_MAPPING_free));
+    return ret;
+}

@@ -1,0 +1,598 @@
+/*
+ * Copyright 2006-2022 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * DH low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+/*
+ * i2d/d2i like DH parameter functions which use the appropriate routine for
+ * PKCS#3 DH or X9.42 DH.
+ */
+
+private DH *d2i_dhp(const EVP_PKEY *pkey, const unsigned char **pp,
+    long length)
+{
+    DH *dh = nullptr;
+    int is_dhx = (pkey->ameth == &ossl_dhx_asn1_meth);
+
+    if (is_dhx)
+        dh = d2i_DHxparams(nullptr, pp, length);
+    else
+        dh = d2i_DHparams(nullptr, pp, length);
+
+    return dh;
+}
+
+private int i2d_dhp(const EVP_PKEY *pkey, const DH *a, unsigned char **pp)
+{
+    if (pkey->ameth == &ossl_dhx_asn1_meth)
+        return i2d_DHxparams(a, pp);
+    return i2d_DHparams(a, pp);
+}
+
+private void int_dh_free(EVP_PKEY *pkey) { DH_free(pkey->pkey.dh); }
+
+private int dh_pub_decode(EVP_PKEY *pkey, const X509_PUBKEY *pubkey)
+{
+    const unsigned char *p, *pm;
+    int pklen, pmlen;
+    int ptype;
+    const void *pval;
+    const ASN1_STRING *pstr;
+    X509_ALGOR *palg;
+    ASN1_INTEGER *public_key = nullptr;
+
+    DH *dh = nullptr;
+
+    if (!X509_PUBKEY_get0_param(nullptr, &p, &pklen, &palg, pubkey))
+        return 0;
+    X509_ALGOR_get0(nullptr, &ptype, &pval, palg);
+
+    if (ptype != 16) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 77, "dh_pub_decode"),          ERR_set_error)((5), (105), nullptr);
+        goto err;
+    }
+
+    pstr = (const ASN1_STRING*)pval;
+    pm = pstr->data;
+    pmlen = pstr->length;
+
+    if ((dh = d2i_dhp(pkey, &pm, pmlen)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 86, "dh_pub_decode"),          ERR_set_error)((5), (104), nullptr);
+        goto err;
+    }
+
+    if ((public_key = d2i_ASN1_INTEGER(nullptr, &p, pklen)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 91, "dh_pub_decode"),          ERR_set_error)((5), (104), nullptr);
+        goto err;
+    }
+
+    /* We have parameters now set public key */
+    if ((dh->pub_key = ASN1_INTEGER_to_BN(public_key, nullptr)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 97, "dh_pub_decode"),          ERR_set_error)((5), (109), nullptr);
+        goto err;
+    }
+
+    ASN1_INTEGER_free(public_key);
+    EVP_PKEY_assign(pkey, pkey->ameth->pkey_id, dh);
+    return 1;
+
+err:
+    ASN1_INTEGER_free(public_key);
+    DH_free(dh);
+    return 0;
+}
+
+private int dh_pub_encode(X509_PUBKEY *pk, const EVP_PKEY *pkey)
+{
+    DH *dh;
+    int ptype;
+    unsigned char *penc = nullptr;
+    int penclen;
+    ASN1_STRING *str;
+    ASN1_INTEGER *pub_key = nullptr;
+
+    dh = pkey->pkey.dh;
+
+    str = ASN1_STRING_new();
+    if (str == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 124, "dh_pub_encode"),          ERR_set_error)((5), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    str->length = i2d_dhp(pkey, dh, &str->data);
+    if (str->length <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 129, "dh_pub_encode"),          ERR_set_error)((5), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    ptype = 16;
+
+    pub_key = BN_to_ASN1_INTEGER(dh->pub_key, nullptr);
+    if (pub_key == nullptr)
+        goto err;
+
+    penclen = i2d_ASN1_INTEGER(pub_key, &penc);
+
+    ASN1_INTEGER_free(pub_key);
+
+    if (penclen <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 143, "dh_pub_encode"),          ERR_set_error)((5), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (X509_PUBKEY_set0_param(pk, OBJ_nid2obj(pkey->ameth->pkey_id),
+            ptype, str, penc, penclen))
+        return 1;
+
+err:
+    CRYPTO_free(penc, "dh_ameth.c", 152);
+    ASN1_STRING_free(str);
+
+    return 0;
+}
+
+/*
+ * PKCS#8 DH is defined in PKCS#11 of all places. It is similar to DH in that
+ * the AlgorithmIdentifier contains the parameters, the private key is
+ * explicitly included and the pubkey must be recalculated.
+ */
+
+private int dh_priv_decode(EVP_PKEY *pkey, const PKCS8_PRIV_KEY_INFO *p8)
+{
+    int ret = 0;
+    DH *dh = ossl_dh_key_from_pkcs8(p8, nullptr, nullptr);
+
+    if (dh != nullptr) {
+        ret = 1;
+        EVP_PKEY_assign(pkey, pkey->ameth->pkey_id, dh);
+    }
+
+    return ret;
+}
+
+private int dh_priv_encode(PKCS8_PRIV_KEY_INFO *p8, const EVP_PKEY *pkey)
+{
+    ASN1_STRING *params = nullptr;
+    ASN1_INTEGER *prkey = nullptr;
+    unsigned char *dp = nullptr;
+    int dplen;
+
+    params = ASN1_STRING_new();
+
+    if (params == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 187, "dh_priv_encode"),          ERR_set_error)((5), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    params->length = i2d_dhp(pkey, pkey->pkey.dh, &params->data);
+    if (params->length <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 193, "dh_priv_encode"),          ERR_set_error)((5), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    params->type = 16;
+
+    /* Get private key into integer */
+    prkey = BN_to_ASN1_INTEGER(pkey->pkey.dh->priv_key, nullptr);
+
+    if (prkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 202, "dh_priv_encode"),          ERR_set_error)((5), (106), nullptr);
+        goto err;
+    }
+
+    dplen = i2d_ASN1_INTEGER(prkey, &dp);
+
+    ASN1_STRING_clear_free(prkey);
+
+    if (dplen <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 211, "dh_priv_encode"),          ERR_set_error)((5), (106), nullptr);
+        goto err;
+    }
+
+    if (!PKCS8_pkey_set0(p8, OBJ_nid2obj(pkey->ameth->pkey_id), 0,
+            16, params, dp, dplen)) {
+        CRYPTO_clear_free(dp, dplen, "dh_ameth.c", 217);
+        goto err;
+    }
+    return 1;
+
+err:
+    ASN1_STRING_free(params);
+    return 0;
+}
+
+private int dh_param_decode(EVP_PKEY *pkey,
+    const unsigned char **pder, int derlen)
+{
+    DH *dh;
+
+    if ((dh = d2i_dhp(pkey, pder, derlen)) == nullptr)
+        return 0;
+    dh->dirty_cnt++;
+    EVP_PKEY_assign(pkey, pkey->ameth->pkey_id, dh);
+    return 1;
+}
+
+private int dh_param_encode(const EVP_PKEY *pkey, unsigned char **pder) { return i2d_dhp(pkey, pkey->pkey.dh, pder); }
+
+private int do_dh_print(BIO *bp, const DH *x, int indent, int ptype)
+{
+    int reason = (7         | (0x2 << 18L));
+    const char *ktype = nullptr;
+    BIGNUM *priv_key, *pub_key;
+
+    if (ptype == 2)
+        priv_key = x->priv_key;
+    else
+        priv_key = nullptr;
+
+    if (ptype > 0)
+        pub_key = x->pub_key;
+    else
+        pub_key = nullptr;
+
+    if (x->params.p == nullptr || (ptype == 2 && priv_key == nullptr)
+        || (ptype > 0 && pub_key == nullptr)) {
+        reason = (258 | ((0x1 << 18L) | (0x2 << 18L)));
+        goto err;
+    }
+
+    if (ptype == 2)
+        ktype = "DH Private-Key";
+    else if (ptype == 1)
+        ktype = "DH Public-Key";
+    else
+        ktype = "DH Parameters";
+
+    if (!BIO_indent(bp, indent, 128)
+        || BIO_printf(bp, "%s: (%d bit)\n", ktype, DH_bits(x)) <= 0)
+        goto err;
+    indent += 4;
+
+    if (!ASN1_bn_print(bp, "private-key:", priv_key, nullptr, indent))
+        goto err;
+    if (!ASN1_bn_print(bp, "public-key:", pub_key, nullptr, indent))
+        goto err;
+
+    if (!ossl_ffc_params_print(bp, &x->params, indent))
+        goto err;
+
+    if (x->length != 0) {
+        if (!BIO_indent(bp, indent, 128)
+            || BIO_printf(bp, "recommended-private-length: %d bits\n",
+                   (int)x->length)
+                <= 0)
+            goto err;
+    }
+
+    return 1;
+
+err:
+    (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 297, "do_dh_print"),          ERR_set_error)((5), (reason), nullptr);
+    return 0;
+}
+
+private int int_dh_size(const EVP_PKEY *pkey) { return DH_size(pkey->pkey.dh); }
+private int dh_bits(const EVP_PKEY *pkey) { return DH_bits(pkey->pkey.dh); }
+private int dh_security_bits(const EVP_PKEY *pkey) { return DH_security_bits(pkey->pkey.dh); }
+
+private int dh_cmp_parameters(const EVP_PKEY *a, const EVP_PKEY *b)
+{
+    return ossl_ffc_params_cmp(&a->pkey.dh->params, &b->pkey.dh->params,
+        a->ameth != &ossl_dhx_asn1_meth);
+}
+
+private int int_dh_param_copy(DH *to, const DH *from, int is_x942)
+{
+    if (is_x942 == -1)
+        is_x942 = (from->params.q != nullptr);
+    if (!ossl_ffc_params_copy(&to->params, &from->params))
+        return 0;
+    if (!is_x942)
+        to->length = from->length;
+    to->dirty_cnt++;
+    return 1;
+}
+
+extern "C" DH *DHparams_dup(const DH *dh)
+{
+    DH *ret;
+    ret = DH_new();
+    if (ret == nullptr)
+        return nullptr;
+    if (!int_dh_param_copy(ret, dh, -1)) {
+        DH_free(ret);
+        return nullptr;
+    }
+    return ret;
+}
+
+private int dh_copy_parameters(EVP_PKEY *to, const EVP_PKEY *from)
+{
+    if (to->pkey.dh == nullptr) {
+        to->pkey.dh = DH_new();
+        if (to->pkey.dh == nullptr)
+            return 0;
+    }
+    return int_dh_param_copy(to->pkey.dh, from->pkey.dh,
+        from->ameth == &ossl_dhx_asn1_meth);
+}
+
+private int dh_missing_parameters(const EVP_PKEY *a)
+{
+    return a->pkey.dh == nullptr
+        || a->pkey.dh->params.p == nullptr
+        || a->pkey.dh->params.g == nullptr;
+}
+
+private int dh_pub_cmp(const EVP_PKEY *a, const EVP_PKEY *b)
+{
+    if (dh_cmp_parameters(a, b) == 0)
+        return 0;
+    if (BN_cmp(b->pkey.dh->pub_key, a->pkey.dh->pub_key) != 0)
+        return 0;
+    else
+        return 1;
+}
+
+private int dh_param_print(BIO *bp, const EVP_PKEY *pkey, int indent,
+    [[maybe_unused]] ASN1_PCTX *ctx) { return do_dh_print(bp, pkey->pkey.dh, indent, 0); }
+
+private int dh_public_print(BIO *bp, const EVP_PKEY *pkey, int indent,
+    [[maybe_unused]] ASN1_PCTX *ctx) { return do_dh_print(bp, pkey->pkey.dh, indent, 1); }
+
+private int dh_private_print(BIO *bp, const EVP_PKEY *pkey, int indent,
+    [[maybe_unused]] ASN1_PCTX *ctx) { return do_dh_print(bp, pkey->pkey.dh, indent, 2); }
+
+extern "C" int DHparams_print(BIO *bp, const DH *x)
+{
+    return do_dh_print(bp, x, 4, 0);
+}
+
+private int dh_pkey_ctrl(EVP_PKEY *pkey, int op, long arg1, void *arg2)
+{
+    DH *dh;
+    switch (op) {
+    case 0x9:
+        /* We should only be here if we have a legacy key */
+        if (!__builtin_expect(!!((((pkey)->type != 0 && (pkey)->keymgmt == nullptr)) != 0), 1))
+            return 0;
+        dh = (DH *)evp_pkey_get0_DH_int(pkey);
+        if (dh == nullptr)
+            return 0;
+        return ossl_dh_buf2key(dh, (const unsigned char*)arg2, arg1);
+    case 0xa:
+        dh = (DH *)EVP_PKEY_get0_DH(pkey);
+        if (dh == nullptr)
+            return 0;
+        return ossl_dh_key2buf(dh, (unsigned char**)arg2, 0, 1);
+    default:
+        return -2;
+    }
+}
+
+private int dhx_pkey_ctrl([[maybe_unused]] EVP_PKEY *pkey, int op, [[maybe_unused]] long arg1, [[maybe_unused]] void *arg2)
+{
+    switch (op) {
+    default:
+        return -2;
+    }
+}
+
+private int dh_pkey_public_check(const EVP_PKEY *pkey)
+{
+    DH *dh = pkey->pkey.dh;
+
+    if (dh->pub_key == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 433, "dh_pkey_public_check"),          ERR_set_error)((5), (125), nullptr);
+        return 0;
+    }
+
+    return DH_check_pub_key_ex(dh, dh->pub_key);
+}
+
+private int dh_pkey_param_check(const EVP_PKEY *pkey)
+{
+    DH *dh = pkey->pkey.dh;
+
+    return DH_check_ex(dh);
+}
+
+private size_t dh_pkey_dirty_cnt(const EVP_PKEY *pkey) { return pkey->pkey.dh->dirty_cnt; }
+
+private int dh_pkey_export_to(const EVP_PKEY *from, void *to_keydata,
+    OSSL_FUNC_keymgmt_import_fn *importer,
+    [[maybe_unused]] OSSL_LIB_CTX *libctx, [[maybe_unused]] const char *propq)
+{
+    DH *dh = from->pkey.dh;
+    OSSL_PARAM_BLD *tmpl;
+    const BIGNUM *p = DH_get0_p(dh), *g = DH_get0_g(dh), *q = DH_get0_q(dh);
+    long l = DH_get_length(dh);
+    const BIGNUM *pub_key = DH_get0_pub_key(dh);
+    const BIGNUM *priv_key = DH_get0_priv_key(dh);
+    OSSL_PARAM *params = nullptr;
+    int selection = 0;
+    int rv = 0;
+
+    if (p == nullptr || g == nullptr)
+        return 0;
+
+    tmpl = OSSL_PARAM_BLD_new();
+    if (tmpl == nullptr)
+        return 0;
+    if (!OSSL_PARAM_BLD_push_BN(tmpl, "p", p)
+        || !OSSL_PARAM_BLD_push_BN(tmpl, "g", g))
+        goto err;
+    if (q != nullptr) {
+        if (!OSSL_PARAM_BLD_push_BN(tmpl, "q", q))
+            goto err;
+    }
+    selection |= 0x04;
+    if (l > 0) {
+        if (!OSSL_PARAM_BLD_push_long(tmpl, "priv_len", l))
+            goto err;
+        selection |= 0x80;
+    }
+    if (pub_key != nullptr) {
+        if (!OSSL_PARAM_BLD_push_BN(tmpl, "pub", pub_key))
+            goto err;
+        selection |= 0x02;
+    }
+    if (priv_key != nullptr) {
+        if (!OSSL_PARAM_BLD_push_BN(tmpl, "priv",
+                priv_key))
+            goto err;
+        selection |= 0x01;
+    }
+
+    if ((params = OSSL_PARAM_BLD_to_param(tmpl)) == nullptr)
+        goto err;
+
+    /* We export, the provider imports */
+    rv = importer(to_keydata, selection, params);
+
+    OSSL_PARAM_free(params);
+err:
+    OSSL_PARAM_BLD_free(tmpl);
+    return rv;
+}
+
+private int dh_pkey_import_from_type(const OSSL_PARAM *params, void *vpctx,
+    int type)
+{
+    EVP_PKEY_CTX *pctx = (EVP_PKEY_CTX*)vpctx;
+    EVP_PKEY *pkey = EVP_PKEY_CTX_get0_pkey(pctx);
+    DH *dh = ossl_dh_new_ex(pctx->libctx);
+
+    if (dh == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("dh_ameth.c", 517, "dh_pkey_import_from_type"),          ERR_set_error)((5), ((5         | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    DH_clear_flags(dh, 0xF000);
+    DH_set_flags(dh, type == 28 ? 0x0000 : 0x1000);
+
+    if (!ossl_dh_params_fromdata(dh, params)
+        || !ossl_dh_key_fromdata(dh, params, 1)
+        || !EVP_PKEY_assign(pkey, type, dh)) {
+        DH_free(dh);
+        return 0;
+    }
+    return 1;
+}
+
+private int dh_pkey_import_from(const OSSL_PARAM *params, void *vpctx) { return dh_pkey_import_from_type(params, vpctx, 28); }
+private int dhx_pkey_import_from(const OSSL_PARAM *params, void *vpctx) { return dh_pkey_import_from_type(params, vpctx, 920); }
+
+private int dh_pkey_copy(EVP_PKEY *to, EVP_PKEY *from)
+{
+    DH *dh = from->pkey.dh;
+    DH *dupkey = nullptr;
+    int ret;
+
+    if (dh != nullptr) {
+        dupkey = ossl_dh_dup(dh, ((0x01 | 0x02) | (0x04          | 0x80)));
+        if (dupkey == nullptr)
+            return 0;
+    }
+
+    ret = EVP_PKEY_assign(to, from->type, dupkey);
+    if (!ret)
+        DH_free(dupkey);
+    return ret;
+}
+
+extern "C" const EVP_PKEY_ASN1_METHOD ossl_dh_asn1_meth = {
+    28,
+    28,
+    0,
+
+    (char*)"DH",
+    (char*)"OpenSSL PKCS#3 DH method",
+
+    dh_pub_decode,
+    dh_pub_encode,
+    dh_pub_cmp,
+    dh_public_print,
+
+    dh_priv_decode,
+    dh_priv_encode,
+    dh_private_print,
+
+    int_dh_size,
+    dh_bits,
+    dh_security_bits,
+
+    dh_param_decode,
+    dh_param_encode,
+    dh_missing_parameters,
+    dh_copy_parameters,
+    dh_cmp_parameters,
+    dh_param_print,
+    nullptr,
+
+    int_dh_free,
+    dh_pkey_ctrl,
+
+    nullptr, nullptr, nullptr, nullptr, nullptr,
+
+    nullptr,
+    dh_pkey_public_check,
+    dh_pkey_param_check,
+
+    nullptr, nullptr, nullptr, nullptr,
+
+    dh_pkey_dirty_cnt,
+    dh_pkey_export_to,
+    dh_pkey_import_from,
+    dh_pkey_copy
+           };
+
+extern "C" const EVP_PKEY_ASN1_METHOD ossl_dhx_asn1_meth = {
+    920,
+    920,
+    0,
+
+    (char*)"X9.42 DH",
+    (char*)"OpenSSL X9.42 DH method",
+
+    dh_pub_decode,
+    dh_pub_encode,
+    dh_pub_cmp,
+    dh_public_print,
+
+    dh_priv_decode,
+    dh_priv_encode,
+    dh_private_print,
+
+    int_dh_size,
+    dh_bits,
+    dh_security_bits,
+
+    dh_param_decode,
+    dh_param_encode,
+    dh_missing_parameters,
+    dh_copy_parameters,
+    dh_cmp_parameters,
+    dh_param_print,
+    nullptr,
+
+    int_dh_free,
+    dhx_pkey_ctrl,
+
+    nullptr, nullptr, nullptr, nullptr, nullptr,
+
+    nullptr,
+    dh_pkey_public_check,
+    dh_pkey_param_check,
+    nullptr, nullptr, nullptr, nullptr,
+    dh_pkey_dirty_cnt,
+    dh_pkey_export_to,
+    dhx_pkey_import_from,
+    dh_pkey_copy
+           };

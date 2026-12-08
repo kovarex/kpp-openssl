@@ -1,0 +1,564 @@
+/*
+ * Copyright 2018-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * See SP800-185 "Appendix A - KMAC, .... in Terms of Keccak[c]"
+ *
+ * Inputs are:
+ *    K = Key                  (len(K) < 2^2040 bits)
+ *    X = Input
+ *    L = Output length        (0 <= L < 2^2040 bits)
+ *    S = Customization String Default="" (len(S) < 2^2040 bits)
+ *
+ * KMAC128(K, X, L, S)
+ * {
+ *     newX = bytepad(encode_string(K), 168) ||  X || right_encode(L).
+ *     T = bytepad(encode_string("KMAC") || encode_string(S), 168).
+ *     return KECCAK[256](T || newX || 00, L).
+ * }
+ *
+ * KMAC256(K, X, L, S)
+ * {
+ *     newX = bytepad(encode_string(K), 136) ||  X || right_encode(L).
+ *     T = bytepad(encode_string("KMAC") || encode_string(S), 136).
+ *     return KECCAK[512](T || newX || 00, L).
+ * }
+ *
+ * KMAC128XOF(K, X, L, S)
+ * {
+ *     newX = bytepad(encode_string(K), 168) ||  X || right_encode(0).
+ *     T = bytepad(encode_string("KMAC") || encode_string(S), 168).
+ *     return KECCAK[256](T || newX || 00, L).
+ * }
+ *
+ * KMAC256XOF(K, X, L, S)
+ * {
+ *     newX = bytepad(encode_string(K), 136) ||  X || right_encode(0).
+ *     T = bytepad(encode_string("KMAC") || encode_string(S), 136).
+ *     return KECCAK[512](T || newX || 00, L).
+ * }
+ *
+ */
+
+/*
+ * Forward declaration of everything implemented here.  This is not strictly
+ * necessary for the compiler, but provides an assurance that the signatures
+ * of the functions in the dispatch table are correct.
+ */
+
+private const auto KMAC_MAX_BLOCKSIZE = ((1600 - 128 * 2) / 8);
+
+/*
+ * Length encoding will be  a 1 byte size + length in bits (3 bytes max)
+ * This gives a range of 0..0XFFFFFF bits = 2097151 bytes).
+ */
+private const auto KMAC_MAX_OUTPUT_LEN = (0xFFFFFF / 8);
+private const auto KMAC_MAX_ENCODED_HEADER_LEN = (1 + 3);
+
+/*
+ * Restrict the maximum length of the customisation string.  This must not
+ * exceed 64 bits = 8k bytes.
+ */
+private const auto KMAC_MAX_CUSTOM = 512;
+
+/* Maximum size of encoded custom string */
+
+/* Maximum key size in bytes = 512 (4096 bits) */
+private const auto KMAC_MAX_KEY = 512;
+private const auto KMAC_MIN_KEY = 4;
+
+/*
+ * Maximum Encoded Key size will be padded to a multiple of the blocksize
+ * i.e KMAC_MAX_KEY + KMAC_MAX_ENCODED_HEADER_LEN = 512 + 4
+ * Padded to a multiple of KMAC_MAX_BLOCKSIZE
+ */
+private const auto KMAC_MAX_KEY_ENCODED = (KMAC_MAX_BLOCKSIZE * 4);
+
+/* Fixed value of encode_string("KMAC") */
+private const unsigned char kmac_string[] = {
+    0x01, 0x20, 0x4B, 0x4D, 0x41, 0x43
+};
+
+private const auto KMAC_FLAG_XOF_MODE = 1;
+
+private struct kmac_data_st {
+    void *provctx;
+    EVP_MD_CTX *ctx;
+    PROV_DIGEST digest;
+    size_t out_len;
+    size_t key_len;
+    size_t custom_len;
+    /* If xof_mode = 1 then we use right_encode(0) */
+    int xof_mode;
+    /* key and custom are stored in encoded form */
+    unsigned char key[KMAC_MAX_KEY_ENCODED];
+    unsigned char custom[(KMAC_MAX_CUSTOM + KMAC_MAX_ENCODED_HEADER_LEN)];
+};
+
+private void kmac_free(void *vmacctx)
+{
+    struct kmac_data_st *kctx = (kmac_data_st*)vmacctx;
+
+    if (kctx != nullptr) {
+        EVP_MD_CTX_free(kctx->ctx);
+        ossl_prov_digest_reset(&kctx->digest);
+        OPENSSL_cleanse(kctx->key, kctx->key_len);
+        OPENSSL_cleanse(kctx->custom, kctx->custom_len);
+        CRYPTO_free(kctx, "kmac_prov.c", 163);
+    }
+}
+
+/*
+ * We have KMAC implemented as a hash, which we can use instead of
+ * reimplementing the EVP functionality with direct use of
+ * keccak_mac_init() and friends.
+ */
+private struct kmac_data_st *kmac_new(void *provctx)
+{
+    struct kmac_data_st *kctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    if ((kctx = (kmac_data_st*)CRYPTO_zalloc(sizeof(*kctx), "kmac_prov.c", 179)) == nullptr
+        || (kctx->ctx = EVP_MD_CTX_new()) == nullptr) {
+        kmac_free(kctx);
+        return nullptr;
+    }
+    kctx->provctx = provctx;
+
+    return kctx;
+}
+
+private void *kmac_fetch_new(void *provctx, const OSSL_PARAM *params)
+{
+    struct kmac_data_st *kctx = kmac_new(provctx);
+    int md_size;
+
+    if (kctx == nullptr)
+        return nullptr;
+    if (!ossl_prov_digest_load_from_params(&kctx->digest, params,
+            ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx)))) {
+        kmac_free(kctx);
+        return nullptr;
+    }
+
+    md_size = EVP_MD_get_size(ossl_prov_digest_md(&kctx->digest));
+    if (md_size <= 0) {
+        kmac_free(kctx);
+        return nullptr;
+    }
+    kctx->out_len = (size_t)md_size;
+    return kctx;
+}
+
+private void *kmac128_new(void *provctx)
+{
+    static const OSSL_PARAM kmac128_params[] = {
+        { (("digest")), (4), (((void*)"KECCAK-KMAC-128")), (sizeof("KECCAK-KMAC-128")), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+    return kmac_fetch_new(provctx, kmac128_params);
+}
+
+private void *kmac256_new(void *provctx)
+{
+    static const OSSL_PARAM kmac256_params[] = {
+        { (("digest")), (4), (((void*)"KECCAK-KMAC-256")), (sizeof("KECCAK-KMAC-256")), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+    return kmac_fetch_new(provctx, kmac256_params);
+}
+
+private void *kmac_dup(void *vsrc)
+{
+    struct kmac_data_st *src = (kmac_data_st*)vsrc;
+    struct kmac_data_st *dst;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    dst = kmac_new(src->provctx);
+    if (dst == nullptr)
+        return nullptr;
+
+    if (!EVP_MD_CTX_copy(dst->ctx, src->ctx)
+        || !ossl_prov_digest_copy(&dst->digest, &src->digest)) {
+        kmac_free(dst);
+        return nullptr;
+    }
+    dst->out_len = src->out_len;
+    dst->key_len = src->key_len;
+    dst->custom_len = src->custom_len;
+    dst->xof_mode = src->xof_mode;
+    memcpy(dst->key, src->key, src->key_len);
+    memcpy(dst->custom, src->custom, dst->custom_len);
+
+    return dst;
+}
+
+private int kmac_setkey(struct kmac_data_st *kctx, const unsigned char *key,
+    size_t keylen)
+{
+    const EVP_MD *digest = ossl_prov_digest_md(&kctx->digest);
+    int w = EVP_MD_get_block_size(digest);
+
+    if (keylen < KMAC_MIN_KEY || keylen > KMAC_MAX_KEY) {
+        (ERR_new(),                                                           ERR_set_debug("kmac_prov.c", 269, "kmac_setkey"),          ERR_set_error)((57), (105), nullptr);
+        return 0;
+    }
+    if (w <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("kmac_prov.c", 292, "kmac_setkey"),          ERR_set_error)((57), (166), nullptr);
+        return 0;
+    }
+    if (!kmac_bytepad_encode_key(kctx->key, sizeof(kctx->key), &kctx->key_len,
+            key, keylen, (size_t)w))
+        return 0;
+    return 1;
+}
+
+/*
+ * The init() assumes that any ctrl methods are set beforehand for
+ * md, key and custom. Setting the fields afterwards will have no
+ * effect on the output mac.
+ */
+private int kmac_init(void *vmacctx, const unsigned char *key,
+    size_t keylen, const OSSL_PARAM *params)
+{
+    struct kmac_data_st *kctx = (kmac_data_st*)vmacctx;
+    EVP_MD_CTX *ctx = kctx->ctx;
+    unsigned char *out;
+    size_t out_len, block_len;
+    int res, t;
+
+    if (!ossl_prov_is_running() || !kmac_set_ctx_params(kctx, params))
+        return 0;
+
+    if (key != nullptr) {
+        if (!kmac_setkey(kctx, key, keylen))
+            return 0;
+    } else if (kctx->key_len == 0) {
+        /* Check key has been set */
+        (ERR_new(),                                                           ERR_set_debug("kmac_prov.c", 323, "kmac_init"),          ERR_set_error)((57), (114), nullptr);
+        return 0;
+    }
+    if (!EVP_DigestInit_ex(kctx->ctx, ossl_prov_digest_md(&kctx->digest),
+            nullptr))
+        return 0;
+
+    t = EVP_MD_get_block_size(ossl_prov_digest_md(&kctx->digest));
+    if (t <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("kmac_prov.c", 332, "kmac_init"),          ERR_set_error)((57), (166), nullptr);
+        return 0;
+    }
+    block_len = t;
+
+    /* Set default custom string if it is not already set */
+    if (kctx->custom_len == 0) {
+        const OSSL_PARAM cparams[] = {
+            { (("custom")), (5), (((void*)"")), (0), ((size_t)-1) },
+            { nullptr, 0, nullptr, 0, 0 }
+        };
+        (void)kmac_set_ctx_params(kctx, cparams);
+    }
+
+    if (!bytepad(nullptr, &out_len, kmac_string, sizeof(kmac_string),
+            kctx->custom, kctx->custom_len, block_len)) {
+        (ERR_new(),                                                           ERR_set_debug("kmac_prov.c", 348, "kmac_init"),          ERR_set_error)((57), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    out = (unsigned char*)CRYPTO_malloc(out_len, "kmac_prov.c", 351);
+    if (out == nullptr)
+        return 0;
+    res = bytepad(out, nullptr, kmac_string, sizeof(kmac_string),
+              kctx->custom, kctx->custom_len, block_len)
+        && EVP_DigestUpdate(ctx, out, out_len)
+        && EVP_DigestUpdate(ctx, kctx->key, kctx->key_len);
+    CRYPTO_free(out, "kmac_prov.c", 358);
+    return res;
+}
+
+private int kmac_update(void *vmacctx, const unsigned char *data,
+    size_t datalen)
+{
+    struct kmac_data_st *kctx = (kmac_data_st*)vmacctx;
+
+    return EVP_DigestUpdate(kctx->ctx, data, datalen);
+}
+
+private int kmac_final(void *vmacctx, unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize)
+{
+    struct kmac_data_st *kctx = (kmac_data_st*)vmacctx;
+    EVP_MD_CTX *ctx = kctx->ctx;
+    size_t lbits, len;
+    unsigned char encoded_outlen[KMAC_MAX_ENCODED_HEADER_LEN];
+    int ok;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    /* KMAC XOF mode sets the encoded length to 0 */
+    lbits = (kctx->xof_mode ? 0 : (kctx->out_len * 8));
+
+    ok = right_encode(encoded_outlen, sizeof(encoded_outlen), &len, lbits)
+        && EVP_DigestUpdate(ctx, encoded_outlen, len)
+        && EVP_DigestFinalXOF(ctx, out, kctx->out_len);
+    *outl = kctx->out_len;
+    return ok;
+}
+
+private const OSSL_PARAM known_gettable_ctx_params[] = {
+    { (("size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("block-size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+
+        { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *kmac_gettable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx) { return known_gettable_ctx_params; }
+
+private int kmac_get_ctx_params(void *vmacctx, OSSL_PARAM *params)
+{
+    struct kmac_data_st *kctx = (kmac_data_st*)vmacctx;
+    OSSL_PARAM *p;
+    int sz;
+
+    if ((p = OSSL_PARAM_locate(params, "size")) != nullptr
+        && !OSSL_PARAM_set_size_t(p, kctx->out_len))
+        return 0;
+
+    if ((p = OSSL_PARAM_locate(params, "block-size")) != nullptr) {
+        sz = EVP_MD_get_block_size(ossl_prov_digest_md(&kctx->digest));
+        if (!OSSL_PARAM_set_int(p, sz))
+            return 0;
+    }
+
+    if (!1)
+        return 0;
+
+    return 1;
+}
+
+private const OSSL_PARAM known_settable_ctx_params[] = {
+    { (("xof")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("key")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { (("custom")), (5), ((nullptr)), (0), ((size_t)-1) },
+
+            { nullptr, 0, nullptr, 0, 0 }
+};
+private const OSSL_PARAM *kmac_settable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx) { return known_settable_ctx_params; }
+
+/*
+ * The following params can be set any time before final():
+ *     - "outlen" or "size":    The requested output length.
+ *     - "xof":                 If set, this indicates that right_encoded(0)
+ *                              is part of the digested data, otherwise it
+ *                              uses right_encoded(requested output length).
+ *
+ * All other params should be set before init().
+ */
+private int kmac_set_ctx_params(void *vmacctx, const OSSL_PARAM *params)
+{
+    struct kmac_data_st *kctx = (kmac_data_st*)vmacctx;
+    const OSSL_PARAM *p;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if (!1)
+        return 0;
+    if (!1)
+        return 0;
+
+    if ((p = OSSL_PARAM_locate_const(params, "xof")) != nullptr
+        && !OSSL_PARAM_get_int(p, &kctx->xof_mode))
+        return 0;
+    if ((p = OSSL_PARAM_locate_const(params, "size")) != nullptr) {
+        size_t sz = 0;
+
+        if (!OSSL_PARAM_get_size_t(p, &sz))
+            return 0;
+        if (sz > KMAC_MAX_OUTPUT_LEN) {
+            (ERR_new(),                                                           ERR_set_debug("kmac_prov.c", 474, "kmac_set_ctx_params"),          ERR_set_error)((57), (217), nullptr);
+            return 0;
+        }
+        kctx->out_len = sz;
+    }
+    if ((p = OSSL_PARAM_locate_const(params, "key")) != nullptr
+        && !kmac_setkey(kctx, (const unsigned char*)p->data, p->data_size))
+        return 0;
+    if ((p = OSSL_PARAM_locate_const(params, "custom"))
+        != nullptr) {
+        if (p->data_size > KMAC_MAX_CUSTOM) {
+            (ERR_new(),                                                           ERR_set_debug("kmac_prov.c", 497, "kmac_set_ctx_params"),          ERR_set_error)((57), (111), nullptr);
+            return 0;
+        }
+        if (!encode_string(kctx->custom, sizeof(kctx->custom), &kctx->custom_len,
+                (const unsigned char*)p->data, p->data_size))
+            return 0;
+    }
+    return 1;
+}
+
+/* Encoding/Padding Methods. */
+
+/* Returns the number of bytes required to store 'bits' into a byte array */
+private unsigned int get_encode_size(size_t bits)
+{
+    unsigned int cnt = 0, sz = sizeof(size_t);
+
+    while (bits && (cnt < sz)) {
+        ++cnt;
+        bits >>= 8;
+    }
+    /* If bits is zero 1 byte is required */
+    if (cnt == 0)
+        cnt = 1;
+    return cnt;
+}
+
+/*
+ * Convert an integer into bytes . The number of bytes is appended
+ * to the end of the buffer. Returns an array of bytes 'out' of size
+ * *out_len.
+ *
+ * e.g if bits = 32, out[2] = { 0x20, 0x01 }
+ */
+private int right_encode(unsigned char *out, size_t out_max_len, size_t *out_len,
+    size_t bits)
+{
+    unsigned int len = get_encode_size(bits);
+    int i;
+
+    if (len >= out_max_len) {
+        (ERR_new(),                                                           ERR_set_debug("kmac_prov.c", 538, "right_encode"),          ERR_set_error)((57), (202), nullptr);
+        return 0;
+    }
+
+    /* MSB's are at the start of the bytes array */
+    for (i = len - 1; i >= 0; --i) {
+        out[i] = (unsigned char)(bits & 0xFF);
+        bits >>= 8;
+    }
+    /* Tack the length onto the end */
+    out[len] = (unsigned char)len;
+
+    /* The Returned length includes the tacked on byte */
+    *out_len = len + 1;
+    return 1;
+}
+
+/*
+ * Encodes a string with a left encoded length added. Note that the
+ * in_len is converted to bits (*8).
+ *
+ * e.g- in="KMAC" gives out[6] = { 0x01, 0x20, 0x4B, 0x4D, 0x41, 0x43 }
+ *                                 len   bits    K     M     A     C
+ */
+private int encode_string(unsigned char *out, size_t out_max_len, size_t *out_len,
+    const unsigned char *in, size_t in_len)
+{
+    if (in == nullptr) {
+        *out_len = 0;
+    } else {
+        size_t i, bits, len, sz;
+
+        bits = 8 * in_len;
+        len = get_encode_size(bits);
+        sz = 1 + len + in_len;
+
+        if (sz > out_max_len) {
+            (ERR_new(),                                                           ERR_set_debug("kmac_prov.c", 575, "encode_string"),          ERR_set_error)((57), (202), nullptr);
+            return 0;
+        }
+
+        out[0] = (unsigned char)len;
+        for (i = len; i > 0; --i) {
+            out[i] = (bits & 0xFF);
+            bits >>= 8;
+        }
+        memcpy(out + len + 1, in, in_len);
+        *out_len = sz;
+    }
+    return 1;
+}
+
+/*
+ * Returns a zero padded encoding of the inputs in1 and an optional
+ * in2 (can be NULL). The padded output must be a multiple of the blocksize 'w'.
+ * The value of w is in bytes (< 256).
+ *
+ * The returned output is:
+ *    zero_padded(multiple of w, (left_encode(w) || in1 [|| in2])
+ */
+private int bytepad(unsigned char *out, size_t *out_len,
+    const unsigned char *in1, size_t in1_len,
+    const unsigned char *in2, size_t in2_len, size_t w)
+{
+    int len;
+    unsigned char *p = out;
+    int sz = w;
+
+    if (out == nullptr) {
+        if (out_len == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("kmac_prov.c", 608, "bytepad"),          ERR_set_error)((57), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return 0;
+        }
+        sz = 2 + in1_len + (in2 != nullptr ? in2_len : 0);
+        *out_len = (sz + w - 1) / w * w;
+        return 1;
+    }
+
+    if (!__builtin_expect(!!((w <= 255) != 0), 1))
+        return 0;
+
+    /* Left encoded w */
+    *p++ = 1;
+    *p++ = (unsigned char)w;
+    /* || in1 */
+    memcpy(p, in1, in1_len);
+    p += in1_len;
+    /* [ || in2 ] */
+    if (in2 != nullptr && in2_len > 0) {
+        memcpy(p, in2, in2_len);
+        p += in2_len;
+    }
+    /* Figure out the pad size (divisible by w) */
+    len = p - out;
+    sz = (len + w - 1) / w * w;
+    /* zero pad the end of the buffer */
+    if (sz != len)
+        memset(p, 0, sz - len);
+    if (out_len != nullptr)
+        *out_len = sz;
+    return 1;
+}
+
+/* Returns out = bytepad(encode_string(in), w) */
+private int kmac_bytepad_encode_key(unsigned char *out, size_t out_max_len,
+    size_t *out_len,
+    const unsigned char *in, size_t in_len,
+    size_t w)
+{
+    unsigned char tmp[KMAC_MAX_KEY + KMAC_MAX_ENCODED_HEADER_LEN];
+    size_t tmp_len;
+
+    if (!encode_string(tmp, sizeof(tmp), &tmp_len, in, in_len))
+        return 0;
+    if (!bytepad(nullptr, out_len, tmp, tmp_len, nullptr, 0, w))
+        return 0;
+    if (!__builtin_expect(!!((*out_len <= out_max_len) != 0), 1))
+        return 0;
+    return bytepad(out, nullptr, tmp, tmp_len, nullptr, 0, w);
+}
+
+const OSSL_DISPATCH ossl_kmac128_functions[] = { { 1, (void (*)(void))kmac128_new }, { 2, (void (*)(void))kmac_dup }, { 3, (void (*)(void))kmac_free }, { 4, (void (*)(void))kmac_init }, { 5, (void (*)(void))kmac_update }, { 6, (void (*)(void))kmac_final }, { 11, (void (*)(void))kmac_gettable_ctx_params }, { 8, (void (*)(void))kmac_get_ctx_params }, { 12, (void (*)(void))kmac_settable_ctx_params }, { 9, (void (*)(void))kmac_set_ctx_params }, { 0, nullptr } };
+const OSSL_DISPATCH ossl_kmac256_functions[] = { { 1, (void (*)(void))kmac256_new }, { 2, (void (*)(void))kmac_dup }, { 3, (void (*)(void))kmac_free }, { 4, (void (*)(void))kmac_init }, { 5, (void (*)(void))kmac_update }, { 6, (void (*)(void))kmac_final }, { 11, (void (*)(void))kmac_gettable_ctx_params }, { 8, (void (*)(void))kmac_get_ctx_params }, { 12, (void (*)(void))kmac_settable_ctx_params }, { 9, (void (*)(void))kmac_set_ctx_params }, { 0, nullptr } };

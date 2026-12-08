@@ -1,0 +1,638 @@
+/*
+ * Copyright 2005-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" int DTLS_RECORD_LAYER_new(RECORD_LAYER *rl)
+{
+    DTLS_RECORD_LAYER *d;
+
+    if ((d = (DTLS_RECORD_LAYER*)CRYPTO_malloc(sizeof(*d), "rec_layer_d1.c", 24)) == nullptr)
+        return 0;
+
+    rl->d = d;
+
+    d->buffered_app_data = pqueue_new();
+
+    if (d->buffered_app_data == nullptr) {
+        CRYPTO_free(d, "rec_layer_d1.c", 32);
+        rl->d = nullptr;
+        return 0;
+    }
+
+    return 1;
+}
+
+extern "C" void DTLS_RECORD_LAYER_free(RECORD_LAYER *rl)
+{
+    if (rl->d == nullptr)
+        return;
+
+    DTLS_RECORD_LAYER_clear(rl);
+    pqueue_free(rl->d->buffered_app_data);
+    CRYPTO_free(rl->d, "rec_layer_d1.c", 47);
+    rl->d = nullptr;
+}
+
+extern "C" void DTLS_RECORD_LAYER_clear(RECORD_LAYER *rl)
+{
+    DTLS_RECORD_LAYER *d;
+    pitem *item = nullptr;
+    TLS_RECORD *rec;
+    pqueue *buffered_app_data;
+
+    d = rl->d;
+
+    while ((item = pqueue_pop(d->buffered_app_data)) != nullptr) {
+        rec = (TLS_RECORD *)item->data;
+
+        if (rl->s->options & ((uint64_t)1 << (uint64_t)1))
+            OPENSSL_cleanse(rec->allocdata, rec->length);
+        CRYPTO_free(rec->allocdata, "rec_layer_d1.c", 65);
+        CRYPTO_free(item->data, "rec_layer_d1.c", 66);
+        pitem_free(item);
+    }
+
+    buffered_app_data = d->buffered_app_data;
+    memset(d, 0, sizeof(*d));
+    d->buffered_app_data = buffered_app_data;
+}
+
+private int dtls_buffer_record(SSL_CONNECTION *s, TLS_RECORD *rec)
+{
+    TLS_RECORD *rdata;
+    pitem *item;
+    struct pqueue_st *queue = s->rlayer.d->buffered_app_data;
+
+    /* Limit the size of the queue to prevent DOS attacks */
+    if (pqueue_size(queue) >= 100)
+        return 0;
+
+    /* We don't buffer partially read records */
+    if (!__builtin_expect(!!((rec->off == 0) != 0), 1))
+        return -1;
+
+    rdata = (TLS_RECORD*)CRYPTO_malloc(sizeof(*rdata), "rec_layer_d1.c", 89);
+    item = pitem_new(rec->seq_num, rdata);
+    if (rdata == nullptr || item == nullptr) {
+        CRYPTO_free(rdata, "rec_layer_d1.c", 92);
+        pitem_free(item);
+        (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 94, "dtls_buffer_record"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return -1;
+    }
+
+    *rdata = *rec;
+    /*
+     * We will release the record from the record layer soon, so we take a copy
+     * now. Copying data isn't good - but this should be infrequent so we
+     * accept it here.
+     */
+    rdata->data = rdata->allocdata = (unsigned char*)CRYPTO_memdup((rec->data), rec->length, "rec_layer_d1.c", 104);
+    if (rdata->data == nullptr) {
+        CRYPTO_free(rdata, "rec_layer_d1.c", 106);
+        pitem_free(item);
+        (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 108, "dtls_buffer_record"),          ossl_statem_fatal)((s), (80), ((15          | (0x2 << 18L))), nullptr);
+        return -1;
+    }
+    /*
+     * We use a NULL rechandle to indicate that the data field has been
+     * allocated by us.
+     */
+    rdata->rechandle = nullptr;
+
+    item->data = rdata;
+
+    if (pqueue_insert(queue, item) == nullptr) {
+        /* Must be a duplicate so ignore it */
+        CRYPTO_free(rdata->allocdata, "rec_layer_d1.c", 129);
+        CRYPTO_free(rdata, "rec_layer_d1.c", 130);
+        pitem_free(item);
+    }
+
+    return 1;
+}
+
+/* Unbuffer a previously buffered TLS_RECORD structure if any */
+private void dtls_unbuffer_record(SSL_CONNECTION *s)
+{
+    TLS_RECORD *rdata;
+    pitem *item;
+
+    /* If we already have records to handle then do nothing */
+    if (s->rlayer.curr_rec < s->rlayer.num_recs)
+        return;
+
+    item = pqueue_pop(s->rlayer.d->buffered_app_data);
+    if (item != nullptr) {
+        rdata = (TLS_RECORD *)item->data;
+
+        s->rlayer.tlsrecs[0] = *rdata;
+        s->rlayer.num_recs = 1;
+        s->rlayer.curr_rec = 0;
+
+        CRYPTO_free(item->data, "rec_layer_d1.c", 163);
+        pitem_free(item);
+    }
+}
+
+/*-
+ * Return up to 'len' payload bytes received in 'type' records.
+ * 'type' is one of the following:
+ *
+ *   -  SSL3_RT_HANDSHAKE
+ *   -  SSL3_RT_APPLICATION_DATA (when ssl3_read calls us)
+ *   -  0 (during a shutdown, no data has to be returned)
+ *
+ * If we don't have stored data to work from, read an SSL/TLS record first
+ * (possibly multiple records if we still don't have anything to return).
+ *
+ * This function must handle any surprises the peer may have for us, such as
+ * Alert records (e.g. close_notify) or renegotiation requests. ChangeCipherSpec
+ * messages are treated as if they were handshake messages *if* the |recd_type|
+ * argument is non NULL.
+ * Also if record payloads contain fragments too small to process, we store
+ * them until there is enough for the respective protocol (the record protocol
+ * may use arbitrary fragmentation and even interleaving):
+ *     Change cipher spec protocol
+ *             just 1 byte needed, no need for keeping anything stored
+ *     Alert protocol
+ *             2 bytes needed (AlertLevel, AlertDescription)
+ *     Handshake protocol
+ *             4 bytes needed (HandshakeType, uint24 length) -- we just have
+ *             to detect unexpected Client Hello and Hello Request messages
+ *             here, anything else is handled by higher layers
+ *     Application data protocol
+ *             none of our business
+ */
+extern "C" int dtls1_read_bytes(SSL *s, uint8_t type, uint8_t *recvd_type,
+               unsigned char *buf, size_t len,
+               int peek, size_t *readbytes)
+{
+    int i, j, ret;
+    size_t n;
+    TLS_RECORD *rr;
+    void (*cb)(const SSL *ssl, int type2, int val) = nullptr;
+    SSL_CONNECTION *sc = ((s) == nullptr ? nullptr : ((s)->type == 0 ? ( SSL_CONNECTION *)(s) : (((((s)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(s)) : nullptr)));
+
+    if (sc == nullptr)
+        return -1;
+
+    if ((type && (type != 23) && (type != 22)) || (peek && (type != 23))) {
+        (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 211, "dtls1_read_bytes"),          ossl_statem_fatal)((sc), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return -1;
+    }
+
+    if (!ossl_statem_get_in_handshake(sc) && SSL_in_init(s)) {
+        /* type == SSL3_RT_APPLICATION_DATA */
+        i = sc->handshake_func(s);
+        /* SSLfatal() already called if appropriate */
+        if (i < 0)
+            return i;
+        if (i == 0)
+            return -1;
+    }
+
+start:
+    sc->rwstate = 1;
+
+    /*
+     * We are not handshaking and have no data yet, so process data buffered
+     * during the last handshake in advance, if any.
+     */
+    if (SSL_is_init_finished(s))
+        dtls_unbuffer_record(sc);
+
+    /* Check for timeout */
+    if (dtls1_handle_timeout(sc) > 0) {
+        goto start;
+    } else if (ossl_statem_in_error(sc)) {
+        /* dtls1_handle_timeout() has failed with a fatal error */
+        return -1;
+    }
+
+    /* get new packet if necessary */
+    if (sc->rlayer.curr_rec >= sc->rlayer.num_recs) {
+        sc->rlayer.curr_rec = sc->rlayer.num_recs = 0;
+        do {
+            rr = &sc->rlayer.tlsrecs[sc->rlayer.num_recs];
+
+            ret = ossl_tls_handle_rlayer_return(sc, 0, sc->rlayer.rrlmethod->read_record(sc->rlayer.rrl, &rr->rechandle, &rr->version, &rr->type, &rr->data, &rr->length, &rr->epoch, rr->seq_num), (char*)"rec_layer_d1.c", 249)
+
+;
+            if (ret <= 0) {
+                ret = dtls1_read_failed(sc, ret);
+                /*
+                 * Anything other than a timeout is an error. SSLfatal() already
+                 * called if appropriate.
+                 */
+                if (ret <= 0)
+                    return ret;
+                else
+                    goto start;
+            }
+            rr->off = 0;
+            sc->rlayer.num_recs++;
+        } while (sc->rlayer.rrlmethod->processed_read_pending(sc->rlayer.rrl)
+            && sc->rlayer.num_recs < 32);
+    }
+    rr = &sc->rlayer.tlsrecs[sc->rlayer.curr_rec];
+
+    /*
+     * Reset the count of consecutive warning alerts if we've got a non-empty
+     * record that isn't an alert.
+     */
+    if (rr->type != 21 && rr->length != 0)
+        sc->rlayer.alert_count = 0;
+
+    /* we now have a packet which can be read and processed */
+
+    if (sc->s3.change_cipher_spec /* set when we receive ChangeCipherSpec,
+                                   * reset by ssl3_get_finished */
+        && (rr->type != 22)) {
+        /*
+         * We now have application data between CCS and Finished. Most likely
+         * the packets were reordered on their way, so buffer the application
+         * data for later processing rather than dropping the connection.
+         */
+        if (dtls_buffer_record(sc, rr) < 0) {
+            /* SSLfatal() already called */
+            return -1;
+        }
+        if (!ssl_release_record(sc, rr, 0))
+            return -1;
+        goto start;
+    }
+
+    /*
+     * If the other end has shut down, throw anything we read away (even in
+     * 'peek' mode)
+     */
+    if (sc->shutdown & 2) {
+        if (!ssl_release_record(sc, rr, 0))
+            return -1;
+        sc->rwstate = 1;
+        return 0;
+    }
+
+    if (type == rr->type
+        || (rr->type == 20
+            && type == 22 && recvd_type != nullptr)) {
+        /*
+         * SSL3_RT_APPLICATION_DATA or
+         * SSL3_RT_HANDSHAKE or
+         * SSL3_RT_CHANGE_CIPHER_SPEC
+         */
+        /*
+         * make sure that we are not getting application data when we are
+         * doing a handshake for the first time
+         */
+        if (SSL_in_init(s) && (type == 23)
+            && (((sc)->s3.tmp.finish_md_len == 0 || (sc)->s3.tmp.peer_finish_md_len == 0))) {
+            (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 324, "dtls1_read_bytes"),          ossl_statem_fatal)((sc), (10), (100), nullptr);
+            return -1;
+        }
+
+        if (recvd_type != nullptr)
+            *recvd_type = rr->type;
+
+        if (len == 0) {
+            /*
+             * Release a zero length record. This ensures multiple calls to
+             * SSL_read() with a zero length buffer will eventually cause
+             * SSL_pending() to report data as being available.
+             */
+            if (rr->length == 0 && !ssl_release_record(sc, rr, 0))
+                return -1;
+            return 0;
+        }
+
+        if (len > rr->length)
+            n = rr->length;
+        else
+            n = len;
+
+        memcpy(buf, &(rr->data[rr->off]), n);
+        if (peek) {
+            if (rr->length == 0 && !ssl_release_record(sc, rr, 0))
+                return -1;
+        } else {
+            if (!ssl_release_record(sc, rr, n))
+                return -1;
+        }
+        *readbytes = n;
+        return 1;
+    }
+
+    /*
+     * If we get here, then type != rr->type; if we have a handshake message,
+     * then it was unexpected (Hello Request or Client Hello).
+     */
+
+    if (rr->type == 21) {
+        unsigned int alert_level, alert_descr;
+        const unsigned char *alert_bytes = rr->data + rr->off;
+        PACKET alert;
+
+        if (!PACKET_buf_init(&alert, alert_bytes, rr->length)
+            || !PACKET_get_1(&alert, &alert_level)
+            || !PACKET_get_1(&alert, &alert_descr)
+            || PACKET_remaining(&alert) != 0) {
+            (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 386, "dtls1_read_bytes"),          ossl_statem_fatal)((sc), (10), (205), nullptr);
+            return -1;
+        }
+
+        if (sc->msg_callback)
+            sc->msg_callback(0, sc->version, 21, alert_bytes, 2, s,
+                sc->msg_callback_arg);
+
+        if (sc->info_callback != nullptr)
+            cb = sc->info_callback;
+        else if (s->ctx->info_callback != nullptr)
+            cb = s->ctx->info_callback;
+
+        if (cb != nullptr) {
+            j = (alert_level << 8) | alert_descr;
+            cb(s, (0x4000 | 0x04), j);
+        }
+
+        if (alert_level == 1) {
+            sc->s3.warn_alert = alert_descr;
+            if (!ssl_release_record(sc, rr, 0))
+                return -1;
+
+            sc->rlayer.alert_count++;
+            if (sc->rlayer.alert_count == 5) {
+                (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 411, "dtls1_read_bytes"),          ossl_statem_fatal)((sc), (10), (409), nullptr);
+                return -1;
+            }
+
+            if (alert_descr == 0) {
+                sc->shutdown |= 2;
+                return 0;
+            } else if (alert_descr == 100) {
+                /*
+                 * This is a warning but we receive it if we requested
+                 * renegotiation and the peer denied it. Terminate with a fatal
+                 * alert because if the application tried to renegotiate it
+                 * presumably had a good reason and expects it to succeed. In
+                 * the future we might have a renegotiation where we don't care
+                 * if the peer refused it where we carry on.
+                 */
+                (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 442, "dtls1_read_bytes"),          ossl_statem_fatal)((sc), (40), (339), nullptr);
+                return -1;
+            }
+        } else if (alert_level == 2) {
+            sc->rwstate = 1;
+            sc->s3.fatal_alert = alert_descr;
+            (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 448, "dtls1_read_bytes"),          ossl_statem_fatal)(sc, -1,
+                1000 + alert_descr,
+                "SSL alert number %d", alert_descr);
+            sc->shutdown |= 2;
+            if (!ssl_release_record(sc, rr, 0))
+                return -1;
+            SSL_CTX_remove_session(sc->session_ctx, sc->session);
+            return 0;
+        } else {
+            (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 457, "dtls1_read_bytes"),          ossl_statem_fatal)((sc), (47), (246), nullptr);
+            return -1;
+        }
+
+        goto start;
+    }
+
+    if (sc->shutdown & 1) { /* but we have not received a
+                                             * shutdown */
+        sc->rwstate = 1;
+        if (!ssl_release_record(sc, rr, 0))
+            return -1;
+        return 0;
+    }
+
+    if (rr->type == 20) {
+        /*
+         * We can't process a CCS now, because previous handshake messages
+         * are still missing, so just drop it.
+         */
+        if (!ssl_release_record(sc, rr, 0))
+            return -1;
+        goto start;
+    }
+
+    /*
+     * Unexpected handshake message (Client Hello, or protocol violation)
+     */
+    if (rr->type == 22 && !ossl_statem_get_in_handshake(sc)) {
+        struct hm_header_st msg_hdr;
+
+        /*
+         * This may just be a stale retransmit. Also sanity check that we have
+         * at least enough record bytes for a message header
+         */
+        if (rr->epoch != sc->rlayer.d->r_epoch
+            || rr->length < 12) {
+            if (!ssl_release_record(sc, rr, 0))
+                return -1;
+            goto start;
+        }
+
+        dtls1_get_message_header(rr->data, &msg_hdr);
+
+        /*
+         * If we are server, we may have a repeated FINISHED of the client
+         * here, then retransmit our CCS and FINISHED.
+         */
+        if (msg_hdr.type == 20) {
+            if (dtls1_check_timeout_num(sc) < 0) {
+                /* SSLfatal) already called */
+                return -1;
+            }
+
+            if (dtls1_retransmit_buffered_messages(sc) <= 0) {
+                /* Fail if we encountered a fatal error */
+                if (ossl_statem_in_error(sc))
+                    return -1;
+            }
+            if (!ssl_release_record(sc, rr, 0))
+                return -1;
+            if (!(sc->mode & 0x00000004U)) {
+                if (!sc->rlayer.rrlmethod->unprocessed_read_pending(sc->rlayer.rrl)) {
+                    /* no read-ahead left? */
+                    BIO *bio;
+
+                    sc->rwstate = 3;
+                    bio = SSL_get_rbio(s);
+                    BIO_clear_flags(bio, ((0x01 | 0x02 | 0x04) | 0x08));
+                    BIO_set_flags(bio, (0x01 | 0x08));
+                    return -1;
+                }
+            }
+            goto start;
+        }
+
+        /*
+         * To get here we must be trying to read app data but found handshake
+         * data. But if we're trying to read app data, and we're not in init
+         * (which is tested for at the top of this function) then init must be
+         * finished
+         */
+        if (!__builtin_expect(!!((SSL_is_init_finished(s)) != 0), 1)) {
+            (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 540, "dtls1_read_bytes"),          ossl_statem_fatal)((sc), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return -1;
+        }
+
+        /* We found handshake data, so we're going back into init */
+        ossl_statem_set_in_init(sc, 1);
+
+        i = sc->handshake_func(s);
+        /* SSLfatal() called if appropriate */
+        if (i < 0)
+            return i;
+        if (i == 0)
+            return -1;
+
+        if (!(sc->mode & 0x00000004U)) {
+            if (!sc->rlayer.rrlmethod->unprocessed_read_pending(sc->rlayer.rrl)) {
+                /* no read-ahead left? */
+                BIO *bio;
+                /*
+                 * In the case where we try to read application data, but we
+                 * trigger an SSL handshake, we return -1 with the retry
+                 * option set.  Otherwise renegotiation may cause nasty
+                 * problems in the blocking world
+                 */
+                sc->rwstate = 3;
+                bio = SSL_get_rbio(s);
+                BIO_clear_flags(bio, ((0x01 | 0x02 | 0x04) | 0x08));
+                BIO_set_flags(bio, (0x01 | 0x08));
+                return -1;
+            }
+        }
+        goto start;
+    }
+
+    switch (rr->type) {
+    default:
+        (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 576, "dtls1_read_bytes"),          ossl_statem_fatal)((sc), (10), (245), nullptr);
+        return -1;
+    case 20, 21, 22:
+        /*
+         * we already handled all of these, with the possible exception of
+         * SSL3_RT_HANDSHAKE when ossl_statem_get_in_handshake(s) is true, but
+         * that should not happen when type != rr->type
+         */
+        (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 586, "dtls1_read_bytes"),          ossl_statem_fatal)((sc), (10), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return -1;
+    case 23:
+        /*
+         * At this point, we were expecting handshake data, but have
+         * application data.  If the library was running inside ssl3_read()
+         * (i.e. in_read_app_data is set) and it makes sense to read
+         * application data at this point (session renegotiation not yet
+         * started), we will indulge it.
+         */
+        if (sc->s3.in_read_app_data && (sc->s3.total_renegotiations != 0) && ossl_statem_app_data_allowed(sc)) {
+            sc->s3.in_read_app_data = 2;
+            return -1;
+        } else {
+            (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 600, "dtls1_read_bytes"),          ossl_statem_fatal)((sc), (10), (245), nullptr);
+            return -1;
+        }
+    }
+    /* not reached */
+}
+
+/*
+ * Call this to write data in records of type 'type' It will return <= 0 if
+ * not all data has been sent or non-blocking IO.
+ */
+extern "C" int dtls1_write_bytes(SSL_CONNECTION *s, uint8_t type, const void *buf,
+               size_t len, size_t *written)
+{
+    int i;
+
+    if (!__builtin_expect(!!((len <= 16384) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 617, "dtls1_write_bytes"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return -1;
+    }
+    s->rwstate = 1;
+    i = do_dtls1_write(s, type, (const unsigned char*)buf, len, written);
+    return i;
+}
+
+extern "C" int do_dtls1_write(SSL_CONNECTION *sc, uint8_t type, const unsigned char *buf,
+               size_t len, size_t *written)
+{
+    int i;
+    OSSL_RECORD_TEMPLATE tmpl;
+    SSL *s = (&(sc)->ssl);
+    int ret;
+
+    /* If we have an alert to send, lets send it */
+    if (sc->s3.alert_dispatch > 0) {
+        i = s->method->ssl_dispatch_alert(s);
+        if (i <= 0)
+            return i;
+        /* if it went, fall through and send more stuff */
+    }
+
+    if (len == 0)
+        return 0;
+
+    if (len > ssl_get_max_send_fragment(sc)) {
+        (ERR_new(),                                                           ERR_set_debug("rec_layer_d1.c", 645, "do_dtls1_write"),          ossl_statem_fatal)((sc), (80), (194), nullptr);
+        return 0;
+    }
+
+    tmpl.type = type;
+    /*
+     * Special case: for hello verify request, client version 1.0 and we
+     * haven't decided which version to use yet send back using version 1.0
+     * header: otherwise some clients will ignore it.
+     */
+    if (s->method->version == 0x1FFFF
+        && sc->max_proto_version != 0x0100)
+        tmpl.version = 0xFEFF;
+    else
+        tmpl.version = sc->version;
+    tmpl.buf = buf;
+    tmpl.buflen = len;
+
+    ret = ossl_tls_handle_rlayer_return(sc, 1, sc->rlayer.wrlmethod->write_records(sc->rlayer.wrl, &tmpl, 1), (char*)"rec_layer_d1.c", 663)
+;
+
+    if (ret > 0)
+        *written = (int)len;
+
+    return ret;
+}
+
+extern "C" void dtls1_increment_epoch(SSL_CONNECTION *s, int rw)
+{
+    if (rw & 0x001) {
+        s->rlayer.d->r_epoch++;
+
+        /*
+         * We must not use any buffered messages received from the previous
+         * epoch
+         */
+        dtls1_clear_received_buffer(s);
+    } else {
+        s->rlayer.d->w_epoch++;
+    }
+}
+
+extern "C" uint16_t dtls1_get_epoch(SSL_CONNECTION *s, int rw)
+{
+    uint16_t epoch;
+
+    if (rw & 0x001)
+        epoch = s->rlayer.d->r_epoch;
+    else
+        epoch = s->rlayer.d->w_epoch;
+
+    return epoch;
+}

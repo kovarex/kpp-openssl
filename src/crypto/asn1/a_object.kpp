@@ -1,0 +1,366 @@
+/*
+ * Copyright 1995-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" int i2d_ASN1_OBJECT(const ASN1_OBJECT *a, unsigned char **pp)
+{
+    unsigned char *p, *allocated = nullptr;
+    int objsize;
+
+    if ((a == nullptr) || (a->data == nullptr))
+        return 0;
+
+    objsize = ASN1_object_size(0, a->length, 6);
+    if (pp == nullptr || objsize == -1)
+        return objsize;
+
+    if (*pp == nullptr) {
+        if ((p = allocated = (unsigned char*)CRYPTO_malloc(objsize, "a_object.c", 34)) == nullptr)
+            return 0;
+    } else {
+        p = *pp;
+    }
+
+    ASN1_put_object(&p, 0, a->length, 6, 0x00);
+    memcpy(p, a->data, a->length);
+
+    /*
+     * If a new buffer was allocated, just return it back.
+     * If not, return the incremented buffer pointer.
+     */
+    *pp = allocated != nullptr ? allocated : p + a->length;
+    return objsize;
+}
+
+extern "C" int a2d_ASN1_OBJECT(unsigned char *out, int olen, const char *buf, int num)
+{
+    int i, first, len = 0, c, use_bn;
+    char ftmp[24], *tmp = ftmp;
+    int tmpsize = sizeof(ftmp);
+    const char *p;
+    unsigned long l;
+    BIGNUM *bl = nullptr;
+
+    if (num == 0)
+        return 0;
+    else if (num == -1)
+        num = strlen(buf);
+
+    p = buf;
+    c = *(p++);
+    num--;
+    if ((c >= '0') && (c <= '2')) {
+        first = c - '0';
+    } else {
+        (ERR_new(),                                                           ERR_set_debug("a_object.c", 71, "a2d_ASN1_OBJECT"),          ERR_set_error)((13), (122), nullptr);
+        goto err;
+    }
+
+    if (num <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("a_object.c", 76, "a2d_ASN1_OBJECT"),          ERR_set_error)((13), (138), nullptr);
+        goto err;
+    }
+    c = *(p++);
+    num--;
+    for (;;) {
+        if (num <= 0)
+            break;
+        if ((c != '.') && (c != ' ')) {
+            (ERR_new(),                                                           ERR_set_debug("a_object.c", 85, "a2d_ASN1_OBJECT"),          ERR_set_error)((13), (131), nullptr);
+            goto err;
+        }
+        l = 0;
+        use_bn = 0;
+        for (;;) {
+            if (num <= 0)
+                break;
+            num--;
+            c = *(p++);
+            if ((c == ' ') || (c == '.'))
+                break;
+            if (!ossl_isdigit(c)) {
+                (ERR_new(),                                                           ERR_set_debug("a_object.c", 98, "a2d_ASN1_OBJECT"),          ERR_set_error)((13), (130), nullptr);
+                goto err;
+            }
+            if (!use_bn && l >= ((ULONG_MAX - 80) / 10L)) {
+                use_bn = 1;
+                if (bl == nullptr)
+                    bl = BN_new();
+                if (bl == nullptr || !BN_set_word(bl, l))
+                    goto err;
+            }
+            if (use_bn) {
+                if (!BN_mul_word(bl, 10L)
+                    || !BN_add_word(bl, c - '0'))
+                    goto err;
+            } else
+                l = l * 10L + (long)(c - '0');
+        }
+        if (len == 0) {
+            if ((first < 2) && (l >= 40)) {
+                (ERR_new(),                                                           ERR_set_debug("a_object.c", 117, "a2d_ASN1_OBJECT"),          ERR_set_error)((13), (147), nullptr);
+                goto err;
+            }
+            if (use_bn) {
+                if (!BN_add_word(bl, first * 40))
+                    goto err;
+            } else
+                l += (long)first * 40;
+        }
+        i = 0;
+        if (use_bn) {
+            int blsize;
+            blsize = BN_num_bits(bl);
+            blsize = (blsize + 6) / 7;
+            if (blsize > tmpsize) {
+                if (tmp != ftmp)
+                    CRYPTO_free(tmp, "a_object.c", 133);
+                tmpsize = blsize + 32;
+                tmp = (char*)CRYPTO_malloc(tmpsize, "a_object.c", 135);
+                if (tmp == nullptr)
+                    goto err;
+            }
+            while (blsize--) {
+                unsigned long t = BN_div_word(bl, 0x80L);
+                if (t == (unsigned long)(-1))
+                    goto err;
+                tmp[i++] = (unsigned char)t;
+            }
+        } else {
+            for (;;) {
+                tmp[i++] = (unsigned char)l & 0x7f;
+                l >>= 7L;
+                if (l == 0L)
+                    break;
+            }
+        }
+        if (out != nullptr) {
+            if (len + i > olen) {
+                (ERR_new(),                                                           ERR_set_debug("a_object.c", 156, "a2d_ASN1_OBJECT"),          ERR_set_error)((13), (107), nullptr);
+                goto err;
+            }
+            while (--i > 0)
+                out[len++] = tmp[i] | 0x80;
+            out[len++] = tmp[0];
+        } else
+            len += i;
+    }
+    if (tmp != ftmp)
+        CRYPTO_free(tmp, "a_object.c", 166);
+    BN_free(bl);
+    return len;
+err:
+    if (tmp != ftmp)
+        CRYPTO_free(tmp, "a_object.c", 171);
+    BN_free(bl);
+    return 0;
+}
+
+extern "C" int i2t_ASN1_OBJECT(char *buf, int buf_len, const ASN1_OBJECT *a)
+{
+    return OBJ_obj2txt(buf, buf_len, a, 0);
+}
+
+extern "C" int i2a_ASN1_OBJECT(BIO *bp, const ASN1_OBJECT *a)
+{
+    char buf[80], *p = buf;
+    int i;
+
+    if ((a == nullptr) || (a->data == nullptr))
+        return BIO_write(bp, "NULL", 4);
+    i = i2t_ASN1_OBJECT(buf, sizeof(buf), a);
+    if (i > (int)(sizeof(buf) - 1)) {
+        if (i > INT_MAX - 1) { /* catch an integer overflow */
+            (ERR_new(),                                                           ERR_set_debug("a_object.c", 191, "i2a_ASN1_OBJECT"),          ERR_set_error)((13), (231), nullptr);
+            return -1;
+        }
+        if ((p = (char*)CRYPTO_malloc(i + 1, "a_object.c", 194)) == nullptr)
+            return -1;
+        i2t_ASN1_OBJECT(p, i + 1, a);
+    }
+    if (i <= 0) {
+        i = BIO_write(bp, "<INVALID>", 9);
+        if (i > 0)
+            i += BIO_dump(bp, (const char *)a->data, a->length);
+        return i;
+    }
+    BIO_write(bp, p, i);
+    if (p != buf)
+        CRYPTO_free(p, "a_object.c", 206);
+    return i;
+}
+
+extern "C" ASN1_OBJECT *d2i_ASN1_OBJECT(ASN1_OBJECT **a, const unsigned char **pp,
+    long length)
+{
+    const unsigned char *p;
+    long len;
+    int tag, xclass;
+    int inf, i;
+    ASN1_OBJECT *ret = nullptr;
+    p = *pp;
+    inf = ASN1_get_object(&p, &len, &tag, &xclass, length);
+    if (inf & 0x80) {
+        i = 102;
+        goto err;
+    }
+
+    if (tag != 6) {
+        i = 116;
+        goto err;
+    }
+    ret = ossl_c2i_ASN1_OBJECT(a, &p, len);
+    if (ret)
+        *pp = p;
+    return ret;
+err:
+    (ERR_new(),                                                           ERR_set_debug("a_object.c", 234, "d2i_ASN1_OBJECT"),          ERR_set_error)((13), (i), nullptr);
+    return nullptr;
+}
+
+extern "C" ASN1_OBJECT *ossl_c2i_ASN1_OBJECT(ASN1_OBJECT **a, const unsigned char **pp,
+    long len)
+{
+    ASN1_OBJECT *ret = nullptr, tobj;
+    const unsigned char *p;
+    unsigned char *data;
+    int i, length;
+
+    /*
+     * Sanity check OID encoding. Need at least one content octet. MSB must
+     * be clear in the last octet. can't have leading 0x80 in subidentifiers,
+     * see: X.690 8.19.2
+     */
+    if (len <= 0 || len > INT_MAX || pp == nullptr || (p = *pp) == nullptr || p[len - 1] & 0x80) {
+        (ERR_new(),                                                           ERR_set_debug("a_object.c", 252, "ossl_c2i_ASN1_OBJECT"),          ERR_set_error)((13), (216), nullptr);
+        return nullptr;
+    }
+    /* Now 0 < len <= INT_MAX, so the cast is safe. */
+    length = (int)len;
+    /*
+     * Try to lookup OID in table: these are all valid encodings so if we get
+     * a match we know the OID is valid.
+     */
+    tobj.nid = 0;
+    tobj.data = p;
+    tobj.length = length;
+    tobj.flags = 0;
+    i = OBJ_obj2nid(&tobj);
+    if (i != 0) {
+        /*
+         * Return shared registered OID object: this improves efficiency
+         * because we don't have to return a dynamically allocated OID
+         * and NID lookups can use the cached value.
+         */
+        ret = OBJ_nid2obj(i);
+        if (a) {
+            ASN1_OBJECT_free(*a);
+            *a = ret;
+        }
+        *pp += len;
+        return ret;
+    }
+    for (i = 0; i < length; i++, p++) {
+        if (*p == 0x80 && (!i || !(p[-1] & 0x80))) {
+            (ERR_new(),                                                           ERR_set_debug("a_object.c", 282, "ossl_c2i_ASN1_OBJECT"),          ERR_set_error)((13), (216), nullptr);
+            return nullptr;
+        }
+    }
+
+    if ((a == nullptr) || ((*a) == nullptr) || !((*a)->flags & 0x01)) {
+        if ((ret = ASN1_OBJECT_new()) == nullptr)
+            return nullptr;
+    } else {
+        ret = (*a);
+    }
+
+    p = *pp;
+    /* detach data from object */
+    data = (unsigned char *)ret->data;
+    ret->data = nullptr;
+    /* once detached we can change it */
+    if ((data == nullptr) || (ret->length < length)) {
+        ret->length = 0;
+        CRYPTO_free(data, "a_object.c", 301);
+        data = (unsigned char*)CRYPTO_malloc(length, "a_object.c", 302);
+        if (data == nullptr)
+            goto err;
+        ret->flags |= 0x08;
+    }
+    memcpy(data, p, length);
+    /* If there are dynamic strings, free them here, and clear the flag */
+    if ((ret->flags & 0x04) != 0) {
+        CRYPTO_free((char *)ret->sn, "a_object.c", 310);
+        CRYPTO_free((char *)ret->ln, "a_object.c", 311);
+        ret->flags &= ~0x04;
+    }
+    /* reattach data to object, after which it remains const */
+    ret->data = data;
+    ret->length = length;
+    ret->sn = nullptr;
+    ret->ln = nullptr;
+    /* ret->flags=ASN1_OBJECT_FLAG_DYNAMIC; we know it is dynamic */
+    p += length;
+
+    if (a != nullptr)
+        (*a) = ret;
+    *pp = p;
+    return ret;
+err:
+    (ERR_new(),                                                           ERR_set_debug("a_object.c", 327, "ossl_c2i_ASN1_OBJECT"),          ERR_set_error)((13), (i), nullptr);
+    if ((a == nullptr) || (*a != ret))
+        ASN1_OBJECT_free(ret);
+    return nullptr;
+}
+
+extern "C" ASN1_OBJECT *ASN1_OBJECT_new(void)
+{
+    ASN1_OBJECT *ret;
+
+    ret = (ASN1_OBJECT*)CRYPTO_zalloc(sizeof(*ret), "a_object.c", 337);
+    if (ret == nullptr)
+        return nullptr;
+    ret->flags = 0x01;
+    return ret;
+}
+
+extern "C" void ASN1_OBJECT_free(ASN1_OBJECT *a)
+{
+    if (a == nullptr)
+        return;
+    if (a->flags & 0x04) {
+        /*
+         * Disable purely for compile-time strict const checking.  Doing this
+         * on a "real" compile will cause memory leaks
+         */
+        CRYPTO_free((void *)a->sn, "a_object.c", 354);
+        CRYPTO_free((void *)a->ln, "a_object.c", 355);
+        a->sn = a->ln = nullptr;
+    }
+    if (a->flags & 0x08) {
+        CRYPTO_free((void *)a->data, "a_object.c", 360);
+        a->data = nullptr;
+        a->length = 0;
+    }
+    if (a->flags & 0x01)
+        CRYPTO_free(a, "a_object.c", 365);
+}
+
+extern "C" ASN1_OBJECT *ASN1_OBJECT_create(int nid, unsigned char *data, int len,
+    const char *sn, const char *ln)
+{
+    ASN1_OBJECT o;
+
+    o.sn = sn;
+    o.ln = ln;
+    o.data = data;
+    o.nid = nid;
+    o.length = len;
+    o.flags = 0x01 | 0x04 | 0x08;
+    return OBJ_dup(&o);
+}

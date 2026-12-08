@@ -1,0 +1,115 @@
+/*
+ * Copyright 2020-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" size_t ossl_rand_get_entropy( [[maybe_unused]] OSSL_LIB_CTX *ctx,
+    unsigned char **pout, int entropy,
+    size_t min_len, size_t max_len)
+{
+    size_t ret = 0;
+    size_t entropy_available;
+    RAND_POOL *pool;
+
+    pool = ossl_rand_pool_new(entropy, 1, min_len, max_len);
+    if (pool == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("prov_seed.c", 28, "ossl_rand_get_entropy"),          ERR_set_error)((36), ((36          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    /* Get entropy by polling system entropy sources. */
+    entropy_available = ossl_pool_acquire_entropy(pool);
+
+    if (entropy_available > 0) {
+        ret = ossl_rand_pool_length(pool);
+        *pout = ossl_rand_pool_detach(pool);
+    }
+
+    ossl_rand_pool_free(pool);
+    return ret;
+}
+
+extern "C" size_t ossl_rand_get_user_entropy(OSSL_LIB_CTX *ctx,
+    unsigned char **pout, int entropy,
+    size_t min_len, size_t max_len)
+{
+    EVP_RAND_CTX *rng = ossl_rand_get0_seed_noncreating(ctx);
+
+    if (rng != nullptr && evp_rand_can_seed(rng))
+        return evp_rand_get_seed(rng, pout, entropy, min_len, max_len,
+            0, nullptr, 0);
+    else
+        return ossl_rand_get_entropy(ctx, pout, entropy, min_len, max_len);
+}
+
+extern "C" void ossl_rand_cleanup_entropy( [[maybe_unused]] OSSL_LIB_CTX *ctx,
+    unsigned char *buf, size_t len) { CRYPTO_secure_clear_free(buf, len, "prov_seed.c", 60); }
+
+extern "C" void ossl_rand_cleanup_user_entropy(OSSL_LIB_CTX *ctx,
+    unsigned char *buf, size_t len)
+{
+    EVP_RAND_CTX *rng = ossl_rand_get0_seed_noncreating(ctx);
+
+    if (rng != nullptr && evp_rand_can_seed(rng))
+        evp_rand_clear_seed(rng, buf, len);
+    else
+        CRYPTO_secure_clear_free(buf, len, "prov_seed.c", 71);
+}
+
+extern "C" size_t ossl_rand_get_nonce( [[maybe_unused]] OSSL_LIB_CTX *ctx,
+    unsigned char **pout,
+    size_t min_len,  size_t max_len,
+    const void *salt, size_t salt_len)
+{
+    size_t ret = 0;
+    RAND_POOL *pool;
+
+    pool = ossl_rand_pool_new(0, 0, min_len, max_len);
+    if (pool == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("prov_seed.c", 84, "ossl_rand_get_nonce"),          ERR_set_error)((36), ((36          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    if (!ossl_pool_add_nonce_data(pool))
+        goto err;
+
+    if (salt != nullptr && !ossl_rand_pool_add(pool, (const unsigned char*)salt, salt_len, 0))
+        goto err;
+    ret = ossl_rand_pool_length(pool);
+    *pout = ossl_rand_pool_detach(pool);
+err:
+    ossl_rand_pool_free(pool);
+    return ret;
+}
+
+extern "C" size_t ossl_rand_get_user_nonce(OSSL_LIB_CTX *ctx,
+    unsigned char **pout,
+    size_t min_len, size_t max_len,
+    const void *salt, size_t salt_len)
+{
+    unsigned char *buf;
+    EVP_RAND_CTX *rng = ossl_rand_get0_seed_noncreating(ctx);
+
+    if (rng == nullptr)
+        return ossl_rand_get_nonce(ctx, pout, min_len, max_len, salt, salt_len);
+
+    if ((buf = (unsigned char*)CRYPTO_malloc(min_len, "prov_seed.c", 111)) == nullptr)
+        return 0;
+
+    if (!EVP_RAND_generate(rng, buf, min_len, 0, 0, (const unsigned char*)salt, salt_len)) {
+        CRYPTO_free(buf, "prov_seed.c", 115);
+        return 0;
+    }
+    *pout = buf;
+    return min_len;
+}
+
+extern "C" void ossl_rand_cleanup_nonce( [[maybe_unused]] OSSL_LIB_CTX *ctx,
+    unsigned char *buf, size_t len) { CRYPTO_clear_free(buf, len, "prov_seed.c", 125); }
+
+extern "C" void ossl_rand_cleanup_user_nonce( [[maybe_unused]] OSSL_LIB_CTX *ctx,
+    unsigned char *buf, size_t len) { CRYPTO_clear_free(buf, len, "prov_seed.c", 131); }

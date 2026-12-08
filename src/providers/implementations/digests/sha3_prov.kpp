@@ -1,0 +1,458 @@
+/*
+ * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const auto SHA3_FLAGS = 0x0002;
+private const auto SHAKE_FLAGS = (0x0001 | 0x0002);
+private const auto KMAC_FLAGS = 0x0001;
+
+/*
+ * Forward declaration of any unique methods implemented here. This is not strictly
+ * necessary for the compiler, but provides an assurance that the signatures
+ * of the functions in the dispatch table are correct.
+ */
+
+private int keccak_init(void *vctx,  [[maybe_unused]] const OSSL_PARAM *params)
+{
+    if (!ossl_prov_is_running())
+        return 0;
+    /* The newctx() handles most of the ctx fixed setup. */
+    ossl_sha3_reset((KECCAK1600_CTX *)vctx);
+    return 1;
+}
+
+private int keccak_init_params(void *vctx, const OSSL_PARAM *params)
+{
+    return keccak_init(vctx, nullptr)
+        && shake_set_ctx_params(vctx, params);
+}
+
+private int keccak_update(void *vctx, const unsigned char *inp, size_t len)
+{
+    KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)vctx;
+    const size_t bsz = ctx->block_size;
+    size_t num, rem;
+
+    if (len == 0)
+        return 1;
+
+    /* Is there anything in the buffer already ? */
+    if ((num = ctx->bufsz) != 0) {
+        /* Calculate how much space is left in the buffer */
+        rem = bsz - num;
+        /* If the new input does not fill the buffer then just add it */
+        if (len < rem) {
+            memcpy(ctx->buf + num, inp, len);
+            ctx->bufsz += len;
+            return 1;
+        }
+        /* otherwise fill up the buffer and absorb the buffer */
+        memcpy(ctx->buf + num, inp, rem);
+        /* Update the input pointer */
+        inp += rem;
+        len -= rem;
+        ctx->meth.absorb(ctx, ctx->buf, bsz);
+        ctx->bufsz = 0;
+    }
+    /* Absorb the input - rem = leftover part of the input < blocksize) */
+    rem = ctx->meth.absorb(ctx, inp, len);
+    /* Copy the leftover bit of the input into the buffer */
+    if (rem) {
+        memcpy(ctx->buf, inp + len - rem, rem);
+        ctx->bufsz = rem;
+    }
+    return 1;
+}
+
+private int keccak_final(void *vctx, unsigned char *out, size_t *outl,
+    size_t outlen)
+{
+    int ret = 1;
+    KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)vctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+    if (ctx->md_size == SIZE_MAX) {
+        (ERR_new(),                                                           ERR_set_debug("sha3_prov.c", 120, "keccak_final"),          ERR_set_error)((57), (166), nullptr);
+        return 0;
+    }
+    if (outlen > 0)
+        ret = ctx->meth.final(ctx, out, ctx->md_size);
+
+    *outl = ctx->md_size;
+    return ret;
+}
+
+private int shake_squeeze(void *vctx, unsigned char *out, size_t *outl,
+    size_t outlen)
+{
+    int ret = 1;
+    KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)vctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+    if (ctx->meth.squeeze == nullptr)
+        return 0;
+    if (outlen > 0)
+        ret = ctx->meth.squeeze(ctx, out, outlen);
+
+    *outl = outlen;
+    return ret;
+}
+
+/*-
+ * Generic software version of the absorb() and final().
+ */
+private size_t generic_sha3_absorb(void *vctx, const void *inp, size_t len)
+{
+    KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)vctx;
+
+    if (!(ctx->xof_state == 0 || ctx->xof_state == 1))
+        return 0;
+    ctx->xof_state = 1;
+    return SHA3_absorb(ctx->A, (const unsigned char*)inp, len, ctx->block_size);
+}
+
+private int generic_sha3_final(void *vctx, unsigned char *out, size_t outlen)
+{
+    return ossl_sha3_final((KECCAK1600_CTX *)vctx, out, outlen);
+}
+
+private int generic_sha3_squeeze(void *vctx, unsigned char *out, size_t outlen)
+{
+    return ossl_sha3_squeeze((KECCAK1600_CTX *)vctx, out, outlen);
+}
+
+private PROV_SHA3_METHOD sha3_generic_md = {
+    generic_sha3_absorb,
+    generic_sha3_final,
+    nullptr
+};
+
+private PROV_SHA3_METHOD shake_generic_md = {
+    generic_sha3_absorb,
+    generic_sha3_final,
+    generic_sha3_squeeze
+};
+
+// macro written out at its uses: PROV_SHA3_FIPS_GET_CTX_PARAMS
+
+private void keccak_freectx(void *vctx)
+{
+    KECCAK1600_CTX *ctx = (KECCAK1600_CTX *)vctx;
+
+    CRYPTO_clear_free(ctx, sizeof(*ctx), "sha3_prov.c", 563);
+}
+
+private void keccak_copyctx(void *voutctx, void *vinctx)
+{
+    KECCAK1600_CTX *outctx = (KECCAK1600_CTX *)voutctx;
+    KECCAK1600_CTX *inctx = (KECCAK1600_CTX *)vinctx;
+
+    *outctx = *inctx;
+}
+
+private void *keccak_dupctx(void *ctx)
+{
+    KECCAK1600_CTX *in = (KECCAK1600_CTX *)ctx;
+    KECCAK1600_CTX *ret = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_malloc(sizeof(*ret), "sha3_prov.c", 577)
+                                                 : nullptr);
+
+    if (ret != nullptr)
+        *ret = *in;
+    return ret;
+}
+
+private const OSSL_PARAM *shake_gettable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM known_shake_gettable_ctx_params[] = {
+        { "xoflen", 2, nullptr, 0, 0 },
+        { "size", 2, nullptr, 0, 0 },
+
+            { nullptr, 0, nullptr, 0, 0 }
+    };
+    return known_shake_gettable_ctx_params;
+}
+
+private int shake_get_ctx_params(void *vctx, OSSL_PARAM *params)
+{
+    OSSL_PARAM *p;
+    KECCAK1600_CTX *ctx = (KECCAK1600_CTX *)vctx;
+
+    if (ctx == nullptr)
+        return 0;
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    p = OSSL_PARAM_locate(params, "xoflen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, ctx->md_size)) {
+        (ERR_new(),                                                           ERR_set_debug("sha3_prov.c", 609, "shake_get_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+        return 0;
+    }
+    /* Size is an alias of xoflen */
+    p = OSSL_PARAM_locate(params, "size");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, ctx->md_size)) {
+        (ERR_new(),                                                           ERR_set_debug("sha3_prov.c", 615, "shake_get_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+private const OSSL_PARAM *shake_settable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM known_shake_settable_ctx_params[] = {
+        { "xoflen", 2, nullptr, 0, 0 },
+        { "size", 2, nullptr, 0, 0 },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+
+    return known_shake_settable_ctx_params;
+}
+
+private int shake_set_ctx_params(void *vctx, const OSSL_PARAM *params)
+{
+    const OSSL_PARAM *p;
+    KECCAK1600_CTX *ctx = (KECCAK1600_CTX *)vctx;
+
+    if (ctx == nullptr)
+        return 0;
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    p = OSSL_PARAM_locate_const(params, "xoflen");
+    if (p == nullptr)
+        p = OSSL_PARAM_locate_const(params, "size");
+
+    if (p != nullptr && !OSSL_PARAM_get_size_t(p, &ctx->md_size)) {
+        (ERR_new(),                                                           ERR_set_debug("sha3_prov.c", 648, "shake_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+/* ossl_sha3_224_functions */
+private void *sha3_224_newctx([[maybe_unused]] void *provctx)
+{
+  KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_zalloc(sizeof(*ctx), "sha3_prov.c", 680) : nullptr);
+  if (ctx == nullptr)
+    return nullptr;
+  ossl_sha3_init(ctx, '\x06', 224);
+  ctx->meth = sha3_generic_md;
+  return ctx;
+}
+
+private int sha3_224_get_params(OSSL_PARAM *params)
+{
+  return ossl_digest_default_get_params(params, (1600 - 224 * 2) / 8, (224 / 8), SHA3_FLAGS);
+}
+
+extern "C" const OSSL_DISPATCH ossl_sha3_224_functions[] = { { 1, (void (*)(void))sha3_224_newctx }, { 3, (void (*)(void))keccak_update }, { 4, (void (*)(void))keccak_final }, { 6, (void (*)(void))keccak_freectx }, { 7, (void (*)(void))keccak_dupctx }, { 15, (void (*)(void))keccak_copyctx }, { 8, (void (*)(void))sha3_224_get_params }, { 11, (void (*)(void))ossl_digest_default_gettable_params }, { 2, (void (*)(void))keccak_init }, { 0, nullptr } } ;
+
+/* ossl_sha3_256_functions */
+ private void *sha3_256_newctx([[maybe_unused]] void *provctx)
+ {
+   KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_zalloc(sizeof(*ctx), "sha3_prov.c", 682) : nullptr);
+   if (ctx == nullptr)
+     return nullptr;
+   ossl_sha3_init(ctx, '\x06', 256);
+   ctx->meth = sha3_generic_md;
+   return ctx;
+ }
+
+ private int sha3_256_get_params(OSSL_PARAM *params)
+ {
+   return ossl_digest_default_get_params(params, (1600 - 256 * 2) / 8, (256 / 8), SHA3_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_sha3_256_functions[] = { { 1, (void (*)(void))sha3_256_newctx }, { 3, (void (*)(void))keccak_update }, { 4, (void (*)(void))keccak_final }, { 6, (void (*)(void))keccak_freectx }, { 7, (void (*)(void))keccak_dupctx }, { 15, (void (*)(void))keccak_copyctx }, { 8, (void (*)(void))sha3_256_get_params }, { 11, (void (*)(void))ossl_digest_default_gettable_params }, { 2, (void (*)(void))keccak_init }, { 0, nullptr } } ;
+
+/* ossl_sha3_384_functions */
+ private void *sha3_384_newctx([[maybe_unused]] void *provctx)
+ {
+   KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_zalloc(sizeof(*ctx), "sha3_prov.c", 684) : nullptr);
+   if (ctx == nullptr)
+     return nullptr;
+   ossl_sha3_init(ctx, '\x06', 384);
+   ctx->meth = sha3_generic_md;
+   return ctx;
+ }
+
+ private int sha3_384_get_params(OSSL_PARAM *params)
+ {
+   return ossl_digest_default_get_params(params, (1600 - 384 * 2) / 8, (384 / 8), SHA3_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_sha3_384_functions[] = { { 1, (void (*)(void))sha3_384_newctx }, { 3, (void (*)(void))keccak_update }, { 4, (void (*)(void))keccak_final }, { 6, (void (*)(void))keccak_freectx }, { 7, (void (*)(void))keccak_dupctx }, { 15, (void (*)(void))keccak_copyctx }, { 8, (void (*)(void))sha3_384_get_params }, { 11, (void (*)(void))ossl_digest_default_gettable_params }, { 2, (void (*)(void))keccak_init }, { 0, nullptr } } ;
+
+/* ossl_sha3_512_functions */
+ private void *sha3_512_newctx([[maybe_unused]] void *provctx)
+ {
+   KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_zalloc(sizeof(*ctx), "sha3_prov.c", 686) : nullptr);
+   if (ctx == nullptr)
+     return nullptr;
+   ossl_sha3_init(ctx, '\x06', 512);
+   ctx->meth = sha3_generic_md;
+   return ctx;
+ }
+
+ private int sha3_512_get_params(OSSL_PARAM *params)
+ {
+   return ossl_digest_default_get_params(params, (1600 - 512 * 2) / 8, (512 / 8), SHA3_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_sha3_512_functions[] = { { 1, (void (*)(void))sha3_512_newctx }, { 3, (void (*)(void))keccak_update }, { 4, (void (*)(void))keccak_final }, { 6, (void (*)(void))keccak_freectx }, { 7, (void (*)(void))keccak_dupctx }, { 15, (void (*)(void))keccak_copyctx }, { 8, (void (*)(void))sha3_512_get_params }, { 11, (void (*)(void))ossl_digest_default_gettable_params }, { 2, (void (*)(void))keccak_init }, { 0, nullptr } } ;
+
+/* ossl_keccak_224_functions */
+ private void *keccak_224_newctx([[maybe_unused]] void *provctx)
+ {
+   KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_zalloc(sizeof(*ctx), "sha3_prov.c", 688) : nullptr);
+   if (ctx == nullptr)
+     return nullptr;
+   ossl_sha3_init(ctx, '\x01', 224);
+   ctx->meth = sha3_generic_md;
+   return ctx;
+ }
+
+ private int keccak_224_get_params(OSSL_PARAM *params)
+ {
+   return ossl_digest_default_get_params(params, (1600 - 224 * 2) / 8, (224 / 8), SHA3_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_keccak_224_functions[] = { { 1, (void (*)(void))keccak_224_newctx }, { 3, (void (*)(void))keccak_update }, { 4, (void (*)(void))keccak_final }, { 6, (void (*)(void))keccak_freectx }, { 7, (void (*)(void))keccak_dupctx }, { 15, (void (*)(void))keccak_copyctx }, { 8, (void (*)(void))keccak_224_get_params }, { 11, (void (*)(void))ossl_digest_default_gettable_params }, { 2, (void (*)(void))keccak_init }, { 0, nullptr } } ;
+
+/* ossl_keccak_256_functions */
+ private void *keccak_256_newctx([[maybe_unused]] void *provctx)
+ {
+   KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_zalloc(sizeof(*ctx), "sha3_prov.c", 690) : nullptr);
+   if (ctx == nullptr)
+     return nullptr;
+   ossl_sha3_init(ctx, '\x01', 256);
+   ctx->meth = sha3_generic_md;
+   return ctx;
+ }
+
+ private int keccak_256_get_params(OSSL_PARAM *params)
+ {
+   return ossl_digest_default_get_params(params, (1600 - 256 * 2) / 8, (256 / 8), SHA3_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_keccak_256_functions[] = { { 1, (void (*)(void))keccak_256_newctx }, { 3, (void (*)(void))keccak_update }, { 4, (void (*)(void))keccak_final }, { 6, (void (*)(void))keccak_freectx }, { 7, (void (*)(void))keccak_dupctx }, { 15, (void (*)(void))keccak_copyctx }, { 8, (void (*)(void))keccak_256_get_params }, { 11, (void (*)(void))ossl_digest_default_gettable_params }, { 2, (void (*)(void))keccak_init }, { 0, nullptr } } ;
+
+/* ossl_keccak_384_functions */
+ private void *keccak_384_newctx([[maybe_unused]] void *provctx)
+ {
+   KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_zalloc(sizeof(*ctx), "sha3_prov.c", 692) : nullptr);
+   if (ctx == nullptr)
+     return nullptr;
+   ossl_sha3_init(ctx, '\x01', 384);
+   ctx->meth = sha3_generic_md;
+   return ctx;
+ }
+
+ private int keccak_384_get_params(OSSL_PARAM *params)
+ {
+   return ossl_digest_default_get_params(params, (1600 - 384 * 2) / 8, (384 / 8), SHA3_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_keccak_384_functions[] = { { 1, (void (*)(void))keccak_384_newctx }, { 3, (void (*)(void))keccak_update }, { 4, (void (*)(void))keccak_final }, { 6, (void (*)(void))keccak_freectx }, { 7, (void (*)(void))keccak_dupctx }, { 15, (void (*)(void))keccak_copyctx }, { 8, (void (*)(void))keccak_384_get_params }, { 11, (void (*)(void))ossl_digest_default_gettable_params }, { 2, (void (*)(void))keccak_init }, { 0, nullptr } } ;
+
+/* ossl_keccak_512_functions */
+ private void *keccak_512_newctx([[maybe_unused]] void *provctx)
+ {
+   KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_zalloc(sizeof(*ctx), "sha3_prov.c", 694) : nullptr);
+   if (ctx == nullptr)
+     return nullptr;
+   ossl_sha3_init(ctx, '\x01', 512);
+   ctx->meth = sha3_generic_md;
+   return ctx;
+ }
+
+ private int keccak_512_get_params(OSSL_PARAM *params)
+ {
+   return ossl_digest_default_get_params(params, (1600 - 512 * 2) / 8, (512 / 8), SHA3_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_keccak_512_functions[] = { { 1, (void (*)(void))keccak_512_newctx }, { 3, (void (*)(void))keccak_update }, { 4, (void (*)(void))keccak_final }, { 6, (void (*)(void))keccak_freectx }, { 7, (void (*)(void))keccak_dupctx }, { 15, (void (*)(void))keccak_copyctx }, { 8, (void (*)(void))keccak_512_get_params }, { 11, (void (*)(void))ossl_digest_default_gettable_params }, { 2, (void (*)(void))keccak_init }, { 0, nullptr } } ;
+
+/* ossl_shake_128_functions */
+ private void *shake_128_newctx([[maybe_unused]] void *provctx)
+ {
+   KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_zalloc(sizeof(*ctx), "sha3_prov.c", 696) : nullptr);
+   if (ctx == nullptr)
+     return nullptr;
+   ossl_keccak_init(ctx, '\x1f', 128, 0);
+   if (0 == 0)
+     ctx->md_size = SIZE_MAX;
+   ctx->meth = shake_generic_md;
+   return ctx;
+ }
+
+ private int shake_128_get_params(OSSL_PARAM *params)
+ {
+   return ossl_digest_default_get_params(params, (1600 - 128 * 2) / 8, 0, SHAKE_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_shake_128_functions[] = { { 1, (void (*)(void))shake_128_newctx }, { 3, (void (*)(void))keccak_update }, { 4, (void (*)(void))keccak_final }, { 6, (void (*)(void))keccak_freectx }, { 7, (void (*)(void))keccak_dupctx }, { 15, (void (*)(void))keccak_copyctx }, { 8, (void (*)(void))shake_128_get_params }, { 11, (void (*)(void))ossl_digest_default_gettable_params }, { 14, (void (*)(void))shake_squeeze }, { 2, (void (*)(void))keccak_init_params }, { 9, (void (*)(void))shake_set_ctx_params }, { 12, (void (*)(void))shake_settable_ctx_params }, { 10, (void (*)(void))shake_get_ctx_params }, { 13, (void (*)(void))shake_gettable_ctx_params }, { 0, nullptr } } ;
+
+/* ossl_shake_256_functions */
+ private void *shake_256_newctx([[maybe_unused]] void *provctx)
+ {
+   KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_zalloc(sizeof(*ctx), "sha3_prov.c", 698) : nullptr);
+   if (ctx == nullptr)
+     return nullptr;
+   ossl_keccak_init(ctx, '\x1f', 256, 0);
+   if (0 == 0)
+     ctx->md_size = SIZE_MAX;
+   ctx->meth = shake_generic_md;
+   return ctx;
+ }
+
+ private int shake_256_get_params(OSSL_PARAM *params)
+ {
+   return ossl_digest_default_get_params(params, (1600 - 256 * 2) / 8, 0, SHAKE_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_shake_256_functions[] = { { 1, (void (*)(void))shake_256_newctx }, { 3, (void (*)(void))keccak_update }, { 4, (void (*)(void))keccak_final }, { 6, (void (*)(void))keccak_freectx }, { 7, (void (*)(void))keccak_dupctx }, { 15, (void (*)(void))keccak_copyctx }, { 8, (void (*)(void))shake_256_get_params }, { 11, (void (*)(void))ossl_digest_default_gettable_params }, { 14, (void (*)(void))shake_squeeze }, { 2, (void (*)(void))keccak_init_params }, { 9, (void (*)(void))shake_set_ctx_params }, { 12, (void (*)(void))shake_settable_ctx_params }, { 10, (void (*)(void))shake_get_ctx_params }, { 13, (void (*)(void))shake_gettable_ctx_params }, { 0, nullptr } } ;
+
+/* ossl_keccak_kmac_128_functions */
+ private void *keccak_kmac_128_newctx([[maybe_unused]] void *provctx)
+ {
+   KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_zalloc(sizeof(*ctx), "sha3_prov.c", 700) : nullptr);
+   if (ctx == nullptr)
+     return nullptr;
+   ossl_keccak_init(ctx, '\x04', 128, 2 * 128);
+   ctx->meth = sha3_generic_md;
+   return ctx;
+ }
+
+ private int keccak_kmac_128_get_params(OSSL_PARAM *params)
+ {
+   return ossl_digest_default_get_params(params, (1600 - 128 * 2) / 8, 2 * (128 / 8), KMAC_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_keccak_kmac_128_functions[] = { { 1, (void (*)(void))keccak_kmac_128_newctx }, { 3, (void (*)(void))keccak_update }, { 4, (void (*)(void))keccak_final }, { 6, (void (*)(void))keccak_freectx }, { 7, (void (*)(void))keccak_dupctx }, { 15, (void (*)(void))keccak_copyctx }, { 8, (void (*)(void))keccak_kmac_128_get_params }, { 11, (void (*)(void))ossl_digest_default_gettable_params }, { 14, (void (*)(void))shake_squeeze }, { 2, (void (*)(void))keccak_init_params }, { 9, (void (*)(void))shake_set_ctx_params }, { 12, (void (*)(void))shake_settable_ctx_params }, { 10, (void (*)(void))shake_get_ctx_params }, { 13, (void (*)(void))shake_gettable_ctx_params }, { 0, nullptr } } ;
+
+/* ossl_keccak_kmac_256_functions */
+ private void *keccak_kmac_256_newctx([[maybe_unused]] void *provctx)
+ {
+   KECCAK1600_CTX *ctx = (KECCAK1600_CTX*)(ossl_prov_is_running() ? CRYPTO_zalloc(sizeof(*ctx), "sha3_prov.c", 702) : nullptr);
+   if (ctx == nullptr)
+     return nullptr;
+   ossl_keccak_init(ctx, '\x04', 256, 2 * 256);
+   ctx->meth = sha3_generic_md;
+   return ctx;
+ }
+
+ private int keccak_kmac_256_get_params(OSSL_PARAM *params)
+ {
+   return ossl_digest_default_get_params(params, (1600 - 256 * 2) / 8, 2 * (256 / 8), KMAC_FLAGS);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_keccak_kmac_256_functions[] = { { 1, (void (*)(void))keccak_kmac_256_newctx }, { 3, (void (*)(void))keccak_update }, { 4, (void (*)(void))keccak_final }, { 6, (void (*)(void))keccak_freectx }, { 7, (void (*)(void))keccak_dupctx }, { 15, (void (*)(void))keccak_copyctx }, { 8, (void (*)(void))keccak_kmac_256_get_params }, { 11, (void (*)(void))ossl_digest_default_gettable_params }, { 14, (void (*)(void))shake_squeeze }, { 2, (void (*)(void))keccak_init_params }, { 9, (void (*)(void))shake_set_ctx_params }, { 12, (void (*)(void))shake_settable_ctx_params }, { 10, (void (*)(void))shake_get_ctx_params }, { 13, (void (*)(void))shake_gettable_ctx_params }, { 0, nullptr } } ;

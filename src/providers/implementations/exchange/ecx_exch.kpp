@@ -1,0 +1,175 @@
+/*
+ * Copyright 2020-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * What's passed as an actual key is defined by the KEYMGMT interface.
+ * We happen to know that our KEYMGMT simply passes ECX_KEY structures, so
+ * we use that here too.
+ */
+
+private typedef struct {
+    size_t keylen;
+    ECX_KEY *key;
+    ECX_KEY *peerkey;
+} PROV_ECX_CTX;
+
+private void *ecx_newctx([[maybe_unused]] void *provctx, size_t keylen)
+{
+    PROV_ECX_CTX *ctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    ctx = (PROV_ECX_CTX*)CRYPTO_zalloc(sizeof(PROV_ECX_CTX), "ecx_exch.c", 52);
+    if (ctx == nullptr)
+        return nullptr;
+
+    ctx->keylen = keylen;
+
+    return ctx;
+}
+
+private void *x25519_newctx(void *provctx) { return ecx_newctx(provctx, 32); }
+private void *x448_newctx(void *provctx) { return ecx_newctx(provctx, 56); }
+
+private int ecx_init(void *vecxctx, void *vkey, [[maybe_unused]] const char *algname)
+{
+    PROV_ECX_CTX *ecxctx = (PROV_ECX_CTX *)vecxctx;
+    ECX_KEY *key = (ECX_KEY*)vkey;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (ecxctx == nullptr
+        || key == nullptr
+        || key->keylen != ecxctx->keylen
+        || !ossl_ecx_key_up_ref(key)) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_exch.c", 83, "ecx_init"),          ERR_set_error)((57), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    ossl_ecx_key_free(ecxctx->key);
+    ecxctx->key = key;
+
+    return 1;
+}
+
+private int x25519_init(void *vecxctx, void *vkey,
+     [[maybe_unused]] const OSSL_PARAM *params) { return ecx_init(vecxctx, vkey, "X25519"); }
+
+private int x448_init(void *vecxctx, void *vkey,
+     [[maybe_unused]] const OSSL_PARAM *params) { return ecx_init(vecxctx, vkey, "X448"); }
+
+private int ecx_set_peer(void *vecxctx, void *vkey)
+{
+    PROV_ECX_CTX *ecxctx = (PROV_ECX_CTX *)vecxctx;
+    ECX_KEY *key = (ECX_KEY*)vkey;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if (ecxctx == nullptr
+        || key == nullptr
+        || key->keylen != ecxctx->keylen
+        || !ossl_ecx_key_up_ref(key)) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_exch.c", 121, "ecx_set_peer"),          ERR_set_error)((57), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    ossl_ecx_key_free(ecxctx->peerkey);
+    ecxctx->peerkey = key;
+
+    return 1;
+}
+
+private int ecx_derive(void *vecxctx, unsigned char *secret, size_t *secretlen,
+    size_t outlen)
+{
+    PROV_ECX_CTX *ecxctx = (PROV_ECX_CTX *)vecxctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+    return ossl_ecx_compute_key(ecxctx->peerkey, ecxctx->key, ecxctx->keylen,
+        secret, secretlen, outlen);
+}
+
+private void ecx_freectx(void *vecxctx)
+{
+    PROV_ECX_CTX *ecxctx = (PROV_ECX_CTX *)vecxctx;
+
+    ossl_ecx_key_free(ecxctx->key);
+    ossl_ecx_key_free(ecxctx->peerkey);
+
+    CRYPTO_free(ecxctx, "ecx_exch.c", 148);
+}
+
+private void *ecx_dupctx(void *vecxctx)
+{
+    PROV_ECX_CTX *srcctx = (PROV_ECX_CTX *)vecxctx;
+    PROV_ECX_CTX *dstctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    dstctx = (PROV_ECX_CTX*)CRYPTO_zalloc(sizeof(*srcctx), "ecx_exch.c", 159);
+    if (dstctx == nullptr)
+        return nullptr;
+
+    *dstctx = *srcctx;
+    if (dstctx->key != nullptr && !ossl_ecx_key_up_ref(dstctx->key)) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_exch.c", 165, "ecx_dupctx"),          ERR_set_error)((57), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        CRYPTO_free(dstctx, "ecx_exch.c", 166);
+        return nullptr;
+    }
+
+    if (dstctx->peerkey != nullptr && !ossl_ecx_key_up_ref(dstctx->peerkey)) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_exch.c", 171, "ecx_dupctx"),          ERR_set_error)((57), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        ossl_ecx_key_free(dstctx->key);
+        CRYPTO_free(dstctx, "ecx_exch.c", 173);
+        return nullptr;
+    }
+
+    return dstctx;
+}
+
+private const OSSL_PARAM *ecx_gettable_ctx_params( [[maybe_unused]] void *vctx,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM known_gettable_ctx_params[] = {
+            { nullptr, 0, nullptr, 0, 0 }
+    };
+    return known_gettable_ctx_params;
+}
+
+private int ecx_get_ctx_params( [[maybe_unused]] void *vctx, [[maybe_unused]] OSSL_PARAM *params) { return 1; }
+
+extern "C" const OSSL_DISPATCH ossl_x25519_keyexch_functions[] = {
+    { 1, (void (*)(void))x25519_newctx },
+    { 2, (void (*)(void))x25519_init },
+    { 3, (void (*)(void))ecx_derive },
+    { 4, (void (*)(void))ecx_set_peer },
+    { 5, (void (*)(void))ecx_freectx },
+    { 6, (void (*)(void))ecx_dupctx },
+    { 9, (void (*)(void))ecx_get_ctx_params },
+    { 10,
+        (void (*)(void))ecx_gettable_ctx_params },
+    { 0, nullptr }
+           };
+
+extern "C" const OSSL_DISPATCH ossl_x448_keyexch_functions[] = {
+    { 1, (void (*)(void))x448_newctx },
+    { 2, (void (*)(void))x448_init },
+    { 3, (void (*)(void))ecx_derive },
+    { 4, (void (*)(void))ecx_set_peer },
+    { 5, (void (*)(void))ecx_freectx },
+    { 6, (void (*)(void))ecx_dupctx },
+    { 9, (void (*)(void))ecx_get_ctx_params },
+    { 10,
+        (void (*)(void))ecx_gettable_ctx_params },
+    { 0, nullptr }
+           };

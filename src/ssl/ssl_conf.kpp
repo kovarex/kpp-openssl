@@ -1,0 +1,1087 @@
+/*
+ * Copyright 2012-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * structure holding name tables. This is used for permitted elements in lists
+ * such as TLSv1.
+ */
+
+private typedef struct {
+    const char *name;
+    int namelen;
+    unsigned int name_flags;
+    uint64_t option_value;
+} ssl_flag_tbl;
+
+/* Switch table: use for single command line switches like no_tls2 */
+private typedef struct {
+    uint64_t option_value;
+    unsigned int name_flags;
+} ssl_switch_tbl;
+
+/* Sense of name is inverted e.g. "TLSv1" will clear SSL_OP_NO_TLSv1 */
+private const auto SSL_TFLAG_INV = 0x1;
+/* Mask for type of flag referred to */
+private const auto SSL_TFLAG_TYPE_MASK = 0xf00;
+/* Flag is for options */
+private const auto SSL_TFLAG_OPTION = 0x000;
+/* Flag is for cert_flags */
+private const auto SSL_TFLAG_CERT = 0x100;
+/* Flag is for verify mode */
+private const auto SSL_TFLAG_VFY = 0x200;
+/* Option can only be used for clients */
+private const auto SSL_TFLAG_CLIENT = 0x4;
+/* Option can only be used for servers */
+private const auto SSL_TFLAG_SERVER = 0x8;
+
+/*
+ * Opaque structure containing SSL configuration context.
+ */
+
+struct ssl_conf_ctx_st {
+    /*
+     * Various flags indicating (among other things) which options we will
+     * recognise.
+     */
+    unsigned int flags;
+    /* Prefix and length of commands */
+    char *prefix;
+    size_t prefixlen;
+    /* SSL_CTX or SSL structure to perform operations on */
+    SSL_CTX *ctx;
+    SSL *ssl;
+    /* Pointer to SSL or SSL_CTX options field or NULL if none */
+    uint64_t *poptions;
+    /* Certificate filenames for each type */
+    char **cert_filename;
+    /* Number of elements in the cert_filename array */
+    size_t num_cert_filename;
+    /* Pointer to SSL or SSL_CTX cert_flags or NULL if none */
+    uint32_t *pcert_flags;
+    /* Pointer to SSL or SSL_CTX verify_mode or NULL if none */
+    uint32_t *pvfy_flags;
+    /* Pointer to SSL or SSL_CTX min_version field or NULL if none */
+    int *min_version;
+    /* Pointer to SSL or SSL_CTX max_version field or NULL if none */
+    int *max_version;
+    /* Current flag table being worked on */
+    const ssl_flag_tbl *tbl;
+    /* Size of table */
+    size_t ntbl;
+    /* Client CA names */
+    struct stack_st_X509_NAME *canames;
+};
+
+private void ssl_set_option(SSL_CONF_CTX *cctx, unsigned int name_flags,
+    uint64_t option_value, int onoff)
+{
+    uint32_t *pflags;
+
+    if (cctx->poptions == nullptr)
+        return;
+    if (name_flags & SSL_TFLAG_INV)
+        onoff ^= 1;
+    switch (name_flags & SSL_TFLAG_TYPE_MASK) {
+    case SSL_TFLAG_CERT:
+        pflags = cctx->pcert_flags;
+
+    case SSL_TFLAG_VFY:
+        pflags = cctx->pvfy_flags;
+
+    case SSL_TFLAG_OPTION:
+        if (onoff)
+            *cctx->poptions |= option_value;
+        else
+            *cctx->poptions &= ~option_value;
+        return;
+
+    default:
+        return;
+    }
+    if (onoff)
+        *pflags |= option_value;
+    else
+        *pflags &= ~option_value;
+}
+
+private int ssl_match_option(SSL_CONF_CTX *cctx, const ssl_flag_tbl *tbl,
+    const char *name, int namelen, int onoff)
+{
+    /* If name not relevant for context skip */
+    if (!(cctx->flags & tbl->name_flags & (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER)))
+        return 0;
+    if (namelen == -1) {
+        if (strcmp(tbl->name, name))
+            return 0;
+    } else if (tbl->namelen != namelen
+        || OPENSSL_strncasecmp(tbl->name, name, namelen))
+        return 0;
+    ssl_set_option(cctx, tbl->name_flags, tbl->option_value, onoff);
+    return 1;
+}
+
+private int ssl_set_option_list(const char *elem, int len, void *usr)
+{
+    SSL_CONF_CTX *cctx = (SSL_CONF_CTX*)usr;
+    size_t i;
+    const ssl_flag_tbl *tbl;
+    int onoff = 1;
+    /*
+     * len == -1 indicates not being called in list context, just for single
+     * command line switches, so don't allow +, -.
+     */
+    if (elem == nullptr)
+        return 0;
+    if (len != -1) {
+        if (*elem == '+') {
+            elem++;
+            len--;
+            onoff = 1;
+        } else if (*elem == '-') {
+            elem++;
+            len--;
+            onoff = 0;
+        }
+    }
+    for (i = 0, tbl = cctx->tbl; i < cctx->ntbl; i++, tbl++) {
+        if (ssl_match_option(cctx, tbl, elem, len, onoff))
+            return 1;
+    }
+    return 0;
+}
+
+/* Set supported signature algorithms */
+private int cmd_SignatureAlgorithms(SSL_CONF_CTX *cctx, const char *value)
+{
+    int rv;
+    if (cctx->ssl)
+        rv = SSL_ctrl(cctx->ssl, 98, 0, (char *)(value));
+    /* NB: ctx == NULL performs syntax checking only */
+    else
+        rv = SSL_CTX_ctrl(cctx->ctx, 98, 0, (char *)(value));
+    return rv > 0;
+}
+
+/* Set supported client signature algorithms */
+private int cmd_ClientSignatureAlgorithms(SSL_CONF_CTX *cctx, const char *value)
+{
+    int rv;
+    if (cctx->ssl)
+        rv = SSL_ctrl(cctx->ssl, 102, 0, (char *)(value));
+    /* NB: ctx == NULL performs syntax checking only */
+    else
+        rv = SSL_CTX_ctrl(cctx->ctx, 102, 0, (char *)(value));
+    return rv > 0;
+}
+
+private int cmd_Groups(SSL_CONF_CTX *cctx, const char *value)
+{
+    int rv;
+    if (cctx->ssl)
+        rv = SSL_ctrl(cctx->ssl, 92, 0, (char *)(value));
+    /* NB: ctx == NULL performs syntax checking only */
+    else
+        rv = SSL_CTX_ctrl(cctx->ctx, 92, 0, (char *)(value));
+    return rv > 0;
+}
+
+/* This is the old name for cmd_Groups - retained for backwards compatibility */
+private int cmd_Curves(SSL_CONF_CTX *cctx, const char *value) { return cmd_Groups(cctx, value); }
+
+/* ECDH temporary parameters */
+private int cmd_ECDHParameters(SSL_CONF_CTX *cctx, const char *value)
+{
+    int rv = 1;
+
+    /* Ignore values supported by 1.0.2 for the automatic selection */
+    if ((cctx->flags & 0x2)
+        && (OPENSSL_strcasecmp(value, "+automatic") == 0
+            || OPENSSL_strcasecmp(value, "automatic") == 0))
+        return 1;
+    if ((cctx->flags & 0x1) && strcmp(value, "auto") == 0)
+        return 1;
+
+    /* ECDHParameters accepts a single group name */
+    if (strchr(value, ':') != nullptr)
+        return 0;
+
+    if (cctx->ctx)
+        rv = SSL_CTX_ctrl(cctx->ctx, 92, 0, (char *)(value));
+    else if (cctx->ssl)
+        rv = SSL_ctrl(cctx->ssl, 92, 0, (char *)(value));
+
+    return rv > 0;
+}
+
+private int cmd_CipherString(SSL_CONF_CTX *cctx, const char *value)
+{
+    int rv = 1;
+
+    if (cctx->ctx)
+        rv = SSL_CTX_set_cipher_list(cctx->ctx, value);
+    if (cctx->ssl)
+        rv = SSL_set_cipher_list(cctx->ssl, value);
+    return rv > 0;
+}
+
+private int cmd_Ciphersuites(SSL_CONF_CTX *cctx, const char *value)
+{
+    int rv = 1;
+
+    if (cctx->ctx)
+        rv = SSL_CTX_set_ciphersuites(cctx->ctx, value);
+    if (cctx->ssl)
+        rv = SSL_set_ciphersuites(cctx->ssl, value);
+    return rv > 0;
+}
+
+private int cmd_Protocol(SSL_CONF_CTX *cctx, const char *value)
+{
+    static const ssl_flag_tbl ssl_protocol_list[] = {
+        { "ALL", (int)(sizeof("ALL") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), (((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28)          | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)29)) },
+        { "SSLv2", (int)(sizeof("SSLv2") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), 0x0 },
+        { "SSLv3", (int)(sizeof("SSLv3") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)25) },
+        { "TLSv1", (int)(sizeof("TLSv1") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)26) },
+        { "TLSv1.1", (int)(sizeof("TLSv1.1") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)28) },
+        { "TLSv1.2", (int)(sizeof("TLSv1.2") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)27) },
+        { "TLSv1.3", (int)(sizeof("TLSv1.3") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)29) },
+        { "DTLSv1", (int)(sizeof("DTLSv1") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)26) },
+        { "DTLSv1.2", (int)(sizeof("DTLSv1.2") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)27) }
+    };
+    cctx->tbl = ssl_protocol_list;
+    cctx->ntbl = (sizeof(ssl_protocol_list) / sizeof((ssl_protocol_list)[0]));
+    return CONF_parse_list(value, ',', 1, ssl_set_option_list, cctx);
+}
+
+/*
+ * protocol_from_string - converts a protocol version string to a number
+ *
+ * Returns -1 on failure or the version on success
+ */
+private int protocol_from_string(const char *value)
+{
+    struct protocol_versions {
+        const char *name;
+        int version;
+    };
+    /*
+     * Note: To avoid breaking previously valid configurations, we must retain
+     * legacy entries in this table even if the underlying protocol is no
+     * longer supported.  This also means that the constants SSL3_VERSION, ...
+     * need to be retained indefinitely.  This table can only grow, never
+     * shrink.
+     */
+    static const struct protocol_versions versions[] = {
+        { "None", 0 },
+        { "SSLv3", 0x0300 },
+        { "TLSv1", 0x0301 },
+        { "TLSv1.1", 0x0302 },
+        { "TLSv1.2", 0x0303 },
+        { "TLSv1.3", 0x0304 },
+        { "DTLSv1", 0xFEFF },
+        { "DTLSv1.2", 0xFEFD }
+    };
+    size_t i;
+    size_t n = (sizeof(versions) / sizeof((versions)[0]));
+
+    for (i = 0; i < n; i++)
+        if (strcmp(versions[i].name, value) == 0)
+            return versions[i].version;
+    return -1;
+}
+
+private int min_max_proto(SSL_CONF_CTX *cctx, const char *value, int *bound)
+{
+    int method_version;
+    int new_version;
+
+    if (cctx->ctx != nullptr)
+        method_version = cctx->ctx->method->version;
+    else if (cctx->ssl != nullptr)
+        method_version = cctx->ssl->defltmeth->version;
+    else
+        return 0;
+    if ((new_version = protocol_from_string(value)) < 0)
+        return 0;
+    return ssl_set_version_bound(method_version, new_version, bound);
+}
+
+/*
+ * cmd_MinProtocol - Set min protocol version
+ * @cctx: config structure to save settings in
+ * @value: The min protocol version in string form
+ *
+ * Returns 1 on success and 0 on failure.
+ */
+private int cmd_MinProtocol(SSL_CONF_CTX *cctx, const char *value) { return min_max_proto(cctx, value, cctx->min_version); }
+
+/*
+ * cmd_MaxProtocol - Set max protocol version
+ * @cctx: config structure to save settings in
+ * @value: The max protocol version in string form
+ *
+ * Returns 1 on success and 0 on failure.
+ */
+private int cmd_MaxProtocol(SSL_CONF_CTX *cctx, const char *value) { return min_max_proto(cctx, value, cctx->max_version); }
+
+private int cmd_Options(SSL_CONF_CTX *cctx, const char *value)
+{
+    static const ssl_flag_tbl ssl_option_list[] = {
+        { "SessionTicket", (int)(sizeof("SessionTicket") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)14) },
+        { "EmptyFragments", (int)(sizeof("EmptyFragments") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)11) },
+        { "Bugs", (int)(sizeof("Bugs") - 1), (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11)          | ((uint64_t)1 << (uint64_t)4) | ((uint64_t)1 << (uint64_t)6)) },
+        { "Compression", (int)(sizeof("Compression") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)17) },
+        { "ServerPreference", (int)(sizeof("ServerPreference") - 1), SSL_TFLAG_SERVER, ((uint64_t)1 << (uint64_t)22) },
+        { "NoResumptionOnRenegotiation", (int)(sizeof("NoResumptionOnRenegotiation") - 1), SSL_TFLAG_SERVER, ((uint64_t)1 << (uint64_t)16) },
+        { "DHSingle", (int)(sizeof("DHSingle") - 1), SSL_TFLAG_SERVER, 0x0 },
+        { "ECDHSingle", (int)(sizeof("ECDHSingle") - 1), SSL_TFLAG_SERVER, 0x0 },
+        { "UnsafeLegacyRenegotiation", (int)(sizeof("UnsafeLegacyRenegotiation") - 1), (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)18) },
+        { "UnsafeLegacyServerConnect", (int)(sizeof("UnsafeLegacyServerConnect") - 1), (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)2) },
+        { "ClientRenegotiation", (int)(sizeof("ClientRenegotiation") - 1), (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)8) },
+        { "EncryptThenMac", (int)(sizeof("EncryptThenMac") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)19) },
+        { "NoRenegotiation", (int)(sizeof("NoRenegotiation") - 1), (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)30) },
+        { "AllowNoDHEKEX", (int)(sizeof("AllowNoDHEKEX") - 1), (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)10) },
+        { "PreferNoDHEKEX", (int)(sizeof("PreferNoDHEKEX") - 1), (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)35) },
+        { "PrioritizeChaCha", (int)(sizeof("PrioritizeChaCha") - 1), (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)21) },
+        { "MiddleboxCompat", (int)(sizeof("MiddleboxCompat") - 1), (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)20) },
+        { "AntiReplay", (int)(sizeof("AntiReplay") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)24) },
+        { "ExtendedMasterSecret", (int)(sizeof("ExtendedMasterSecret") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)0) },
+        { "CANames", (int)(sizeof("CANames") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)9) },
+        { "KTLS", (int)(sizeof("KTLS") - 1), (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)3) },
+        { "StrictCertCheck", (int)(sizeof("StrictCertCheck") - 1), SSL_TFLAG_CERT | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), 0x00000001U },
+        { "TxCertificateCompression", (int)(sizeof("TxCertificateCompression") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)32) },
+        { "RxCertificateCompression", (int)(sizeof("RxCertificateCompression") - 1), SSL_TFLAG_INV | (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)33) },
+        { "KTLSTxZerocopySendfile", (int)(sizeof("KTLSTxZerocopySendfile") - 1), (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)34) },
+        { "IgnoreUnexpectedEOF", (int)(sizeof("IgnoreUnexpectedEOF") - 1), (SSL_TFLAG_CLIENT | SSL_TFLAG_SERVER), ((uint64_t)1 << (uint64_t)7) },
+    };
+    if (value == nullptr)
+        return -3;
+    cctx->tbl = ssl_option_list;
+    cctx->ntbl = (sizeof(ssl_option_list) / sizeof((ssl_option_list)[0]));
+    return CONF_parse_list(value, ',', 1, ssl_set_option_list, cctx);
+}
+
+private int cmd_VerifyMode(SSL_CONF_CTX *cctx, const char *value)
+{
+    static const ssl_flag_tbl ssl_vfy_list[] = {
+        { "Peer", (int)(sizeof("Peer") - 1), SSL_TFLAG_VFY | SSL_TFLAG_CLIENT, 0x01 },
+        { "Request", (int)(sizeof("Request") - 1), SSL_TFLAG_VFY | SSL_TFLAG_SERVER, 0x01 },
+        { "Require", (int)(sizeof("Require") - 1), SSL_TFLAG_VFY | SSL_TFLAG_SERVER, 0x01 | 0x02 },
+        { "Once", (int)(sizeof("Once") - 1), SSL_TFLAG_VFY | SSL_TFLAG_SERVER, 0x01 | 0x04 },
+        { "RequestPostHandshake", (int)(sizeof("RequestPostHandshake") - 1), SSL_TFLAG_VFY | SSL_TFLAG_SERVER, 0x01 | 0x08 },
+        { "RequirePostHandshake", (int)(sizeof("RequirePostHandshake") - 1), SSL_TFLAG_VFY | SSL_TFLAG_SERVER, 0x01 | 0x08 | 0x02 },
+    };
+    if (value == nullptr)
+        return -3;
+    cctx->tbl = ssl_vfy_list;
+    cctx->ntbl = (sizeof(ssl_vfy_list) / sizeof((ssl_vfy_list)[0]));
+    return CONF_parse_list(value, ',', 1, ssl_set_option_list, cctx);
+}
+
+private int cmd_Certificate(SSL_CONF_CTX *cctx, const char *value)
+{
+    int rv = 1;
+    CERT *c = nullptr;
+    if (cctx->ctx != nullptr) {
+        rv = SSL_CTX_use_certificate_chain_file(cctx->ctx, value);
+        c = cctx->ctx->cert;
+    }
+    if (cctx->ssl != nullptr) {
+        SSL_CONNECTION *sc = ((cctx->ssl) == nullptr ? nullptr : ((cctx->ssl)->type == 0 ? ( SSL_CONNECTION *)(cctx->ssl) : (((((cctx->ssl)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(cctx->ssl)) : nullptr)));
+
+        if (sc != nullptr) {
+            rv = SSL_use_certificate_chain_file(cctx->ssl, value);
+            c = sc->cert;
+        } else {
+            rv = 0;
+        }
+    }
+    if (rv > 0 && c != nullptr && cctx->flags & 0x40) {
+        size_t fileidx = c->key - c->pkeys;
+
+        if (fileidx >= cctx->num_cert_filename) {
+            rv = 0;
+        } else {
+            char **pfilename = &cctx->cert_filename[c->key - c->pkeys];
+
+            CRYPTO_free(*pfilename, "ssl_conf.c", 463);
+            *pfilename = CRYPTO_strdup(value, "ssl_conf.c", 464);
+            if (*pfilename == nullptr)
+                rv = 0;
+        }
+    }
+
+    return rv > 0;
+}
+
+private int cmd_PrivateKey(SSL_CONF_CTX *cctx, const char *value)
+{
+    int rv = 1;
+    if (!(cctx->flags & 0x20))
+        return -2;
+    if (cctx->ctx)
+        rv = SSL_CTX_use_PrivateKey_file(cctx->ctx, value, 1);
+    if (cctx->ssl)
+        rv = SSL_use_PrivateKey_file(cctx->ssl, value, 1);
+    return rv > 0;
+}
+
+private int cmd_ServerInfoFile(SSL_CONF_CTX *cctx, const char *value)
+{
+    int rv = 1;
+    if (cctx->ctx)
+        rv = SSL_CTX_use_serverinfo_file(cctx->ctx, value);
+    return rv > 0;
+}
+
+private int do_store(SSL_CONF_CTX *cctx,
+    const char *CAfile, const char *CApath, const char *CAstore,
+    int verify_store)
+{
+    CERT *cert;
+    X509_STORE **st;
+    SSL_CTX *ctx;
+    OSSL_LIB_CTX *libctx = nullptr;
+    const char *propq = nullptr;
+
+    if (cctx->ctx != nullptr) {
+        cert = cctx->ctx->cert;
+        ctx = cctx->ctx;
+    } else if (cctx->ssl != nullptr) {
+        SSL_CONNECTION *sc = ((cctx->ssl) == nullptr ? nullptr : ((cctx->ssl)->type == 0 ? ( SSL_CONNECTION *)(cctx->ssl) : (((((cctx->ssl)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(cctx->ssl)) : nullptr)));
+
+        if (sc == nullptr)
+            return 0;
+
+        cert = sc->cert;
+        ctx = cctx->ssl->ctx;
+    } else {
+        return 1;
+    }
+    if (ctx != nullptr) {
+        libctx = ctx->libctx;
+        propq = ctx->propq;
+    }
+    st = verify_store ? &cert->verify_store : &cert->chain_store;
+    if (*st == nullptr) {
+        *st = X509_STORE_new();
+        if (*st == nullptr)
+            return 0;
+    }
+
+    if (CAfile != nullptr && !X509_STORE_load_file_ex(*st, CAfile, libctx, propq))
+        return 0;
+    if (CApath != nullptr && !X509_STORE_load_path(*st, CApath))
+        return 0;
+    if (CAstore != nullptr && !X509_STORE_load_store_ex(*st, CAstore, libctx, propq))
+        return 0;
+    return 1;
+}
+
+private int cmd_ChainCAPath(SSL_CONF_CTX *cctx, const char *value) { return do_store(cctx, nullptr, value, nullptr, 0); }
+private int cmd_ChainCAFile(SSL_CONF_CTX *cctx, const char *value) { return do_store(cctx, value, nullptr, nullptr, 0); }
+private int cmd_ChainCAStore(SSL_CONF_CTX *cctx, const char *value) { return do_store(cctx, nullptr, nullptr, value, 0); }
+private int cmd_VerifyCAPath(SSL_CONF_CTX *cctx, const char *value) { return do_store(cctx, nullptr, value, nullptr, 1); }
+private int cmd_VerifyCAFile(SSL_CONF_CTX *cctx, const char *value) { return do_store(cctx, value, nullptr, nullptr, 1); }
+private int cmd_VerifyCAStore(SSL_CONF_CTX *cctx, const char *value) { return do_store(cctx, nullptr, nullptr, value, 1); }
+
+private int cmd_RequestCAFile(SSL_CONF_CTX *cctx, const char *value)
+{
+    if (cctx->canames == nullptr)
+        cctx->canames = ((struct stack_st_X509_NAME *)OPENSSL_sk_new_null());
+    if (cctx->canames == nullptr)
+        return 0;
+    return SSL_add_file_cert_subjects_to_stack(cctx->canames, value);
+}
+
+private int cmd_ClientCAFile(SSL_CONF_CTX *cctx, const char *value) { return cmd_RequestCAFile(cctx, value); }
+
+private int cmd_RequestCAPath(SSL_CONF_CTX *cctx, const char *value)
+{
+    if (cctx->canames == nullptr)
+        cctx->canames = ((struct stack_st_X509_NAME *)OPENSSL_sk_new_null());
+    if (cctx->canames == nullptr)
+        return 0;
+    return SSL_add_dir_cert_subjects_to_stack(cctx->canames, value);
+}
+
+private int cmd_ClientCAPath(SSL_CONF_CTX *cctx, const char *value) { return cmd_RequestCAPath(cctx, value); }
+
+private int cmd_RequestCAStore(SSL_CONF_CTX *cctx, const char *value)
+{
+    if (cctx->canames == nullptr)
+        cctx->canames = ((struct stack_st_X509_NAME *)OPENSSL_sk_new_null());
+    if (cctx->canames == nullptr)
+        return 0;
+    return SSL_add_store_cert_subjects_to_stack(cctx->canames, value);
+}
+
+private int cmd_ClientCAStore(SSL_CONF_CTX *cctx, const char *value) { return cmd_RequestCAStore(cctx, value); }
+
+private int cmd_DHParameters(SSL_CONF_CTX *cctx, const char *value)
+{
+    int rv = 0;
+    EVP_PKEY *dhpkey = nullptr;
+    BIO *in = nullptr;
+    SSL_CTX *sslctx = (cctx->ssl != nullptr) ? cctx->ssl->ctx : cctx->ctx;
+    OSSL_DECODER_CTX *decoderctx = nullptr;
+
+    if (cctx->ctx != nullptr || cctx->ssl != nullptr) {
+        in = BIO_new(BIO_s_file());
+        if (in == nullptr)
+            goto end;
+        if ((int)BIO_ctrl(in, 108, 0x01 | 0x02, (char *)(value)) <= 0)
+            goto end;
+
+        decoderctx
+            = OSSL_DECODER_CTX_new_for_pkey(&dhpkey, "PEM", nullptr, "DH",
+                0x04,
+                sslctx->libctx, sslctx->propq);
+        if (decoderctx == nullptr)
+            goto end;
+        ERR_set_mark();
+        while (!OSSL_DECODER_from_bio(decoderctx, in)
+            && dhpkey == nullptr
+            && !(int)BIO_ctrl(in, 2, 0, nullptr))
+            ;
+        OSSL_DECODER_CTX_free(decoderctx);
+
+        if (dhpkey == nullptr) {
+            ERR_clear_last_mark();
+            goto end;
+        }
+        ERR_pop_to_mark();
+    } else {
+        return 1;
+    }
+
+    if (cctx->ctx != nullptr) {
+        if ((rv = SSL_CTX_set0_tmp_dh_pkey(cctx->ctx, dhpkey)) > 0)
+            dhpkey = nullptr;
+    }
+    if (cctx->ssl != nullptr) {
+        if ((rv = SSL_set0_tmp_dh_pkey(cctx->ssl, dhpkey)) > 0)
+            dhpkey = nullptr;
+    }
+end:
+    EVP_PKEY_free(dhpkey);
+    BIO_free(in);
+    return rv > 0;
+}
+
+/*
+ * |value| input is "<number[,number]>"
+ * where the first number is the padding block size for
+ * application data, and the optional second is the
+ * padding block size for handshake messages
+ */
+private int cmd_RecordPadding(SSL_CONF_CTX *cctx, const char *value)
+{
+    int rv = 0;
+    unsigned long block_padding = 0, hs_padding = 0;
+    char *commap = nullptr, *copy = nullptr;
+    char *endptr = nullptr;
+
+    copy = CRYPTO_strdup(value, "ssl_conf.c", 673);
+    if (copy == nullptr)
+        goto out;
+    commap = strstr(copy, ",");
+    if (commap != nullptr) {
+        *commap = '\0';
+        if (*(commap + 1) == '\0')
+            goto out;
+        if (!OPENSSL_strtoul(commap + 1, &endptr, 0, &hs_padding))
+            goto out;
+    }
+    if (!OPENSSL_strtoul(copy, &endptr, 0, &block_padding))
+        goto out;
+    if (commap == nullptr)
+        hs_padding = block_padding;
+
+    /*
+     * All we care about are non-negative values,
+     * the setters check the range
+     */
+    if (cctx->ctx) {
+        /*
+         * QUIC always pads TLS data at the packet level, and as such, attempting
+         * to set block padding at the record level fails in calls to SSL_CTX_set_block_padding_ex.
+         * However, when configuring record padding via config file, we have no idea if we are
+         * going to create TCP or QUIC based SSL's, so silently ignore this configuration option
+         * for QUIC.
+         */
+        if (SSL_CTX_is_quic(cctx->ctx))
+            rv = 1;
+        else
+            rv = SSL_CTX_set_block_padding_ex(cctx->ctx, (size_t)block_padding,
+                (size_t)hs_padding);
+    }
+    if (cctx->ssl) {
+        /*
+         * As above, ignore this config option for QUIC
+         */
+        if (SSL_is_quic(cctx->ssl))
+            rv = 1;
+        else
+            rv = SSL_set_block_padding_ex(cctx->ssl, (size_t)block_padding,
+                (size_t)hs_padding);
+    }
+out:
+    CRYPTO_free(copy, "ssl_conf.c", 718);
+    return rv;
+}
+
+private int cmd_NumTickets(SSL_CONF_CTX *cctx, const char *value)
+{
+    int rv = 0;
+    int num_tickets = atoi(value);
+
+    if (num_tickets >= 0) {
+        if (cctx->ctx)
+            rv = SSL_CTX_set_num_tickets(cctx->ctx, num_tickets);
+        if (cctx->ssl)
+            rv = SSL_set_num_tickets(cctx->ssl, num_tickets);
+    }
+    return rv;
+}
+
+private typedef struct {
+    int (*cmd)(SSL_CONF_CTX *cctx, const char *value);
+    const char *str_file;
+    const char *str_cmdline;
+    unsigned short flags;
+    unsigned short value_type;
+} ssl_conf_cmd_tbl;
+
+/* Table of supported parameters */
+
+/* See apps/include/opt.h if you change this table. */
+/* The SSL_CONF_CMD_SWITCH should be the same order as ssl_cmd_switches */
+private const ssl_conf_cmd_tbl ssl_conf_cmds[] = {
+    { 0, nullptr, "no_ssl3", 0, 0x4 },
+    { 0, nullptr, "no_tls1", 0, 0x4 },
+    { 0, nullptr, "no_tls1_1", 0, 0x4 },
+    { 0, nullptr, "no_tls1_2", 0, 0x4 },
+    { 0, nullptr, "no_tls1_3", 0, 0x4 },
+    { 0, nullptr, "bugs", 0, 0x4 },
+    { 0, nullptr, "no_comp", 0, 0x4 },
+    { 0, nullptr, "comp", 0, 0x4 },
+    { 0, nullptr, "no_tx_cert_comp", 0, 0x4 },
+    { 0, nullptr, "tx_cert_comp", 0, 0x4 },
+    { 0, nullptr, "no_rx_cert_comp", 0, 0x4 },
+    { 0, nullptr, "rx_cert_comp", 0, 0x4 },
+    { 0, nullptr, "ecdh_single", 0x8, 0x4 },
+    { 0, nullptr, "no_ticket", 0, 0x4 },
+    { 0, nullptr, "serverpref", 0x8, 0x4 },
+    { 0, nullptr, "legacy_renegotiation", 0, 0x4 },
+    { 0, nullptr, "client_renegotiation", 0x8, 0x4 },
+    { 0, nullptr, "legacy_server_connect", 0x4, 0x4 },
+    { 0, nullptr, "no_renegotiation", 0, 0x4 },
+    { 0, nullptr, "no_resumption_on_reneg", 0x8, 0x4 },
+    { 0, nullptr, "no_legacy_server_connect", 0x4, 0x4 },
+    { 0, nullptr, "allow_no_dhe_kex", 0, 0x4 },
+    { 0, nullptr, "prefer_no_dhe_kex", 0, 0x4 },
+    { 0, nullptr, "prioritize_chacha", 0x8, 0x4 },
+    { 0, nullptr, "strict", 0, 0x4 },
+    { 0, nullptr, "no_middlebox", 0, 0x4 },
+    { 0, nullptr, "anti_replay", 0x8, 0x4 },
+    { 0, nullptr, "no_anti_replay", 0x8, 0x4 },
+    { 0, nullptr, "no_etm", 0, 0x4 },
+    { 0, nullptr, "no_ems", 0, 0x4 },
+    { cmd_SignatureAlgorithms, "SignatureAlgorithms", "sigalgs", 0, 0x1 },
+    { cmd_ClientSignatureAlgorithms, "ClientSignatureAlgorithms", "client_sigalgs", 0, 0x1 },
+    { cmd_Curves, "Curves", "curves", 0, 0x1 },
+    { cmd_Groups, "Groups", "groups", 0, 0x1 },
+    { cmd_ECDHParameters, "ECDHParameters", "named_curve", 0x8, 0x1 },
+    { cmd_CipherString, "CipherString", "cipher", 0, 0x1 },
+    { cmd_Ciphersuites, "Ciphersuites", "ciphersuites", 0, 0x1 },
+    { cmd_Protocol, "Protocol", nullptr, 0, 0x1 },
+    { cmd_MinProtocol, "MinProtocol", "min_protocol", 0, 0x1 },
+    { cmd_MaxProtocol, "MaxProtocol", "max_protocol", 0, 0x1 },
+    { cmd_Options, "Options", nullptr, 0, 0x1 },
+    { cmd_VerifyMode, "VerifyMode", nullptr, 0, 0x1 },
+    { cmd_Certificate, "Certificate", "cert", 0x20, 0x2 },
+    { cmd_PrivateKey, "PrivateKey", "key", 0x20, 0x2 },
+    { cmd_ServerInfoFile, "ServerInfoFile", nullptr, 0x8 | 0x20, 0x2 },
+    { cmd_ChainCAPath, "ChainCAPath", "chainCApath", 0x20, 0x3 },
+    { cmd_ChainCAFile, "ChainCAFile", "chainCAfile", 0x20, 0x2 },
+    { cmd_ChainCAStore, "ChainCAStore", "chainCAstore", 0x20, 0x5 },
+    { cmd_VerifyCAPath, "VerifyCAPath", "verifyCApath", 0x20, 0x3 },
+    { cmd_VerifyCAFile, "VerifyCAFile", "verifyCAfile", 0x20, 0x2 },
+    { cmd_VerifyCAStore, "VerifyCAStore", "verifyCAstore", 0x20, 0x5 },
+    { cmd_RequestCAFile, "RequestCAFile", "requestCAFile", 0x20, 0x2 },
+    { cmd_ClientCAFile, "ClientCAFile", nullptr, 0x8 | 0x20, 0x2 },
+    { cmd_RequestCAPath, "RequestCAPath", nullptr, 0x20, 0x3 },
+    { cmd_ClientCAPath, "ClientCAPath", nullptr, 0x8 | 0x20, 0x3 },
+    { cmd_RequestCAStore, "RequestCAStore", "requestCAStore", 0x20, 0x5 },
+    { cmd_ClientCAStore, "ClientCAStore", nullptr, 0x8 | 0x20, 0x5 },
+    { cmd_DHParameters, "DHParameters", "dhparam", 0x8 | 0x20, 0x2 },
+    { cmd_RecordPadding, "RecordPadding", "record_padding", 0, 0x1 },
+    { cmd_NumTickets, "NumTickets", "num_tickets", 0x8, 0x1 },
+};
+
+/* Supported switches: must match order of switches in ssl_conf_cmds */
+private const ssl_switch_tbl ssl_cmd_switches[] = {
+    { ((uint64_t)1 << (uint64_t)25), 0 }, /* no_ssl3 */
+    { ((uint64_t)1 << (uint64_t)26), 0 }, /* no_tls1 */
+    { ((uint64_t)1 << (uint64_t)28), 0 }, /* no_tls1_1 */
+    { ((uint64_t)1 << (uint64_t)27), 0 }, /* no_tls1_2 */
+    { ((uint64_t)1 << (uint64_t)29), 0 }, /* no_tls1_3 */
+    { (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11)          | ((uint64_t)1 << (uint64_t)4) | ((uint64_t)1 << (uint64_t)6)), 0 }, /* bugs */
+    { ((uint64_t)1 << (uint64_t)17), 0 }, /* no_comp */
+    { ((uint64_t)1 << (uint64_t)17), SSL_TFLAG_INV }, /* comp */
+    { ((uint64_t)1 << (uint64_t)32), 0 }, /* no_tx_cert_comp */
+    { ((uint64_t)1 << (uint64_t)32), SSL_TFLAG_INV }, /* tx_cert_comp */
+    { ((uint64_t)1 << (uint64_t)33), 0 }, /* no_rx_cert_comp */
+    { ((uint64_t)1 << (uint64_t)33), SSL_TFLAG_INV }, /* rx_cert_comp */
+    { 0x0, 0 }, /* ecdh_single */
+    { ((uint64_t)1 << (uint64_t)14), 0 }, /* no_ticket */
+    { ((uint64_t)1 << (uint64_t)22), 0 }, /* serverpref */
+    /* legacy_renegotiation */
+    { ((uint64_t)1 << (uint64_t)18), 0 },
+    /* Allow client renegotiation */
+    { ((uint64_t)1 << (uint64_t)8), 0 },
+    /* legacy_server_connect */
+    { ((uint64_t)1 << (uint64_t)2), 0 },
+    /* no_renegotiation */
+    { ((uint64_t)1 << (uint64_t)30), 0 },
+    /* no_resumption_on_reneg */
+    { ((uint64_t)1 << (uint64_t)16), 0 },
+    /* no_legacy_server_connect */
+    { ((uint64_t)1 << (uint64_t)2), SSL_TFLAG_INV },
+    /* allow_no_dhe_kex */
+    { ((uint64_t)1 << (uint64_t)10), 0 },
+    /* prefer_no_dhe_kex */
+    { ((uint64_t)1 << (uint64_t)35), 0 },
+    /* chacha reprioritization */
+    { ((uint64_t)1 << (uint64_t)21), 0 },
+    { 0x00000001U, SSL_TFLAG_CERT }, /* strict */
+    /* no_middlebox */
+    { ((uint64_t)1 << (uint64_t)20), SSL_TFLAG_INV },
+    /* anti_replay */
+    { ((uint64_t)1 << (uint64_t)24), SSL_TFLAG_INV },
+    /* no_anti_replay */
+    { ((uint64_t)1 << (uint64_t)24), 0 },
+    /* no Encrypt-then-Mac */
+    { ((uint64_t)1 << (uint64_t)19), 0 },
+    /* no Extended master secret */
+    { ((uint64_t)1 << (uint64_t)0), 0 },
+};
+
+private int ssl_conf_cmd_skip_prefix(SSL_CONF_CTX *cctx, const char **pcmd)
+{
+    if (pcmd == nullptr || *pcmd == nullptr)
+        return 0;
+    /* If a prefix is set, check and skip */
+    if (cctx->prefix) {
+        if (strlen(*pcmd) <= cctx->prefixlen)
+            return 0;
+        if (cctx->flags & 0x1 && strncmp(*pcmd, cctx->prefix, cctx->prefixlen))
+            return 0;
+        if (cctx->flags & 0x2 && OPENSSL_strncasecmp(*pcmd, cctx->prefix, cctx->prefixlen))
+            return 0;
+        *pcmd += cctx->prefixlen;
+    } else if (cctx->flags & 0x1) {
+        if (**pcmd != '-' || !(*pcmd)[1])
+            return 0;
+        *pcmd += 1;
+    }
+    return 1;
+}
+
+/* Determine if a command is allowed according to cctx flags */
+private int ssl_conf_cmd_allowed(SSL_CONF_CTX *cctx, const ssl_conf_cmd_tbl *t)
+{
+    unsigned int tfl = t->flags;
+    unsigned int cfl = cctx->flags;
+    if ((tfl & 0x8) && !(cfl & 0x8))
+        return 0;
+    if ((tfl & 0x4) && !(cfl & 0x4))
+        return 0;
+    if ((tfl & 0x20)
+        && !(cfl & 0x20))
+        return 0;
+    return 1;
+}
+
+private const ssl_conf_cmd_tbl *ssl_conf_cmd_lookup(SSL_CONF_CTX *cctx,
+    const char *cmd)
+{
+    const ssl_conf_cmd_tbl *t;
+    size_t i;
+    if (cmd == nullptr)
+        return nullptr;
+
+    /* Look for matching parameter name in table */
+    for (i = 0, t = ssl_conf_cmds; i < (sizeof(ssl_conf_cmds) / sizeof((ssl_conf_cmds)[0])); i++, t++) {
+        if (ssl_conf_cmd_allowed(cctx, t)) {
+            if (cctx->flags & 0x1) {
+                if (t->str_cmdline && strcmp(t->str_cmdline, cmd) == 0)
+                    return t;
+            }
+            if (cctx->flags & 0x2) {
+                if (t->str_file && OPENSSL_strcasecmp(t->str_file, cmd) == 0)
+                    return t;
+            }
+        }
+    }
+    return nullptr;
+}
+
+private int ctrl_switch_option(SSL_CONF_CTX *cctx, const ssl_conf_cmd_tbl *cmd)
+{
+    /* Find index of command in table */
+    size_t idx = cmd - ssl_conf_cmds;
+    const ssl_switch_tbl *scmd;
+
+    /* Sanity check index */
+    if (idx >= (sizeof(ssl_cmd_switches) / sizeof((ssl_cmd_switches)[0]))) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_conf.c", 957, "ctrl_switch_option"),          ERR_set_error)((20), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    /* Obtain switches entry with same index */
+    scmd = ssl_cmd_switches + idx;
+    ssl_set_option(cctx, scmd->name_flags, scmd->option_value, 1);
+    return 1;
+}
+
+extern "C" int SSL_CONF_cmd(SSL_CONF_CTX *cctx, const char *cmd, const char *value)
+{
+    const ssl_conf_cmd_tbl *runcmd;
+    if (cmd == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ssl_conf.c", 970, "SSL_CONF_cmd"),          ERR_set_error)((20), (385), nullptr);
+        return 0;
+    }
+
+    if (!ssl_conf_cmd_skip_prefix(cctx, &cmd))
+        goto unknown_cmd;
+
+    runcmd = ssl_conf_cmd_lookup(cctx, cmd);
+
+    if (runcmd) {
+        int rv = -3;
+
+        if (runcmd->value_type == 0x4) {
+            return ctrl_switch_option(cctx, runcmd);
+        }
+        if (value == nullptr)
+            goto bad_value;
+        rv = runcmd->cmd(cctx, value);
+        if (rv > 0)
+            return 2;
+        if (rv != -2)
+            rv = 0;
+
+    bad_value:
+        if (cctx->flags & 0x10)
+            (ERR_new(),                                                           ERR_set_debug("ssl_conf.c", 995, "SSL_CONF_cmd"),          ERR_set_error)(20, 384,
+                "cmd=%s, value=%s", cmd,
+                value != nullptr ? value : "<EMPTY>");
+        return rv;
+    }
+
+unknown_cmd:
+    if (cctx->flags & 0x10)
+        (ERR_new(),                                                           ERR_set_debug("ssl_conf.c", 1003, "SSL_CONF_cmd"),          ERR_set_error)(20, 386, "cmd=%s", cmd);
+
+    return -2;
+}
+
+extern "C" int SSL_CONF_cmd_argv(SSL_CONF_CTX *cctx, int *pargc, char ***pargv)
+{
+    int rv;
+    const char *arg = nullptr, *argn;
+
+    if (pargc != nullptr && *pargc == 0)
+        return 0;
+    if (pargc == nullptr || *pargc > 0)
+        arg = **pargv;
+    if (arg == nullptr)
+        return 0;
+    if (pargc == nullptr || *pargc > 1)
+        argn = (*pargv)[1];
+    else
+        argn = nullptr;
+    cctx->flags &= ~0x2;
+    cctx->flags |= 0x1;
+    rv = SSL_CONF_cmd(cctx, arg, argn);
+    if (rv > 0) {
+        /* Success: update pargc, pargv */
+        (*pargv) += rv;
+        if (pargc)
+            (*pargc) -= rv;
+        return rv;
+    }
+    /* Unknown switch: indicate no arguments processed */
+    if (rv == -2)
+        return 0;
+    /* Some error occurred processing command, return fatal error */
+    if (rv == 0)
+        return -1;
+    return rv;
+}
+
+extern "C" int SSL_CONF_cmd_value_type(SSL_CONF_CTX *cctx, const char *cmd)
+{
+    if (ssl_conf_cmd_skip_prefix(cctx, &cmd)) {
+        const ssl_conf_cmd_tbl *runcmd;
+        runcmd = ssl_conf_cmd_lookup(cctx, cmd);
+        if (runcmd)
+            return runcmd->value_type;
+    }
+    return 0x0;
+}
+
+extern "C" SSL_CONF_CTX *SSL_CONF_CTX_new(void)
+{
+    SSL_CONF_CTX *ret = (SSL_CONF_CTX*)CRYPTO_zalloc(sizeof(*ret), "ssl_conf.c", 1055);
+
+    return ret;
+}
+
+extern "C" int SSL_CONF_CTX_finish(SSL_CONF_CTX *cctx)
+{
+    /* See if any certificates are missing private keys */
+    size_t i;
+    CERT *c = nullptr;
+
+    if (cctx->ctx != nullptr) {
+        c = cctx->ctx->cert;
+    } else if (cctx->ssl != nullptr) {
+        SSL_CONNECTION *sc = ((cctx->ssl) == nullptr ? nullptr : ((cctx->ssl)->type == 0 ? ( SSL_CONNECTION *)(cctx->ssl) : (((((cctx->ssl)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(cctx->ssl)) : nullptr)));
+
+        if (sc != nullptr)
+            c = sc->cert;
+    }
+    if (c != nullptr && cctx->flags & 0x40) {
+        for (i = 0; i < cctx->num_cert_filename; i++) {
+            const char *p = cctx->cert_filename[i];
+
+            /*
+             * If missing private key try to load one from certificate file
+             */
+            if (p != nullptr && c->pkeys[i].privatekey == nullptr) {
+                if (!cmd_PrivateKey(cctx, p))
+                    return 0;
+            }
+        }
+    }
+    if (cctx->canames) {
+        if (cctx->ssl)
+            SSL_set0_CA_list(cctx->ssl, cctx->canames);
+        else if (cctx->ctx)
+            SSL_CTX_set0_CA_list(cctx->ctx, cctx->canames);
+        else
+            OPENSSL_sk_pop_free(ossl_check_X509_NAME_sk_type(cctx->canames),ossl_check_X509_NAME_freefunc_type(X509_NAME_free));
+        cctx->canames = nullptr;
+    }
+    return 1;
+}
+
+private void free_cert_filename(SSL_CONF_CTX *cctx)
+{
+    size_t i;
+
+    for (i = 0; i < cctx->num_cert_filename; i++)
+        CRYPTO_free(cctx->cert_filename[i], "ssl_conf.c", 1104);
+    CRYPTO_free(cctx->cert_filename, "ssl_conf.c", 1105);
+    cctx->cert_filename = nullptr;
+    cctx->num_cert_filename = 0;
+}
+
+extern "C" void SSL_CONF_CTX_free(SSL_CONF_CTX *cctx)
+{
+    if (cctx) {
+        free_cert_filename(cctx);
+        CRYPTO_free(cctx->prefix, "ssl_conf.c", 1114);
+        OPENSSL_sk_pop_free(ossl_check_X509_NAME_sk_type(cctx->canames),ossl_check_X509_NAME_freefunc_type(X509_NAME_free));
+        CRYPTO_free(cctx, "ssl_conf.c", 1116);
+    }
+}
+
+extern "C" unsigned int SSL_CONF_CTX_set_flags(SSL_CONF_CTX *cctx, unsigned int flags)
+{
+    cctx->flags |= flags;
+    return cctx->flags;
+}
+
+extern "C" unsigned int SSL_CONF_CTX_clear_flags(SSL_CONF_CTX *cctx, unsigned int flags)
+{
+    cctx->flags &= ~flags;
+    return cctx->flags;
+}
+
+extern "C" int SSL_CONF_CTX_set1_prefix(SSL_CONF_CTX *cctx, const char *pre)
+{
+    char *tmp = nullptr;
+    if (pre) {
+        tmp = CRYPTO_strdup(pre, "ssl_conf.c", 1136);
+        if (tmp == nullptr)
+            return 0;
+    }
+    CRYPTO_free(cctx->prefix, "ssl_conf.c", 1140);
+    cctx->prefix = tmp;
+    if (tmp)
+        cctx->prefixlen = strlen(tmp);
+    else
+        cctx->prefixlen = 0;
+    return 1;
+}
+
+extern "C" void SSL_CONF_CTX_set_ssl(SSL_CONF_CTX *cctx, SSL *ssl)
+{
+    cctx->ssl = ssl;
+    cctx->ctx = nullptr;
+    free_cert_filename(cctx);
+    if (ssl != nullptr) {
+        SSL_CONNECTION *sc = ((ssl) == nullptr ? nullptr : ((ssl)->type == 0 ? ( SSL_CONNECTION *)(ssl) : (((((ssl)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(ssl)) : nullptr)));
+
+        if (sc == nullptr)
+            return;
+        cctx->poptions = &sc->options;
+        cctx->min_version = &sc->min_proto_version;
+        cctx->max_version = &sc->max_proto_version;
+        cctx->pcert_flags = &sc->cert->cert_flags;
+        cctx->pvfy_flags = &sc->verify_mode;
+        cctx->cert_filename = (char**)CRYPTO_zalloc(sc->ssl_pkey_num * sizeof(*cctx->cert_filename), "ssl_conf.c", 1164)
+;
+        if (cctx->cert_filename != nullptr)
+            cctx->num_cert_filename = sc->ssl_pkey_num;
+    } else {
+        cctx->poptions = nullptr;
+        cctx->min_version = nullptr;
+        cctx->max_version = nullptr;
+        cctx->pcert_flags = nullptr;
+        cctx->pvfy_flags = nullptr;
+    }
+}
+
+extern "C" void SSL_CONF_CTX_set_ssl_ctx(SSL_CONF_CTX *cctx, SSL_CTX *ctx)
+{
+    cctx->ctx = ctx;
+    cctx->ssl = nullptr;
+    free_cert_filename(cctx);
+    if (ctx) {
+        cctx->poptions = &ctx->options;
+        cctx->min_version = &ctx->min_proto_version;
+        cctx->max_version = &ctx->max_proto_version;
+        cctx->pcert_flags = &ctx->cert->cert_flags;
+        cctx->pvfy_flags = &ctx->verify_mode;
+        cctx->cert_filename = (char**)CRYPTO_zalloc((9 + ctx->sigalg_list_len) * sizeof(*cctx->cert_filename), "ssl_conf.c", 1188)
+;
+        if (cctx->cert_filename != nullptr)
+            cctx->num_cert_filename = 9 + ctx->sigalg_list_len;
+    } else {
+        cctx->poptions = nullptr;
+        cctx->min_version = nullptr;
+        cctx->max_version = nullptr;
+        cctx->pcert_flags = nullptr;
+        cctx->pvfy_flags = nullptr;
+    }
+}

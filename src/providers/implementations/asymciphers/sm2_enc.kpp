@@ -1,0 +1,200 @@
+/*
+ * Copyright 2020-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * What's passed as an actual key is defined by the KEYMGMT interface.
+ * We happen to know that our KEYMGMT simply passes EC_KEY structures, so
+ * we use that here too.
+ */
+
+private typedef struct {
+    OSSL_LIB_CTX *libctx;
+    EC_KEY *key;
+    PROV_DIGEST md;
+} PROV_SM2_CTX;
+
+private void *sm2_newctx(void *provctx)
+{
+    PROV_SM2_CTX *psm2ctx = (PROV_SM2_CTX*)CRYPTO_zalloc(sizeof(PROV_SM2_CTX), "sm2_enc.c", 51);
+
+    if (psm2ctx == nullptr)
+        return nullptr;
+    psm2ctx->libctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+
+    return psm2ctx;
+}
+
+private int sm2_init(void *vpsm2ctx, void *vkey, const OSSL_PARAM *params)
+{
+    PROV_SM2_CTX *psm2ctx = (PROV_SM2_CTX *)vpsm2ctx;
+
+    if (psm2ctx == nullptr || vkey == nullptr || !EC_KEY_up_ref((EC_KEY*)vkey))
+        return 0;
+    EC_KEY_free(psm2ctx->key);
+    psm2ctx->key = (EC_KEY*)vkey;
+
+    return sm2_set_ctx_params(psm2ctx, params);
+}
+
+private const EVP_MD *sm2_get_md(PROV_SM2_CTX *psm2ctx)
+{
+    const EVP_MD *md = ossl_prov_digest_md(&psm2ctx->md);
+
+    if (md == nullptr)
+        md = ossl_prov_digest_fetch(&psm2ctx->md, psm2ctx->libctx, "SM3", nullptr);
+
+    return md;
+}
+
+private int sm2_asym_encrypt(void *vpsm2ctx, unsigned char *out, size_t *outlen,
+    [[maybe_unused]] size_t outsize, const unsigned char *in,
+    size_t inlen)
+{
+    PROV_SM2_CTX *psm2ctx = (PROV_SM2_CTX *)vpsm2ctx;
+    const EVP_MD *md = sm2_get_md(psm2ctx);
+
+    if (md == nullptr)
+        return 0;
+
+    if (out == nullptr) {
+        if (!ossl_sm2_ciphertext_size(psm2ctx->key, md, inlen, outlen)) {
+            (ERR_new(),                                                           ERR_set_debug("sm2_enc.c", 94, "sm2_asym_encrypt"),          ERR_set_error)((57), (158), nullptr);
+            return 0;
+        }
+        return 1;
+    }
+
+    return ossl_sm2_encrypt(psm2ctx->key, md, in, inlen, out, outlen);
+}
+
+private int sm2_asym_decrypt(void *vpsm2ctx, unsigned char *out, size_t *outlen,
+    [[maybe_unused]] size_t outsize, const unsigned char *in,
+    size_t inlen)
+{
+    PROV_SM2_CTX *psm2ctx = (PROV_SM2_CTX *)vpsm2ctx;
+    const EVP_MD *md = sm2_get_md(psm2ctx);
+
+    if (md == nullptr)
+        return 0;
+
+    if (out == nullptr) {
+        if (!ossl_sm2_plaintext_size(in, inlen, outlen))
+            return 0;
+        return 1;
+    }
+
+    return ossl_sm2_decrypt(psm2ctx->key, md, in, inlen, out, outlen);
+}
+
+private void sm2_freectx(void *vpsm2ctx)
+{
+    PROV_SM2_CTX *psm2ctx = (PROV_SM2_CTX *)vpsm2ctx;
+
+    EC_KEY_free(psm2ctx->key);
+    ossl_prov_digest_reset(&psm2ctx->md);
+
+    CRYPTO_free(psm2ctx, "sm2_enc.c", 129);
+}
+
+private void *sm2_dupctx(void *vpsm2ctx)
+{
+    PROV_SM2_CTX *srcctx = (PROV_SM2_CTX *)vpsm2ctx;
+    PROV_SM2_CTX *dstctx;
+
+    dstctx = (PROV_SM2_CTX*)CRYPTO_zalloc(sizeof(*srcctx), "sm2_enc.c", 137);
+    if (dstctx == nullptr)
+        return nullptr;
+
+    *dstctx = *srcctx;
+    memset(&dstctx->md, 0, sizeof(dstctx->md));
+
+    if (dstctx->key != nullptr && !EC_KEY_up_ref(dstctx->key)) {
+        CRYPTO_free(dstctx, "sm2_enc.c", 145);
+        return nullptr;
+    }
+
+    if (!ossl_prov_digest_copy(&dstctx->md, &srcctx->md)) {
+        sm2_freectx(dstctx);
+        return nullptr;
+    }
+
+    return dstctx;
+}
+
+private int sm2_get_ctx_params(void *vpsm2ctx, OSSL_PARAM *params)
+{
+    PROV_SM2_CTX *psm2ctx = (PROV_SM2_CTX *)vpsm2ctx;
+    OSSL_PARAM *p;
+
+    if (vpsm2ctx == nullptr)
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "digest");
+    if (p != nullptr) {
+        const EVP_MD *md = ossl_prov_digest_md(&psm2ctx->md);
+
+        if (!OSSL_PARAM_set_utf8_string(p, md == nullptr ? "" : EVP_MD_get0_name(md)))
+            return 0;
+    }
+
+    return 1;
+}
+
+private const OSSL_PARAM known_gettable_ctx_params[] = {
+    { (("digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *sm2_gettable_ctx_params( [[maybe_unused]] void *vpsm2ctx,
+     [[maybe_unused]] void *provctx) { return known_gettable_ctx_params; }
+
+private int sm2_set_ctx_params(void *vpsm2ctx, const OSSL_PARAM *params)
+{
+    PROV_SM2_CTX *psm2ctx = (PROV_SM2_CTX *)vpsm2ctx;
+
+    if (psm2ctx == nullptr)
+        return 0;
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if (!ossl_prov_digest_load_from_params(&psm2ctx->md, params,
+            psm2ctx->libctx))
+        return 0;
+
+    return 1;
+}
+
+private const OSSL_PARAM known_settable_ctx_params[] = {
+    { (("digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("properties")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("engine")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *sm2_settable_ctx_params( [[maybe_unused]] void *vpsm2ctx,
+     [[maybe_unused]] void *provctx) { return known_settable_ctx_params; }
+
+extern "C" const OSSL_DISPATCH ossl_sm2_asym_cipher_functions[] = {
+    { 1, (void (*)(void))sm2_newctx },
+    { 2, (void (*)(void))sm2_init },
+    { 3, (void (*)(void))sm2_asym_encrypt },
+    { 4, (void (*)(void))sm2_init },
+    { 5, (void (*)(void))sm2_asym_decrypt },
+    { 6, (void (*)(void))sm2_freectx },
+    { 7, (void (*)(void))sm2_dupctx },
+    { 8,
+        (void (*)(void))sm2_get_ctx_params },
+    { 9,
+        (void (*)(void))sm2_gettable_ctx_params },
+    { 10,
+        (void (*)(void))sm2_set_ctx_params },
+    { 11,
+        (void (*)(void))sm2_settable_ctx_params },
+    { 0, nullptr }
+           };

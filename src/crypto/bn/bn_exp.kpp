@@ -1,0 +1,1052 @@
+/*
+ * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* maximum precomputation table size for *variable* sliding windows */
+private const auto TABLE_SIZE = 32;
+
+/*
+ * Beyond this limit the constant time code is disabled due to
+ * the possible overflow in the computation of powerbufLen in
+ * BN_mod_exp_mont_consttime.
+ * When this limit is exceeded, the computation will be done using
+ * non-constant time code, but it will take very long.
+ */
+
+/* this one works - simple but works */
+extern "C" int BN_exp(BIGNUM *r, const BIGNUM *a, const BIGNUM *p, BN_CTX *ctx)
+{
+    int i, bits, ret = 0;
+    BIGNUM *v, *rr;
+
+    if (BN_get_flags(p, 0x04) != 0
+        || BN_get_flags(a, 0x04) != 0) {
+        /* BN_FLG_CONSTTIME only supported by BN_mod_exp_mont() */
+        (ERR_new(),                                                           ERR_set_debug("bn_exp.c", 57, "BN_exp"),          ERR_set_error)((3), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    BN_CTX_start(ctx);
+    rr = ((r == a) || (r == p)) ? BN_CTX_get(ctx) : r;
+    v = BN_CTX_get(ctx);
+    if (rr == nullptr || v == nullptr)
+        goto err;
+
+    if (BN_copy(v, a) == nullptr)
+        goto err;
+    bits = BN_num_bits(p);
+
+    if (BN_is_odd(p)) {
+        if (BN_copy(rr, a) == nullptr)
+            goto err;
+    } else {
+        if (!(BN_set_word((rr), 1)))
+            goto err;
+    }
+
+    for (i = 1; i < bits; i++) {
+        if (!BN_sqr(v, v, ctx))
+            goto err;
+        if (BN_is_bit_set(p, i)) {
+            if (!BN_mul(rr, rr, v, ctx))
+                goto err;
+        }
+    }
+    if (r != rr && BN_copy(r, rr) == nullptr)
+        goto err;
+
+    ret = 1;
+err:
+    BN_CTX_end(ctx);
+    return ret;
+}
+
+extern "C" int BN_mod_exp(BIGNUM *r, const BIGNUM *a, const BIGNUM *p, const BIGNUM *m,
+               BN_CTX *ctx)
+{
+    int ret;
+
+    /*-
+     * For even modulus  m = 2^k*m_odd, it might make sense to compute
+     * a^p mod m_odd  and  a^p mod 2^k  separately (with Montgomery
+     * exponentiation for the odd part), using appropriate exponent
+     * reductions, and combine the results using the CRT.
+     *
+     * For now, we use Montgomery only if the modulus is odd; otherwise,
+     * exponentiation using the reciprocal-based quick remaindering
+     * algorithm is used.
+     *
+     * (Timing obtained with expspeed.c [computations  a^p mod m
+     * where  a, p, m  are of the same length: 256, 512, 1024, 2048,
+     * 4096, 8192 bits], compared to the running time of the
+     * standard algorithm:
+     *
+     *   BN_mod_exp_mont   33 .. 40 %  [AMD K6-2, Linux, debug configuration]
+     *                     55 .. 77 %  [UltraSparc processor, but
+     *                                  debug-solaris-sparcv8-gcc conf.]
+     *
+     *   BN_mod_exp_recp   50 .. 70 %  [AMD K6-2, Linux, debug configuration]
+     *                     62 .. 118 % [UltraSparc, debug-solaris-sparcv8-gcc]
+     *
+     * On the Sparc, BN_mod_exp_recp was faster than BN_mod_exp_mont
+     * at 2048 and more bits, but at 512 and 1024 bits, it was
+     * slower even than the standard algorithm!
+     *
+     * "Real" timings [linux-elf, solaris-sparcv9-gcc configurations]
+     * should be obtained when the new Montgomery reduction code
+     * has been integrated into OpenSSL.)
+     */
+
+// macro written out at its uses: MONT_MUL_MOD
+// macro written out at its uses: MONT_EXP_WORD
+// macro written out at its uses: RECP_MUL_MOD
+
+    if (BN_is_odd(m)) {
+        if (a->top == 1 && !a->neg
+            && (BN_get_flags(p, 0x04) == 0)
+            && (BN_get_flags(a, 0x04) == 0)
+            && (BN_get_flags(m, 0x04) == 0)) {
+            unsigned long A = a->d[0];
+            ret = BN_mod_exp_mont_word(r, A, p, m, ctx, nullptr);
+        } else
+            ret = BN_mod_exp_mont(r, a, p, m, ctx, nullptr);
+    } else
+    {
+        ret = BN_mod_exp_recp(r, a, p, m, ctx);
+    }
+
+    return ret;
+}
+
+extern "C" int BN_mod_exp_recp(BIGNUM *r, const BIGNUM *a, const BIGNUM *p,
+               const BIGNUM *m, BN_CTX *ctx)
+{
+    int i, j, bits, ret = 0, wstart, wend, window;
+    int start = 1;
+    BIGNUM *aa;
+    /* Table of variables obtained from 'ctx' */
+    BIGNUM *val[TABLE_SIZE];
+    BN_RECP_CTX recp;
+
+    if (BN_get_flags(p, 0x04) != 0
+        || BN_get_flags(a, 0x04) != 0
+        || BN_get_flags(m, 0x04) != 0) {
+        /* BN_FLG_CONSTTIME only supported by BN_mod_exp_mont() */
+        (ERR_new(),                                                           ERR_set_debug("bn_exp.c", 183, "BN_mod_exp_recp"),          ERR_set_error)((3), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    bits = BN_num_bits(p);
+    if (bits == 0) {
+        /* x**0 mod 1, or x**0 mod -1 is still zero. */
+        if (BN_abs_is_word(m, 1)) {
+            ret = 1;
+            BN_zero_ex(r);
+        } else {
+            ret = (BN_set_word((r), 1));
+        }
+        return ret;
+    }
+
+    BN_RECP_CTX_init(&recp);
+
+    BN_CTX_start(ctx);
+    aa = BN_CTX_get(ctx);
+    val[0] = BN_CTX_get(ctx);
+    if (val[0] == nullptr)
+        goto err;
+
+    if (m->neg) {
+        /* ignore sign of 'm' */
+        if (!BN_copy(aa, m))
+            goto err;
+        aa->neg = 0;
+        if (BN_RECP_CTX_set(&recp, aa, ctx) <= 0)
+            goto err;
+    } else {
+        if (BN_RECP_CTX_set(&recp, m, ctx) <= 0)
+            goto err;
+    }
+
+    if (!BN_nnmod(val[0], a, m, ctx))
+        goto err; /* 1 */
+    if (BN_is_zero(val[0])) {
+        BN_zero_ex(r);
+        ret = 1;
+        goto err;
+    }
+
+    window = ((bits) > 671 ? 6 : (bits) > 239 ? 5 : (bits) > 79 ? 4 : (bits) > 23 ? 3 : 1);
+    if (window > 1) {
+        if (!BN_mod_mul_reciprocal(aa, val[0], val[0], &recp, ctx))
+            goto err; /* 2 */
+        j = 1 << (window - 1);
+        for (i = 1; i < j; i++) {
+            if (((val[i] = BN_CTX_get(ctx)) == nullptr) || !BN_mod_mul_reciprocal(val[i], val[i - 1], aa, &recp, ctx))
+                goto err;
+        }
+    }
+
+    start = 1; /* This is used to avoid multiplication etc
+                * when there is only the value '1' in the
+                * buffer. */
+    wstart = bits - 1; /* The top bit of the window */
+    wend = 0; /* The bottom bit of the window */
+
+    if (r == p) {
+        BIGNUM *p_dup = BN_CTX_get(ctx);
+
+        if (p_dup == nullptr || BN_copy(p_dup, p) == nullptr)
+            goto err;
+        p = p_dup;
+    }
+
+    if (!(BN_set_word((r), 1)))
+        goto err;
+
+    for (;;) {
+        int wvalue; /* The 'value' of the window */
+
+        if (BN_is_bit_set(p, wstart) == 0) {
+            if (!start)
+                if (!BN_mod_mul_reciprocal(r, r, r, &recp, ctx))
+                    goto err;
+            if (wstart == 0)
+                break;
+            wstart--;
+            continue;
+        }
+        /*
+         * We now have wstart on a 'set' bit, we now need to work out how bit
+         * a window to do.  To do this we need to scan forward until the last
+         * set bit before the end of the window
+         */
+        wvalue = 1;
+        wend = 0;
+        for (i = 1; i < window; i++) {
+            if (wstart - i < 0)
+                break;
+            if (BN_is_bit_set(p, wstart - i)) {
+                wvalue <<= (i - wend);
+                wvalue |= 1;
+                wend = i;
+            }
+        }
+
+        /* wend is the size of the current window */
+        j = wend + 1;
+        /* add the 'bytes above' */
+        if (!start)
+            for (i = 0; i < j; i++) {
+                if (!BN_mod_mul_reciprocal(r, r, r, &recp, ctx))
+                    goto err;
+            }
+
+        /* wvalue will be an odd number < 2^window */
+        if (!BN_mod_mul_reciprocal(r, r, val[wvalue >> 1], &recp, ctx))
+            goto err;
+
+        /* move the 'window' down further */
+        wstart -= wend + 1;
+        start = 0;
+        if (wstart < 0)
+            break;
+    }
+    ret = 1;
+err:
+    BN_CTX_end(ctx);
+    BN_RECP_CTX_free(&recp);
+    return ret;
+}
+
+extern "C" int BN_mod_exp_mont(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
+               const BIGNUM *m, BN_CTX *ctx, BN_MONT_CTX *in_mont)
+{
+    int i, j, bits, ret = 0, wstart, wend, window;
+    int start = 1;
+    BIGNUM *d, *r;
+    const BIGNUM *aa;
+    /* Table of variables obtained from 'ctx' */
+    BIGNUM *val[TABLE_SIZE];
+    BN_MONT_CTX *mont = nullptr;
+
+    if (!BN_is_odd(m)) {
+        (ERR_new(),                                                           ERR_set_debug("bn_exp.c", 327, "BN_mod_exp_mont"),          ERR_set_error)((3), (102), nullptr);
+        return 0;
+    }
+
+    if (m->top <= (INT_MAX / 8 / 256)
+        && (BN_get_flags(p, 0x04) != 0
+            || BN_get_flags(a, 0x04) != 0
+            || BN_get_flags(m, 0x04) != 0)) {
+        return BN_mod_exp_mont_consttime(rr, a, p, m, ctx, in_mont);
+    }
+
+    bits = BN_num_bits(p);
+    if (bits == 0) {
+        /* x**0 mod 1, or x**0 mod -1 is still zero. */
+        if (BN_abs_is_word(m, 1)) {
+            ret = 1;
+            BN_zero_ex(rr);
+        } else {
+            ret = (BN_set_word((rr), 1));
+        }
+        return ret;
+    }
+
+    BN_CTX_start(ctx);
+    d = BN_CTX_get(ctx);
+    r = BN_CTX_get(ctx);
+    val[0] = BN_CTX_get(ctx);
+    if (val[0] == nullptr)
+        goto err;
+
+    /*
+     * If this is not done, things will break in the montgomery part
+     */
+
+    if (in_mont != nullptr)
+        mont = in_mont;
+    else {
+        if ((mont = BN_MONT_CTX_new()) == nullptr)
+            goto err;
+        if (!BN_MONT_CTX_set(mont, m, ctx))
+            goto err;
+    }
+
+    if (a->neg || BN_ucmp(a, m) >= 0) {
+        if (!BN_nnmod(val[0], a, m, ctx))
+            goto err;
+        aa = val[0];
+    } else
+        aa = a;
+    if (!bn_to_mont_fixed_top(val[0], aa, mont, ctx))
+        goto err; /* 1 */
+
+    window = ((bits) > 671 ? 6 : (bits) > 239 ? 5 : (bits) > 79 ? 4 : (bits) > 23 ? 3 : 1);
+    if (window > 1) {
+        if (!bn_mul_mont_fixed_top(d, val[0], val[0], mont, ctx))
+            goto err; /* 2 */
+        j = 1 << (window - 1);
+        for (i = 1; i < j; i++) {
+            if (((val[i] = BN_CTX_get(ctx)) == nullptr) || !bn_mul_mont_fixed_top(val[i], val[i - 1], d, mont, ctx))
+                goto err;
+        }
+    }
+
+    start = 1; /* This is used to avoid multiplication etc
+                * when there is only the value '1' in the
+                * buffer. */
+    wstart = bits - 1; /* The top bit of the window */
+    wend = 0; /* The bottom bit of the window */
+
+    j = m->top; /* borrow j */
+    if (m->d[j - 1] & (((unsigned long)1) << ((8 * 8) - 1))) {
+        if (bn_wexpand(r, j) == nullptr)
+            goto err;
+        /* 2^(top*BN_BITS2) - m */
+        r->d[0] = (0 - m->d[0]) & (0xffffffffffffffffL);
+        for (i = 1; i < j; i++)
+            r->d[i] = (~m->d[i]) & (0xffffffffffffffffL);
+        r->top = j;
+        r->flags |= 0;
+    } else
+        if (!bn_to_mont_fixed_top(r, BN_value_one(), mont, ctx))
+        goto err;
+    for (;;) {
+        int wvalue; /* The 'value' of the window */
+
+        if (BN_is_bit_set(p, wstart) == 0) {
+            if (!start) {
+                if (!bn_mul_mont_fixed_top(r, r, r, mont, ctx))
+                    goto err;
+            }
+            if (wstart == 0)
+                break;
+            wstart--;
+            continue;
+        }
+        /*
+         * We now have wstart on a 'set' bit, we now need to work out how bit
+         * a window to do.  To do this we need to scan forward until the last
+         * set bit before the end of the window
+         */
+        wvalue = 1;
+        wend = 0;
+        for (i = 1; i < window; i++) {
+            if (wstart - i < 0)
+                break;
+            if (BN_is_bit_set(p, wstart - i)) {
+                wvalue <<= (i - wend);
+                wvalue |= 1;
+                wend = i;
+            }
+        }
+
+        /* wend is the size of the current window */
+        j = wend + 1;
+        /* add the 'bytes above' */
+        if (!start)
+            for (i = 0; i < j; i++) {
+                if (!bn_mul_mont_fixed_top(r, r, r, mont, ctx))
+                    goto err;
+            }
+
+        /* wvalue will be an odd number < 2^window */
+        if (!bn_mul_mont_fixed_top(r, r, val[wvalue >> 1], mont, ctx))
+            goto err;
+
+        /* move the 'window' down further */
+        wstart -= wend + 1;
+        start = 0;
+        if (wstart < 0)
+            break;
+    }
+    /*
+     * Done with zero-padded intermediate BIGNUMs. Final BN_from_montgomery
+     * removes padding [if any] and makes return value suitable for public
+     * API consumer.
+     */
+        if (!BN_from_montgomery(rr, r, mont, ctx))
+        goto err;
+    ret = 1;
+err:
+    if (in_mont == nullptr)
+        BN_MONT_CTX_free(mont);
+    BN_CTX_end(ctx);
+    return ret;
+}
+
+private unsigned long bn_get_bits(const BIGNUM *a, int bitpos)
+{
+    unsigned long ret = 0;
+    int wordpos;
+
+    wordpos = bitpos / (8 * 8);
+    bitpos %= (8 * 8);
+    if (wordpos >= 0 && wordpos < a->top) {
+        ret = a->d[wordpos] & (0xffffffffffffffffL);
+        if (bitpos) {
+            ret >>= bitpos;
+            if (++wordpos < a->top)
+                ret |= a->d[wordpos] << ((8 * 8) - bitpos);
+        }
+    }
+
+    return ret & (0xffffffffffffffffL);
+}
+
+/*
+ * BN_mod_exp_mont_consttime() stores the precomputed powers in a specific
+ * layout so that accessing any of these table values shows the same access
+ * pattern as far as cache lines are concerned.  The following functions are
+ * used to transfer a BIGNUM from/to that table.
+ */
+
+private int MOD_EXP_CTIME_COPY_TO_PREBUF(const BIGNUM *b, int top,
+    unsigned char *buf, int idx,
+    int window)
+{
+    int i, j;
+    int width = 1 << window;
+    unsigned long *table = (unsigned long *)buf;
+
+    if (top > b->top)
+        top = b->top; /* this works because 'buf' is explicitly
+                       * zeroed */
+    for (i = 0, j = idx; i < top; i++, j += width) {
+        table[j] = b->d[i];
+    }
+
+    return 1;
+}
+
+private int MOD_EXP_CTIME_COPY_FROM_PREBUF(BIGNUM *b, int top,
+    unsigned char *buf, int idx,
+    int window)
+{
+    int i, j;
+    int width = 1 << window;
+    /*
+     * We declare table 'volatile' in order to discourage compiler
+     * from reordering loads from the table. Concern is that if
+     * reordered in specific manner loads might give away the
+     * information we are trying to conceal. Some would argue that
+     * compiler can reorder them anyway, but it can as well be
+     * argued that doing so would be violation of standard...
+     */
+    volatile unsigned long *table = (volatile unsigned long *)buf;
+
+    if (bn_wexpand(b, top) == nullptr)
+        return 0;
+
+    if (window <= 3) {
+        for (i = 0; i < top; i++, table += width) {
+            unsigned long acc = 0;
+
+            for (j = 0; j < width; j++) {
+                acc |= table[j] & value_barrier_bn((unsigned long)0 - (constant_time_eq_int(j, idx) & 1));
+            }
+
+            b->d[i] = acc;
+        }
+    } else {
+        int xstride = 1 << (window - 2);
+        unsigned long y0, y1, y2, y3;
+
+        i = idx >> (window - 2); /* equivalent of idx / xstride */
+        idx &= xstride - 1; /* equivalent of idx % xstride */
+
+        y0 = (unsigned long)0 - (constant_time_eq_int(i, 0) & 1);
+        y1 = (unsigned long)0 - (constant_time_eq_int(i, 1) & 1);
+        y2 = (unsigned long)0 - (constant_time_eq_int(i, 2) & 1);
+        y3 = (unsigned long)0 - (constant_time_eq_int(i, 3) & 1);
+
+        for (i = 0; i < top; i++, table += width) {
+            unsigned long acc = 0;
+
+            for (j = 0; j < xstride; j++) {
+                acc |= ((table[j + 0 * xstride] & value_barrier_bn(y0)) | (table[j + 1 * xstride] & value_barrier_bn(y1))
+                           | (table[j + 2 * xstride] & value_barrier_bn(y2)) | (table[j + 3 * xstride] & value_barrier_bn(y3)))
+                    & value_barrier_bn((unsigned long)0 - (constant_time_eq_int(j, idx) & 1));
+            }
+
+            b->d[i] = acc;
+        }
+    }
+
+    b->top = top;
+    b->flags |= 0;
+    return 1;
+}
+
+/*
+ * Given a pointer value, compute the next address that is a cache line
+ * multiple.
+ */
+
+/*
+ * This variant of BN_mod_exp_mont() uses fixed windows and the special
+ * precomputation memory layout to limit data-dependency to a minimum to
+ * protect secret exponents (cf. the hyper-threading timing attacks pointed
+ * out by Colin Percival,
+ * http://www.daemonology.net/hyperthreading-considered-harmful/)
+ */
+extern "C" int bn_mod_exp_mont_fixed_top(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
+               const BIGNUM *m, BN_CTX *ctx,
+               BN_MONT_CTX *in_mont)
+{
+    int i, bits, ret = 0, window, wvalue, wmask, window0;
+    int top;
+    BN_MONT_CTX *mont = nullptr;
+
+    int numPowers;
+    unsigned char *powerbufFree = nullptr;
+    int powerbufLen = 0;
+    unsigned char *powerbuf = nullptr;
+    BIGNUM tmp, am;
+
+    if (!BN_is_odd(m)) {
+        (ERR_new(),                                                           ERR_set_debug("bn_exp.c", 622, "bn_mod_exp_mont_fixed_top"),          ERR_set_error)((3), (102), nullptr);
+        return 0;
+    }
+
+    top = m->top;
+
+    if (top > (INT_MAX / 8 / 256)) {
+        /* Prevent overflowing the powerbufLen computation below */
+        return BN_mod_exp_mont(rr, a, p, m, ctx, in_mont);
+    }
+
+    /*
+     * Use all bits stored in |p|, rather than |BN_num_bits|, so we do not leak
+     * whether the top bits are zero.
+     */
+    bits = p->top * (8 * 8);
+    if (bits == 0) {
+        /* x**0 mod 1, or x**0 mod -1 is still zero. */
+        if (BN_abs_is_word(m, 1)) {
+            ret = 1;
+            BN_zero_ex(rr);
+        } else {
+            ret = (BN_set_word((rr), 1));
+        }
+        return ret;
+    }
+
+    BN_CTX_start(ctx);
+
+    /*
+     * Allocate a montgomery context if it was not supplied by the caller. If
+     * this is not done, things will break in the montgomery part.
+     */
+    if (in_mont != nullptr)
+        mont = in_mont;
+    else {
+        if ((mont = BN_MONT_CTX_new()) == nullptr)
+            goto err;
+        if (!BN_MONT_CTX_set(mont, m, ctx))
+            goto err;
+    }
+
+    if (a->neg || BN_ucmp(a, m) >= 0) {
+        BIGNUM *reduced = BN_CTX_get(ctx);
+        if (reduced == nullptr
+            || !BN_nnmod(reduced, a, m, ctx)) {
+            goto err;
+        }
+        a = reduced;
+    }
+
+    /* Get the window size to use with size of p. */
+    window = ((bits) > 937 ? 6 : (bits) > 306 ? 5 : (bits) > 89 ? 4 : (bits) > 22 ? 3 : 1);
+    (void)0;
+
+    /*
+     * Allocate a buffer large enough to hold all of the pre-computed powers
+     * of am, am itself and tmp.
+     */
+    numPowers = 1 << window;
+    powerbufLen += sizeof(m->d[0]) * (top * numPowers + ((2 * top) > numPowers ? (2 * top) : numPowers));
+    if (powerbufLen < 3072)
+        powerbufFree = (unsigned char*)__builtin_alloca(powerbufLen + (64));
+    else
+        if ((powerbufFree = (unsigned char*)CRYPTO_malloc(powerbufLen + (64), "bn_exp.c", 730))
+            == nullptr)
+        goto err;
+
+    powerbuf = ((unsigned char *)(powerbufFree) + ((64) - (((size_t)(powerbufFree)) & (((64) - 1)))));
+    memset(powerbuf, 0, powerbufLen);
+
+    if (powerbufLen < 3072)
+        powerbufFree = nullptr;
+
+    /* lay down tmp and am right after powers table */
+    tmp.d = (unsigned long *)(powerbuf + sizeof(m->d[0]) * top * numPowers);
+    am.d = tmp.d + top;
+    tmp.top = am.top = 0;
+    tmp.dmax = am.dmax = top;
+    tmp.neg = am.neg = 0;
+    tmp.flags = am.flags = 0x02;
+
+    /* prepare a^0 in Montgomery domain */
+    if (m->d[top - 1] & (((unsigned long)1) << ((8 * 8) - 1))) {
+        /* 2^(top*BN_BITS2) - m */
+        tmp.d[0] = (0 - m->d[0]) & (0xffffffffffffffffL);
+        for (i = 1; i < top; i++)
+            tmp.d[i] = (~m->d[i]) & (0xffffffffffffffffL);
+        tmp.top = top;
+    } else
+        if (!bn_to_mont_fixed_top(&tmp, BN_value_one(), mont, ctx))
+        goto err;
+
+    /* prepare a^1 in Montgomery domain */
+    if (!bn_to_mont_fixed_top(&am, a, mont, ctx))
+        goto err;
+
+    if (top > (4096 / 8))
+        goto fallback;
+
+    {
+    fallback:
+        if (!MOD_EXP_CTIME_COPY_TO_PREBUF(&tmp, top, powerbuf, 0, window))
+            goto err;
+        if (!MOD_EXP_CTIME_COPY_TO_PREBUF(&am, top, powerbuf, 1, window))
+            goto err;
+
+        /*
+         * If the window size is greater than 1, then calculate
+         * val[i=2..2^winsize-1]. Powers are computed as a*a^(i-1) (even
+         * powers could instead be computed as (a^(i/2))^2 to use the slight
+         * performance advantage of sqr over mul).
+         */
+        if (window > 1) {
+            if (!bn_mul_mont_fixed_top(&tmp, &am, &am, mont, ctx))
+                goto err;
+            if (!MOD_EXP_CTIME_COPY_TO_PREBUF(&tmp, top, powerbuf, 2,
+                    window))
+                goto err;
+            for (i = 3; i < numPowers; i++) {
+                /* Calculate a^i = a^(i-1) * a */
+                if (!bn_mul_mont_fixed_top(&tmp, &am, &tmp, mont, ctx))
+                    goto err;
+                if (!MOD_EXP_CTIME_COPY_TO_PREBUF(&tmp, top, powerbuf, i,
+                        window))
+                    goto err;
+            }
+        }
+
+        /*
+         * The exponent may not have a whole number of fixed-size windows.
+         * To simplify the main loop, the initial window has between 1 and
+         * full-window-size bits such that what remains is always a whole
+         * number of windows
+         */
+        window0 = (bits - 1) % window + 1;
+        wmask = (1 << window0) - 1;
+        bits -= window0;
+        wvalue = bn_get_bits(p, bits) & wmask;
+        if (!MOD_EXP_CTIME_COPY_FROM_PREBUF(&tmp, top, powerbuf, wvalue,
+                window))
+            goto err;
+
+        wmask = (1 << window) - 1;
+        /*
+         * Scan the exponent one window at a time starting from the most
+         * significant bits.
+         */
+        while (bits > 0) {
+            /* Square the result window-size times */
+            for (i = 0; i < window; i++)
+                if (!bn_mul_mont_fixed_top(&tmp, &tmp, &tmp, mont, ctx))
+                    goto err;
+
+            /*
+             * Get a window's worth of bits from the exponent
+             * This avoids calling BN_is_bit_set for each bit, which
+             * is not only slower but also makes each bit vulnerable to
+             * EM (and likely other) side-channel attacks like One&Done
+             * (for details see "One&Done: A Single-Decryption EM-Based
+             *  Attack on OpenSSL's Constant-Time Blinded RSA" by M. Alam,
+             *  H. Khan, M. Dey, N. Sinha, R. Callan, A. Zajic, and
+             *  M. Prvulovic, in USENIX Security'18)
+             */
+            bits -= window;
+            wvalue = bn_get_bits(p, bits) & wmask;
+            /*
+             * Fetch the appropriate pre-computed value from the pre-buf
+             */
+            if (!MOD_EXP_CTIME_COPY_FROM_PREBUF(&am, top, powerbuf, wvalue,
+                    window))
+                goto err;
+
+            /* Multiply the result into the intermediate result */
+            if (!bn_mul_mont_fixed_top(&tmp, &tmp, &am, mont, ctx))
+                goto err;
+        }
+    }
+
+    /*
+     * Done with zero-padded intermediate BIGNUMs. Final BN_from_montgomery
+     * removes padding [if any] and makes return value suitable for public
+     * API consumer.
+     */
+        if (!bn_from_mont_fixed_top(rr, &tmp, mont, ctx))
+        goto err;
+    ret = 1;
+err:
+    if (in_mont == nullptr)
+        BN_MONT_CTX_free(mont);
+    if (powerbuf != nullptr) {
+        OPENSSL_cleanse(powerbuf, powerbufLen);
+        CRYPTO_free(powerbufFree, "bn_exp.c", 1140);
+    }
+    BN_CTX_end(ctx);
+    return ret;
+}
+
+extern "C" int BN_mod_exp_mont_consttime(BIGNUM *rr, const BIGNUM *a, const BIGNUM *p,
+               const BIGNUM *m, BN_CTX *ctx,
+               BN_MONT_CTX *in_mont)
+{
+    if (!bn_mod_exp_mont_fixed_top(rr, a, p, m, ctx, in_mont))
+        return 0;
+    bn_correct_top(rr);
+    return 1;
+}
+
+extern "C" int BN_mod_exp_mont_word(BIGNUM *rr, unsigned long a, const BIGNUM *p,
+               const BIGNUM *m, BN_CTX *ctx, BN_MONT_CTX *in_mont)
+{
+    BN_MONT_CTX *mont = nullptr;
+    int b, bits, ret = 0;
+    int r_is_one;
+    unsigned long w, next_w;
+    BIGNUM *r, *t;
+    BIGNUM *swap_tmp;
+    /*
+     * BN_MOD_MUL_WORD is only used with 'w' large, so the BN_ucmp test is
+     * probably more overhead than always using BN_mod (which uses BN_copy if
+     * a similar test returns true).
+     */
+    /*
+     * We can use BN_mod and do not need BN_nnmod because our accumulator is
+     * never negative (the result of BN_mod does not depend on the sign of
+     * the modulus).
+     */
+
+    if (BN_get_flags(p, 0x04) != 0
+        || BN_get_flags(m, 0x04) != 0) {
+        /* BN_FLG_CONSTTIME only supported by BN_mod_exp_mont() */
+        (ERR_new(),                                                           ERR_set_debug("bn_exp.c", 1187, "BN_mod_exp_mont_word"),          ERR_set_error)((3), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (!BN_is_odd(m)) {
+        (ERR_new(),                                                           ERR_set_debug("bn_exp.c", 1195, "BN_mod_exp_mont_word"),          ERR_set_error)((3), (102), nullptr);
+        return 0;
+    }
+    if (m->top == 1)
+        a %= m->d[0]; /* make sure that 'a' is reduced */
+
+    bits = BN_num_bits(p);
+    if (bits == 0) {
+        /* x**0 mod 1, or x**0 mod -1 is still zero. */
+        if (BN_abs_is_word(m, 1)) {
+            ret = 1;
+            BN_zero_ex(rr);
+        } else {
+            ret = (BN_set_word((rr), 1));
+        }
+        return ret;
+    }
+    if (a == 0) {
+        BN_zero_ex(rr);
+        ret = 1;
+        return ret;
+    }
+
+    BN_CTX_start(ctx);
+    r = BN_CTX_get(ctx);
+    t = BN_CTX_get(ctx);
+    if (t == nullptr)
+        goto err;
+
+    if (in_mont != nullptr)
+        mont = in_mont;
+    else {
+        if ((mont = BN_MONT_CTX_new()) == nullptr)
+            goto err;
+        if (!BN_MONT_CTX_set(mont, m, ctx))
+            goto err;
+    }
+
+    r_is_one = 1; /* except for Montgomery factor */
+
+    /* bits-1 >= 0 */
+
+    /* The result is accumulated in the product r*w. */
+    w = a; /* bit 'bits-1' of 'p' is always set */
+    for (b = bits - 2; b >= 0; b--) {
+        /* First, square r*w. */
+        next_w = w * w;
+        if ((next_w / w) != w) { /* overflow */
+            if (r_is_one) {
+                if (!(BN_set_word(r, (w)) && BN_to_montgomery(r, r, (mont), ctx)))
+                    goto err;
+                r_is_one = 0;
+            } else {
+                if (!(BN_mul_word(r, (w)) && (/* BN_ucmp(r, (m)) < 0 ? 1 :*/ (BN_div(nullptr, (t), (r), (m), (ctx)) && (swap_tmp = r, r = t, t = swap_tmp, 1)))))
+                    goto err;
+            }
+            next_w = 1;
+        }
+        w = next_w;
+        if (!r_is_one) {
+            if (!BN_mod_mul_montgomery(r, r, r, mont, ctx))
+                goto err;
+        }
+
+        /* Second, multiply r*w by 'a' if exponent bit is set. */
+        if (BN_is_bit_set(p, b)) {
+            next_w = w * a;
+            if ((next_w / a) != w) { /* overflow */
+                if (r_is_one) {
+                    if (!(BN_set_word(r, (w)) && BN_to_montgomery(r, r, (mont), ctx)))
+                        goto err;
+                    r_is_one = 0;
+                } else {
+                    if (!(BN_mul_word(r, (w)) && (/* BN_ucmp(r, (m)) < 0 ? 1 :*/ (BN_div(nullptr, (t), (r), (m), (ctx)) && (swap_tmp = r, r = t, t = swap_tmp, 1)))))
+                        goto err;
+                }
+                next_w = a;
+            }
+            w = next_w;
+        }
+    }
+
+    /* Finally, set r:=r*w. */
+    if (w != 1) {
+        if (r_is_one) {
+            if (!(BN_set_word(r, (w)) && BN_to_montgomery(r, r, (mont), ctx)))
+                goto err;
+            r_is_one = 0;
+        } else {
+            if (!(BN_mul_word(r, (w)) && (/* BN_ucmp(r, (m)) < 0 ? 1 :*/ (BN_div(nullptr, (t), (r), (m), (ctx)) && (swap_tmp = r, r = t, t = swap_tmp, 1)))))
+                goto err;
+        }
+    }
+
+    if (r_is_one) { /* can happen only if a == 1 */
+        if (!(BN_set_word((rr), 1)))
+            goto err;
+    } else {
+        if (!BN_from_montgomery(rr, r, mont, ctx))
+            goto err;
+    }
+    ret = 1;
+err:
+    if (in_mont == nullptr)
+        BN_MONT_CTX_free(mont);
+    BN_CTX_end(ctx);
+    return ret;
+}
+
+/* The old fallback, simple version :-) */
+extern "C" int BN_mod_exp_simple(BIGNUM *r, const BIGNUM *a, const BIGNUM *p,
+               const BIGNUM *m, BN_CTX *ctx)
+{
+    int i, j, bits, ret = 0, wstart, wend, window;
+    int start = 1;
+    BIGNUM *d;
+    /* Table of variables obtained from 'ctx' */
+    BIGNUM *val[TABLE_SIZE];
+
+    if (BN_get_flags(p, 0x04) != 0
+        || BN_get_flags(a, 0x04) != 0
+        || BN_get_flags(m, 0x04) != 0) {
+        /* BN_FLG_CONSTTIME only supported by BN_mod_exp_mont() */
+        (ERR_new(),                                                           ERR_set_debug("bn_exp.c", 1319, "BN_mod_exp_simple"),          ERR_set_error)((3), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (r == m) {
+        (ERR_new(),                                                           ERR_set_debug("bn_exp.c", 1324, "BN_mod_exp_simple"),          ERR_set_error)((3), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    bits = BN_num_bits(p);
+    if (bits == 0) {
+        /* x**0 mod 1, or x**0 mod -1 is still zero. */
+        if (BN_abs_is_word(m, 1)) {
+            ret = 1;
+            BN_zero_ex(r);
+        } else {
+            ret = (BN_set_word((r), 1));
+        }
+        return ret;
+    }
+
+    BN_CTX_start(ctx);
+    d = BN_CTX_get(ctx);
+    val[0] = BN_CTX_get(ctx);
+    if (val[0] == nullptr)
+        goto err;
+
+    if (!BN_nnmod(val[0], a, m, ctx))
+        goto err; /* 1 */
+    if (BN_is_zero(val[0])) {
+        BN_zero_ex(r);
+        ret = 1;
+        goto err;
+    }
+
+    window = ((bits) > 671 ? 6 : (bits) > 239 ? 5 : (bits) > 79 ? 4 : (bits) > 23 ? 3 : 1);
+    if (window > 1) {
+        if (!BN_mod_mul(d, val[0], val[0], m, ctx))
+            goto err; /* 2 */
+        j = 1 << (window - 1);
+        for (i = 1; i < j; i++) {
+            if (((val[i] = BN_CTX_get(ctx)) == nullptr) || !BN_mod_mul(val[i], val[i - 1], d, m, ctx))
+                goto err;
+        }
+    }
+
+    start = 1; /* This is used to avoid multiplication etc
+                * when there is only the value '1' in the
+                * buffer. */
+    wstart = bits - 1; /* The top bit of the window */
+    wend = 0; /* The bottom bit of the window */
+
+    if (r == p) {
+        BIGNUM *p_dup = BN_CTX_get(ctx);
+
+        if (p_dup == nullptr || BN_copy(p_dup, p) == nullptr)
+            goto err;
+        p = p_dup;
+    }
+
+    if (!(BN_set_word((r), 1)))
+        goto err;
+
+    for (;;) {
+        int wvalue; /* The 'value' of the window */
+
+        if (BN_is_bit_set(p, wstart) == 0) {
+            if (!start)
+                if (!BN_mod_mul(r, r, r, m, ctx))
+                    goto err;
+            if (wstart == 0)
+                break;
+            wstart--;
+            continue;
+        }
+        /*
+         * We now have wstart on a 'set' bit, we now need to work out how bit
+         * a window to do.  To do this we need to scan forward until the last
+         * set bit before the end of the window
+         */
+        wvalue = 1;
+        wend = 0;
+        for (i = 1; i < window; i++) {
+            if (wstart - i < 0)
+                break;
+            if (BN_is_bit_set(p, wstart - i)) {
+                wvalue <<= (i - wend);
+                wvalue |= 1;
+                wend = i;
+            }
+        }
+
+        /* wend is the size of the current window */
+        j = wend + 1;
+        /* add the 'bytes above' */
+        if (!start)
+            for (i = 0; i < j; i++) {
+                if (!BN_mod_mul(r, r, r, m, ctx))
+                    goto err;
+            }
+
+        /* wvalue will be an odd number < 2^window */
+        if (!BN_mod_mul(r, r, val[wvalue >> 1], m, ctx))
+            goto err;
+
+        /* move the 'window' down further */
+        wstart -= wend + 1;
+        start = 0;
+        if (wstart < 0)
+            break;
+    }
+    ret = 1;
+err:
+    BN_CTX_end(ctx);
+    return ret;
+}
+
+/*
+ * This is a variant of modular exponentiation optimization that does
+ * parallel 2-primes exponentiation using 256-bit (AVX512VL) AVX512_IFMA ISA
+ * or AVX_IFMA ISA in 52-bit binary redundant representation.
+ * If such instructions are not available, or input data size is not supported,
+ * it falls back to two BN_mod_exp_mont_consttime() calls.
+ */
+extern "C" int BN_mod_exp_mont_consttime_x2(BIGNUM *rr1, const BIGNUM *a1, const BIGNUM *p1,
+               const BIGNUM *m1, BN_MONT_CTX *in_mont1,
+               BIGNUM *rr2, const BIGNUM *a2, const BIGNUM *p2,
+               const BIGNUM *m2, BN_MONT_CTX *in_mont2,
+               BN_CTX *ctx)
+{
+    int ret = 0;
+
+    /* rr1 = a1^p1 mod m1 */
+    ret = BN_mod_exp_mont_consttime(rr1, a1, p1, m1, ctx, in_mont1);
+    /* rr2 = a2^p2 mod m2 */
+    ret &= BN_mod_exp_mont_consttime(rr2, a2, p2, m2, ctx, in_mont2);
+
+    return ret;
+}

@@ -1,0 +1,853 @@
+/*
+ * Copyright 2016-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+// macro written out at its uses: _GNU_SOURCE
+
+/*
+ * VC configurations may define UNICODE, to indicate to the C RTL that
+ * WCHAR functions are preferred.
+ * This affects functions like gai_strerror(), which is implemented as
+ * an alias macro for gai_strerrorA() (which returns a const char *) or
+ * gai_strerrorW() (which returns a const WCHAR *).  This source file
+ * assumes POSIX declarations, so prefer the non-UNICODE definitions.
+ */
+
+extern "C" CRYPTO_RWLOCK *bio_lookup_lock = {};
+private CRYPTO_ONCE bio_lookup_init = PTHREAD_ONCE_INIT;
+
+/*
+ * Throughout this file and bio_local.h, the existence of the macro
+ * AI_PASSIVE is used to detect the availability of struct addrinfo,
+ * getnameinfo() and getaddrinfo().  If that macro doesn't exist,
+ * we use our own implementation instead, using gethostbyname,
+ * getservbyname and a few other.
+ */
+
+/**********************************************************************
+ *
+ * Address structure
+ *
+ */
+
+extern "C" BIO_ADDR *BIO_ADDR_new(void)
+{
+    BIO_ADDR *ret = (BIO_ADDR*)CRYPTO_zalloc(sizeof(*ret), "bio_addr.c", 54);
+
+    if (ret == nullptr)
+        return nullptr;
+
+    ret->sa.sa_family = AF_UNSPEC;
+    return ret;
+}
+
+extern "C" void BIO_ADDR_free(BIO_ADDR *ap)
+{
+    CRYPTO_free(ap, "bio_addr.c", 65);
+}
+
+extern "C" int BIO_ADDR_copy(BIO_ADDR *dst, const BIO_ADDR *src)
+{
+    if (dst == nullptr || src == nullptr)
+        return 0;
+
+    if (src->sa.sa_family == AF_UNSPEC) {
+        BIO_ADDR_clear(dst);
+        return 1;
+    }
+
+    return BIO_ADDR_make(dst, &src->sa);
+}
+
+extern "C" BIO_ADDR *BIO_ADDR_dup(const BIO_ADDR *ap)
+{
+    BIO_ADDR *ret = nullptr;
+
+    if (ap != nullptr) {
+        ret = BIO_ADDR_new();
+        if (ret != nullptr && !BIO_ADDR_copy(ret, ap)) {
+            BIO_ADDR_free(ret);
+            ret = nullptr;
+        }
+    }
+    return ret;
+}
+
+extern "C" void BIO_ADDR_clear(BIO_ADDR *ap)
+{
+    memset(ap, 0, sizeof(*ap));
+    ap->sa.sa_family = AF_UNSPEC;
+}
+
+/*
+ * BIO_ADDR_make - non-public routine to fill a BIO_ADDR with the contents
+ * of a struct sockaddr.
+ */
+extern "C" int BIO_ADDR_make(BIO_ADDR *ap, const struct sockaddr *sa)
+{
+    memset(ap, 0, sizeof(BIO_ADDR));
+    if (sa->sa_family == AF_INET) {
+        memcpy(&(ap->s_in), sa, sizeof(struct sockaddr_in));
+        return 1;
+    }
+    if (sa->sa_family == AF_INET6) {
+        memcpy(&(ap->s_in6), sa, sizeof(struct sockaddr_in6));
+        return 1;
+    }
+    if (sa->sa_family == AF_UNIX) {
+        memcpy(&(ap->s_un), sa, sizeof(struct sockaddr_un));
+        return 1;
+    }
+
+    return 0;
+}
+
+extern "C" int BIO_ADDR_rawmake(BIO_ADDR *ap, int family,
+               const void *where, size_t wherelen,
+               unsigned short port)
+{
+    if (family == AF_UNIX) {
+        if (wherelen + 1 > sizeof(ap->s_un.sun_path))
+            return 0;
+        memset(&ap->s_un, 0, sizeof(ap->s_un));
+        ap->s_un.sun_family = family;
+        strncpy(ap->s_un.sun_path, (const char*)where, sizeof(ap->s_un.sun_path) - 1);
+        return 1;
+    }
+    if (family == AF_INET) {
+        if (wherelen != sizeof(struct in_addr))
+            return 0;
+        memset(&ap->s_in, 0, sizeof(ap->s_in));
+        ap->s_in.sin_family = family;
+        ap->s_in.sin_port = port;
+        memcpy(&ap->s_in.sin_addr, where, sizeof(struct in_addr));
+        return 1;
+    }
+    if (family == AF_INET6) {
+        if (wherelen != sizeof(struct in6_addr))
+            return 0;
+        memset(&ap->s_in6, 0, sizeof(ap->s_in6));
+        ap->s_in6.sin6_family = family;
+        ap->s_in6.sin6_port = port;
+        memcpy(&ap->s_in6.sin6_addr, where, sizeof(struct in6_addr));
+        return 1;
+    }
+
+    return 0;
+}
+
+extern "C" int BIO_ADDR_family(const BIO_ADDR *ap)
+{
+    return ap->sa.sa_family;
+}
+
+extern "C" int BIO_ADDR_rawaddress(const BIO_ADDR *ap, void *p, size_t *l)
+{
+    size_t len = 0;
+    const void *addrptr = nullptr;
+
+    if (ap->sa.sa_family == AF_INET) {
+        len = sizeof(ap->s_in.sin_addr);
+        addrptr = &ap->s_in.sin_addr;
+    }
+    else if (ap->sa.sa_family == AF_INET6) {
+        len = sizeof(ap->s_in6.sin6_addr);
+        addrptr = &ap->s_in6.sin6_addr;
+    }
+    else if (ap->sa.sa_family == AF_UNIX) {
+        len = strlen(ap->s_un.sun_path);
+        addrptr = &ap->s_un.sun_path;
+    }
+
+    if (addrptr == nullptr)
+        return 0;
+
+    if (p != nullptr) {
+        memcpy(p, addrptr, len);
+    }
+    if (l != nullptr)
+        *l = len;
+
+    return 1;
+}
+
+extern "C" unsigned short BIO_ADDR_rawport(const BIO_ADDR *ap)
+{
+    if (ap->sa.sa_family == AF_INET)
+        return ap->s_in.sin_port;
+    if (ap->sa.sa_family == AF_INET6)
+        return ap->s_in6.sin6_port;
+    return 0;
+}
+
+/*-
+ * addr_strings - helper function to get host and service names
+ * @ap: the BIO_ADDR that has the input info
+ * @numeric: 0 if actual names should be returned, 1 if the numeric
+ * representation should be returned.
+ * @hostname: a pointer to a pointer to a memory area to store the
+ * hostname or numeric representation.  Unused if NULL.
+ * @service: a pointer to a pointer to a memory area to store the
+ * service name or numeric representation.  Unused if NULL.
+ *
+ * The return value is 0 on failure, with the error code in the error
+ * stack, and 1 on success.
+ */
+private int addr_strings(const BIO_ADDR *ap, int numeric,
+    char **hostname, char **service)
+{
+    if (BIO_sock_init() != 1)
+        return 0;
+
+    if (1) {
+        int ret = 0;
+        char host[NI_MAXHOST] = "", serv[NI_MAXSERV] = "";
+        int flags = 0;
+
+        if (numeric)
+            flags |= NI_NUMERICHOST | NI_NUMERICSERV;
+
+        if ((ret = getnameinfo(BIO_ADDR_sockaddr(ap),
+                 BIO_ADDR_sockaddr_size(ap),
+                 host, sizeof(host), serv, sizeof(serv),
+                 flags))
+            != 0) {
+            if (ret == EAI_SYSTEM) {
+                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 251, "addr_strings"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+                    "calling getnameinfo()");
+            } else
+            {
+                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 256, "addr_strings"),          ERR_set_error)(32, (2         | (0x2 << 18L)), gai_strerror(ret));
+            }
+            return 0;
+        }
+
+        /* VMS getnameinfo() has a bug, it doesn't fill in serv, which
+         * leaves it with whatever garbage that happens to be there.
+         * However, we initialise serv with the empty string (serv[0]
+         * is therefore NUL), so it gets real easy to detect when things
+         * didn't go the way one might expect.
+         */
+        if (serv[0] == '\0') {
+            BIO_snprintf(serv, sizeof(serv), "%d",
+                ntohs(BIO_ADDR_rawport(ap)));
+        }
+
+        if (hostname != nullptr)
+            *hostname = CRYPTO_strdup(host, "bio_addr.c", 273);
+        if (service != nullptr)
+            *service = CRYPTO_strdup(serv, "bio_addr.c", 275);
+    } else {
+        if (hostname != nullptr)
+            *hostname = CRYPTO_strdup(inet_ntoa(ap->s_in.sin_addr), "bio_addr.c", 279);
+        if (service != nullptr) {
+            char serv[6]; /* port is 16 bits => max 5 decimal digits */
+            BIO_snprintf(serv, sizeof(serv), "%d", ntohs(ap->s_in.sin_port));
+            *service = CRYPTO_strdup(serv, "bio_addr.c", 283);
+        }
+    }
+
+    if ((hostname != nullptr && *hostname == nullptr)
+        || (service != nullptr && *service == nullptr)) {
+        if (hostname != nullptr) {
+            CRYPTO_free(*hostname, "bio_addr.c", 290);
+            *hostname = nullptr;
+        }
+        if (service != nullptr) {
+            CRYPTO_free(*service, "bio_addr.c", 294);
+            *service = nullptr;
+        }
+        return 0;
+    }
+
+    return 1;
+}
+
+extern "C" char *BIO_ADDR_hostname_string(const BIO_ADDR *ap, int numeric)
+{
+    char *hostname = nullptr;
+
+    if (addr_strings(ap, numeric, &hostname, nullptr))
+        return hostname;
+
+    return nullptr;
+}
+
+extern "C" char *BIO_ADDR_service_string(const BIO_ADDR *ap, int numeric)
+{
+    char *service = nullptr;
+
+    if (addr_strings(ap, numeric, nullptr, &service))
+        return service;
+
+    return nullptr;
+}
+
+extern "C" char *BIO_ADDR_path_string(const BIO_ADDR *ap)
+{
+    if (ap->sa.sa_family == AF_UNIX)
+        return CRYPTO_strdup(ap->s_un.sun_path, "bio_addr.c", 327);
+    return nullptr;
+}
+
+/*
+ * BIO_ADDR_sockaddr - non-public routine to return the struct sockaddr
+ * for a given BIO_ADDR.  In reality, this is simply a type safe cast.
+ * The returned struct sockaddr is const, so it can't be tampered with.
+ */
+extern "C" const struct sockaddr *BIO_ADDR_sockaddr(const BIO_ADDR *ap)
+{
+    return &(ap->sa);
+}
+
+/*
+ * BIO_ADDR_sockaddr_noconst - non-public function that does the same
+ * as BIO_ADDR_sockaddr, but returns a non-const.  USE WITH CARE, as
+ * it allows you to tamper with the data (and thereby the contents
+ * of the input BIO_ADDR).
+ */
+extern "C" struct sockaddr *BIO_ADDR_sockaddr_noconst(BIO_ADDR *ap)
+{
+    return &(ap->sa);
+}
+
+/*
+ * BIO_ADDR_sockaddr_size - non-public function that returns the size
+ * of the struct sockaddr the BIO_ADDR is using.  If the protocol family
+ * isn't set or is something other than AF_INET, AF_INET6 or AF_UNIX,
+ * the size of the BIO_ADDR type is returned.
+ */
+extern "C" socklen_t BIO_ADDR_sockaddr_size(const BIO_ADDR *ap)
+{
+    if (ap->sa.sa_family == AF_INET)
+        return sizeof(ap->s_in);
+    if (ap->sa.sa_family == AF_INET6)
+        return sizeof(ap->s_in6);
+    if (ap->sa.sa_family == AF_UNIX)
+        return sizeof(ap->s_un);
+    return sizeof(*ap);
+}
+
+/**********************************************************************
+ *
+ * Address info database
+ *
+ */
+
+extern "C" const BIO_ADDRINFO *BIO_ADDRINFO_next(const BIO_ADDRINFO *bai)
+{
+    if (bai != nullptr)
+        return bai->ai_next;
+    return nullptr;
+}
+
+extern "C" int BIO_ADDRINFO_family(const BIO_ADDRINFO *bai)
+{
+    if (bai != nullptr)
+        return bai->ai_family;
+    return 0;
+}
+
+extern "C" int BIO_ADDRINFO_socktype(const BIO_ADDRINFO *bai)
+{
+    if (bai != nullptr)
+        return bai->ai_socktype;
+    return 0;
+}
+
+extern "C" int BIO_ADDRINFO_protocol(const BIO_ADDRINFO *bai)
+{
+    if (bai != nullptr) {
+        if (bai->ai_protocol != 0)
+            return bai->ai_protocol;
+
+        if (bai->ai_family == AF_UNIX)
+            return 0;
+
+        switch (bai->ai_socktype) {
+        case SOCK_STREAM:
+            return IPPROTO_TCP;
+        case SOCK_DGRAM:
+            return IPPROTO_UDP;
+        default:
+        }
+    }
+    return 0;
+}
+
+/*
+ * BIO_ADDRINFO_sockaddr_size - non-public function that returns the size
+ * of the struct sockaddr inside the BIO_ADDRINFO.
+ */
+extern "C" socklen_t BIO_ADDRINFO_sockaddr_size(const BIO_ADDRINFO *bai)
+{
+    if (bai != nullptr)
+        return bai->ai_addrlen;
+    return 0;
+}
+
+/*
+ * BIO_ADDRINFO_sockaddr - non-public function that returns bai_addr
+ * as the struct sockaddr it is.
+ */
+extern "C" const struct sockaddr *BIO_ADDRINFO_sockaddr(const BIO_ADDRINFO *bai)
+{
+    if (bai != nullptr)
+        return bai->ai_addr;
+    return nullptr;
+}
+
+extern "C" const BIO_ADDR *BIO_ADDRINFO_address(const BIO_ADDRINFO *bai)
+{
+    if (bai != nullptr)
+        return (BIO_ADDR *)bai->ai_addr;
+    return nullptr;
+}
+
+extern "C" void BIO_ADDRINFO_free(BIO_ADDRINFO *bai)
+{
+    if (bai == nullptr)
+        return;
+
+// TODO(kpp) macro: #define _cond bai->bai_family != AF_UNIX
+    if (bai->ai_family != AF_UNIX) {
+        freeaddrinfo(bai);
+        return;
+    }
+
+    /* Free manually when we know that addrinfo_wrap() was used.
+     * See further comment above addrinfo_wrap()
+     */
+    while (bai != nullptr) {
+        BIO_ADDRINFO *next = bai->ai_next;
+        CRYPTO_free(bai->ai_addr, "bio_addr.c", 475);
+        CRYPTO_free(bai, "bio_addr.c", 476);
+        bai = next;
+    }
+}
+
+/**********************************************************************
+ *
+ * Service functions
+ *
+ */
+
+/*-
+ * The specs in hostserv can take these forms:
+ *
+ * host:service         => *host = "host", *service = "service"
+ * host:*               => *host = "host", *service = NULL
+ * host:                => *host = "host", *service = NULL
+ * :service             => *host = NULL, *service = "service"
+ * *:service            => *host = NULL, *service = "service"
+ *
+ * in case no : is present in the string, the result depends on
+ * hostserv_prio, as follows:
+ *
+ * when hostserv_prio == BIO_PARSE_PRIO_HOST
+ * host                 => *host = "host", *service untouched
+ *
+ * when hostserv_prio == BIO_PARSE_PRIO_SERV
+ * service              => *host untouched, *service = "service"
+ *
+ */
+extern "C" int BIO_parse_hostserv(const char *hostserv, char **host, char **service,
+               enum BIO_hostserv_priorities hostserv_prio)
+{
+    const char *h = nullptr;
+    size_t hl = 0;
+    const char *p = nullptr;
+    size_t pl = 0;
+
+    if (*hostserv == '[') {
+        if ((p = strchr(hostserv, ']')) == nullptr)
+            goto spec_err;
+        h = hostserv + 1;
+        hl = p - h;
+        p++;
+        if (*p == '\0')
+            p = nullptr;
+        else if (*p != ':')
+            goto spec_err;
+        else {
+            p++;
+            pl = strlen(p);
+        }
+    } else {
+        const char *p2 = strrchr(hostserv, ':');
+        p = strchr(hostserv, ':');
+
+        /*-
+         * Check for more than one colon.  There are three possible
+         * interpretations:
+         * 1. IPv6 address with port number, last colon being separator.
+         * 2. IPv6 address only.
+         * 3. IPv6 address only if hostserv_prio == BIO_PARSE_PRIO_HOST,
+         *    IPv6 address and port number if hostserv_prio == BIO_PARSE_PRIO_SERV
+         * Because of this ambiguity, we currently choose to make it an
+         * error.
+         */
+        if (p != p2)
+            goto amb_err;
+
+        if (p != nullptr) {
+            h = hostserv;
+            hl = p - h;
+            p++;
+            pl = strlen(p);
+        } else if (hostserv_prio == BIO_PARSE_PRIO_HOST) {
+            h = hostserv;
+            hl = strlen(h);
+        } else {
+            p = hostserv;
+            pl = strlen(p);
+        }
+    }
+
+    if (p != nullptr && strchr(p, ':'))
+        goto spec_err;
+
+    if (h != nullptr && host != nullptr) {
+        if (hl == 0
+            || (hl == 1 && h[0] == '*')) {
+            *host = nullptr;
+        } else {
+            *host = CRYPTO_strndup(h, hl, "bio_addr.c", 567);
+            if (*host == nullptr)
+                return 0;
+        }
+    }
+    if (p != nullptr && service != nullptr) {
+        if (pl == 0
+            || (pl == 1 && p[0] == '*')) {
+            *service = nullptr;
+        } else {
+            *service = CRYPTO_strndup(p, pl, "bio_addr.c", 577);
+            if (*service == nullptr) {
+                if (h != nullptr && host != nullptr) {
+                    CRYPTO_free(*host, "bio_addr.c", 580);
+                    *host = nullptr;
+                }
+                return 0;
+            }
+        }
+    }
+
+    return 1;
+amb_err:
+    (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 590, "BIO_parse_hostserv"),          ERR_set_error)((32), (129), nullptr);
+    return 0;
+spec_err:
+    (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 593, "BIO_parse_hostserv"),          ERR_set_error)((32), (130), nullptr);
+    return 0;
+}
+
+/* addrinfo_wrap is used to build our own addrinfo "chain".
+ * (it has only one entry, so calling it a chain may be a stretch)
+ * It should ONLY be called when getaddrinfo() and friends
+ * aren't available, OR when dealing with a non IP protocol
+ * family, such as AF_UNIX
+ *
+ * the return value is 1 on success, or 0 on failure, which
+ * only happens if a memory allocation error occurred.
+ */
+private int addrinfo_wrap(int family, int socktype,
+    const void *where, size_t wherelen,
+    unsigned short port,
+    BIO_ADDRINFO **bai)
+{
+    if ((*bai = (BIO_ADDRINFO*)CRYPTO_zalloc(sizeof(**bai), "bio_addr.c", 611)) == nullptr)
+        return 0;
+
+    (*bai)->ai_family = family;
+    (*bai)->ai_socktype = socktype;
+    if (socktype == SOCK_STREAM)
+        (*bai)->ai_protocol = IPPROTO_TCP;
+    if (socktype == SOCK_DGRAM)
+        (*bai)->ai_protocol = IPPROTO_UDP;
+    if (family == AF_UNIX)
+        (*bai)->ai_protocol = 0;
+    {
+        /* Magic: We know that BIO_ADDR_sockaddr_noconst is really
+           just an advanced cast of BIO_ADDR* to struct sockaddr *
+           by the power of union, so while it may seem that we're
+           creating a memory leak here, we are not.  It will be
+           all right. */
+        BIO_ADDR *addr = BIO_ADDR_new();
+        if (addr != nullptr) {
+            if (!BIO_ADDR_rawmake(addr, family, where, wherelen, port)) {
+                BIO_ADDR_free(addr);
+                BIO_ADDRINFO_free(*bai);
+                *bai = nullptr;
+                return 0;
+            }
+            (*bai)->ai_addr = BIO_ADDR_sockaddr_noconst(addr);
+        }
+    }
+    (*bai)->ai_next = nullptr;
+    if ((*bai)->ai_addr == nullptr) {
+        BIO_ADDRINFO_free(*bai);
+        *bai = nullptr;
+        return 0;
+    }
+    return 1;
+}
+
+private int do_bio_lookup_init_ossl_ret_ = 0;
+private void do_bio_lookup_init_ossl_(void) { do_bio_lookup_init_ossl_ret_ = do_bio_lookup_init(); }
+
+private int do_bio_lookup_init(void)
+{
+    bio_lookup_lock = CRYPTO_THREAD_lock_new();
+    return bio_lookup_lock != nullptr;
+}
+
+extern "C" int BIO_lookup(const char *host, const char *service,
+               enum BIO_lookup_type lookup_type,
+               int family, int socktype, BIO_ADDRINFO **res)
+{
+    return BIO_lookup_ex(host, service, lookup_type, family, socktype, 0, res);
+}
+
+/*-
+ * BIO_lookup_ex - look up the host and service you want to connect to.
+ * @host: the host (or node, in case family == AF_UNIX) you want to connect to.
+ * @service: the service you want to connect to.
+ * @lookup_type: declare intent with the result, client or server.
+ * @family: the address family you want to use.  Use AF_UNSPEC for any, or
+ *  AF_INET, AF_INET6 or AF_UNIX.
+ * @socktype: The socket type you want to use.  Can be SOCK_STREAM, SOCK_DGRAM
+ *  or 0 for all.
+ * @protocol: The protocol to use, e.g. IPPROTO_TCP or IPPROTO_UDP or 0 for all.
+ *            Note that some platforms may not return IPPROTO_SCTP without
+ *            explicitly requesting it (i.e. IPPROTO_SCTP may not be returned
+ *            with 0 for the protocol)
+ * @res: Storage place for the resulting list of returned addresses
+ *
+ * This will do a lookup of the host and service that you want to connect to.
+ * It returns a linked list of different addresses you can try to connect to.
+ *
+ * When no longer needed you should call BIO_ADDRINFO_free() to free the result.
+ *
+ * The return value is 1 on success or 0 in case of error.
+ */
+extern "C" int BIO_lookup_ex(const char *host, const char *service, int lookup_type,
+               int family, int socktype, int protocol, BIO_ADDRINFO **res)
+{
+    int ret = 0; /* Assume failure */
+
+    switch (family) {
+    case AF_INET: fallthrough;
+    case AF_INET6: fallthrough;
+    case AF_UNIX: fallthrough;
+    case AF_UNSPEC:
+    default:
+        (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 703, "BIO_lookup_ex"),          ERR_set_error)((32), (131), nullptr);
+        return 0;
+    }
+
+    if (family == AF_UNIX) {
+        if (addrinfo_wrap(family, socktype, host, strlen(host), 0, res))
+            return 1;
+        else
+            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 712, "BIO_lookup_ex"),          ERR_set_error)((32), ((32          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    if (BIO_sock_init() != 1)
+        return 0;
+
+    if (1) {
+        int gai_ret = 0, old_ret = 0;
+        struct addrinfo hints;
+
+        memset(&hints, 0, sizeof(hints));
+
+        hints.ai_family = family;
+        hints.ai_socktype = socktype;
+        hints.ai_protocol = protocol;
+        if (host != nullptr && family == AF_UNSPEC)
+            hints.ai_flags |= AI_ADDRCONFIG;
+
+        if (lookup_type == BIO_LOOKUP_SERVER)
+            hints.ai_flags |= AI_PASSIVE;
+
+        /* Note that |res| SHOULD be a 'struct addrinfo **' thanks to
+         * macro magic in bio_local.h
+         */
+    retry:
+        switch ((gai_ret = getaddrinfo(host, service, &hints, res))) {
+        case EAI_SYSTEM:
+            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 749, "BIO_lookup_ex"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+                "calling getaddrinfo()");
+            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 751, "BIO_lookup_ex"),          ERR_set_error)((32), ((2         | (0x2 << 18L))), nullptr);
+        case EAI_MEMORY:
+            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 756, "BIO_lookup_ex"),          ERR_set_error)(32, (2         | (0x2 << 18L)),
+                gai_strerror(old_ret ? old_ret : gai_ret));
+        case 0:
+            ret = 1; /* Success */
+        default:
+            if (hints.ai_flags & AI_ADDRCONFIG) {
+                hints.ai_flags &= ~AI_ADDRCONFIG;
+                hints.ai_flags |= AI_NUMERICHOST;
+                old_ret = gai_ret;
+                goto retry;
+            }
+            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 772, "BIO_lookup_ex"),          ERR_set_error)(32, (2         | (0x2 << 18L)),
+                gai_strerror(old_ret ? old_ret : gai_ret));
+        }
+    } else {
+        const struct hostent *he;
+/*
+ * Because struct hostent is defined for 32-bit pointers only with
+ * VMS C, we need to make sure that '&he_fallback_address' and
+ * '&he_fallback_addresses' are 32-bit pointers
+ */
+        /* Windows doesn't seem to have in_addr_t */
+        static in_addr_t he_fallback_address;
+        static const char *he_fallback_addresses[] = {
+            (char *)&he_fallback_address, nullptr
+        };
+        static const struct hostent he_fallback = {
+            nullptr, nullptr, AF_INET, sizeof(he_fallback_address),
+            (char **)&he_fallback_addresses
+        };
+
+        struct servent *se;
+        /* Apparently, on WIN64, s_proto and s_port have traded places... */
+        struct servent se_fallback = { nullptr, nullptr, 0, nullptr };
+
+        if (!(CRYPTO_THREAD_run_once(&bio_lookup_init, do_bio_lookup_init_ossl_) ? do_bio_lookup_init_ossl_ret_ : 0)) {
+            /* Should this be raised inside do_bio_lookup_init()? */
+            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 818, "BIO_lookup_ex"),          ERR_set_error)((32), ((15          | (0x2 << 18L))), nullptr);
+            return 0;
+        }
+
+        if (!CRYPTO_THREAD_write_lock(bio_lookup_lock))
+            return 0;
+
+        he_fallback_address = INADDR_ANY;
+        if (host == nullptr) {
+            he = &he_fallback;
+            switch (lookup_type) {
+            case BIO_LOOKUP_CLIENT:
+                he_fallback_address = INADDR_LOOPBACK;
+            case BIO_LOOKUP_SERVER:
+                he_fallback_address = INADDR_ANY;
+            default:
+                /* We forgot to handle a lookup type! */
+                assert("We forgot to handle a lookup type!" == nullptr);
+                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 838, "BIO_lookup_ex"),          ERR_set_error)((32), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                ret = 0;
+                goto err;
+            }
+        } else {
+            he = gethostbyname(host);
+
+            if (he == nullptr) {
+                /*
+                 * This might be misleading, because h_errno is used as if
+                 * it was errno. To minimize mixup add 1000. Underlying
+                 * reason for this is that hstrerror is declared obsolete,
+                 * not to mention that a) h_errno is not always guaranteed
+                 * to be meaningless; b) hstrerror can reside in yet another
+                 * library, linking for sake of hstrerror is an overkill;
+                 * c) this path is not executed on contemporary systems
+                 * anyway [above getaddrinfo/gai_strerror is]. We just let
+                 * system administrator figure this out...
+                 */
+                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 863, "BIO_lookup_ex"),          ERR_set_error)(2, 1000 + (*__h_errno_location ()),
+                    "calling gethostbyname()");
+                ret = 0;
+                goto err;
+            }
+        }
+
+        if (service == nullptr) {
+            se_fallback.s_port = 0;
+            se_fallback.s_proto = nullptr;
+            se = &se_fallback;
+        } else {
+            char *endp = nullptr;
+            long portnum = strtol(service, &endp, 10);
+
+/*
+ * Because struct servent is defined for 32-bit pointers only with
+ * VMS C, we need to make sure that 'proto' is a 32-bit pointer.
+ */
+            char *proto = nullptr;
+
+            switch (socktype) {
+            case SOCK_STREAM:
+                proto = (char*)"tcp";
+            case SOCK_DGRAM:
+                proto = (char*)"udp";
+            }
+
+            if (endp != service && *endp == '\0'
+                && portnum > 0 && portnum < 65536) {
+                se_fallback.s_port = htons((unsigned short)portnum);
+                se_fallback.s_proto = proto;
+                se = &se_fallback;
+            } else if (endp == service) {
+                se = getservbyname(service, proto);
+
+                if (se == nullptr) {
+                    (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 914, "BIO_lookup_ex"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+                        "calling getservbyname()");
+                    goto err;
+                }
+            } else {
+                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 919, "BIO_lookup_ex"),          ERR_set_error)((32), (130), nullptr);
+                goto err;
+            }
+        }
+
+        *res = nullptr;
+
+        {
+/*
+ * Because hostent::h_addr_list is an array of 32-bit pointers with VMS C,
+ * we must make sure our iterator designates the same element type, hence
+ * the pointer size dance.
+ */
+            char **addrlistp;
+            size_t addresses;
+            BIO_ADDRINFO *tmp_bai = nullptr;
+
+            /* The easiest way to create a linked list from an
+               array is to start from the back */
+            for (addrlistp = he->h_addr_list; *addrlistp != nullptr;
+                addrlistp++)
+                ;
+
+            for (addresses = addrlistp - he->h_addr_list;
+                addrlistp--, addresses-- > 0;) {
+                if (!addrinfo_wrap(he->h_addrtype, socktype,
+                        *addrlistp, he->h_length,
+                        se->s_port, &tmp_bai))
+                    goto addrinfo_wrap_err;
+                tmp_bai->ai_next = *res;
+                *res = tmp_bai;
+                continue;
+            addrinfo_wrap_err:
+                BIO_ADDRINFO_free(*res);
+                *res = nullptr;
+                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 961, "BIO_lookup_ex"),          ERR_set_error)((32), ((32          | (0x2 << 18L))), nullptr);
+                ret = 0;
+                goto err;
+            }
+
+            ret = 1;
+        }
+    err:
+        CRYPTO_THREAD_unlock(bio_lookup_lock);
+    }
+
+    return ret;
+}

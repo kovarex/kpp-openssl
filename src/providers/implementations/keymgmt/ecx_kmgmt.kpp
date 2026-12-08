@@ -1,0 +1,700 @@
+/*
+ * Copyright 2020-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const auto ECX_POSSIBLE_SELECTIONS = ((0x01 | 0x02));
+
+private struct ecx_gen_ctx {
+    OSSL_LIB_CTX *libctx;
+    char *propq;
+    ECX_KEY_TYPE type;
+    int selection;
+    unsigned char *dhkem_ikm;
+    size_t dhkem_ikmlen;
+};
+
+private inline int ecx_key_type_is_ed(ECX_KEY_TYPE type) { return type == ECX_KEY_TYPE_ED25519 || type == ECX_KEY_TYPE_ED448; }
+
+private void *x25519_new_key(void *provctx)
+{
+    if (!ossl_prov_is_running())
+        return nullptr;
+    return ossl_ecx_key_new(ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx)), ECX_KEY_TYPE_X25519, 0,
+        nullptr);
+}
+
+private void *x448_new_key(void *provctx)
+{
+    if (!ossl_prov_is_running())
+        return nullptr;
+    return ossl_ecx_key_new(ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx)), ECX_KEY_TYPE_X448, 0,
+        nullptr);
+}
+
+private void *ed25519_new_key(void *provctx)
+{
+    if (!ossl_prov_is_running())
+        return nullptr;
+    return ossl_ecx_key_new(ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx)), ECX_KEY_TYPE_ED25519, 0,
+        nullptr);
+}
+
+private void *ed448_new_key(void *provctx)
+{
+    if (!ossl_prov_is_running())
+        return nullptr;
+    return ossl_ecx_key_new(ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx)), ECX_KEY_TYPE_ED448, 0,
+        nullptr);
+}
+
+private int ecx_has(const void *keydata, int selection)
+{
+    const ECX_KEY *key = (const ECX_KEY*)keydata;
+    int ok = 0;
+
+    if (ossl_prov_is_running() && key != nullptr) {
+        /*
+         * ECX keys always have all the parameters they need (i.e. none).
+         * Therefore we always return with 1, if asked about parameters.
+         */
+        ok = 1;
+
+        if ((selection & 0x02) != 0)
+            ok = ok && key->haspubkey;
+
+        if ((selection & 0x01) != 0)
+            ok = ok && key->privkey != nullptr;
+    }
+    return ok;
+}
+
+private int ecx_match(const void *keydata1, const void *keydata2, int selection)
+{
+    const ECX_KEY *key1 = (const ECX_KEY*)keydata1;
+    const ECX_KEY *key2 = (const ECX_KEY*)keydata2;
+    int ok = 1;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if ((selection & 0x04) != 0)
+        ok = ok && key1->type == key2->type;
+    if ((selection & (0x01 | 0x02)) != 0) {
+        int key_checked = 0;
+
+        if ((selection & 0x02) != 0) {
+            const unsigned char *pa = key1->haspubkey ? key1->pubkey : nullptr;
+            const unsigned char *pb = key2->haspubkey ? key2->pubkey : nullptr;
+            size_t pal = key1->keylen;
+            size_t pbl = key2->keylen;
+
+            if (pa != nullptr && pb != nullptr) {
+                ok = ok
+                    && key1->type == key2->type
+                    && pal == pbl
+                    && CRYPTO_memcmp(pa, pb, pal) == 0;
+                key_checked = 1;
+            }
+        }
+        if (!key_checked
+            && (selection & 0x01) != 0) {
+            const unsigned char *pa = key1->privkey;
+            const unsigned char *pb = key2->privkey;
+            size_t pal = key1->keylen;
+            size_t pbl = key2->keylen;
+
+            if (pa != nullptr && pb != nullptr) {
+                ok = ok
+                    && key1->type == key2->type
+                    && pal == pbl
+                    && CRYPTO_memcmp(pa, pb, pal) == 0;
+                key_checked = 1;
+            }
+        }
+        ok = ok && key_checked;
+    }
+    return ok;
+}
+
+private int ecx_import(void *keydata, int selection, const OSSL_PARAM *params)
+{
+    ECX_KEY *key = (ECX_KEY*)keydata;
+    int ok = 1;
+    int include_private;
+
+    if (!ossl_prov_is_running() || key == nullptr)
+        return 0;
+
+    if ((selection & (0x01 | 0x02)) == 0)
+        return 0;
+
+    include_private = selection & 0x01 ? 1 : 0;
+    ok = ok && ossl_ecx_key_fromdata(key, params, include_private);
+
+    return ok;
+}
+
+private int key_to_params(ECX_KEY *key, OSSL_PARAM_BLD *tmpl,
+    OSSL_PARAM *params, int include_private)
+{
+    if (key == nullptr)
+        return 0;
+
+    if (!ossl_param_build_set_octet_string(tmpl, params,
+            "pub",
+            key->pubkey, key->keylen))
+        return 0;
+
+    if (include_private
+        && key->privkey != nullptr
+        && !ossl_param_build_set_octet_string(tmpl, params,
+            "priv",
+            key->privkey, key->keylen))
+        return 0;
+
+    return 1;
+}
+
+private int ecx_export(void *keydata, int selection, OSSL_CALLBACK *param_cb,
+    void *cbarg)
+{
+    ECX_KEY *key = (ECX_KEY*)keydata;
+    OSSL_PARAM_BLD *tmpl;
+    OSSL_PARAM *params = nullptr;
+    int ret = 0;
+
+    if (!ossl_prov_is_running() || key == nullptr)
+        return 0;
+
+    if ((selection & (0x01 | 0x02)) == 0)
+        return 0;
+
+    tmpl = OSSL_PARAM_BLD_new();
+    if (tmpl == nullptr)
+        return 0;
+
+    if ((selection & (0x01 | 0x02)) != 0) {
+        int include_private = ((selection & 0x01) != 0);
+
+        if (!key_to_params(key, tmpl, nullptr, include_private))
+            goto err;
+    }
+
+    params = OSSL_PARAM_BLD_to_param(tmpl);
+    if (params == nullptr)
+        goto err;
+
+    ret = param_cb(params, cbarg);
+    OSSL_PARAM_free(params);
+err:
+    OSSL_PARAM_BLD_free(tmpl);
+    return ret;
+}
+
+private const OSSL_PARAM ecx_key_types[] = {
+    { (("pub")), (5), ((nullptr)), (0), ((size_t)-1) }, { (("priv")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *ecx_imexport_types(int selection)
+{
+    if ((selection & (0x01 | 0x02)) != 0)
+        return ecx_key_types;
+    return nullptr;
+}
+
+private int ecx_get_params(void *key, OSSL_PARAM *params, int bits, int secbits,
+    int size)
+{
+    ECX_KEY *ecx = (ECX_KEY*)key;
+    OSSL_PARAM *p;
+
+    if ((p = OSSL_PARAM_locate(params, "bits")) != nullptr
+        && !OSSL_PARAM_set_int(p, bits))
+        return 0;
+    if ((p = OSSL_PARAM_locate(params, "security-bits")) != nullptr
+        && !OSSL_PARAM_set_int(p, secbits))
+        return 0;
+    if ((p = OSSL_PARAM_locate(params, "max-size")) != nullptr
+        && !OSSL_PARAM_set_int(p, size))
+        return 0;
+    if ((p = OSSL_PARAM_locate(params, "encoded-pub-key")) != nullptr
+        && (ecx->type == ECX_KEY_TYPE_X25519
+            || ecx->type == ECX_KEY_TYPE_X448)) {
+        if (!OSSL_PARAM_set_octet_string(p, ecx->pubkey, ecx->keylen))
+            return 0;
+    }
+
+    return key_to_params(ecx, nullptr, params, 1);
+}
+
+private int ed_get_params([[maybe_unused]] void *key, OSSL_PARAM *params)
+{
+    OSSL_PARAM *p;
+
+    if ((p = OSSL_PARAM_locate(params,
+             "mandatory-digest"))
+            != nullptr
+        && !OSSL_PARAM_set_utf8_string(p, ""))
+        return 0;
+    return 1;
+}
+
+private int x25519_get_params(void *key, OSSL_PARAM *params)
+{
+    return ecx_get_params(key, params, 253, 128,
+        32);
+}
+
+private int x448_get_params(void *key, OSSL_PARAM *params)
+{
+    return ecx_get_params(key, params, 448, 224,
+        56);
+}
+
+private int ed25519_get_params(void *key, OSSL_PARAM *params)
+{
+    return ecx_get_params(key, params, 256, 128,
+               64)
+        && ed_get_params(key, params);
+}
+
+private int ed448_get_params(void *key, OSSL_PARAM *params)
+{
+    return ecx_get_params(key, params, 456, 224,
+               114)
+        && ed_get_params(key, params);
+}
+
+private const OSSL_PARAM ecx_gettable_params[] = {
+    { (("bits")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("security-bits")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("max-size")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("encoded-pub-key")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { (("pub")), (5), ((nullptr)), (0), ((size_t)-1) }, { (("priv")), (5), ((nullptr)), (0), ((size_t)-1) },
+
+        { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM ed_gettable_params[] = {
+    { (("bits")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("security-bits")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("max-size")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+    { (("mandatory-digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { (("pub")), (5), ((nullptr)), (0), ((size_t)-1) }, { (("priv")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *x25519_gettable_params([[maybe_unused]] void *provctx) { return ecx_gettable_params; }
+private const OSSL_PARAM *x448_gettable_params([[maybe_unused]] void *provctx) { return ecx_gettable_params; }
+private const OSSL_PARAM *ed25519_gettable_params([[maybe_unused]] void *provctx) { return ed_gettable_params; }
+private const OSSL_PARAM *ed448_gettable_params([[maybe_unused]] void *provctx) { return ed_gettable_params; }
+
+private int set_property_query(ECX_KEY *ecxkey, const char *propq)
+{
+    CRYPTO_free(ecxkey->propq, "ecx_kmgmt.c", 425);
+    ecxkey->propq = nullptr;
+    if (propq != nullptr) {
+        ecxkey->propq = CRYPTO_strdup(propq, "ecx_kmgmt.c", 428);
+        if (ecxkey->propq == nullptr)
+            return 0;
+    }
+    return 1;
+}
+
+private int ecx_set_params(void *key, const OSSL_PARAM *params)
+{
+    ECX_KEY *ecxkey = (ECX_KEY*)key;
+    const OSSL_PARAM *p;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    p = OSSL_PARAM_locate_const(params, "encoded-pub-key");
+    if (p != nullptr) {
+        void *buf = ecxkey->pubkey;
+
+        if (p->data_size != ecxkey->keylen
+            || !OSSL_PARAM_get_octet_string(p, &buf, sizeof(ecxkey->pubkey),
+                nullptr))
+            return 0;
+        CRYPTO_secure_clear_free(ecxkey->privkey, ecxkey->keylen, "ecx_kmgmt.c", 451);
+        ecxkey->privkey = nullptr;
+        ecxkey->haspubkey = 1;
+    }
+    p = OSSL_PARAM_locate_const(params, "properties");
+    if (p != nullptr) {
+        if (p->data_type != 4
+            || !set_property_query(ecxkey, (const char*)p->data))
+            return 0;
+    }
+
+    return 1;
+}
+
+private int x25519_set_params(void *key, const OSSL_PARAM *params) { return ecx_set_params(key, params); }
+private int x448_set_params(void *key, const OSSL_PARAM *params) { return ecx_set_params(key, params); }
+private int ed25519_set_params([[maybe_unused]] void *key, [[maybe_unused]] const OSSL_PARAM *params) { return 1; }
+private int ed448_set_params([[maybe_unused]] void *key, [[maybe_unused]] const OSSL_PARAM *params) { return 1; }
+
+private const OSSL_PARAM ecx_settable_params[] = {
+    { (("encoded-pub-key")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { (("properties")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM ed_settable_params[] = {
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *x25519_settable_params([[maybe_unused]] void *provctx) { return ecx_settable_params; }
+private const OSSL_PARAM *x448_settable_params([[maybe_unused]] void *provctx) { return ecx_settable_params; }
+private const OSSL_PARAM *ed25519_settable_params([[maybe_unused]] void *provctx) { return ed_settable_params; }
+private const OSSL_PARAM *ed448_settable_params([[maybe_unused]] void *provctx) { return ed_settable_params; }
+
+private void *ecx_gen_init(void *provctx, int selection,
+    const OSSL_PARAM *params, ECX_KEY_TYPE type,
+    [[maybe_unused]] const char *algdesc)
+{
+    OSSL_LIB_CTX *libctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
+    struct ecx_gen_ctx *gctx = nullptr;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    if ((gctx = (ecx_gen_ctx*)CRYPTO_zalloc(sizeof(*gctx), "ecx_kmgmt.c", 525)) != nullptr) {
+        gctx->libctx = libctx;
+        gctx->type = type;
+        gctx->selection = selection;
+    } else {
+        return nullptr;
+    }
+    if (!ecx_gen_set_params(gctx, params)) {
+        ecx_gen_cleanup(gctx);
+        gctx = nullptr;
+    }
+    return gctx;
+}
+
+private void *x25519_gen_init(void *provctx, int selection,
+    const OSSL_PARAM *params) { return ecx_gen_init(provctx, selection, params, ECX_KEY_TYPE_X25519, "X25519"); }
+
+private void *x448_gen_init(void *provctx, int selection,
+    const OSSL_PARAM *params) { return ecx_gen_init(provctx, selection, params, ECX_KEY_TYPE_X448, "X448"); }
+
+private void *ed25519_gen_init(void *provctx, int selection,
+    const OSSL_PARAM *params) { return ecx_gen_init(provctx, selection, params, ECX_KEY_TYPE_ED25519, nullptr); }
+
+private void *ed448_gen_init(void *provctx, int selection,
+    const OSSL_PARAM *params) { return ecx_gen_init(provctx, selection, params, ECX_KEY_TYPE_ED448, nullptr); }
+
+private int ecx_gen_set_params(void *genctx, const OSSL_PARAM *params)
+{
+    struct ecx_gen_ctx *gctx = (ecx_gen_ctx*)genctx;
+    const OSSL_PARAM *p;
+
+    if (gctx == nullptr)
+        return 0;
+
+    p = OSSL_PARAM_locate_const(params, "group");
+    if (p != nullptr) {
+        const char *groupname = nullptr;
+
+        /*
+         * We optionally allow setting a group name - but each algorithm only
+         * support one such name, so all we do is verify that it is the one we
+         * expected.
+         */
+        switch (gctx->type) {
+        case ECX_KEY_TYPE_X25519:
+            groupname = "x25519";
+        case ECX_KEY_TYPE_X448:
+            groupname = "x448";
+        default:
+            /* We only support this for key exchange at the moment */
+        }
+        if (p->data_type != 4
+            || groupname == nullptr
+            || OPENSSL_strcasecmp((const char*)p->data, groupname) != 0) {
+            (ERR_new(),                                                           ERR_set_debug("ecx_kmgmt.c", 602, "ecx_gen_set_params"),          ERR_set_error)((57), ((262 | (0x2 << 18L))), nullptr);
+            return 0;
+        }
+    }
+    p = OSSL_PARAM_locate_const(params, "properties");
+    if (p != nullptr) {
+        if (p->data_type != 4)
+            return 0;
+        CRYPTO_free(gctx->propq, "ecx_kmgmt.c", 610);
+        gctx->propq = CRYPTO_strdup((const char*)p->data, "ecx_kmgmt.c", 611);
+        if (gctx->propq == nullptr)
+            return 0;
+    }
+    p = OSSL_PARAM_locate_const(params, "dhkem-ikm");
+    if (p != nullptr) {
+        if (p->data_size != 0 && p->data != nullptr) {
+            CRYPTO_free(gctx->dhkem_ikm, "ecx_kmgmt.c", 618);
+            gctx->dhkem_ikm = nullptr;
+            if (!OSSL_PARAM_get_octet_string(p, (void **)&gctx->dhkem_ikm, 0,
+                    &gctx->dhkem_ikmlen))
+                return 0;
+        }
+    }
+
+    return 1;
+}
+
+private const OSSL_PARAM *ecx_gen_settable_params( [[maybe_unused]] void *genctx,
+     [[maybe_unused]] void *provctx)
+{
+    static OSSL_PARAM settable[] = {
+        { (("group")), (4), ((nullptr)), (0), ((size_t)-1) },
+        { (("properties")), (4), ((nullptr)), (0), ((size_t)-1) },
+        { (("dhkem-ikm")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+    return settable;
+}
+
+private void *ecx_gen(struct ecx_gen_ctx *gctx)
+{
+    ECX_KEY *key;
+    unsigned char *privkey;
+
+    if (gctx == nullptr)
+        return nullptr;
+    if ((key = ossl_ecx_key_new(gctx->libctx, gctx->type, 0,
+             gctx->propq))
+        == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_kmgmt.c", 719, "ecx_gen"),          ERR_set_error)((57), ((16          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    /* If we're doing parameter generation then we just return a blank key */
+    if ((gctx->selection & (0x01 | 0x02)) == 0)
+        return key;
+
+    if ((privkey = ossl_ecx_key_allocate_privkey(key)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_kmgmt.c", 728, "ecx_gen"),          ERR_set_error)((57), ((16          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    if (gctx->dhkem_ikm != nullptr && gctx->dhkem_ikmlen != 0) {
+        if (ecx_key_type_is_ed(gctx->type))
+            goto err;
+        if (!ossl_ecx_dhkem_derive_private(key, privkey,
+                gctx->dhkem_ikm, gctx->dhkem_ikmlen))
+            goto err;
+    } else
+    {
+        if (RAND_priv_bytes_ex(gctx->libctx, privkey, key->keylen, 0) <= 0)
+            goto err;
+    }
+
+    switch (gctx->type) {
+    case ECX_KEY_TYPE_X25519:
+        privkey[0] &= 248;
+        privkey[32 - 1] &= 127;
+        privkey[32 - 1] |= 64;
+        ossl_x25519_public_from_private(key->pubkey, privkey);
+    case ECX_KEY_TYPE_X448:
+        privkey[0] &= 252;
+        privkey[56 - 1] |= 128;
+        ossl_x448_public_from_private(key->pubkey, privkey);
+    case ECX_KEY_TYPE_ED25519:
+        if (!ossl_ed25519_public_from_private(gctx->libctx, key->pubkey, privkey,
+                gctx->propq))
+            goto err;
+    case ECX_KEY_TYPE_ED448:
+        if (!ossl_ed448_public_from_private(gctx->libctx, key->pubkey, privkey,
+                gctx->propq))
+            goto err;
+    }
+    key->haspubkey = 1;
+    return key;
+err:
+    ossl_ecx_key_free(key);
+    return nullptr;
+}
+
+private void *x25519_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+{
+    struct ecx_gen_ctx *gctx = (ecx_gen_ctx*)genctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    return ecx_gen(gctx);
+}
+
+private void *x448_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+{
+    struct ecx_gen_ctx *gctx = (ecx_gen_ctx*)genctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    return ecx_gen(gctx);
+}
+
+private void *ed25519_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+{
+    ECX_KEY *key = nullptr;
+    struct ecx_gen_ctx *gctx = (ecx_gen_ctx*)genctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    {
+        key = (ECX_KEY*)ecx_gen(gctx);
+    }
+
+    return key;
+}
+
+private void *ed448_gen(void *genctx, [[maybe_unused]] OSSL_CALLBACK *osslcb, [[maybe_unused]] void *cbarg)
+{
+    ECX_KEY *key = nullptr;
+    struct ecx_gen_ctx *gctx = (ecx_gen_ctx*)genctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    {
+        key = (ECX_KEY*)ecx_gen(gctx);
+    }
+
+    return key;
+}
+
+private void ecx_gen_cleanup(void *genctx)
+{
+    struct ecx_gen_ctx *gctx = (ecx_gen_ctx*)genctx;
+
+    if (gctx == nullptr)
+        return;
+
+    CRYPTO_clear_free(gctx->dhkem_ikm, gctx->dhkem_ikmlen, "ecx_kmgmt.c", 875);
+    CRYPTO_free(gctx->propq, "ecx_kmgmt.c", 876);
+    CRYPTO_free(gctx, "ecx_kmgmt.c", 877);
+}
+
+private void *ecx_load(const void *reference, size_t reference_sz)
+{
+    ECX_KEY *key = nullptr;
+
+    if (ossl_prov_is_running() && reference_sz == sizeof(key)) {
+        /* The contents of the reference is the address to our object */
+        key = *(ECX_KEY **)reference;
+        /* We grabbed, so we detach it */
+        *(ECX_KEY **)reference = nullptr;
+        return key;
+    }
+    return nullptr;
+}
+
+private void *ecx_dup(const void *keydata_from, int selection)
+{
+    if (ossl_prov_is_running())
+        return ossl_ecx_key_dup((const ECX_KEY*)keydata_from, selection);
+    return nullptr;
+}
+
+private int ecx_key_pairwise_check(const ECX_KEY *ecx, int type)
+{
+    uint8_t pub[64];
+
+    switch (type) {
+    case ECX_KEY_TYPE_X25519:
+        ossl_x25519_public_from_private(pub, ecx->privkey);
+    case ECX_KEY_TYPE_X448:
+        ossl_x448_public_from_private(pub, ecx->privkey);
+    default:
+        return 0;
+    }
+    return CRYPTO_memcmp(ecx->pubkey, pub, ecx->keylen) == 0;
+}
+
+private int ecd_key_pairwise_check(const ECX_KEY *ecx, int type)
+{
+    uint8_t pub[64];
+
+    switch (type) {
+    case ECX_KEY_TYPE_ED25519:
+        if (!ossl_ed25519_public_from_private(ecx->libctx, pub, ecx->privkey,
+                ecx->propq))
+            return 0;
+    case ECX_KEY_TYPE_ED448:
+        if (!ossl_ed448_public_from_private(ecx->libctx, pub, ecx->privkey,
+                ecx->propq))
+            return 0;
+    default:
+        return 0;
+    }
+    return CRYPTO_memcmp(ecx->pubkey, pub, ecx->keylen) == 0;
+}
+
+private int ecx_validate(const void *keydata, int selection, int type,
+    size_t keylen)
+{
+    const ECX_KEY *ecx = (const ECX_KEY*)keydata;
+    int ok = keylen == ecx->keylen;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    if ((selection & ECX_POSSIBLE_SELECTIONS) == 0)
+        return 1; /* nothing to validate */
+
+    if (!ok) {
+        (ERR_new(),                                                           ERR_set_debug("ecx_kmgmt.c", 978, "ecx_validate"),          ERR_set_error)((57), (173), nullptr);
+        return 0;
+    }
+
+    if ((selection & 0x02) != 0) {
+        ok = ok && ecx->haspubkey;
+    }
+
+    if ((selection & 0x01) != 0)
+        ok = ok && ecx->privkey != nullptr;
+
+    if ((selection & (0x01 | 0x02)) != (0x01 | 0x02))
+        return ok;
+
+    if (ecx_key_type_is_ed((ECX_KEY_TYPE)type))
+        ok = ok && ecd_key_pairwise_check(ecx, type);
+    else
+        ok = ok && ecx_key_pairwise_check(ecx, type);
+
+    return ok;
+}
+
+private int x25519_validate(const void *keydata, int selection, [[maybe_unused]] int checktype)
+{
+    return ecx_validate(keydata, selection, ECX_KEY_TYPE_X25519, 32);
+}
+
+private int x448_validate(const void *keydata, int selection, [[maybe_unused]] int checktype)
+{
+    return ecx_validate(keydata, selection, ECX_KEY_TYPE_X448, 56);
+}
+
+private int ed25519_validate(const void *keydata, int selection, [[maybe_unused]] int checktype)
+{
+    return ecx_validate(keydata, selection, ECX_KEY_TYPE_ED25519, 32);
+}
+
+private int ed448_validate(const void *keydata, int selection, [[maybe_unused]] int checktype)
+{
+    return ecx_validate(keydata, selection, ECX_KEY_TYPE_ED448, 57);
+}
+
+private void ecx_free_key(void *keydata) { ossl_ecx_key_free((ECX_KEY *)keydata); }
+
+extern "C" const OSSL_DISPATCH ossl_x25519_keymgmt_functions[] = { { 1, (void (*)(void))x25519_new_key }, { 10, (void (*)(void))ecx_free_key }, { 11, (void (*)(void))x25519_get_params }, { 12, (void (*)(void))x25519_gettable_params }, { 13, (void (*)(void))x25519_set_params }, { 14, (void (*)(void))x25519_settable_params }, { 21, (void (*)(void))ecx_has }, { 23, (void (*)(void))ecx_match }, { 22, (void (*)(void))x25519_validate }, { 40, (void (*)(void))ecx_import }, { 41, (void (*)(void))ecx_imexport_types }, { 42, (void (*)(void))ecx_export }, { 43, (void (*)(void))ecx_imexport_types }, { 2, (void (*)(void))x25519_gen_init }, { 4, (void (*)(void))ecx_gen_set_params }, { 5, (void (*)(void))ecx_gen_settable_params }, { 6, (void (*)(void))x25519_gen }, { 7, (void (*)(void))ecx_gen_cleanup }, { 8, (void (*)(void))ecx_load }, { 44, (void (*)(void))ecx_dup },  { 0, nullptr } };
+extern "C" const OSSL_DISPATCH ossl_x448_keymgmt_functions[] = { { 1, (void (*)(void))x448_new_key }, { 10, (void (*)(void))ecx_free_key }, { 11, (void (*)(void))x448_get_params }, { 12, (void (*)(void))x448_gettable_params }, { 13, (void (*)(void))x448_set_params }, { 14, (void (*)(void))x448_settable_params }, { 21, (void (*)(void))ecx_has }, { 23, (void (*)(void))ecx_match }, { 22, (void (*)(void))x448_validate }, { 40, (void (*)(void))ecx_import }, { 41, (void (*)(void))ecx_imexport_types }, { 42, (void (*)(void))ecx_export }, { 43, (void (*)(void))ecx_imexport_types }, { 2, (void (*)(void))x448_gen_init }, { 4, (void (*)(void))ecx_gen_set_params }, { 5, (void (*)(void))ecx_gen_settable_params }, { 6, (void (*)(void))x448_gen }, { 7, (void (*)(void))ecx_gen_cleanup }, { 8, (void (*)(void))ecx_load }, { 44, (void (*)(void))ecx_dup },  { 0, nullptr } };
+extern "C" const OSSL_DISPATCH ossl_ed25519_keymgmt_functions[] = { { 1, (void (*)(void))ed25519_new_key }, { 10, (void (*)(void))ecx_free_key }, { 11, (void (*)(void))ed25519_get_params }, { 12, (void (*)(void))ed25519_gettable_params }, { 13, (void (*)(void))ed25519_set_params }, { 14, (void (*)(void))ed25519_settable_params }, { 21, (void (*)(void))ecx_has }, { 23, (void (*)(void))ecx_match }, { 22, (void (*)(void))ed25519_validate }, { 40, (void (*)(void))ecx_import }, { 41, (void (*)(void))ecx_imexport_types }, { 42, (void (*)(void))ecx_export }, { 43, (void (*)(void))ecx_imexport_types }, { 2, (void (*)(void))ed25519_gen_init }, { 4, (void (*)(void))ecx_gen_set_params }, { 5, (void (*)(void))ecx_gen_settable_params }, { 6, (void (*)(void))ed25519_gen }, { 7, (void (*)(void))ecx_gen_cleanup }, { 8, (void (*)(void))ecx_load }, { 44, (void (*)(void))ecx_dup },  { 0, nullptr } };
+extern "C" const OSSL_DISPATCH ossl_ed448_keymgmt_functions[] = { { 1, (void (*)(void))ed448_new_key }, { 10, (void (*)(void))ecx_free_key }, { 11, (void (*)(void))ed448_get_params }, { 12, (void (*)(void))ed448_gettable_params }, { 13, (void (*)(void))ed448_set_params }, { 14, (void (*)(void))ed448_settable_params }, { 21, (void (*)(void))ecx_has }, { 23, (void (*)(void))ecx_match }, { 22, (void (*)(void))ed448_validate }, { 40, (void (*)(void))ecx_import }, { 41, (void (*)(void))ecx_imexport_types }, { 42, (void (*)(void))ecx_export }, { 43, (void (*)(void))ecx_imexport_types }, { 2, (void (*)(void))ed448_gen_init }, { 4, (void (*)(void))ecx_gen_set_params }, { 5, (void (*)(void))ecx_gen_settable_params }, { 6, (void (*)(void))ed448_gen }, { 7, (void (*)(void))ecx_gen_cleanup }, { 8, (void (*)(void))ecx_load }, { 44, (void (*)(void))ecx_dup },  { 0, nullptr } };

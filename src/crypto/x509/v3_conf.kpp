@@ -1,0 +1,597 @@
+/*
+ * Copyright 1999-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* extension creation utilities */
+
+private X509_EXTENSION *X509V3_EXT_nconf_int(CONF *conf, X509V3_CTX *ctx,
+    const char *section,
+    const char *name, const char *value)
+{
+    int crit;
+    int ext_type;
+    X509_EXTENSION *ret;
+
+    crit = v3_check_critical(&value);
+    if ((ext_type = v3_check_generic(&value)))
+        return v3_generic_extension(name, value, crit, ext_type, ctx);
+    ret = do_ext_nconf(conf, ctx, OBJ_sn2nid(name), crit, value);
+    if (!ret) {
+        if (section != nullptr)
+            (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 48, "X509V3_EXT_nconf_int"),          ERR_set_error)(34, 128,
+                "section=%s, name=%s, value=%s",
+                section, name, value);
+        else
+            (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 52, "X509V3_EXT_nconf_int"),          ERR_set_error)(34, 128,
+                "name=%s, value=%s", name, value);
+    }
+    return ret;
+}
+
+extern "C" X509_EXTENSION *X509V3_EXT_nconf(CONF *conf, X509V3_CTX *ctx, const char *name,
+    const char *value)
+{
+    X509V3_CTX tmpctx;
+
+    if (ctx == nullptr) {
+        X509V3_set_ctx(&tmpctx, nullptr, nullptr, nullptr, nullptr, 0);
+        X509V3_set_nconf(&tmpctx, conf);
+    }
+
+    return X509V3_EXT_nconf_int(conf, ctx ? ctx : &tmpctx, nullptr, name, value);
+}
+
+extern "C" X509_EXTENSION *X509V3_EXT_nconf_nid(CONF *conf, X509V3_CTX *ctx, int ext_nid,
+    const char *value)
+{
+    int crit;
+    int ext_type;
+    X509V3_CTX tmpctx;
+
+    if (ctx == nullptr) {
+        X509V3_set_ctx(&tmpctx, nullptr, nullptr, nullptr, nullptr, 0);
+        X509V3_set_nconf(&tmpctx, conf);
+    }
+
+    crit = v3_check_critical(&value);
+    if ((ext_type = v3_check_generic(&value)))
+        return v3_generic_extension(OBJ_nid2sn(ext_nid),
+            value, crit, ext_type, ctx ? ctx : &tmpctx);
+    return do_ext_nconf(conf, ctx ? ctx : &tmpctx, ext_nid, crit, value);
+}
+
+/* CONF *conf:  Config file    */
+/* char *value:  Value    */
+private X509_EXTENSION *do_ext_nconf(CONF *conf, X509V3_CTX *ctx, int ext_nid,
+    int crit, const char *value)
+{
+    const X509V3_EXT_METHOD *method;
+    X509_EXTENSION *ext;
+    struct stack_st_CONF_VALUE *nval;
+    void *ext_struc;
+
+    if (ext_nid == 0) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 101, "do_ext_nconf"),          ERR_set_error)((34), (130), nullptr);
+        return nullptr;
+    }
+    if ((method = X509V3_EXT_get_nid(ext_nid)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 105, "do_ext_nconf"),          ERR_set_error)((34), (129), nullptr);
+        return nullptr;
+    }
+    /* Now get internal extension representation based on type */
+    if (method->v2i) {
+        if (*value == '@')
+            nval = NCONF_get_section(conf, value + 1);
+        else
+            nval = X509V3_parse_list(value);
+        if (nval == nullptr || OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(nval)) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 115, "do_ext_nconf"),          ERR_set_error)(34, 105,
+                "name=%s,section=%s", OBJ_nid2sn(ext_nid), value);
+            if (*value != '@')
+                OPENSSL_sk_pop_free(ossl_check_CONF_VALUE_sk_type(nval),ossl_check_CONF_VALUE_freefunc_type(X509V3_conf_free));
+            return nullptr;
+        }
+        ext_struc = method->v2i(method, ctx, nval);
+        if (*value != '@')
+            OPENSSL_sk_pop_free(ossl_check_CONF_VALUE_sk_type(nval),ossl_check_CONF_VALUE_freefunc_type(X509V3_conf_free));
+        if (!ext_struc)
+            return nullptr;
+    } else if (method->s2i) {
+        if ((ext_struc = method->s2i(method, ctx, value)) == nullptr)
+            return nullptr;
+    } else if (method->r2i) {
+        if (!ctx->db || !ctx->db_meth) {
+            (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 131, "do_ext_nconf"),          ERR_set_error)((34), (136), nullptr);
+            return nullptr;
+        }
+        if ((ext_struc = method->r2i(method, ctx, value)) == nullptr)
+            return nullptr;
+    } else {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 137, "do_ext_nconf"),          ERR_set_error)(34, 103,
+            "name=%s", OBJ_nid2sn(ext_nid));
+        return nullptr;
+    }
+
+    ext = do_ext_i2d(method, ext_nid, crit, ext_struc);
+    if (method->it)
+        ASN1_item_free((ASN1_VALUE*)ext_struc, (method->it()));
+    else
+        method->ext_free(ext_struc);
+    return ext;
+}
+
+private X509_EXTENSION *do_ext_i2d(const X509V3_EXT_METHOD *method,
+    int ext_nid, int crit, void *ext_struc)
+{
+    unsigned char *ext_der = nullptr;
+    int ext_len;
+    ASN1_OCTET_STRING *ext_oct = nullptr;
+    X509_EXTENSION *ext;
+
+    /* Convert internal representation to DER */
+    if (method->it) {
+        ext_der = nullptr;
+        ext_len = ASN1_item_i2d((const ASN1_VALUE*)ext_struc, &ext_der, (method->it()));
+        if (ext_len < 0) {
+            (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 163, "do_ext_i2d"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    } else {
+        unsigned char *p;
+
+        ext_len = method->i2d(ext_struc, nullptr);
+        if (ext_len <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 171, "do_ext_i2d"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        if ((ext_der = (unsigned char*)CRYPTO_malloc(ext_len, "v3_conf.c", 174)) == nullptr)
+            goto err;
+        p = ext_der;
+        method->i2d(ext_struc, &p);
+    }
+    if ((ext_oct = ASN1_OCTET_STRING_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 180, "do_ext_i2d"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    ext_oct->data = ext_der;
+    ext_der = nullptr;
+    ext_oct->length = ext_len;
+
+    ext = X509_EXTENSION_create_by_NID(nullptr, ext_nid, crit, ext_oct);
+    if (!ext) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 189, "do_ext_i2d"),          ERR_set_error)((34), ((34          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    ASN1_OCTET_STRING_free(ext_oct);
+
+    return ext;
+
+err:
+    CRYPTO_free(ext_der, "v3_conf.c", 197);
+    ASN1_OCTET_STRING_free(ext_oct);
+    return nullptr;
+}
+
+/* Given an internal structure, nid and critical flag create an extension */
+
+extern "C" X509_EXTENSION *X509V3_EXT_i2d(int ext_nid, int crit, void *ext_struc)
+{
+    const X509V3_EXT_METHOD *method;
+
+    if ((method = X509V3_EXT_get_nid(ext_nid)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 209, "X509V3_EXT_i2d"),          ERR_set_error)((34), (129), nullptr);
+        return nullptr;
+    }
+    return do_ext_i2d(method, ext_nid, crit, ext_struc);
+}
+
+/* Check the extension string for critical flag */
+private int v3_check_critical(const char **value)
+{
+    const char *p = *value;
+
+    if (!((strncmp(p, "critical," "", sizeof("critical,") - 1) == 0) ? ((p) += sizeof("critical,") - 1, 1) : 0))
+        return 0;
+    while ((ossl_ctype_check((*p), 0x8)))
+        p++;
+    *value = p;
+    return 1;
+}
+
+/* Check extension string for generic extension and return the type */
+private int v3_check_generic(const char **value)
+{
+    int gen_type = 0;
+    const char *p = *value;
+
+    if (((strncmp(p, "DER:" "", sizeof("DER:") - 1) == 0) ? ((p) += sizeof("DER:") - 1, 1) : 0)) {
+        gen_type = 1;
+    } else if (((strncmp(p, "ASN1:" "", sizeof("ASN1:") - 1) == 0) ? ((p) += sizeof("ASN1:") - 1, 1) : 0)) {
+        gen_type = 2;
+    } else
+        return 0;
+
+    while ((ossl_ctype_check((*p), 0x8)))
+        p++;
+    *value = p;
+    return gen_type;
+}
+
+/* Create a generic extension: for now just handle DER type */
+private X509_EXTENSION *v3_generic_extension(const char *ext, const char *value,
+    int crit, int gen_type,
+    X509V3_CTX *ctx)
+{
+    unsigned char *ext_der = nullptr;
+    long ext_len = 0;
+    ASN1_OBJECT *obj = nullptr;
+    ASN1_OCTET_STRING *oct = nullptr;
+    X509_EXTENSION *extension = nullptr;
+
+    if ((obj = OBJ_txt2obj(ext, 0)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 259, "v3_generic_extension"),          ERR_set_error)(34, 115,
+            "name=%s", ext);
+        goto err;
+    }
+
+    if (gen_type == 1)
+        ext_der = OPENSSL_hexstr2buf(value, &ext_len);
+    else if (gen_type == 2)
+        ext_der = generic_asn1(value, ctx, &ext_len);
+
+    if (ext_der == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 270, "v3_generic_extension"),          ERR_set_error)(34, 116,
+            "value=%s", value);
+        goto err;
+    }
+
+    if ((oct = ASN1_OCTET_STRING_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 276, "v3_generic_extension"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    oct->data = ext_der;
+    oct->length = ext_len;
+    ext_der = nullptr;
+
+    extension = X509_EXTENSION_create_by_OBJ(nullptr, obj, crit, oct);
+
+err:
+    ASN1_OBJECT_free(obj);
+    ASN1_OCTET_STRING_free(oct);
+    CRYPTO_free(ext_der, "v3_conf.c", 289);
+    return extension;
+}
+
+private unsigned char *generic_asn1(const char *value, X509V3_CTX *ctx,
+    long *ext_len)
+{
+    ASN1_TYPE *typ;
+    unsigned char *ext_der = nullptr;
+
+    typ = ASN1_generate_v3(value, ctx);
+    if (typ == nullptr)
+        return nullptr;
+    *ext_len = i2d_ASN1_TYPE(typ, &ext_der);
+    ASN1_TYPE_free(typ);
+    return ext_der;
+}
+
+private void delete_ext(struct stack_st_X509_EXTENSION *sk, X509_EXTENSION *dext)
+{
+    int idx;
+    ASN1_OBJECT *obj;
+
+    obj = X509_EXTENSION_get_object(dext);
+    while ((idx = X509v3_get_ext_by_OBJ(sk, obj, -1)) >= 0)
+        X509_EXTENSION_free(X509v3_delete_ext(sk, idx));
+}
+
+/*
+ * This is the main function: add a bunch of extensions based on a config
+ * file section to an extension STACK. Just check in case sk == NULL.
+ * Note that on error new elements may have been added to *sk if sk != NULL.
+ */
+extern "C" int X509V3_EXT_add_nconf_sk(CONF *conf, X509V3_CTX *ctx, const char *section,
+               struct stack_st_X509_EXTENSION **sk)
+{
+    X509_EXTENSION *ext;
+    struct stack_st_CONF_VALUE *nval;
+    const CONF_VALUE *val;
+    int i, akid = -1, skid = -1;
+    X509V3_CTX tmpctx;
+
+    if (ctx == nullptr) {
+        X509V3_set_ctx(&tmpctx, nullptr, nullptr, nullptr, nullptr, 0);
+        X509V3_set_nconf(&tmpctx, conf);
+        ctx = &tmpctx;
+    }
+
+    if ((nval = NCONF_get_section(conf, section)) == nullptr)
+        return 0;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(nval)); i++) {
+        val = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(nval), (i)));
+        if (strcmp(val->name, "authorityKeyIdentifier") == 0)
+            akid = i;
+        else if (strcmp(val->name, "subjectKeyIdentifier") == 0)
+            skid = i;
+    }
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(nval)); i++) {
+        val = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(nval), (i)));
+        if (skid > akid && akid >= 0) {
+            /* make sure SKID is handled before AKID */
+            if (i == akid)
+                val = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(nval), (skid)));
+            else if (i == skid)
+                val = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(nval), (akid)));
+        }
+        if ((ext = X509V3_EXT_nconf_int(conf, ctx, val->section,
+                 val->name, val->value))
+            == nullptr)
+            return 0;
+        if (sk != nullptr) {
+            if (ctx->flags == 0x2)
+                delete_ext(*sk, ext);
+            if (X509v3_add_ext(sk, ext, -1) == nullptr) {
+                X509_EXTENSION_free(ext);
+                return 0;
+            }
+        }
+        X509_EXTENSION_free(ext);
+    }
+    return 1;
+}
+
+/*
+ * Add extensions to a certificate. Just check in case cert == NULL.
+ * Note that on error new elements may remain added to cert if cert != NULL.
+ */
+extern "C" int X509V3_EXT_add_nconf(CONF *conf, X509V3_CTX *ctx, const char *section,
+               X509 *cert)
+{
+    struct stack_st_X509_EXTENSION **sk = nullptr;
+    if (cert != nullptr)
+        sk = &cert->cert_info.extensions;
+    return X509V3_EXT_add_nconf_sk(conf, ctx, section, sk);
+}
+
+/*
+ * Add extensions to a CRL. Just check in case crl == NULL.
+ * Note that on error new elements may remain added to crl if crl != NULL.
+ */
+extern "C" int X509V3_EXT_CRL_add_nconf(CONF *conf, X509V3_CTX *ctx, const char *section,
+               X509_CRL *crl)
+{
+    struct stack_st_X509_EXTENSION **sk = nullptr;
+    if (crl != nullptr)
+        sk = &crl->crl.extensions;
+    return X509V3_EXT_add_nconf_sk(conf, ctx, section, sk);
+}
+
+/*
+ * Add extensions to certificate request. Just check in case req is NULL.
+ * Note that on error new elements may remain added to req if req != NULL.
+ */
+extern "C" int X509V3_EXT_REQ_add_nconf(CONF *conf, X509V3_CTX *ctx, const char *section,
+               X509_REQ *req)
+{
+    struct stack_st_X509_EXTENSION *exts = nullptr;
+    int ret = X509V3_EXT_add_nconf_sk(conf, ctx, section, &exts);
+
+    if (ret && req != nullptr && exts != nullptr)
+        ret = X509_REQ_add_extensions(req, exts);
+    OPENSSL_sk_pop_free(ossl_check_X509_EXTENSION_sk_type(exts),ossl_check_X509_EXTENSION_freefunc_type(X509_EXTENSION_free));
+    return ret;
+}
+
+/* Config database functions */
+
+extern "C" char *X509V3_get_string(X509V3_CTX *ctx, const char *name, const char *section)
+{
+    if (!ctx->db || !ctx->db_meth || !ctx->db_meth->get_string) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 419, "X509V3_get_string"),          ERR_set_error)((34), (148), nullptr);
+        return nullptr;
+    }
+    if (ctx->db_meth->get_string)
+        return ctx->db_meth->get_string(ctx->db, name, section);
+    return nullptr;
+}
+
+extern "C" struct stack_st_CONF_VALUE *X509V3_get_section(X509V3_CTX *ctx, const char *section)
+{
+    if (!ctx->db || !ctx->db_meth || !ctx->db_meth->get_section) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 430, "X509V3_get_section"),          ERR_set_error)((34), (148), nullptr);
+        return nullptr;
+    }
+    if (ctx->db_meth->get_section)
+        return ctx->db_meth->get_section(ctx->db, section);
+    return nullptr;
+}
+
+extern "C" void X509V3_string_free(X509V3_CTX *ctx, char *str)
+{
+    if (!str)
+        return;
+    if (ctx->db_meth->free_string)
+        ctx->db_meth->free_string(ctx->db, str);
+}
+
+extern "C" void X509V3_section_free(X509V3_CTX *ctx, struct stack_st_CONF_VALUE *section)
+{
+    if (!section)
+        return;
+    if (ctx->db_meth->free_section)
+        ctx->db_meth->free_section(ctx->db, section);
+}
+
+private char *nconf_get_string(void *db, const char *section, const char *value)
+{
+    return NCONF_get_string((const CONF*)db, section, value);
+}
+
+private struct stack_st_CONF_VALUE *nconf_get_section(void *db, const char *section)
+{
+    return NCONF_get_section((const CONF*)db, section);
+}
+
+private X509V3_CONF_METHOD nconf_method = {
+    nconf_get_string,
+    nconf_get_section,
+    nullptr,
+    nullptr
+};
+
+extern "C" void X509V3_set_nconf(X509V3_CTX *ctx, CONF *conf)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 474, "X509V3_set_nconf"),          ERR_set_error)((34), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return;
+    }
+    ctx->db_meth = &nconf_method;
+    ctx->db = conf;
+}
+
+extern "C" void X509V3_set_ctx(X509V3_CTX *ctx, X509 *issuer, X509 *subj, X509_REQ *req,
+    X509_CRL *crl, int flags)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 485, "X509V3_set_ctx"),          ERR_set_error)((34), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return;
+    }
+    ctx->flags = flags;
+    ctx->issuer_cert = issuer;
+    ctx->subject_cert = subj;
+    ctx->subject_req = req;
+    ctx->crl = crl;
+    ctx->db_meth = nullptr;
+    ctx->db = nullptr;
+    ctx->issuer_pkey = nullptr;
+}
+
+/* For API backward compatibility, this is separate from X509V3_set_ctx() */
+extern "C" int X509V3_set_issuer_pkey(X509V3_CTX *ctx, EVP_PKEY *pkey)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 502, "X509V3_set_issuer_pkey"),          ERR_set_error)((34), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    if (ctx->subject_cert == nullptr && pkey != nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 506, "X509V3_set_issuer_pkey"),          ERR_set_error)((34), ((262 | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    ctx->issuer_pkey = pkey;
+    return 1;
+}
+
+/* Old conf compatibility functions */
+
+extern "C" X509_EXTENSION *X509V3_EXT_conf(struct lhash_st_CONF_VALUE *conf, X509V3_CTX *ctx,
+    const char *name, const char *value)
+{
+    CONF *ctmp;
+    X509_EXTENSION *ret;
+
+    if ((ctmp = NCONF_new(nullptr)) == nullptr)
+        return nullptr;
+    CONF_set_nconf(ctmp, conf);
+    ret = X509V3_EXT_nconf(ctmp, ctx, name, value);
+    CONF_set_nconf(ctmp, nullptr);
+    NCONF_free(ctmp);
+    return ret;
+}
+
+extern "C" X509_EXTENSION *X509V3_EXT_conf_nid(struct lhash_st_CONF_VALUE *conf,
+    X509V3_CTX *ctx, int ext_nid, const char *value)
+{
+    CONF *ctmp;
+    X509_EXTENSION *ret;
+
+    if ((ctmp = NCONF_new(nullptr)) == nullptr)
+        return nullptr;
+    CONF_set_nconf(ctmp, conf);
+    ret = X509V3_EXT_nconf_nid(ctmp, ctx, ext_nid, value);
+    CONF_set_nconf(ctmp, nullptr);
+    NCONF_free(ctmp);
+    return ret;
+}
+
+private char *conf_lhash_get_string(void *db, const char *section, const char *value)
+{
+    return CONF_get_string((lhash_st_CONF_VALUE*)db, section, value);
+}
+
+private struct stack_st_CONF_VALUE *conf_lhash_get_section(void *db, const char *section)
+{
+    return CONF_get_section((lhash_st_CONF_VALUE*)db, section);
+}
+
+private X509V3_CONF_METHOD conf_lhash_method = {
+    conf_lhash_get_string,
+    conf_lhash_get_section,
+    nullptr,
+    nullptr
+};
+
+extern "C" void X509V3_set_conf_lhash(X509V3_CTX *ctx, struct lhash_st_CONF_VALUE *lhash)
+{
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_conf.c", 565, "X509V3_set_conf_lhash"),          ERR_set_error)((34), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return;
+    }
+    ctx->db_meth = &conf_lhash_method;
+    ctx->db = lhash;
+}
+
+extern "C" int X509V3_EXT_add_conf(struct lhash_st_CONF_VALUE *conf, X509V3_CTX *ctx,
+               const char *section, X509 *cert)
+{
+    CONF *ctmp;
+    int ret;
+
+    if ((ctmp = NCONF_new(nullptr)) == nullptr)
+        return 0;
+    CONF_set_nconf(ctmp, conf);
+    ret = X509V3_EXT_add_nconf(ctmp, ctx, section, cert);
+    CONF_set_nconf(ctmp, nullptr);
+    NCONF_free(ctmp);
+    return ret;
+}
+
+/* Same as above but for a CRL */
+
+extern "C" int X509V3_EXT_CRL_add_conf(struct lhash_st_CONF_VALUE *conf, X509V3_CTX *ctx,
+               const char *section, X509_CRL *crl)
+{
+    CONF *ctmp;
+    int ret;
+
+    if ((ctmp = NCONF_new(nullptr)) == nullptr)
+        return 0;
+    CONF_set_nconf(ctmp, conf);
+    ret = X509V3_EXT_CRL_add_nconf(ctmp, ctx, section, crl);
+    CONF_set_nconf(ctmp, nullptr);
+    NCONF_free(ctmp);
+    return ret;
+}
+
+/* Add extensions to certificate request */
+
+extern "C" int X509V3_EXT_REQ_add_conf(struct lhash_st_CONF_VALUE *conf, X509V3_CTX *ctx,
+               const char *section, X509_REQ *req)
+{
+    CONF *ctmp;
+    int ret;
+
+    if ((ctmp = NCONF_new(nullptr)) == nullptr)
+        return 0;
+    CONF_set_nconf(ctmp, conf);
+    ret = X509V3_EXT_REQ_add_nconf(ctmp, ctx, section, req);
+    CONF_set_nconf(ctmp, nullptr);
+    NCONF_free(ctmp);
+    return ret;
+}

@@ -1,0 +1,274 @@
+/*
+ * Copyright 2006-2020 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * AES_encrypt/AES_decrypt are deprecated - but we need to use them to implement
+ * these functions
+ */
+
+/* XXX: probably some better way to do this */
+private const auto UNALIGNED_MEMOPS_ARE_FAST = 0;
+
+private const auto N_WORDS = (16 / sizeof(unsigned long));
+
+private typedef struct {
+    unsigned long data[N_WORDS];
+} aes_block_t;
+
+/* N.B. The IV for this mode is _twice_ the block size */
+
+/*  Use of this function is deprecated. */
+extern "C" void AES_ige_encrypt(const unsigned char *in, unsigned char *out,
+    size_t length, const AES_KEY *key,
+    unsigned char *ivec, const int enc)
+{
+    size_t n;
+    size_t len = length / 16;
+
+    if (length == 0)
+        return;
+
+    (void)((in && out && key && ivec) ? 0 : (OPENSSL_die("assertion failed: " "in && out && key && ivec", "aes_ige.c", 58), 1));
+    (void)(((1 == enc) || (0 == enc)) ? 0 : (OPENSSL_die("assertion failed: " "(AES_ENCRYPT == enc) || (AES_DECRYPT == enc)", "aes_ige.c", 59), 1));
+    (void)(((length % 16) == 0) ? 0 : (OPENSSL_die("assertion failed: " "(length % AES_BLOCK_SIZE) == 0", "aes_ige.c", 60), 1));
+
+    if (1 == enc) {
+        if (in != out && (UNALIGNED_MEMOPS_ARE_FAST || ((size_t)in | (size_t)out | (size_t)ivec) % sizeof(long) == 0)) {
+            aes_block_t *ivp = (aes_block_t *)ivec;
+            aes_block_t *iv2p = (aes_block_t *)(ivec + 16);
+
+            while (len) {
+                aes_block_t *inp = (aes_block_t *)in;
+                aes_block_t *outp = (aes_block_t *)out;
+
+                for (n = 0; n < N_WORDS; ++n)
+                    outp->data[n] = inp->data[n] ^ ivp->data[n];
+                AES_encrypt((unsigned char *)outp->data,
+                    (unsigned char *)outp->data, key);
+                for (n = 0; n < N_WORDS; ++n)
+                    outp->data[n] ^= iv2p->data[n];
+                ivp = outp;
+                iv2p = inp;
+                --len;
+                in += 16;
+                out += 16;
+            }
+            memcpy(ivec, ivp->data, 16);
+            memcpy(ivec + 16, iv2p->data, 16);
+        } else {
+            aes_block_t tmp, tmp2;
+            aes_block_t iv;
+            aes_block_t iv2;
+
+            memcpy((iv).data, (ivec), 16);
+            memcpy((iv2).data, (ivec + 16), 16);
+
+            while (len) {
+                memcpy((tmp).data, (in), 16);
+                for (n = 0; n < N_WORDS; ++n)
+                    tmp2.data[n] = tmp.data[n] ^ iv.data[n];
+                AES_encrypt((unsigned char *)tmp2.data,
+                    (unsigned char *)tmp2.data, key);
+                for (n = 0; n < N_WORDS; ++n)
+                    tmp2.data[n] ^= iv2.data[n];
+                memcpy((out), (tmp2).data, 16);
+                iv = tmp2;
+                iv2 = tmp;
+                --len;
+                in += 16;
+                out += 16;
+            }
+            memcpy(ivec, iv.data, 16);
+            memcpy(ivec + 16, iv2.data, 16);
+        }
+    } else {
+        if (in != out && (UNALIGNED_MEMOPS_ARE_FAST || ((size_t)in | (size_t)out | (size_t)ivec) % sizeof(long) == 0)) {
+            aes_block_t *ivp = (aes_block_t *)ivec;
+            aes_block_t *iv2p = (aes_block_t *)(ivec + 16);
+
+            while (len) {
+                aes_block_t tmp;
+                aes_block_t *inp = (aes_block_t *)in;
+                aes_block_t *outp = (aes_block_t *)out;
+
+                for (n = 0; n < N_WORDS; ++n)
+                    tmp.data[n] = inp->data[n] ^ iv2p->data[n];
+                AES_decrypt((unsigned char *)tmp.data,
+                    (unsigned char *)outp->data, key);
+                for (n = 0; n < N_WORDS; ++n)
+                    outp->data[n] ^= ivp->data[n];
+                ivp = inp;
+                iv2p = outp;
+                --len;
+                in += 16;
+                out += 16;
+            }
+            memcpy(ivec, ivp->data, 16);
+            memcpy(ivec + 16, iv2p->data, 16);
+        } else {
+            aes_block_t tmp, tmp2;
+            aes_block_t iv;
+            aes_block_t iv2;
+
+            memcpy((iv).data, (ivec), 16);
+            memcpy((iv2).data, (ivec + 16), 16);
+
+            while (len) {
+                memcpy((tmp).data, (in), 16);
+                tmp2 = tmp;
+                for (n = 0; n < N_WORDS; ++n)
+                    tmp.data[n] ^= iv2.data[n];
+                AES_decrypt((unsigned char *)tmp.data,
+                    (unsigned char *)tmp.data, key);
+                for (n = 0; n < N_WORDS; ++n)
+                    tmp.data[n] ^= iv.data[n];
+                memcpy((out), (tmp).data, 16);
+                iv = tmp2;
+                iv2 = tmp;
+                --len;
+                in += 16;
+                out += 16;
+            }
+            memcpy(ivec, iv.data, 16);
+            memcpy(ivec + 16, iv2.data, 16);
+        }
+    }
+}
+
+/*
+ * Note that its effectively impossible to do biIGE in anything other
+ * than a single pass, so no provision is made for chaining.
+ *
+ * NB: The implementation of AES_bi_ige_encrypt has a bug. It is supposed to use
+ * 2 AES keys, but in fact only one is ever used. This bug has been present
+ * since this code was first implemented. It is believed to have minimal
+ * security impact in practice and has therefore not been fixed for backwards
+ * compatibility reasons.
+ *
+ * Use of this function is deprecated.
+ */
+
+/* N.B. The IV for this mode is _four times_ the block size */
+
+extern "C" void AES_bi_ige_encrypt(const unsigned char *in, unsigned char *out,
+    size_t length, const AES_KEY *key,
+    [[maybe_unused]] const AES_KEY *key2, const unsigned char *ivec,
+    const int enc)
+{
+    size_t n;
+    size_t len = length;
+    unsigned char tmp[16];
+    unsigned char tmp2[16];
+    unsigned char tmp3[16];
+    unsigned char prev[16];
+    const unsigned char *iv;
+    const unsigned char *iv2;
+
+    (void)((in && out && key && ivec) ? 0 : (OPENSSL_die("assertion failed: " "in && out && key && ivec", "aes_ige.c", 194), 1));
+    (void)(((1 == enc) || (0 == enc)) ? 0 : (OPENSSL_die("assertion failed: " "(AES_ENCRYPT == enc) || (AES_DECRYPT == enc)", "aes_ige.c", 195), 1));
+    (void)(((length % 16) == 0) ? 0 : (OPENSSL_die("assertion failed: " "(length % AES_BLOCK_SIZE) == 0", "aes_ige.c", 196), 1));
+
+    if (1 == enc) {
+        /*
+         * XXX: Do a separate case for when in != out (strictly should check
+         * for overlap, too)
+         */
+
+        /* First the forward pass */
+        iv = ivec;
+        iv2 = ivec + 16;
+        while (len >= 16) {
+            for (n = 0; n < 16; ++n)
+                out[n] = in[n] ^ iv[n];
+            AES_encrypt(out, out, key);
+            for (n = 0; n < 16; ++n)
+                out[n] ^= iv2[n];
+            iv = out;
+            memcpy(prev, in, 16);
+            iv2 = prev;
+            len -= 16;
+            in += 16;
+            out += 16;
+        }
+
+        /* And now backwards */
+        iv = ivec + 16 * 2;
+        iv2 = ivec + 16 * 3;
+        len = length;
+        while (len >= 16) {
+            out -= 16;
+            /*
+             * XXX: reduce copies by alternating between buffers
+             */
+            memcpy(tmp, out, 16);
+            for (n = 0; n < 16; ++n)
+                out[n] ^= iv[n];
+            /*
+             * hexdump(stdout, "out ^ iv", out, AES_BLOCK_SIZE);
+             */
+            AES_encrypt(out, out, key);
+            /*
+             * hexdump(stdout,"enc", out, AES_BLOCK_SIZE);
+             */
+            /*
+             * hexdump(stdout,"iv2", iv2, AES_BLOCK_SIZE);
+             */
+            for (n = 0; n < 16; ++n)
+                out[n] ^= iv2[n];
+            /*
+             * hexdump(stdout,"out", out, AES_BLOCK_SIZE);
+             */
+            iv = out;
+            memcpy(prev, tmp, 16);
+            iv2 = prev;
+            len -= 16;
+        }
+    } else {
+        /* First backwards */
+        iv = ivec + 16 * 2;
+        iv2 = ivec + 16 * 3;
+        in += length;
+        out += length;
+        while (len >= 16) {
+            in -= 16;
+            out -= 16;
+            memcpy(tmp, in, 16);
+            memcpy(tmp2, in, 16);
+            for (n = 0; n < 16; ++n)
+                tmp[n] ^= iv2[n];
+            AES_decrypt(tmp, out, key);
+            for (n = 0; n < 16; ++n)
+                out[n] ^= iv[n];
+            memcpy(tmp3, tmp2, 16);
+            iv = tmp3;
+            iv2 = out;
+            len -= 16;
+        }
+
+        /* And now forwards */
+        iv = ivec;
+        iv2 = ivec + 16;
+        len = length;
+        while (len >= 16) {
+            memcpy(tmp, out, 16);
+            memcpy(tmp2, out, 16);
+            for (n = 0; n < 16; ++n)
+                tmp[n] ^= iv2[n];
+            AES_decrypt(tmp, out, key);
+            for (n = 0; n < 16; ++n)
+                out[n] ^= iv[n];
+            memcpy(tmp3, tmp2, 16);
+            iv = tmp3;
+            iv2 = out;
+            len -= 16;
+            in += 16;
+            out += 16;
+        }
+    }
+}

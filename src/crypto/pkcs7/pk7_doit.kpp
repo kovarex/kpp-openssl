@@ -1,0 +1,1270 @@
+/*
+ * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" int PKCS7_type_is_other(PKCS7 *p7)
+{
+    int isOther = 1;
+
+    int nid = OBJ_obj2nid(p7->type);
+
+    switch (nid) {
+    case 21, 22, 23, 24, 25, 26:
+        isOther = 0;
+    default:
+        isOther = 1;
+    }
+
+    return isOther;
+}
+
+extern "C" ASN1_OCTET_STRING *PKCS7_get_octet_string(PKCS7 *p7)
+{
+    if ((OBJ_obj2nid((p7)->type) == 21))
+        return p7->d.data;
+    if (PKCS7_type_is_other(p7) && p7->d.other
+        && (p7->d.other->type == 4))
+        return p7->d.other->value.octet_string;
+    return nullptr;
+}
+
+private ASN1_OCTET_STRING *pkcs7_get1_data(PKCS7 *p7)
+{
+    ASN1_OCTET_STRING *os = PKCS7_get_octet_string(p7);
+
+    if (os != nullptr) {
+        /* Edge case for MIME content, see RFC 5652 section-5.2.1 */
+        ASN1_OCTET_STRING *osdup = ASN1_OCTET_STRING_dup(os);
+
+        if (osdup != nullptr && (os->flags & 0x010))
+            /* ASN1_STRING_FLAG_NDEF flag is currently used by openssl-smime */
+            ASN1_STRING_set0(osdup, nullptr, 0);
+        return osdup;
+    }
+
+    /* General case for PKCS#7 content, see RFC 2315 section-7 */
+    if (PKCS7_type_is_other(p7) && (p7->d.other != nullptr)
+        && (p7->d.other->type == 16)
+        && (p7->d.other->value.sequence != nullptr)
+        && (p7->d.other->value.sequence->length > 0)) {
+        const unsigned char *data = p7->d.other->value.sequence->data;
+        long len;
+        int inf, tag, class_;
+
+        os = ASN1_OCTET_STRING_new();
+        if (os == nullptr)
+            return nullptr;
+        inf = ASN1_get_object(&data, &len, &tag, &class_,
+            p7->d.other->value.sequence->length);
+        if (inf != 0x20 || tag != 16
+            || !ASN1_OCTET_STRING_set(os, data, len)) {
+            ASN1_OCTET_STRING_free(os);
+            os = nullptr;
+        }
+    }
+    return os;
+}
+
+private int pkcs7_bio_add_digest(BIO **pbio, X509_ALGOR *alg,
+    const PKCS7_CTX *ctx)
+{
+    BIO *btmp;
+    char name[50];
+    EVP_MD *fetched = nullptr;
+    const EVP_MD *md;
+
+    if ((btmp = BIO_new(BIO_f_md())) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 103, "pkcs7_bio_add_digest"),          ERR_set_error)((33), ((32          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    OBJ_obj2txt(name, sizeof(name), alg->algorithm, 0);
+
+    (void)ERR_set_mark();
+    fetched = EVP_MD_fetch(ossl_pkcs7_ctx_get0_libctx(ctx), name,
+        ossl_pkcs7_ctx_get0_propq(ctx));
+    if (fetched != nullptr)
+        md = fetched;
+    else
+        md = EVP_get_digestbyname(name);
+
+    if (md == nullptr) {
+        (void)ERR_clear_last_mark();
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 119, "pkcs7_bio_add_digest"),          ERR_set_error)((33), (109), nullptr);
+        goto err;
+    }
+    (void)ERR_pop_to_mark();
+
+    if (BIO_ctrl(btmp, 111, 0, (void *)(md)) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 125, "pkcs7_bio_add_digest"),          ERR_set_error)((33), ((32          | (0x2 << 18L))), nullptr);
+        EVP_MD_free(fetched);
+        goto err;
+    }
+    EVP_MD_free(fetched);
+    if (*pbio == nullptr)
+        *pbio = btmp;
+    else if (!BIO_push(*pbio, btmp)) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 133, "pkcs7_bio_add_digest"),          ERR_set_error)((33), ((32          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    btmp = nullptr;
+
+    return 1;
+
+err:
+    BIO_free(btmp);
+    return 0;
+}
+
+private int pkcs7_encode_rinfo(PKCS7_RECIP_INFO *ri,
+    unsigned char *key, int keylen)
+{
+    EVP_PKEY_CTX *pctx = nullptr;
+    EVP_PKEY *pkey = nullptr;
+    unsigned char *ek = nullptr;
+    int ret = 0;
+    size_t eklen;
+    const PKCS7_CTX *ctx = ri->ctx;
+
+    pkey = X509_get0_pubkey(ri->cert);
+    if (pkey == nullptr)
+        return 0;
+
+    pctx = EVP_PKEY_CTX_new_from_pkey(ossl_pkcs7_ctx_get0_libctx(ctx), pkey,
+        ossl_pkcs7_ctx_get0_propq(ctx));
+    if (pctx == nullptr)
+        return 0;
+
+    if (EVP_PKEY_encrypt_init(pctx) <= 0)
+        goto err;
+
+    if (EVP_PKEY_encrypt(pctx, nullptr, &eklen, key, keylen) <= 0)
+        goto err;
+
+    ek = (unsigned char*)CRYPTO_malloc(eklen, "pk7_doit.c", 170);
+    if (ek == nullptr)
+        goto err;
+
+    if (EVP_PKEY_encrypt(pctx, ek, &eklen, key, keylen) <= 0)
+        goto err;
+
+    ASN1_STRING_set0(ri->enc_key, ek, eklen);
+    ek = nullptr;
+
+    ret = 1;
+
+err:
+    EVP_PKEY_CTX_free(pctx);
+    CRYPTO_free(ek, "pk7_doit.c", 184);
+    return ret;
+}
+
+private int pkcs7_decrypt_rinfo(unsigned char **pek, int *peklen,
+    PKCS7_RECIP_INFO *ri, EVP_PKEY *pkey,
+    size_t fixlen)
+{
+    EVP_PKEY_CTX *pctx = nullptr;
+    unsigned char *ek = nullptr;
+    size_t eklen;
+    int ret = -1;
+    const PKCS7_CTX *ctx = ri->ctx;
+
+    pctx = EVP_PKEY_CTX_new_from_pkey(ossl_pkcs7_ctx_get0_libctx(ctx), pkey,
+        ossl_pkcs7_ctx_get0_propq(ctx));
+    if (pctx == nullptr)
+        return -1;
+
+    if (EVP_PKEY_decrypt_init(pctx) <= 0)
+        goto err;
+
+    ret = evp_pkey_decrypt_alloc(pctx, &ek, &eklen, fixlen,
+        ri->enc_key->data, ri->enc_key->length);
+    if (ret <= 0)
+        goto err;
+
+    ret = 1;
+
+    CRYPTO_clear_free(*pek, *peklen, "pk7_doit.c", 213);
+    *pek = ek;
+    *peklen = eklen;
+
+err:
+    EVP_PKEY_CTX_free(pctx);
+    if (!ret)
+        CRYPTO_free(ek, "pk7_doit.c", 220);
+
+    return ret;
+}
+
+extern "C" BIO *PKCS7_dataInit(PKCS7 *p7, BIO *bio)
+{
+    int i;
+    BIO *out = nullptr, *btmp = nullptr;
+    X509_ALGOR *xa = nullptr;
+    EVP_CIPHER *fetched_cipher = nullptr;
+    const EVP_CIPHER *cipher;
+    const EVP_CIPHER *evp_cipher = nullptr;
+    struct stack_st_X509_ALGOR *md_sk = nullptr;
+    struct stack_st_PKCS7_RECIP_INFO *rsk = nullptr;
+    X509_ALGOR *xalg = nullptr;
+    PKCS7_RECIP_INFO *ri = nullptr;
+    ASN1_OCTET_STRING *os = nullptr;
+    const PKCS7_CTX *p7_ctx;
+    OSSL_LIB_CTX *libctx;
+    const char *propq;
+
+    if (p7 == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 243, "PKCS7_dataInit"),          ERR_set_error)((33), (143), nullptr);
+        return nullptr;
+    }
+    p7_ctx = ossl_pkcs7_get0_ctx(p7);
+    libctx = ossl_pkcs7_ctx_get0_libctx(p7_ctx);
+    propq = ossl_pkcs7_ctx_get0_propq(p7_ctx);
+
+    /*
+     * The content field in the PKCS7 ContentInfo is optional, but that really
+     * only applies to inner content (precisely, detached signatures).
+     *
+     * When reading content, missing outer content is therefore treated as an
+     * error.
+     *
+     * When creating content, PKCS7_content_new() must be called before
+     * calling this method, so a NULL p7->d is always an error.
+     */
+    if (p7->d.ptr == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 261, "PKCS7_dataInit"),          ERR_set_error)((33), (122), nullptr);
+        return nullptr;
+    }
+
+    i = OBJ_obj2nid(p7->type);
+    p7->state = 0;
+
+    switch (i) {
+    case 22:
+        md_sk = p7->d.sign->md_algs;
+        if (p7->d.sign->contents == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 272, "PKCS7_dataInit"),          ERR_set_error)((33), (122), nullptr);
+            goto err;
+        }
+        os = pkcs7_get1_data(p7->d.sign->contents);
+    case 24:
+        rsk = p7->d.signed_and_enveloped->recipientinfo;
+        md_sk = p7->d.signed_and_enveloped->md_algs;
+        xalg = p7->d.signed_and_enveloped->enc_data->algorithm;
+        evp_cipher = p7->d.signed_and_enveloped->enc_data->cipher;
+        if (evp_cipher == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 283, "PKCS7_dataInit"),          ERR_set_error)((33), (116), nullptr);
+            goto err;
+        }
+    case 23:
+        rsk = p7->d.enveloped->recipientinfo;
+        xalg = p7->d.enveloped->enc_data->algorithm;
+        evp_cipher = p7->d.enveloped->enc_data->cipher;
+        if (evp_cipher == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 292, "PKCS7_dataInit"),          ERR_set_error)((33), (116), nullptr);
+            goto err;
+        }
+    case 25:
+        xa = p7->d.digest->md;
+        if (p7->d.digest->contents == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 299, "PKCS7_dataInit"),          ERR_set_error)((33), (122), nullptr);
+            goto err;
+        }
+        os = pkcs7_get1_data(p7->d.digest->contents);
+    case 21:
+    default:
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 307, "PKCS7_dataInit"),          ERR_set_error)((33), (112), nullptr);
+        goto err;
+    }
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_ALGOR_sk_type(md_sk)); i++)
+        if (!pkcs7_bio_add_digest(&out, ((X509_ALGOR *)OPENSSL_sk_value(ossl_check_const_X509_ALGOR_sk_type(md_sk), (i))), p7_ctx))
+            goto err;
+
+    if (xa && !pkcs7_bio_add_digest(&out, xa, p7_ctx))
+        goto err;
+
+    if (evp_cipher != nullptr) {
+        unsigned char key[64];
+        unsigned char iv[16];
+        int keylen, ivlen;
+        EVP_CIPHER_CTX *ctx;
+
+        if ((btmp = BIO_new(BIO_f_cipher())) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 325, "PKCS7_dataInit"),          ERR_set_error)((33), ((32          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        BIO_ctrl(btmp, 129, 0, (&ctx));
+        keylen = EVP_CIPHER_get_key_length(evp_cipher);
+        ivlen = EVP_CIPHER_get_iv_length(evp_cipher);
+        xalg->algorithm = OBJ_nid2obj(EVP_CIPHER_get_type(evp_cipher));
+        if (ivlen > 0)
+            if (RAND_bytes_ex(libctx, iv, ivlen, 0) <= 0)
+                goto err;
+
+        (void)ERR_set_mark();
+        fetched_cipher = EVP_CIPHER_fetch(libctx,
+            EVP_CIPHER_get0_name(evp_cipher),
+            propq);
+        (void)ERR_pop_to_mark();
+        if (fetched_cipher != nullptr)
+            cipher = fetched_cipher;
+        else
+            cipher = evp_cipher;
+
+        if (EVP_CipherInit_ex(ctx, cipher, nullptr, nullptr, nullptr, 1) <= 0)
+            goto err;
+
+        EVP_CIPHER_free(fetched_cipher);
+        fetched_cipher = nullptr;
+
+        if (EVP_CIPHER_CTX_rand_key(ctx, key) <= 0)
+            goto err;
+        if (EVP_CipherInit_ex(ctx, nullptr, nullptr, key, iv, 1) <= 0)
+            goto err;
+
+        if (ivlen > 0) {
+            if (xalg->parameter == nullptr) {
+                xalg->parameter = ASN1_TYPE_new();
+                if (xalg->parameter == nullptr)
+                    goto err;
+            }
+            if (EVP_CIPHER_param_to_asn1(ctx, xalg->parameter) <= 0) {
+                ASN1_TYPE_free(xalg->parameter);
+                xalg->parameter = nullptr;
+                goto err;
+            }
+        }
+
+        /* Lets do the pub key stuff :-) */
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_PKCS7_RECIP_INFO_sk_type(rsk)); i++) {
+            ri = ((PKCS7_RECIP_INFO *)OPENSSL_sk_value(ossl_check_const_PKCS7_RECIP_INFO_sk_type(rsk), (i)));
+            if (pkcs7_encode_rinfo(ri, key, keylen) <= 0)
+                goto err;
+        }
+        OPENSSL_cleanse(key, keylen);
+
+        if (out == nullptr)
+            out = btmp;
+        else
+            BIO_push(out, btmp);
+        btmp = nullptr;
+    }
+
+    if (bio == nullptr) {
+        if (((OBJ_obj2nid((p7)->type) == 22) && PKCS7_ctrl(p7, 2, 0, nullptr))) {
+            bio = BIO_new(BIO_s_null());
+        } else if (os != nullptr && os->length > 0) {
+            /*
+             * bio needs a copy of os->data instead of a pointer because
+             * the data will be used after os has been freed
+             */
+            bio = BIO_new(BIO_s_mem());
+            if (bio != nullptr) {
+                BIO_ctrl(bio, 130, 0, nullptr);
+                if (BIO_write(bio, os->data, os->length) != os->length) {
+                    BIO_free_all(bio);
+                    bio = nullptr;
+                }
+            }
+        } else {
+            bio = BIO_new(BIO_s_mem());
+            if (bio == nullptr)
+                goto err;
+            BIO_ctrl(bio, 130, 0, nullptr);
+        }
+        if (bio == nullptr)
+            goto err;
+    }
+    if (out)
+        BIO_push(out, bio);
+    else
+        out = bio;
+
+    ASN1_OCTET_STRING_free(os);
+    return out;
+
+err:
+    ASN1_OCTET_STRING_free(os);
+    EVP_CIPHER_free(fetched_cipher);
+    BIO_free_all(out);
+    BIO_free_all(btmp);
+    return nullptr;
+}
+
+private int pkcs7_cmp_ri(PKCS7_RECIP_INFO *ri, X509 *pcert)
+{
+    int ret;
+    ret = X509_NAME_cmp(ri->issuer_and_serial->issuer,
+        X509_get_issuer_name(pcert));
+    if (ret)
+        return ret;
+    return ASN1_INTEGER_cmp(X509_get0_serialNumber(pcert),
+        ri->issuer_and_serial->serial);
+}
+
+/* int */
+extern "C" BIO *PKCS7_dataDecode(PKCS7 *p7, EVP_PKEY *pkey, BIO *in_bio, X509 *pcert)
+{
+    int i, len;
+    BIO *out = nullptr, *btmp = nullptr, *etmp = nullptr, *bio = nullptr;
+    X509_ALGOR *xa;
+    ASN1_OCTET_STRING *data_body = nullptr;
+    EVP_MD *evp_md = nullptr;
+    const EVP_MD *md;
+    EVP_CIPHER *evp_cipher = nullptr;
+    const EVP_CIPHER *cipher = nullptr;
+    EVP_CIPHER_CTX *evp_ctx = nullptr;
+    X509_ALGOR *enc_alg = nullptr;
+    struct stack_st_X509_ALGOR *md_sk = nullptr;
+    struct stack_st_PKCS7_RECIP_INFO *rsk = nullptr;
+    PKCS7_RECIP_INFO *ri = nullptr;
+    unsigned char *ek = nullptr, *tkey = nullptr;
+    int eklen = 0, tkeylen = 0;
+    char name[50];
+    const PKCS7_CTX *p7_ctx;
+    OSSL_LIB_CTX *libctx;
+    const char *propq;
+
+    if (p7 == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 461, "PKCS7_dataDecode"),          ERR_set_error)((33), (143), nullptr);
+        return nullptr;
+    }
+
+    p7_ctx = ossl_pkcs7_get0_ctx(p7);
+    libctx = ossl_pkcs7_ctx_get0_libctx(p7_ctx);
+    propq = ossl_pkcs7_ctx_get0_propq(p7_ctx);
+
+    if (p7->d.ptr == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 470, "PKCS7_dataDecode"),          ERR_set_error)((33), (122), nullptr);
+        return nullptr;
+    }
+
+    i = OBJ_obj2nid(p7->type);
+    p7->state = 0;
+
+    switch (i) {
+    case 22:
+        /*
+         * p7->d.sign->contents is a PKCS7 structure consisting of a contentType
+         * field and optional content.
+         * data_body is NULL if that structure has no (=detached) content
+         * or if the contentType is wrong (i.e., not "data").
+         */
+        if (p7->d.sign->contents == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 486, "PKCS7_dataDecode"),          ERR_set_error)((33), (122), nullptr);
+            goto err;
+        }
+        data_body = PKCS7_get_octet_string(p7->d.sign->contents);
+        if (!((OBJ_obj2nid((p7)->type) == 22) && PKCS7_ctrl(p7, 2, 0, nullptr)) && data_body == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 491, "PKCS7_dataDecode"),          ERR_set_error)((33), (155), nullptr);
+            goto err;
+        }
+        md_sk = p7->d.sign->md_algs;
+    case 24:
+        rsk = p7->d.signed_and_enveloped->recipientinfo;
+        md_sk = p7->d.signed_and_enveloped->md_algs;
+        /* data_body is NULL if the optional EncryptedContent is missing. */
+        data_body = p7->d.signed_and_enveloped->enc_data->enc_data;
+        enc_alg = p7->d.signed_and_enveloped->enc_data->algorithm;
+
+        OBJ_obj2txt(name, sizeof(name), enc_alg->algorithm, 0);
+
+        (void)ERR_set_mark();
+        evp_cipher = EVP_CIPHER_fetch(libctx, name, propq);
+        if (evp_cipher != nullptr)
+            cipher = evp_cipher;
+        else
+            cipher = EVP_get_cipherbyname(name);
+
+        if (cipher == nullptr) {
+            (void)ERR_clear_last_mark();
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 514, "PKCS7_dataDecode"),          ERR_set_error)((33), (111), nullptr);
+            goto err;
+        }
+        (void)ERR_pop_to_mark();
+    case 23:
+        rsk = p7->d.enveloped->recipientinfo;
+        enc_alg = p7->d.enveloped->enc_data->algorithm;
+        /* data_body is NULL if the optional EncryptedContent is missing. */
+        data_body = p7->d.enveloped->enc_data->enc_data;
+        OBJ_obj2txt(name, sizeof(name), enc_alg->algorithm, 0);
+
+        (void)ERR_set_mark();
+        evp_cipher = EVP_CIPHER_fetch(libctx, name, propq);
+        if (evp_cipher != nullptr)
+            cipher = evp_cipher;
+        else
+            cipher = EVP_get_cipherbyname(name);
+
+        if (cipher == nullptr) {
+            (void)ERR_clear_last_mark();
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 535, "PKCS7_dataDecode"),          ERR_set_error)((33), (111), nullptr);
+            goto err;
+        }
+        (void)ERR_pop_to_mark();
+    default:
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 541, "PKCS7_dataDecode"),          ERR_set_error)((33), (112), nullptr);
+        goto err;
+    }
+
+    /* Detached content must be supplied via in_bio instead. */
+    if (data_body == nullptr && in_bio == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 547, "PKCS7_dataDecode"),          ERR_set_error)((33), (122), nullptr);
+        goto err;
+    }
+
+    /* We will be checking the signature */
+    if (md_sk != nullptr) {
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_ALGOR_sk_type(md_sk)); i++) {
+            xa = ((X509_ALGOR *)OPENSSL_sk_value(ossl_check_const_X509_ALGOR_sk_type(md_sk), (i)));
+            if ((btmp = BIO_new(BIO_f_md())) == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 556, "PKCS7_dataDecode"),          ERR_set_error)((33), ((32          | (0x2 << 18L))), nullptr);
+                goto err;
+            }
+
+            OBJ_obj2txt(name, sizeof(name), xa->algorithm, 0);
+
+            (void)ERR_set_mark();
+            evp_md = EVP_MD_fetch(libctx, name, propq);
+            if (evp_md != nullptr)
+                md = evp_md;
+            else
+                md = EVP_get_digestbyname(name);
+
+            if (md == nullptr) {
+                (void)ERR_clear_last_mark();
+                (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 571, "PKCS7_dataDecode"),          ERR_set_error)((33), (109), nullptr);
+                goto err;
+            }
+            (void)ERR_pop_to_mark();
+
+            if (BIO_ctrl(btmp, 111, 0, (void *)(md)) <= 0) {
+                EVP_MD_free(evp_md);
+                (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 578, "PKCS7_dataDecode"),          ERR_set_error)((33), ((32          | (0x2 << 18L))), nullptr);
+                goto err;
+            }
+            EVP_MD_free(evp_md);
+            if (out == nullptr)
+                out = btmp;
+            else
+                BIO_push(out, btmp);
+            btmp = nullptr;
+        }
+    }
+
+    if (cipher != nullptr) {
+        if ((etmp = BIO_new(BIO_f_cipher())) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 592, "PKCS7_dataDecode"),          ERR_set_error)((33), ((32          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+
+        /*
+         * It was encrypted, we need to decrypt the secret key with the
+         * private key
+         */
+
+        /*
+         * Find the recipientInfo which matches the passed certificate (if
+         * any)
+         */
+
+        if (pcert) {
+            for (i = 0; i < OPENSSL_sk_num(ossl_check_const_PKCS7_RECIP_INFO_sk_type(rsk)); i++) {
+                ri = ((PKCS7_RECIP_INFO *)OPENSSL_sk_value(ossl_check_const_PKCS7_RECIP_INFO_sk_type(rsk), (i)));
+                if (!pkcs7_cmp_ri(ri, pcert))
+                    break;
+                ri = nullptr;
+            }
+            if (ri == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 614, "PKCS7_dataDecode"),          ERR_set_error)((33), (115), nullptr);
+                goto err;
+            }
+        }
+
+        /* If we haven't got a certificate try each ri in turn */
+        if (pcert == nullptr) {
+            /*
+             * Always attempt to decrypt all rinfo even after success as a
+             * defence against MMA timing attacks.
+             */
+            for (i = 0; i < OPENSSL_sk_num(ossl_check_const_PKCS7_RECIP_INFO_sk_type(rsk)); i++) {
+                ri = ((PKCS7_RECIP_INFO *)OPENSSL_sk_value(ossl_check_const_PKCS7_RECIP_INFO_sk_type(rsk), (i)));
+                ri->ctx = p7_ctx;
+                if (pkcs7_decrypt_rinfo(&ek, &eklen, ri, pkey,
+                        EVP_CIPHER_get_key_length(cipher))
+                    < 0)
+                    goto err;
+                ERR_clear_error();
+            }
+        } else {
+            ri->ctx = p7_ctx;
+            /* Only exit on fatal errors, not decrypt failure */
+            if (pkcs7_decrypt_rinfo(&ek, &eklen, ri, pkey, 0) < 0)
+                goto err;
+            ERR_clear_error();
+        }
+
+        evp_ctx = nullptr;
+        BIO_ctrl(etmp, 129, 0, (&evp_ctx));
+        if (EVP_CipherInit_ex(evp_ctx, cipher, nullptr, nullptr, nullptr, 0) <= 0)
+            goto err;
+        if (EVP_CIPHER_asn1_to_param(evp_ctx, enc_alg->parameter) <= 0)
+            goto err;
+        /* Generate random key as MMA defence */
+        len = EVP_CIPHER_CTX_get_key_length(evp_ctx);
+        if (len <= 0)
+            goto err;
+        tkeylen = (size_t)len;
+        tkey = (unsigned char*)CRYPTO_malloc(tkeylen, "pk7_doit.c", 654);
+        if (tkey == nullptr)
+            goto err;
+        if (EVP_CIPHER_CTX_rand_key(evp_ctx, tkey) <= 0)
+            goto err;
+        if (ek == nullptr) {
+            ek = tkey;
+            eklen = tkeylen;
+            tkey = nullptr;
+        }
+
+        if (eklen != EVP_CIPHER_CTX_get_key_length(evp_ctx)) {
+            /*
+             * Some S/MIME clients don't use the same key and effective key
+             * length. The key length is determined by the size of the
+             * decrypted RSA key.
+             */
+            if (EVP_CIPHER_CTX_set_key_length(evp_ctx, eklen) <= 0) {
+                /* Use random key as MMA defence */
+                CRYPTO_clear_free(ek, eklen, "pk7_doit.c", 673);
+                ek = tkey;
+                eklen = tkeylen;
+                tkey = nullptr;
+            }
+        }
+        /* Clear errors so we don't leak information useful in MMA */
+        ERR_clear_error();
+        if (EVP_CipherInit_ex(evp_ctx, nullptr, nullptr, ek, nullptr, 0) <= 0)
+            goto err;
+
+        CRYPTO_clear_free(ek, eklen, "pk7_doit.c", 684);
+        ek = nullptr;
+        CRYPTO_clear_free(tkey, tkeylen, "pk7_doit.c", 686);
+        tkey = nullptr;
+
+        if (out == nullptr)
+            out = etmp;
+        else
+            BIO_push(out, etmp);
+        etmp = nullptr;
+    }
+    if (in_bio != nullptr) {
+        bio = in_bio;
+    } else {
+        if (data_body->length > 0)
+            bio = BIO_new_mem_buf(data_body->data, data_body->length);
+        else {
+            bio = BIO_new(BIO_s_mem());
+            if (bio == nullptr)
+                goto err;
+            BIO_ctrl(bio, 130, 0, nullptr);
+        }
+        if (bio == nullptr)
+            goto err;
+    }
+    BIO_push(out, bio);
+    bio = nullptr;
+    EVP_CIPHER_free(evp_cipher);
+    return out;
+
+err:
+    EVP_CIPHER_free(evp_cipher);
+    CRYPTO_clear_free(ek, eklen, "pk7_doit.c", 716);
+    CRYPTO_clear_free(tkey, tkeylen, "pk7_doit.c", 717);
+    BIO_free_all(out);
+    BIO_free_all(btmp);
+    BIO_free_all(etmp);
+    BIO_free_all(bio);
+    return nullptr;
+}
+
+private BIO *PKCS7_find_digest(EVP_MD_CTX **pmd, BIO *bio, int nid)
+{
+    for (;;) {
+        bio = BIO_find_type(bio, (8 | 0x0200));
+        if (bio == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 730, "PKCS7_find_digest"),          ERR_set_error)((33), (108), nullptr);
+            return nullptr;
+        }
+        BIO_ctrl(bio, 120, 0, (pmd));
+        if (*pmd == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 735, "PKCS7_find_digest"),          ERR_set_error)((33), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return nullptr;
+        }
+        if (EVP_MD_get_type(EVP_MD_CTX_get0_md(*pmd)) == nid)
+            return bio;
+        bio = BIO_next(bio);
+    }
+    return nullptr;
+}
+
+private int do_pkcs7_signed_attrib(PKCS7_SIGNER_INFO *si, EVP_MD_CTX *mctx)
+{
+    unsigned char md_data[64];
+    unsigned int md_len;
+
+    /* Add signing time if not already present */
+    if (!PKCS7_get_signed_attribute(si, 52)) {
+        if (!PKCS7_add0_attrib_signing_time(si, nullptr)) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 753, "do_pkcs7_signed_attrib"),          ERR_set_error)((33), ((33          | (0x2 << 18L))), nullptr);
+            return 0;
+        }
+    }
+
+    /* Add digest */
+    if (!EVP_DigestFinal_ex(mctx, md_data, &md_len)) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 760, "do_pkcs7_signed_attrib"),          ERR_set_error)((33), ((6         | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    if (!PKCS7_add1_attrib_digest(si, md_data, md_len)) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 764, "do_pkcs7_signed_attrib"),          ERR_set_error)((33), ((33          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    /* Now sign the attributes */
+    if (!PKCS7_SIGNER_INFO_sign(si))
+        return 0;
+
+    return 1;
+}
+
+extern "C" int PKCS7_dataFinal(PKCS7 *p7, BIO *bio)
+{
+    int ret = 0;
+    int i, j;
+    BIO *btmp;
+    PKCS7_SIGNER_INFO *si;
+    EVP_MD_CTX *mdc, *ctx_tmp;
+    struct stack_st_X509_ATTRIBUTE *sk;
+    struct stack_st_PKCS7_SIGNER_INFO *si_sk = nullptr;
+    ASN1_OCTET_STRING *os = nullptr;
+    const PKCS7_CTX *p7_ctx;
+
+    if (p7 == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 788, "PKCS7_dataFinal"),          ERR_set_error)((33), (143), nullptr);
+        return 0;
+    }
+
+    p7_ctx = ossl_pkcs7_get0_ctx(p7);
+
+    if (p7->d.ptr == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 795, "PKCS7_dataFinal"),          ERR_set_error)((33), (122), nullptr);
+        return 0;
+    }
+
+    ctx_tmp = EVP_MD_CTX_new();
+    if (ctx_tmp == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 801, "PKCS7_dataFinal"),          ERR_set_error)((33), ((6         | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    i = OBJ_obj2nid(p7->type);
+    p7->state = 0;
+
+    switch (i) {
+    case 21:
+        os = p7->d.data;
+    case 24:
+        /* XXXXXXXXXXXXXXXX */
+        si_sk = p7->d.signed_and_enveloped->signer_info;
+        os = p7->d.signed_and_enveloped->enc_data->enc_data;
+        if (os == nullptr) {
+            os = ASN1_OCTET_STRING_new();
+            if (os == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 819, "PKCS7_dataFinal"),          ERR_set_error)((33), ((13          | (0x2 << 18L))), nullptr);
+                goto err;
+            }
+            p7->d.signed_and_enveloped->enc_data->enc_data = os;
+        }
+    case 23:
+        /* XXXXXXXXXXXXXXXX */
+        os = p7->d.enveloped->enc_data->enc_data;
+        if (os == nullptr) {
+            os = ASN1_OCTET_STRING_new();
+            if (os == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 831, "PKCS7_dataFinal"),          ERR_set_error)((33), ((13          | (0x2 << 18L))), nullptr);
+                goto err;
+            }
+            p7->d.enveloped->enc_data->enc_data = os;
+        }
+    case 22:
+        si_sk = p7->d.sign->signer_info;
+        if (p7->d.sign->contents == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 840, "PKCS7_dataFinal"),          ERR_set_error)((33), (122), nullptr);
+            goto err;
+        }
+        os = PKCS7_get_octet_string(p7->d.sign->contents);
+        /* If detached data then the content is excluded */
+        if ((OBJ_obj2nid((p7->d.sign->contents)->type) == 21) && p7->detached) {
+            ASN1_OCTET_STRING_free(os);
+            os = nullptr;
+            p7->d.sign->contents->d.data = nullptr;
+        }
+
+    case 25:
+        if (p7->d.digest->contents == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 854, "PKCS7_dataFinal"),          ERR_set_error)((33), (122), nullptr);
+            goto err;
+        }
+        os = PKCS7_get_octet_string(p7->d.digest->contents);
+        /* If detached data then the content is excluded */
+        if ((OBJ_obj2nid((p7->d.digest->contents)->type) == 21) && p7->detached) {
+            ASN1_OCTET_STRING_free(os);
+            os = nullptr;
+            p7->d.digest->contents->d.data = nullptr;
+        }
+
+    default:
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 867, "PKCS7_dataFinal"),          ERR_set_error)((33), (112), nullptr);
+        goto err;
+    }
+
+    if (si_sk != nullptr) {
+        for (i = 0; i < OPENSSL_sk_num(ossl_check_const_PKCS7_SIGNER_INFO_sk_type(si_sk)); i++) {
+            si = ((PKCS7_SIGNER_INFO *)OPENSSL_sk_value(ossl_check_const_PKCS7_SIGNER_INFO_sk_type(si_sk), (i)));
+            if (si->pkey == nullptr)
+                continue;
+
+            j = OBJ_obj2nid(si->digest_alg->algorithm);
+
+            btmp = bio;
+
+            btmp = PKCS7_find_digest(&mdc, btmp, j);
+
+            if (btmp == nullptr)
+                goto err;
+
+            /*
+             * We now have the EVP_MD_CTX, lets do the signing.
+             */
+            if (!EVP_MD_CTX_copy_ex(ctx_tmp, mdc))
+                goto err;
+
+            sk = si->auth_attr;
+
+            /*
+             * If there are attributes, we add the digest attribute and only
+             * sign the attributes
+             */
+            if (OPENSSL_sk_num(ossl_check_const_X509_ATTRIBUTE_sk_type(sk)) > 0) {
+                if (!do_pkcs7_signed_attrib(si, ctx_tmp))
+                    goto err;
+            } else {
+                unsigned char *abuf = nullptr;
+                unsigned int abuflen = EVP_PKEY_get_size(si->pkey);
+
+                if (abuflen == 0 || (abuf = (unsigned char*)CRYPTO_malloc(abuflen, "pk7_doit.c", 905)) == nullptr)
+                    goto err;
+
+                if (!EVP_SignFinal_ex(ctx_tmp, abuf, &abuflen, si->pkey,
+                        ossl_pkcs7_ctx_get0_libctx(p7_ctx),
+                        ossl_pkcs7_ctx_get0_propq(p7_ctx))) {
+                    CRYPTO_free(abuf, "pk7_doit.c", 911);
+                    (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 912, "PKCS7_dataFinal"),          ERR_set_error)((33), ((6         | (0x2 << 18L))), nullptr);
+                    goto err;
+                }
+                ASN1_STRING_set0(si->enc_digest, abuf, abuflen);
+            }
+        }
+    } else if (i == 25) {
+        unsigned char md_data[64];
+        unsigned int md_len;
+        if (!PKCS7_find_digest(&mdc, bio,
+                OBJ_obj2nid(p7->d.digest->md->algorithm)))
+            goto err;
+        if (!EVP_DigestFinal_ex(mdc, md_data, &md_len))
+            goto err;
+        if (!ASN1_OCTET_STRING_set(p7->d.digest->digest, md_data, md_len))
+            goto err;
+    }
+
+    if (!((OBJ_obj2nid((p7)->type) == 22) && PKCS7_ctrl(p7, 2, 0, nullptr))) {
+        /*
+         * NOTE(emilia): I think we only reach os == NULL here because detached
+         * digested data support is broken.
+         */
+        if (os == nullptr)
+            goto err;
+        if (!(os->flags & 0x010)) {
+            char *cont;
+            long contlen;
+            btmp = BIO_find_type(bio, (1 | 0x0400));
+            if (btmp == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 942, "PKCS7_dataFinal"),          ERR_set_error)((33), (107), nullptr);
+                goto err;
+            }
+            contlen = BIO_ctrl(btmp, 3, 0, (char *)(&cont));
+            /*
+             * Mark the BIO read only then we can use its copy of the data
+             * instead of making an extra copy.
+             */
+            BIO_set_flags(btmp, 0x200);
+            BIO_ctrl(btmp, 130, 0, nullptr);
+            ASN1_STRING_set0(os, (unsigned char *)cont, contlen);
+        }
+    }
+    ret = 1;
+err:
+    EVP_MD_CTX_free(ctx_tmp);
+    return ret;
+}
+
+extern "C" int PKCS7_SIGNER_INFO_sign(PKCS7_SIGNER_INFO *si)
+{
+    EVP_MD_CTX *mctx;
+    EVP_PKEY_CTX *pctx = nullptr;
+    unsigned char *abuf = nullptr;
+    int alen;
+    size_t siglen;
+    const EVP_MD *md = nullptr;
+    const PKCS7_CTX *ctx = si->ctx;
+
+    md = EVP_get_digestbyname(OBJ_nid2sn(OBJ_obj2nid(si->digest_alg->algorithm)));
+    if (md == nullptr)
+        return 0;
+
+    mctx = EVP_MD_CTX_new();
+    if (mctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 977, "PKCS7_SIGNER_INFO_sign"),          ERR_set_error)((33), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (EVP_DigestSignInit_ex(mctx, &pctx, EVP_MD_get0_name(md),
+            ossl_pkcs7_ctx_get0_libctx(ctx),
+            ossl_pkcs7_ctx_get0_propq(ctx), si->pkey,
+            nullptr)
+        <= 0)
+        goto err;
+
+    alen = ASN1_item_i2d((ASN1_VALUE *)si->auth_attr, &abuf,
+        (PKCS7_ATTR_SIGN_it()));
+    if (alen < 0 || abuf == nullptr)
+        goto err;
+    if (EVP_DigestSignUpdate(mctx, abuf, alen) <= 0)
+        goto err;
+    CRYPTO_free(abuf, "pk7_doit.c", 994);
+    abuf = nullptr;
+    if (EVP_DigestSignFinal(mctx, nullptr, &siglen) <= 0)
+        goto err;
+    abuf = (unsigned char*)CRYPTO_malloc(siglen, "pk7_doit.c", 998);
+    if (abuf == nullptr)
+        goto err;
+    if (EVP_DigestSignFinal(mctx, abuf, &siglen) <= 0)
+        goto err;
+
+    EVP_MD_CTX_free(mctx);
+
+    ASN1_STRING_set0(si->enc_digest, abuf, siglen);
+
+    return 1;
+
+err:
+    CRYPTO_free(abuf, "pk7_doit.c", 1011);
+    EVP_MD_CTX_free(mctx);
+    return 0;
+}
+
+/* This partly overlaps with PKCS7_verify(). It does not support flags. */
+extern "C" int PKCS7_dataVerify(X509_STORE *cert_store, X509_STORE_CTX *ctx, BIO *bio,
+               PKCS7 *p7, PKCS7_SIGNER_INFO *si)
+{
+    PKCS7_ISSUER_AND_SERIAL *ias;
+    int ret = 0, i;
+    struct stack_st_X509 *untrusted;
+    struct stack_st_X509_CRL *crls;
+    X509 *signer;
+
+    if (p7 == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1027, "PKCS7_dataVerify"),          ERR_set_error)((33), (143), nullptr);
+        return 0;
+    }
+
+    if (p7->d.ptr == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1032, "PKCS7_dataVerify"),          ERR_set_error)((33), (122), nullptr);
+        return 0;
+    }
+
+    if ((OBJ_obj2nid((p7)->type) == 22)) {
+        untrusted = p7->d.sign->cert;
+        crls = p7->d.sign->crl;
+    } else if ((OBJ_obj2nid((p7)->type) == 24)) {
+        untrusted = p7->d.signed_and_enveloped->cert;
+        crls = p7->d.signed_and_enveloped->crl;
+    } else {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1043, "PKCS7_dataVerify"),          ERR_set_error)((33), (114), nullptr);
+        goto err;
+    }
+    X509_STORE_CTX_set0_crls(ctx, crls);
+
+    /* XXXXXXXXXXXXXXXXXXXXXXX */
+    ias = si->issuer_and_serial;
+
+    signer = X509_find_by_issuer_and_serial(untrusted, ias->issuer, ias->serial);
+
+    /* Were we able to find the signer certificate in passed to us? */
+    if (signer == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1055, "PKCS7_dataVerify"),          ERR_set_error)((33), (106), nullptr);
+        goto err;
+    }
+
+    /* Lets verify */
+    if (!X509_STORE_CTX_init(ctx, cert_store, signer, untrusted)) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1061, "PKCS7_dataVerify"),          ERR_set_error)((33), ((11          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    X509_STORE_CTX_set_purpose(ctx, 4);
+    i = X509_verify_cert(ctx);
+    if (i <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1067, "PKCS7_dataVerify"),          ERR_set_error)((33), ((11          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    return PKCS7_signatureVerify(bio, p7, si, signer);
+err:
+    return ret;
+}
+
+extern "C" int PKCS7_signatureVerify(BIO *bio, PKCS7 *p7, PKCS7_SIGNER_INFO *si,
+               X509 *signer)
+{
+    ASN1_OCTET_STRING *os;
+    EVP_MD_CTX *mdc_tmp, *mdc;
+    const EVP_MD *md;
+    EVP_MD *fetched_md = nullptr;
+    int ret = 0, i;
+    int md_type;
+    struct stack_st_X509_ATTRIBUTE *sk;
+    BIO *btmp;
+    EVP_PKEY *pkey;
+    unsigned char *abuf = nullptr;
+    const PKCS7_CTX *ctx = ossl_pkcs7_get0_ctx(p7);
+    OSSL_LIB_CTX *libctx = ossl_pkcs7_ctx_get0_libctx(ctx);
+    const char *propq = ossl_pkcs7_ctx_get0_propq(ctx);
+
+    mdc_tmp = EVP_MD_CTX_new();
+    if (mdc_tmp == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1095, "PKCS7_signatureVerify"),          ERR_set_error)((33), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (!(OBJ_obj2nid((p7)->type) == 22) && !(OBJ_obj2nid((p7)->type) == 24)) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1100, "PKCS7_signatureVerify"),          ERR_set_error)((33), (114), nullptr);
+        goto err;
+    }
+
+    md_type = OBJ_obj2nid(si->digest_alg->algorithm);
+
+    btmp = bio;
+    for (;;) {
+        if ((btmp == nullptr) || ((btmp = BIO_find_type(btmp, (8 | 0x0200))) == nullptr)) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1109, "PKCS7_signatureVerify"),          ERR_set_error)((33), (108), nullptr);
+            goto err;
+        }
+        BIO_ctrl(btmp, 120, 0, (&mdc));
+        if (mdc == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1114, "PKCS7_signatureVerify"),          ERR_set_error)((33), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            goto err;
+        }
+        if (EVP_MD_get_type(EVP_MD_CTX_get0_md(mdc)) == md_type)
+            break;
+        /*
+         * Workaround for some broken clients that put the signature OID
+         * instead of the digest OID in digest_alg->algorithm
+         */
+        if (EVP_MD_get_pkey_type(EVP_MD_CTX_get0_md(mdc)) == md_type)
+            break;
+        btmp = BIO_next(btmp);
+    }
+
+    /*
+     * mdc is the digest ctx that we want, unless there are attributes, in
+     * which case the digest is the signed attributes
+     */
+    if (!EVP_MD_CTX_copy_ex(mdc_tmp, mdc))
+        goto err;
+
+    sk = si->auth_attr;
+    if ((sk != nullptr) && (OPENSSL_sk_num(ossl_check_const_X509_ATTRIBUTE_sk_type(sk)) != 0)) {
+        unsigned char md_dat[64];
+        unsigned int md_len;
+        int alen;
+        ASN1_OCTET_STRING *message_digest;
+
+        if (!EVP_DigestFinal_ex(mdc_tmp, md_dat, &md_len))
+            goto err;
+        message_digest = PKCS7_digest_from_attributes(sk);
+        if (!message_digest) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1146, "PKCS7_signatureVerify"),          ERR_set_error)((33), (108), nullptr);
+            goto err;
+        }
+        if ((message_digest->length != (int)md_len) || (memcmp(message_digest->data, md_dat, md_len))) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1150, "PKCS7_signatureVerify"),          ERR_set_error)((33), (101), nullptr);
+            ret = -1;
+            goto err;
+        }
+
+        (void)ERR_set_mark();
+        fetched_md = EVP_MD_fetch(libctx, OBJ_nid2sn(md_type), propq);
+
+        if (fetched_md != nullptr)
+            md = fetched_md;
+        else
+            md = EVP_get_digestbyname(OBJ_nid2sn(md_type));
+
+        if (md == nullptr || !EVP_DigestInit_ex(mdc_tmp, md, nullptr)) {
+            (void)ERR_clear_last_mark();
+            goto err;
+        }
+        (void)ERR_pop_to_mark();
+
+        alen = ASN1_item_i2d((ASN1_VALUE *)sk, &abuf,
+            (PKCS7_ATTR_VERIFY_it()));
+        if (alen <= 0 || abuf == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1172, "PKCS7_signatureVerify"),          ERR_set_error)((33), ((13          | (0x2 << 18L))), nullptr);
+            ret = -1;
+            goto err;
+        }
+        if (!EVP_DigestUpdate(mdc_tmp, abuf, alen))
+            goto err;
+    }
+
+    os = si->enc_digest;
+    pkey = X509_get0_pubkey(signer);
+    if (pkey == nullptr) {
+        ret = -1;
+        goto err;
+    }
+
+    i = EVP_VerifyFinal_ex(mdc_tmp, os->data, os->length, pkey, libctx, propq);
+    if (i <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("pk7_doit.c", 1189, "PKCS7_signatureVerify"),          ERR_set_error)((33), (105), nullptr);
+        ret = -1;
+        goto err;
+    }
+    ret = 1;
+err:
+    CRYPTO_free(abuf, "pk7_doit.c", 1195);
+    EVP_MD_CTX_free(mdc_tmp);
+    EVP_MD_free(fetched_md);
+    return ret;
+}
+
+extern "C" PKCS7_ISSUER_AND_SERIAL *PKCS7_get_issuer_and_serial(PKCS7 *p7, int idx)
+{
+    struct stack_st_PKCS7_RECIP_INFO *rsk;
+    PKCS7_RECIP_INFO *ri;
+    int i;
+
+    i = OBJ_obj2nid(p7->type);
+    if (i != 24)
+        return nullptr;
+    if (p7->d.signed_and_enveloped == nullptr)
+        return nullptr;
+    rsk = p7->d.signed_and_enveloped->recipientinfo;
+    if (rsk == nullptr)
+        return nullptr;
+    if (idx < 0 || OPENSSL_sk_num(ossl_check_const_PKCS7_RECIP_INFO_sk_type(rsk)) <= idx)
+        return nullptr;
+    ri = ((PKCS7_RECIP_INFO *)OPENSSL_sk_value(ossl_check_const_PKCS7_RECIP_INFO_sk_type(rsk), (idx)));
+    return ri->issuer_and_serial;
+}
+
+extern "C" ASN1_TYPE *PKCS7_get_signed_attribute(const PKCS7_SIGNER_INFO *si, int nid)
+{
+    return get_attribute(si->auth_attr, nid);
+}
+
+extern "C" ASN1_TYPE *PKCS7_get_attribute(const PKCS7_SIGNER_INFO *si, int nid)
+{
+    return get_attribute(si->unauth_attr, nid);
+}
+
+private ASN1_TYPE *get_attribute(const struct stack_st_X509_ATTRIBUTE *sk, int nid)
+{
+    int idx = X509at_get_attr_by_NID(sk, nid, -1);
+
+    if (idx < 0)
+        return nullptr;
+    return X509_ATTRIBUTE_get0_type(X509at_get_attr(sk, idx), 0);
+}
+
+extern "C" ASN1_OCTET_STRING *PKCS7_digest_from_attributes(struct stack_st_X509_ATTRIBUTE *sk)
+{
+    ASN1_TYPE *astype;
+    if ((astype = get_attribute(sk, 51)) == nullptr)
+        return nullptr;
+    if (astype->type != 4)
+        return nullptr;
+    return astype->value.octet_string;
+}
+
+extern "C" int PKCS7_set_signed_attributes(PKCS7_SIGNER_INFO *p7si,
+               struct stack_st_X509_ATTRIBUTE *sk)
+{
+    OPENSSL_sk_pop_free(ossl_check_X509_ATTRIBUTE_sk_type(p7si->auth_attr),ossl_check_X509_ATTRIBUTE_freefunc_type(X509_ATTRIBUTE_free));
+    p7si->auth_attr = ((struct stack_st_X509_ATTRIBUTE *)OPENSSL_sk_deep_copy(ossl_check_const_X509_ATTRIBUTE_sk_type(sk), ossl_check_X509_ATTRIBUTE_copyfunc_type(X509_ATTRIBUTE_dup), ossl_check_X509_ATTRIBUTE_freefunc_type(X509_ATTRIBUTE_free)));
+    if (p7si->auth_attr == nullptr)
+        return 0;
+    return 1;
+}
+
+extern "C" int PKCS7_set_attributes(PKCS7_SIGNER_INFO *p7si,
+               struct stack_st_X509_ATTRIBUTE *sk)
+{
+    OPENSSL_sk_pop_free(ossl_check_X509_ATTRIBUTE_sk_type(p7si->unauth_attr),ossl_check_X509_ATTRIBUTE_freefunc_type(X509_ATTRIBUTE_free));
+    p7si->unauth_attr = ((struct stack_st_X509_ATTRIBUTE *)OPENSSL_sk_deep_copy(ossl_check_const_X509_ATTRIBUTE_sk_type(sk), ossl_check_X509_ATTRIBUTE_copyfunc_type(X509_ATTRIBUTE_dup), ossl_check_X509_ATTRIBUTE_freefunc_type(X509_ATTRIBUTE_free)));
+    if (p7si->unauth_attr == nullptr)
+        return 0;
+    return 1;
+}
+
+extern "C" int PKCS7_add_signed_attribute(PKCS7_SIGNER_INFO *p7si, int nid, int atrtype,
+               void *value) { return add_attribute(&(p7si->auth_attr), nid, atrtype, value); }
+
+extern "C" int PKCS7_add_attribute(PKCS7_SIGNER_INFO *p7si, int nid, int atrtype,
+               void *value) { return add_attribute(&(p7si->unauth_attr), nid, atrtype, value); }
+
+private int add_attribute(struct stack_st_X509_ATTRIBUTE **sk, int nid, int atrtype,
+    void *value)
+{
+    X509_ATTRIBUTE *attr = nullptr;
+    int i, n;
+
+    if (*sk == nullptr) {
+        if ((*sk = ((struct stack_st_X509_ATTRIBUTE *)OPENSSL_sk_new_null())) == nullptr)
+            return 0;
+    }
+    n = OPENSSL_sk_num(ossl_check_const_X509_ATTRIBUTE_sk_type(*sk));
+    for (i = 0; i < n; i++) {
+        attr = ((X509_ATTRIBUTE *)OPENSSL_sk_value(ossl_check_const_X509_ATTRIBUTE_sk_type(*sk), (i)));
+        if (OBJ_obj2nid(X509_ATTRIBUTE_get0_object(attr)) == nid)
+            goto end;
+    }
+    if (!OPENSSL_sk_push(ossl_check_X509_ATTRIBUTE_sk_type(*sk), ossl_check_X509_ATTRIBUTE_type(nullptr)))
+        return 0;
+
+end:
+    attr = X509_ATTRIBUTE_create(nid, atrtype, value);
+    if (attr == nullptr) {
+        if (i == n)
+            ((X509_ATTRIBUTE *)OPENSSL_sk_pop(ossl_check_X509_ATTRIBUTE_sk_type(*sk)));
+        return 0;
+    }
+    X509_ATTRIBUTE_free(((X509_ATTRIBUTE *)OPENSSL_sk_value(ossl_check_const_X509_ATTRIBUTE_sk_type(*sk), (i))));
+    (void)((X509_ATTRIBUTE *)OPENSSL_sk_set(ossl_check_X509_ATTRIBUTE_sk_type(*sk), (i), ossl_check_X509_ATTRIBUTE_type(attr)));
+    return 1;
+}

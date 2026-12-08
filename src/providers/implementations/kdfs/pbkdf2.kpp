@@ -1,0 +1,408 @@
+/*
+ * Copyright 2019-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Available in pbkdfe_fips.c, and compiled with different values depending
+ * on we're in the FIPS module or not.
+ */
+extern const int ossl_kdf_pbkdf2_default_checks;
+
+/*
+ * Copyright 2018-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * HMAC low level APIs are deprecated for public use, but still ok for internal
+ * use.
+ */
+
+/* Constants specified in SP800-132 */
+private const auto KDF_PBKDF2_MIN_KEY_LEN_BITS = 112;
+private const auto KDF_PBKDF2_MAX_KEY_LEN_DIGEST_RATIO = 0xFFFFFFFF;
+private const auto KDF_PBKDF2_MIN_ITERATIONS = 1000;
+private const auto KDF_PBKDF2_MIN_SALT_LEN = (128 / 8);
+
+private typedef struct {
+    void *provctx;
+    unsigned char *pass;
+    size_t pass_len;
+    unsigned char *salt;
+    size_t salt_len;
+    uint64_t iter;
+    PROV_DIGEST digest;
+    int lower_bound_checks;
+} KDF_PBKDF2;
+
+private void *kdf_pbkdf2_new_no_init(void *provctx)
+{
+    KDF_PBKDF2 *ctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    ctx = (KDF_PBKDF2*)CRYPTO_zalloc(sizeof(*ctx), "pbkdf2.c", 76);
+    if (ctx == nullptr)
+        return nullptr;
+    ctx->provctx = provctx;
+    return ctx;
+}
+
+private void *kdf_pbkdf2_new(void *provctx)
+{
+    KDF_PBKDF2 *ctx = (KDF_PBKDF2*)kdf_pbkdf2_new_no_init(provctx);
+
+    if (ctx != nullptr)
+        kdf_pbkdf2_init(ctx);
+    return ctx;
+}
+
+private void kdf_pbkdf2_cleanup(KDF_PBKDF2 *ctx)
+{
+    ossl_prov_digest_reset(&ctx->digest);
+    CRYPTO_free(ctx->salt, "pbkdf2.c", 99);
+    CRYPTO_clear_free(ctx->pass, ctx->pass_len, "pbkdf2.c", 101);
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+private void kdf_pbkdf2_free(void *vctx)
+{
+    KDF_PBKDF2 *ctx = (KDF_PBKDF2 *)vctx;
+
+    if (ctx != nullptr) {
+        kdf_pbkdf2_cleanup(ctx);
+        CRYPTO_free(ctx, "pbkdf2.c", 111);
+    }
+}
+
+private void kdf_pbkdf2_reset(void *vctx)
+{
+    KDF_PBKDF2 *ctx = (KDF_PBKDF2 *)vctx;
+    void *provctx = ctx->provctx;
+
+    kdf_pbkdf2_cleanup(ctx);
+    ctx->provctx = provctx;
+    kdf_pbkdf2_init(ctx);
+}
+
+private void *kdf_pbkdf2_dup(void *vctx)
+{
+    const KDF_PBKDF2 *src = (const KDF_PBKDF2 *)vctx;
+    KDF_PBKDF2 *dest;
+
+    /* We need a new PBKDF2 object but uninitialised since we're filling it */
+    dest = (KDF_PBKDF2*)kdf_pbkdf2_new_no_init(src->provctx);
+    if (dest != nullptr) {
+        if (!ossl_prov_memdup(src->salt, src->salt_len,
+                &dest->salt, &dest->salt_len)
+            || !ossl_prov_memdup(src->pass, src->pass_len,
+                &dest->pass, &dest->pass_len)
+            || !ossl_prov_digest_copy(&dest->digest, &src->digest))
+            goto err;
+        dest->iter = src->iter;
+        dest->lower_bound_checks = src->lower_bound_checks;
+    }
+    return dest;
+
+err:
+    kdf_pbkdf2_free(dest);
+    return nullptr;
+}
+
+private void kdf_pbkdf2_init(KDF_PBKDF2 *ctx)
+{
+    OSSL_PARAM params[2] = { { nullptr, 0, nullptr, 0, 0 }, { nullptr, 0, nullptr, 0, 0 } };
+    OSSL_LIB_CTX *provctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(ctx->provctx));
+
+    params[0] = OSSL_PARAM_construct_utf8_string("digest",
+        (char*)"SHA1", 0);
+    if (!ossl_prov_digest_load_from_params(&ctx->digest, params, provctx))
+        /* This is an error, but there is no way to indicate such directly */
+        ossl_prov_digest_reset(&ctx->digest);
+    ctx->iter = 2048;
+    ctx->lower_bound_checks = ossl_kdf_pbkdf2_default_checks;
+}
+
+private int pbkdf2_set_membuf(unsigned char **buffer, size_t *buflen,
+    const OSSL_PARAM *p)
+{
+    CRYPTO_clear_free(*buffer, *buflen, "pbkdf2.c", 167);
+    *buffer = nullptr;
+    *buflen = 0;
+
+    if (p->data_size == 0) {
+        if ((*buffer = (unsigned char*)CRYPTO_malloc(1, "pbkdf2.c", 172)) == nullptr)
+            return 0;
+    } else if (p->data != nullptr) {
+        if (!OSSL_PARAM_get_octet_string(p, (void **)buffer, 0, buflen))
+            return 0;
+    }
+    return 1;
+}
+
+private int pbkdf2_lower_bound_check_passed(int saltlen, uint64_t iter,
+    size_t keylen, int *error,
+    const char **desc)
+{
+    if ((keylen * 8) < KDF_PBKDF2_MIN_KEY_LEN_BITS) {
+        *error = 171;
+        if (desc != nullptr)
+            *desc = "Key size";
+        return 0;
+    }
+    if (saltlen < KDF_PBKDF2_MIN_SALT_LEN) {
+        *error = 112;
+        if (desc != nullptr)
+            *desc = "Salt size";
+        return 0;
+    }
+    if (iter < KDF_PBKDF2_MIN_ITERATIONS) {
+        *error = 123;
+        if (desc != nullptr)
+            *desc = "Iteration count";
+        return 0;
+    }
+
+    return 1;
+}
+
+private int kdf_pbkdf2_derive(void *vctx, unsigned char *key, size_t keylen,
+    const OSSL_PARAM *params)
+{
+    KDF_PBKDF2 *ctx = (KDF_PBKDF2 *)vctx;
+    const EVP_MD *md;
+
+    if (!ossl_prov_is_running() || !kdf_pbkdf2_set_ctx_params(ctx, params))
+        return 0;
+
+    if (ctx->pass == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pbkdf2.c", 238, "kdf_pbkdf2_derive"),          ERR_set_error)((57), (130), nullptr);
+        return 0;
+    }
+
+    if (ctx->salt == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pbkdf2.c", 243, "kdf_pbkdf2_derive"),          ERR_set_error)((57), (131), nullptr);
+        return 0;
+    }
+
+    md = ossl_prov_digest_md(&ctx->digest);
+    return pbkdf2_derive(ctx, (char *)ctx->pass, ctx->pass_len,
+        ctx->salt, ctx->salt_len, ctx->iter,
+        md, key, keylen, ctx->lower_bound_checks);
+}
+
+private int kdf_pbkdf2_set_ctx_params(void *vctx, const OSSL_PARAM *params)
+{
+    const OSSL_PARAM *p;
+    KDF_PBKDF2 *ctx = (KDF_PBKDF2*)vctx;
+    OSSL_LIB_CTX *provctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(ctx->provctx));
+    int pkcs5;
+    uint64_t iter, min_iter;
+    const EVP_MD *md;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if (OSSL_PARAM_locate_const(params, "digest") != nullptr) {
+        if (!ossl_prov_digest_load_from_params(&ctx->digest, params, provctx))
+            return 0;
+        md = ossl_prov_digest_md(&ctx->digest);
+        if (EVP_MD_xof(md)) {
+            (ERR_new(),                                                           ERR_set_debug("pbkdf2.c", 270, "kdf_pbkdf2_set_ctx_params"),          ERR_set_error)((57), (183), nullptr);
+            return 0;
+        }
+    }
+
+    if ((p = OSSL_PARAM_locate_const(params, "pkcs5")) != nullptr) {
+        if (!OSSL_PARAM_get_int(p, &pkcs5))
+            return 0;
+        ctx->lower_bound_checks = pkcs5 == 0;
+    }
+
+    if ((p = OSSL_PARAM_locate_const(params, "pass")) != nullptr)
+        if (!pbkdf2_set_membuf(&ctx->pass, &ctx->pass_len, p))
+            return 0;
+
+    if ((p = OSSL_PARAM_locate_const(params, "salt")) != nullptr) {
+        if (ctx->lower_bound_checks != 0
+            && p->data_size < KDF_PBKDF2_MIN_SALT_LEN) {
+            (ERR_new(),                                                           ERR_set_debug("pbkdf2.c", 293, "kdf_pbkdf2_set_ctx_params"),          ERR_set_error)((57), (112), nullptr);
+            return 0;
+        }
+        if (!pbkdf2_set_membuf(&ctx->salt, &ctx->salt_len, p))
+            return 0;
+    }
+
+    if ((p = OSSL_PARAM_locate_const(params, "iter")) != nullptr) {
+        if (!OSSL_PARAM_get_uint64(p, &iter))
+            return 0;
+        min_iter = ctx->lower_bound_checks != 0 ? KDF_PBKDF2_MIN_ITERATIONS : 1;
+        if (iter < min_iter) {
+            (ERR_new(),                                                           ERR_set_debug("pbkdf2.c", 305, "kdf_pbkdf2_set_ctx_params"),          ERR_set_error)((57), (123), nullptr);
+            return 0;
+        }
+        ctx->iter = iter;
+    }
+    return 1;
+}
+
+private const OSSL_PARAM *kdf_pbkdf2_settable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *p_ctx)
+{
+    static const OSSL_PARAM known_settable_ctx_params[] = {
+        { (("properties")), (4), ((nullptr)), (0), ((size_t)-1) },
+        { (("digest")), (4), ((nullptr)), (0), ((size_t)-1) },
+        { (("pass")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { (("salt")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { (("iter")), (2), ((nullptr)), (sizeof(uint64_t)), ((size_t)-1) },
+        { (("pkcs5")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+    return known_settable_ctx_params;
+}
+
+private int kdf_pbkdf2_get_ctx_params([[maybe_unused]] void *vctx, OSSL_PARAM *params)
+{
+    OSSL_PARAM *p;
+
+    if ((p = OSSL_PARAM_locate(params, "size")) != nullptr)
+        if (!OSSL_PARAM_set_size_t(p, SIZE_MAX))
+            return 0;
+
+    if (!1)
+        return 0;
+    return 1;
+}
+
+private const OSSL_PARAM *kdf_pbkdf2_gettable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *p_ctx)
+{
+    static const OSSL_PARAM known_gettable_ctx_params[] = {
+        { (("size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+
+            { nullptr, 0, nullptr, 0, 0 }
+    };
+    return known_gettable_ctx_params;
+}
+
+extern "C" const OSSL_DISPATCH ossl_kdf_pbkdf2_functions[] = {
+    { 1, (void (*)(void))kdf_pbkdf2_new },
+    { 2, (void (*)(void))kdf_pbkdf2_dup },
+    { 3, (void (*)(void))kdf_pbkdf2_free },
+    { 4, (void (*)(void))kdf_pbkdf2_reset },
+    { 5, (void (*)(void))kdf_pbkdf2_derive },
+    { 8,
+        (void (*)(void))kdf_pbkdf2_settable_ctx_params },
+    { 11, (void (*)(void))kdf_pbkdf2_set_ctx_params },
+    { 7,
+        (void (*)(void))kdf_pbkdf2_gettable_ctx_params },
+    { 10, (void (*)(void))kdf_pbkdf2_get_ctx_params },
+    { 0, nullptr }
+           };
+
+/*
+ * This is an implementation of PKCS#5 v2.0 password based encryption key
+ * derivation function PBKDF2. SHA1 version verified against test vectors
+ * posted by Peter Gutmann to the PKCS-TNG mailing list.
+ *
+ * The constraints specified by SP800-132 have been added i.e.
+ *  - Check the range of the key length.
+ *  - Minimum iteration count of 1000.
+ *  - Randomly-generated portion of the salt shall be at least 128 bits.
+ */
+private int pbkdf2_derive([[maybe_unused]] KDF_PBKDF2 *ctx, const char *pass, size_t passlen,
+    const unsigned char *salt, int saltlen, uint64_t iter,
+    const EVP_MD *digest, unsigned char *key,
+    size_t keylen, int lower_bound_checks)
+{
+    int ret = 0;
+    unsigned char digtmp[64], *p, itmp[4];
+    int cplen, k, tkeylen, mdlen;
+    uint64_t j;
+    unsigned long i = 1;
+    HMAC_CTX *hctx_tpl = nullptr, *hctx = nullptr;
+
+    mdlen = EVP_MD_get_size(digest);
+    if (mdlen <= 0)
+        return 0;
+
+    /*
+     * This check should always be done because keylen / mdlen >= (2^32 - 1)
+     * results in an overflow of the loop counter 'i'.
+     */
+    if ((keylen / mdlen) >= KDF_PBKDF2_MAX_KEY_LEN_DIGEST_RATIO) {
+        (ERR_new(),                                                           ERR_set_debug("pbkdf2.c", 398, "pbkdf2_derive"),          ERR_set_error)((57), (105), nullptr);
+        return 0;
+    }
+
+    if (lower_bound_checks) {
+        int error = 0;
+        int passed = pbkdf2_lower_bound_check_passed(saltlen, iter, keylen,
+            &error, nullptr);
+
+        if (!passed) {
+            (ERR_new(),                                                           ERR_set_debug("pbkdf2.c", 412, "pbkdf2_derive"),          ERR_set_error)((57), (error), nullptr);
+            return 0;
+        }
+    }
+
+    hctx_tpl = HMAC_CTX_new();
+    if (hctx_tpl == nullptr)
+        return 0;
+    p = key;
+    tkeylen = keylen;
+    if (!HMAC_Init_ex(hctx_tpl, pass, passlen, digest, nullptr))
+        goto err;
+    hctx = HMAC_CTX_new();
+    if (hctx == nullptr)
+        goto err;
+    while (tkeylen) {
+        if (tkeylen > mdlen)
+            cplen = mdlen;
+        else
+            cplen = tkeylen;
+        /*
+         * We are unlikely to ever use more than 256 blocks (5120 bits!) but
+         * just in case...
+         */
+        itmp[0] = (unsigned char)((i >> 24) & 0xff);
+        itmp[1] = (unsigned char)((i >> 16) & 0xff);
+        itmp[2] = (unsigned char)((i >> 8) & 0xff);
+        itmp[3] = (unsigned char)(i & 0xff);
+        if (!HMAC_CTX_copy(hctx, hctx_tpl))
+            goto err;
+        if (!HMAC_Update(hctx, salt, saltlen)
+            || !HMAC_Update(hctx, itmp, 4)
+            || !HMAC_Final(hctx, digtmp, nullptr))
+            goto err;
+        memcpy(p, digtmp, cplen);
+        for (j = 1; j < iter; j++) {
+            if (!HMAC_CTX_copy(hctx, hctx_tpl))
+                goto err;
+            if (!HMAC_Update(hctx, digtmp, mdlen)
+                || !HMAC_Final(hctx, digtmp, nullptr))
+                goto err;
+            for (k = 0; k < cplen; k++)
+                p[k] ^= digtmp[k];
+        }
+        tkeylen -= cplen;
+        i++;
+        p += cplen;
+    }
+    ret = 1;
+
+err:
+    HMAC_CTX_free(hctx);
+    HMAC_CTX_free(hctx_tpl);
+    return ret;
+}

@@ -1,0 +1,554 @@
+/*
+ * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const ASN1_TEMPLATE X509_REVOKED_seq_tt[] = {
+    { ((0x1 << 12)), (0), offsetof(X509_REVOKED, serialNumber), "serialNumber", (ASN1_INTEGER_it) },
+    { (0), (0), offsetof(X509_REVOKED, revocationDate), "revocationDate", (ASN1_TIME_it) },
+    { ((0x2 << 1) | (0x1)), (0), offsetof(X509_REVOKED, extensions), "extensions", (X509_EXTENSION_it) }
+} ; extern "C" const ASN1_ITEM *X509_REVOKED_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, X509_REVOKED_seq_tt, sizeof(X509_REVOKED_seq_tt) / sizeof(ASN1_TEMPLATE), nullptr, sizeof(X509_REVOKED), "X509_REVOKED" } ; return &local_it; }
+
+private X509_CRL_METHOD int_crl_meth = {
+    0,
+    nullptr, nullptr,
+    def_crl_lookup,
+    def_crl_verify
+};
+
+private const X509_CRL_METHOD *default_crl_method = &int_crl_meth;
+
+/*
+ * The X509_CRL_INFO structure needs a bit of customisation. Since we cache
+ * the original encoding the signature won't be affected by reordering of the
+ * revoked field.
+ */
+private int crl_inf_cb(int operation, ASN1_VALUE **pval, [[maybe_unused]] const ASN1_ITEM *it,
+    [[maybe_unused]] void *exarg)
+{
+    X509_CRL_INFO *a = (X509_CRL_INFO *)*pval;
+
+    if (!a || !a->revoked)
+        return 1;
+    switch (operation) {
+        /*
+         * Just set cmp function here. We don't sort because that would
+         * affect the output of X509_CRL_print().
+         */
+    case 5:
+        (void)((sk_X509_REVOKED_compfunc)OPENSSL_sk_set_cmp_func(ossl_check_X509_REVOKED_sk_type(a->revoked), ossl_check_X509_REVOKED_compfunc_type(X509_REVOKED_cmp)));
+    }
+    return 1;
+}
+
+private const ASN1_AUX X509_CRL_INFO_aux = { nullptr, 2, 0, 0, crl_inf_cb, (int)(offsetof(X509_CRL_INFO, enc)), nullptr }; private const ASN1_TEMPLATE X509_CRL_INFO_seq_tt[] = {
+    { ((0x1)), (0), offsetof(X509_CRL_INFO, version), "version", (ASN1_INTEGER_it) },
+    { ((0x1 << 12)), (0), offsetof(X509_CRL_INFO, sig_alg), "sig_alg", (X509_ALGOR_it) },
+    { (0), (0), offsetof(X509_CRL_INFO, issuer), "issuer", (X509_NAME_it) },
+    { (0), (0), offsetof(X509_CRL_INFO, lastUpdate), "lastUpdate", (ASN1_TIME_it) },
+    { ((0x1)), (0), offsetof(X509_CRL_INFO, nextUpdate), "nextUpdate", (ASN1_TIME_it) },
+    { ((0x2 << 1) | (0x1)), (0), offsetof(X509_CRL_INFO, revoked), "revoked", (X509_REVOKED_it) },
+    { (((0x2 << 3) | (0x2 << 6)) | ((0x2 << 1) | (0x1))), (0), offsetof(X509_CRL_INFO, extensions), "extensions", (X509_EXTENSION_it) }
+} ; extern "C" const ASN1_ITEM *X509_CRL_INFO_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, X509_CRL_INFO_seq_tt, sizeof(X509_CRL_INFO_seq_tt) / sizeof(ASN1_TEMPLATE), &X509_CRL_INFO_aux, sizeof(X509_CRL_INFO), "X509_CRL_INFO" } ; return &local_it; }
+
+/*
+ * Set CRL entry issuer according to CRL certificate issuer extension. Check
+ * for unhandled critical CRL entry extensions.
+ */
+
+private int crl_set_issuers(X509_CRL *crl)
+{
+    int i, j;
+    GENERAL_NAMES *gens, *gtmp;
+    struct stack_st_X509_REVOKED *revoked;
+
+    revoked = X509_CRL_get_REVOKED(crl);
+
+    gens = nullptr;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_REVOKED_sk_type(revoked)); i++) {
+        X509_REVOKED *rev = ((X509_REVOKED *)OPENSSL_sk_value(ossl_check_const_X509_REVOKED_sk_type(revoked), (i)));
+        struct stack_st_X509_EXTENSION *exts;
+        ASN1_ENUMERATED *reason;
+        X509_EXTENSION *ext;
+
+        gtmp = (GENERAL_NAMES*)X509_REVOKED_get_ext_d2i(rev,
+            771, &j, nullptr);
+        if (gtmp == nullptr && j != -1) {
+            crl->flags |= 0x80;
+            return 1;
+        }
+
+        if (gtmp != nullptr) {
+            if (crl->issuers == nullptr) {
+                crl->issuers = ((struct stack_st_GENERAL_NAMES *)OPENSSL_sk_new_null());
+                if (crl->issuers == nullptr) {
+                    GENERAL_NAMES_free(gtmp);
+                    return 0;
+                }
+            }
+            if (!OPENSSL_sk_push(ossl_check_GENERAL_NAMES_sk_type(crl->issuers), ossl_check_GENERAL_NAMES_type(gtmp))) {
+                GENERAL_NAMES_free(gtmp);
+                return 0;
+            }
+            gens = gtmp;
+        }
+        rev->issuer = gens;
+
+        reason = (ASN1_ENUMERATED*)X509_REVOKED_get_ext_d2i(rev, 141, &j, nullptr);
+        if (reason == nullptr && j != -1) {
+            crl->flags |= 0x80;
+            return 1;
+        }
+
+        if (reason != nullptr) {
+            rev->reason = ASN1_ENUMERATED_get(reason);
+            ASN1_ENUMERATED_free(reason);
+        } else
+            rev->reason = -1;
+
+        /* Check for critical CRL entry extensions */
+
+        exts = rev->extensions;
+
+        for (j = 0; j < OPENSSL_sk_num(ossl_check_const_X509_EXTENSION_sk_type(exts)); j++) {
+            ext = ((X509_EXTENSION *)OPENSSL_sk_value(ossl_check_const_X509_EXTENSION_sk_type(exts), (j)));
+            if (X509_EXTENSION_get_critical(ext)) {
+                if (OBJ_obj2nid(X509_EXTENSION_get_object(ext))
+                    == 771)
+                    continue;
+                crl->flags |= 0x200;
+                break;
+            }
+        }
+    }
+
+    return 1;
+}
+
+/*
+ * The X509_CRL structure needs a bit of customisation. Cache some extensions
+ * and hash of the whole CRL or set EXFLAG_NO_FINGERPRINT if this fails.
+ */
+private int crl_cb(int operation, ASN1_VALUE **pval, [[maybe_unused]] const ASN1_ITEM *it,
+    void *exarg)
+{
+    X509_CRL *crl = (X509_CRL *)*pval;
+    struct stack_st_X509_EXTENSION *exts;
+    X509_EXTENSION *ext;
+    int idx, i;
+
+    switch (operation) {
+    case 4:
+        if (crl->meth->crl_free) {
+            if (!crl->meth->crl_free(crl))
+                return 0;
+        }
+        AUTHORITY_KEYID_free(crl->akid);
+        ISSUING_DIST_POINT_free(crl->idp);
+        ASN1_INTEGER_free(crl->crl_number);
+        ASN1_INTEGER_free(crl->base_crl_number);
+        OPENSSL_sk_pop_free(ossl_check_GENERAL_NAMES_sk_type(crl->issuers),ossl_check_GENERAL_NAMES_freefunc_type(GENERAL_NAMES_free));
+        /* fall through */
+
+        fallthrough;
+    case 1:
+        crl->idp = nullptr;
+        crl->akid = nullptr;
+        crl->flags = 0;
+        crl->idp_flags = 0;
+        crl->idp_reasons = 0x807f;
+        crl->meth = default_crl_method;
+        crl->meth_data = nullptr;
+        crl->issuers = nullptr;
+        crl->crl_number = nullptr;
+        crl->base_crl_number = nullptr;
+
+    case 5:
+        if (!X509_CRL_digest(crl, EVP_sha1(), crl->sha1_hash, nullptr))
+            crl->flags |= 0x100000;
+        crl->idp = (ISSUING_DIST_POINT*)X509_CRL_get_ext_d2i(crl,
+            770, &i,
+            nullptr);
+        if (crl->idp != nullptr) {
+            if (!setup_idp(crl, crl->idp))
+                crl->flags |= 0x80;
+        } else if (i != -1) {
+            crl->flags |= 0x80;
+        }
+
+        crl->akid = (AUTHORITY_KEYID*)X509_CRL_get_ext_d2i(crl,
+            90, &i,
+            nullptr);
+        if (crl->akid == nullptr && i != -1)
+            crl->flags |= 0x80;
+
+        crl->crl_number = (ASN1_INTEGER*)X509_CRL_get_ext_d2i(crl,
+            88, &i, nullptr);
+        if (crl->crl_number == nullptr && i != -1)
+            crl->flags |= 0x80;
+
+        crl->base_crl_number = (ASN1_INTEGER*)X509_CRL_get_ext_d2i(crl,
+            140, &i,
+            nullptr);
+        if (crl->base_crl_number == nullptr && i != -1)
+            crl->flags |= 0x80;
+        /* Delta CRLs must have CRL number */
+        if (crl->base_crl_number && !crl->crl_number)
+            crl->flags |= 0x80;
+
+        /*
+         * See if we have any unhandled critical CRL extensions and indicate
+         * this in a flag. We only currently handle IDP so anything else
+         * critical sets the flag. This code accesses the X509_CRL structure
+         * directly: applications shouldn't do this.
+         */
+
+        exts = crl->crl.extensions;
+
+        for (idx = 0; idx < OPENSSL_sk_num(ossl_check_const_X509_EXTENSION_sk_type(exts)); idx++) {
+            int nid;
+            ext = ((X509_EXTENSION *)OPENSSL_sk_value(ossl_check_const_X509_EXTENSION_sk_type(exts), (idx)));
+            nid = OBJ_obj2nid(X509_EXTENSION_get_object(ext));
+            if (nid == 857)
+                crl->flags |= 0x1000;
+            if (X509_EXTENSION_get_critical(ext)) {
+                /* We handle IDP and deltas */
+                if ((nid == 770)
+                    || (nid == 90)
+                    || (nid == 140))
+                    continue;
+                crl->flags |= 0x200;
+                break;
+            }
+        }
+
+        if (!crl_set_issuers(crl))
+            return 0;
+
+        if (crl->meth->crl_init) {
+            if (crl->meth->crl_init(crl) == 0)
+                return 0;
+        }
+
+        crl->flags |= 0x100;
+
+    case 3:
+        if (crl->meth != nullptr && crl->meth->crl_free != nullptr) {
+            if (!crl->meth->crl_free(crl))
+                return 0;
+        }
+        AUTHORITY_KEYID_free(crl->akid);
+        ISSUING_DIST_POINT_free(crl->idp);
+        ASN1_INTEGER_free(crl->crl_number);
+        ASN1_INTEGER_free(crl->base_crl_number);
+        OPENSSL_sk_pop_free(ossl_check_GENERAL_NAMES_sk_type(crl->issuers),ossl_check_GENERAL_NAMES_freefunc_type(GENERAL_NAMES_free));
+        CRYPTO_free(crl->propq, "x_crl.c", 269);
+    case 15: {
+        X509_CRL *old = (X509_CRL*)exarg;
+
+        if (!ossl_x509_crl_set0_libctx(crl, old->libctx, old->propq))
+            return 0;
+    }
+    }
+    return 1;
+}
+
+/* Convert IDP into a more convenient form */
+
+private int setup_idp(X509_CRL *crl, ISSUING_DIST_POINT *idp)
+{
+    int idp_only = 0;
+    int ret = 0;
+
+    /* Set various flags according to IDP */
+    crl->idp_flags |= 0x1;
+    if (idp->onlyuser > 0) {
+        idp_only++;
+        crl->idp_flags |= 0x4;
+    }
+    if (idp->onlyCA > 0) {
+        idp_only++;
+        crl->idp_flags |= 0x8;
+    }
+    if (idp->onlyattr > 0) {
+        idp_only++;
+        crl->idp_flags |= 0x10;
+    }
+
+    if (idp_only > 1)
+        crl->idp_flags |= 0x2;
+
+    if (idp->indirectCRL > 0)
+        crl->idp_flags |= 0x20;
+
+    if (idp->onlysomereasons) {
+        crl->idp_flags |= 0x40;
+        if (idp->onlysomereasons->length > 0)
+            crl->idp_reasons = idp->onlysomereasons->data[0];
+        if (idp->onlysomereasons->length > 1)
+            crl->idp_reasons |= (idp->onlysomereasons->data[1] << 8);
+        crl->idp_reasons &= 0x807f;
+    }
+
+    ret = DIST_POINT_set_dpname(idp->distpoint, X509_CRL_get_issuer(crl));
+
+    /*
+     * RFC5280 specifies that if onlyContainsUserCerts, onlyContainsCACerts,
+     * indirectCRL, and OnlyContainsAttributeCerts are all FALSE, there must
+     * be either a distributionPoint field or an onlySomeReasons field present.
+     */
+    if (crl->idp_flags == 0x1 && idp->distpoint == nullptr)
+        crl->idp_flags |= 0x2;
+
+    return ret;
+}
+
+private const ASN1_AUX X509_CRL_aux = { nullptr, 1, (int)(offsetof(X509_CRL, references)), (int)(offsetof(X509_CRL, lock)), crl_cb, 0, nullptr }; private const ASN1_TEMPLATE X509_CRL_seq_tt[] = {
+    { ((0x1 << 12)), (0), offsetof(X509_CRL, crl), "crl", (X509_CRL_INFO_it) },
+    { ((0x1 << 12)), (0), offsetof(X509_CRL, sig_alg), "sig_alg", (X509_ALGOR_it) },
+    { ((0x1 << 12)), (0), offsetof(X509_CRL, signature), "signature", (ASN1_BIT_STRING_it) }
+} ; extern "C" const ASN1_ITEM *X509_CRL_it(void) { static const ASN1_ITEM local_it = { 0x1, 16, X509_CRL_seq_tt, sizeof(X509_CRL_seq_tt) / sizeof(ASN1_TEMPLATE), &X509_CRL_aux, sizeof(X509_CRL), "X509_CRL" } ; return &local_it; }
+
+extern "C" X509_REVOKED *d2i_X509_REVOKED(X509_REVOKED **a, const unsigned char **in, long len)
+{
+  return (X509_REVOKED *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (X509_REVOKED_it()));
+}
+
+extern "C" int i2d_X509_REVOKED(const X509_REVOKED *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (X509_REVOKED_it()));
+}
+
+extern "C" X509_REVOKED *X509_REVOKED_new(void) { return (X509_REVOKED *)ASN1_item_new((X509_REVOKED_it())); }
+extern "C" void X509_REVOKED_free(X509_REVOKED *a) { ASN1_item_free((ASN1_VALUE *)a, (X509_REVOKED_it())); }
+
+extern "C" X509_REVOKED *X509_REVOKED_dup(const X509_REVOKED *x) { return (X509_REVOKED*)ASN1_item_dup((X509_REVOKED_it()), x); }
+
+extern "C" X509_CRL_INFO *d2i_X509_CRL_INFO(X509_CRL_INFO **a, const unsigned char **in, long len)
+{
+  return (X509_CRL_INFO *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (X509_CRL_INFO_it()));
+}
+
+extern "C" int i2d_X509_CRL_INFO(const X509_CRL_INFO *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (X509_CRL_INFO_it()));
+}
+
+extern "C" X509_CRL_INFO *X509_CRL_INFO_new(void) { return (X509_CRL_INFO *)ASN1_item_new((X509_CRL_INFO_it())); }
+extern "C" void X509_CRL_INFO_free(X509_CRL_INFO *a) { ASN1_item_free((ASN1_VALUE *)a, (X509_CRL_INFO_it())); }
+
+extern "C" X509_CRL *d2i_X509_CRL(X509_CRL **a, const unsigned char **in, long len)
+{
+  return (X509_CRL *)ASN1_item_d2i((ASN1_VALUE **)a, in, len, (X509_CRL_it()));
+}
+
+extern "C" int i2d_X509_CRL(const X509_CRL *a, unsigned char **out)
+{
+  return ASN1_item_i2d((const ASN1_VALUE *)a, out, (X509_CRL_it()));
+}
+
+extern "C" X509_CRL *X509_CRL_new(void) { return (X509_CRL *)ASN1_item_new((X509_CRL_it())); }
+extern "C" void X509_CRL_free(X509_CRL *a) { ASN1_item_free((ASN1_VALUE *)a, (X509_CRL_it())); }
+
+extern "C" X509_CRL *X509_CRL_dup(const X509_CRL *x) { return (X509_CRL*)ASN1_item_dup((X509_CRL_it()), x); }
+
+private int X509_REVOKED_cmp(const X509_REVOKED *const *a,
+    const X509_REVOKED *const *b)
+{
+    return (ASN1_STRING_cmp((ASN1_STRING *)&(*a)->serialNumber,
+        (ASN1_STRING *)&(*b)->serialNumber));
+}
+
+extern "C" X509_CRL *X509_CRL_new_ex(OSSL_LIB_CTX *libctx, const char *propq)
+{
+    X509_CRL *crl = nullptr;
+
+    crl = (X509_CRL *)ASN1_item_new((X509_CRL_it()));
+    if (!ossl_x509_crl_set0_libctx(crl, libctx, propq)) {
+        X509_CRL_free(crl);
+        crl = nullptr;
+    }
+    return crl;
+}
+
+extern "C" int X509_CRL_add0_revoked(X509_CRL *crl, X509_REVOKED *rev)
+{
+    X509_CRL_INFO *inf;
+
+    inf = &crl->crl;
+    if (inf->revoked == nullptr)
+        inf->revoked = ((struct stack_st_X509_REVOKED *)OPENSSL_sk_new(ossl_check_X509_REVOKED_compfunc_type(X509_REVOKED_cmp)));
+    if (inf->revoked == nullptr || !OPENSSL_sk_push(ossl_check_X509_REVOKED_sk_type(inf->revoked), ossl_check_X509_REVOKED_type(rev))) {
+        (ERR_new(),                                                           ERR_set_debug("x_crl.c", 374, "X509_CRL_add0_revoked"),          ERR_set_error)((13), ((15          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    inf->enc.modified = 1;
+    return 1;
+}
+
+extern "C" int X509_CRL_verify(X509_CRL *crl, EVP_PKEY *r)
+{
+    if (crl->meth->crl_verify)
+        return crl->meth->crl_verify(crl, r);
+    return 0;
+}
+
+extern "C" int X509_CRL_get0_by_serial(X509_CRL *crl,
+               X509_REVOKED **ret, const ASN1_INTEGER *serial)
+{
+    if (crl->meth->crl_lookup)
+        return crl->meth->crl_lookup(crl, ret, serial, nullptr);
+    return 0;
+}
+
+extern "C" int X509_CRL_get0_by_cert(X509_CRL *crl, X509_REVOKED **ret, X509 *x)
+{
+    if (crl->meth->crl_lookup)
+        return crl->meth->crl_lookup(crl, ret,
+            X509_get0_serialNumber(x),
+            X509_get_issuer_name(x));
+    return 0;
+}
+
+private int def_crl_verify(X509_CRL *crl, EVP_PKEY *r)
+{
+    if (X509_ALGOR_cmp(&crl->sig_alg, &crl->crl.sig_alg) != 0) {
+        (ERR_new(),                                                           ERR_set_debug("x_crl.c", 408, "def_crl_verify"),          ERR_set_error)((11), (147), nullptr);
+        return 0;
+    }
+    return ASN1_item_verify_ex((X509_CRL_INFO_it()),
+        &crl->sig_alg, &crl->signature, &crl->crl, nullptr,
+        r, crl->libctx, crl->propq);
+}
+
+private int crl_revoked_issuer_match(X509_CRL *crl, const X509_NAME *nm,
+    X509_REVOKED *rev)
+{
+    int i;
+
+    if (!rev->issuer) {
+        if (!nm)
+            return 1;
+        if (!X509_NAME_cmp(nm, X509_CRL_get_issuer(crl)))
+            return 1;
+        return 0;
+    }
+
+    if (!nm)
+        nm = X509_CRL_get_issuer(crl);
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_GENERAL_NAME_sk_type(rev->issuer)); i++) {
+        GENERAL_NAME *gen = ((GENERAL_NAME *)OPENSSL_sk_value(ossl_check_const_GENERAL_NAME_sk_type(rev->issuer), (i)));
+        if (gen->type != 4)
+            continue;
+        if (!X509_NAME_cmp(nm, gen->d.directoryName))
+            return 1;
+    }
+    return 0;
+}
+
+private int def_crl_lookup(X509_CRL *crl,
+    X509_REVOKED **ret, const ASN1_INTEGER *serial,
+    const X509_NAME *issuer)
+{
+    X509_REVOKED rtmp, *rev;
+    int idx, num;
+
+    if (crl->crl.revoked == nullptr)
+        return 0;
+
+    /*
+     * Sort revoked into serial number order if not already sorted. Do this
+     * under a lock to avoid race condition.
+     */
+    if (!OPENSSL_sk_is_sorted(ossl_check_const_X509_REVOKED_sk_type(crl->crl.revoked))) {
+        if (!CRYPTO_THREAD_write_lock(crl->lock))
+            return 0;
+        OPENSSL_sk_sort(ossl_check_X509_REVOKED_sk_type(crl->crl.revoked));
+        CRYPTO_THREAD_unlock(crl->lock);
+    }
+    rtmp.serialNumber = *serial;
+    idx = OPENSSL_sk_find(ossl_check_X509_REVOKED_sk_type(crl->crl.revoked), ossl_check_X509_REVOKED_type(&rtmp));
+    if (idx < 0)
+        return 0;
+    /* Need to look for matching name */
+    for (num = OPENSSL_sk_num(ossl_check_const_X509_REVOKED_sk_type(crl->crl.revoked)); idx < num; idx++) {
+        rev = ((X509_REVOKED *)OPENSSL_sk_value(ossl_check_const_X509_REVOKED_sk_type(crl->crl.revoked), (idx)));
+        if (ASN1_INTEGER_cmp(&rev->serialNumber, serial))
+            return 0;
+        if (crl_revoked_issuer_match(crl, issuer, rev)) {
+            if (ret)
+                *ret = rev;
+            if (rev->reason == 8)
+                return 2;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+extern "C" void X509_CRL_set_default_method(const X509_CRL_METHOD *meth)
+{
+    if (meth == nullptr)
+        default_crl_method = &int_crl_meth;
+    else
+        default_crl_method = meth;
+}
+
+extern "C" X509_CRL_METHOD *X509_CRL_METHOD_new(int (*crl_init)(X509_CRL *crl),
+    int (*crl_free)(X509_CRL *crl),
+    int (*crl_lookup)(X509_CRL *crl,
+        X509_REVOKED **ret,
+        const ASN1_INTEGER *ser,
+        const X509_NAME *issuer),
+    int (*crl_verify)(X509_CRL *crl,
+        EVP_PKEY *pk))
+{
+    X509_CRL_METHOD *m = (X509_CRL_METHOD*)CRYPTO_malloc(sizeof(*m), "x_crl.c", 499);
+
+    if (m == nullptr)
+        return nullptr;
+    m->crl_init = crl_init;
+    m->crl_free = crl_free;
+    m->crl_lookup = crl_lookup;
+    m->crl_verify = crl_verify;
+    m->flags = 1;
+    return m;
+}
+
+extern "C" void X509_CRL_METHOD_free(X509_CRL_METHOD *m)
+{
+    if (m == nullptr || !(m->flags & 1))
+        return;
+    CRYPTO_free(m, "x_crl.c", 515);
+}
+
+extern "C" void X509_CRL_set_meth_data(X509_CRL *crl, void *dat)
+{
+    crl->meth_data = dat;
+}
+
+extern "C" void *X509_CRL_get_meth_data(X509_CRL *crl)
+{
+    return crl->meth_data;
+}
+
+extern "C" int ossl_x509_crl_set0_libctx(X509_CRL *x, OSSL_LIB_CTX *libctx,
+               const char *propq)
+{
+    if (x != nullptr) {
+        x->libctx = libctx;
+        CRYPTO_free(x->propq, "x_crl.c", 533);
+        x->propq = nullptr;
+        if (propq != nullptr) {
+            x->propq = CRYPTO_strdup(propq, "x_crl.c", 536);
+            if (x->propq == nullptr)
+                return 0;
+        }
+    }
+    return 1;
+}

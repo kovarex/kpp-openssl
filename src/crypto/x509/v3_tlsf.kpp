@@ -1,0 +1,128 @@
+/*
+ * Copyright 2015-2022 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const ASN1_TEMPLATE TLS_FEATURE_item_tt = { ((0x2 << 1)), (0), 0, "TLS_FEATURE", (ASN1_INTEGER_it) }
+;
+
+private const ASN1_ITEM *TLS_FEATURE_it(void)
+{
+  static const ASN1_ITEM local_it = { 0x0, -1, &TLS_FEATURE_item_tt, 0, nullptr, 0, "TLS_FEATURE" } ;
+  return &local_it;
+}
+
+extern "C" TLS_FEATURE *TLS_FEATURE_new(void) { return (TLS_FEATURE *)ASN1_item_new((TLS_FEATURE_it())); }
+extern "C" void TLS_FEATURE_free(TLS_FEATURE *a) { ASN1_item_free((ASN1_VALUE *)a, (TLS_FEATURE_it())); }
+
+extern "C" const X509V3_EXT_METHOD ossl_v3_tls_feature = {
+    1020, 0,
+    (TLS_FEATURE_it),
+    nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr,
+    (X509V3_EXT_I2V)i2v_TLS_FEATURE,
+    (X509V3_EXT_V2I)v2i_TLS_FEATURE,
+    nullptr, nullptr,
+    nullptr
+           };
+
+private typedef struct {
+    long num;
+    const char *name;
+} TLS_FEATURE_NAME;
+
+private TLS_FEATURE_NAME tls_feature_tbl[] = {
+    { 5, "status_request" },
+    { 17, "status_request_v2" }
+};
+
+/*
+ * i2v_TLS_FEATURE converts the TLS_FEATURE structure tls_feature into the
+ * STACK_OF(CONF_VALUE) structure ext_list. STACK_OF(CONF_VALUE) is the format
+ * used by the CONF library to represent a multi-valued extension.  ext_list is
+ * returned.
+ */
+private struct stack_st_CONF_VALUE *i2v_TLS_FEATURE([[maybe_unused]] const X509V3_EXT_METHOD *method,
+    TLS_FEATURE *tls_feature,
+    struct stack_st_CONF_VALUE *ext_list)
+{
+    int i;
+    size_t j;
+    ASN1_INTEGER *ai;
+    long tlsextid;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_ASN1_INTEGER_sk_type(tls_feature)); i++) {
+        ai = ((ASN1_INTEGER *)OPENSSL_sk_value(ossl_check_const_ASN1_INTEGER_sk_type(tls_feature), (i)));
+        tlsextid = ASN1_INTEGER_get(ai);
+        for (j = 0; j < (sizeof(tls_feature_tbl) / sizeof((tls_feature_tbl)[0])); j++)
+            if (tlsextid == tls_feature_tbl[j].num)
+                break;
+        if (j < (sizeof(tls_feature_tbl) / sizeof((tls_feature_tbl)[0])))
+            X509V3_add_value(nullptr, tls_feature_tbl[j].name, &ext_list);
+        else
+            X509V3_add_value_int(nullptr, ai, &ext_list);
+    }
+    return ext_list;
+}
+
+/*
+ * v2i_TLS_FEATURE converts the multi-valued extension nval into a TLS_FEATURE
+ * structure, which is returned if the conversion is successful.  In case of
+ * error, NULL is returned.
+ */
+private TLS_FEATURE *v2i_TLS_FEATURE([[maybe_unused]] const X509V3_EXT_METHOD *method,
+    [[maybe_unused]] X509V3_CTX *ctx, struct stack_st_CONF_VALUE *nval)
+{
+    TLS_FEATURE *tlsf;
+    char *extval, *endptr;
+    ASN1_INTEGER *ai = nullptr;
+    CONF_VALUE *val;
+    int i;
+    size_t j;
+    long tlsextid;
+
+    if ((tlsf = ((struct stack_st_ASN1_INTEGER *)OPENSSL_sk_new_null())) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("v3_tlsf.c", 97, "v2i_TLS_FEATURE"),          ERR_set_error)((34), ((15          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CONF_VALUE_sk_type(nval)); i++) {
+        val = ((CONF_VALUE *)OPENSSL_sk_value(ossl_check_const_CONF_VALUE_sk_type(nval), (i)));
+        if (val->value)
+            extval = val->value;
+        else
+            extval = val->name;
+
+        for (j = 0; j < (sizeof(tls_feature_tbl) / sizeof((tls_feature_tbl)[0])); j++)
+            if (OPENSSL_strcasecmp(extval, tls_feature_tbl[j].name) == 0)
+                break;
+        if (j < (sizeof(tls_feature_tbl) / sizeof((tls_feature_tbl)[0])))
+            tlsextid = tls_feature_tbl[j].num;
+        else {
+            tlsextid = strtol(extval, &endptr, 10);
+            if (((*endptr) != '\0') || (extval == endptr) || (tlsextid < 0) || (tlsextid > 65535)) {
+                (ERR_new(),                                                           ERR_set_debug("v3_tlsf.c", 116, "v2i_TLS_FEATURE"),          ERR_set_error)((34), (143), nullptr);
+                ERR_add_error_data(4, "name=", (val)->name, ", value=", (val)->value);
+                goto err;
+            }
+        }
+
+        if ((ai = ASN1_INTEGER_new()) == nullptr
+            || !ASN1_INTEGER_set(ai, tlsextid)
+            || OPENSSL_sk_push(ossl_check_ASN1_INTEGER_sk_type(tlsf), ossl_check_ASN1_INTEGER_type(ai)) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("v3_tlsf.c", 125, "v2i_TLS_FEATURE"),          ERR_set_error)((34), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        /* So it doesn't get purged if an error occurs next time around */
+        ai = nullptr;
+    }
+    return tlsf;
+
+err:
+    OPENSSL_sk_pop_free(ossl_check_ASN1_INTEGER_sk_type(tlsf),ossl_check_ASN1_INTEGER_freefunc_type(ASN1_INTEGER_free));
+    ASN1_INTEGER_free(ai);
+    return nullptr;
+}

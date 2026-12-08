@@ -1,0 +1,1381 @@
+/*
+ * Copyright 2008-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* CMS EnvelopedData Utilities */
+
+private const auto CMS_ENVELOPED_STANDARD = 1;
+private const auto CMS_ENVELOPED_AUTH = 2;
+
+private int cms_get_enveloped_type_simple(const CMS_ContentInfo *cms)
+{
+    int nid = OBJ_obj2nid(cms->contentType);
+
+    switch (nid) {
+    case 23:
+        return CMS_ENVELOPED_STANDARD;
+
+    case 1059:
+        return CMS_ENVELOPED_AUTH;
+
+    default:
+        return 0;
+    }
+}
+
+private int cms_get_enveloped_type(const CMS_ContentInfo *cms)
+{
+    int ret = cms_get_enveloped_type_simple(cms);
+
+    if (ret == 0)
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 50, "cms_get_enveloped_type"),          ERR_set_error)((46), (107), nullptr);
+    return ret;
+}
+
+extern "C" CMS_EnvelopedData *ossl_cms_get0_enveloped(CMS_ContentInfo *cms)
+{
+    if (OBJ_obj2nid(cms->contentType) != 23) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 57, "ossl_cms_get0_enveloped"),          ERR_set_error)((46), (107), nullptr);
+        return nullptr;
+    }
+    return cms->d.envelopedData;
+}
+
+extern "C" CMS_AuthEnvelopedData *ossl_cms_get0_auth_enveloped(CMS_ContentInfo *cms)
+{
+    if (OBJ_obj2nid(cms->contentType) != 1059) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 66, "ossl_cms_get0_auth_enveloped"),          ERR_set_error)((46), (107), nullptr);
+        return nullptr;
+    }
+    return cms->d.authEnvelopedData;
+}
+
+private CMS_EnvelopedData *cms_enveloped_data_init(CMS_ContentInfo *cms)
+{
+    if (cms->d.other == nullptr) {
+        cms->d.envelopedData = (CMS_EnvelopedData *)ASN1_item_new((CMS_EnvelopedData_it()));
+        if (cms->d.envelopedData == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cms_env.c", 77, "cms_enveloped_data_init"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+            return nullptr;
+        }
+        cms->d.envelopedData->version = 0;
+        cms->d.envelopedData->encryptedContentInfo->contentType = OBJ_nid2obj(21);
+        ASN1_OBJECT_free(cms->contentType);
+        cms->contentType = OBJ_nid2obj(23);
+        return cms->d.envelopedData;
+    }
+    return ossl_cms_get0_enveloped(cms);
+}
+
+private CMS_AuthEnvelopedData *
+cms_auth_enveloped_data_init(CMS_ContentInfo *cms)
+{
+    if (cms->d.other == nullptr) {
+        cms->d.authEnvelopedData = (CMS_AuthEnvelopedData *)ASN1_item_new((CMS_AuthEnvelopedData_it()));
+        if (cms->d.authEnvelopedData == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cms_env.c", 95, "cms_auth_enveloped_data_init"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+            return nullptr;
+        }
+        /* Defined in RFC 5083 - Section 2.1. "AuthEnvelopedData Type" */
+        cms->d.authEnvelopedData->version = 0;
+        cms->d.authEnvelopedData->authEncryptedContentInfo->contentType = OBJ_nid2obj(21);
+        ASN1_OBJECT_free(cms->contentType);
+        cms->contentType = OBJ_nid2obj(1059);
+        return cms->d.authEnvelopedData;
+    }
+    return ossl_cms_get0_auth_enveloped(cms);
+}
+
+extern "C" int ossl_cms_env_asn1_ctrl(CMS_RecipientInfo *ri, int cmd)
+{
+    EVP_PKEY *pkey;
+    int i;
+    if (ri->type == 0)
+        pkey = ri->d.ktri->pkey;
+    else if (ri->type == 1) {
+        EVP_PKEY_CTX *pctx = ri->d.kari->pctx;
+
+        if (pctx == nullptr)
+            return 0;
+        pkey = EVP_PKEY_CTX_get0_pkey(pctx);
+        if (pkey == nullptr)
+            return 0;
+    } else
+        return 0;
+
+    if (EVP_PKEY_is_a(pkey, "DHX") || EVP_PKEY_is_a(pkey, "DH"))
+        return ossl_cms_dh_envelope(ri, cmd);
+    else if (EVP_PKEY_is_a(pkey, "EC"))
+        return ossl_cms_ecdh_envelope(ri, cmd);
+    else if (EVP_PKEY_is_a(pkey, "RSA"))
+        return ossl_cms_rsa_envelope(ri, cmd);
+
+    /* Something else? We'll give engines etc a chance to handle this */
+    if (pkey->ameth == nullptr || pkey->ameth->pkey_ctrl == nullptr)
+        return 1;
+    i = pkey->ameth->pkey_ctrl(pkey, 0x7, cmd, ri);
+    if (i == -2) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 137, "ossl_cms_env_asn1_ctrl"),          ERR_set_error)((46), (125), nullptr);
+        return 0;
+    }
+    if (i <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 141, "ossl_cms_env_asn1_ctrl"),          ERR_set_error)((46), (111), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" CMS_EncryptedContentInfo *ossl_cms_get0_env_enc_content(const CMS_ContentInfo *cms)
+{
+    switch (cms_get_enveloped_type(cms)) {
+    case CMS_ENVELOPED_STANDARD:
+        return cms->d.envelopedData == nullptr ? nullptr
+                                            : cms->d.envelopedData->encryptedContentInfo;
+
+    case CMS_ENVELOPED_AUTH:
+        return cms->d.authEnvelopedData == nullptr ? nullptr
+                                                : cms->d.authEnvelopedData->authEncryptedContentInfo;
+
+    default:
+        return nullptr;
+    }
+}
+
+extern "C" struct stack_st_CMS_RecipientInfo *CMS_get0_RecipientInfos(CMS_ContentInfo *cms)
+{
+    switch (cms_get_enveloped_type(cms)) {
+    case CMS_ENVELOPED_STANDARD:
+        return cms->d.envelopedData->recipientInfos;
+
+    case CMS_ENVELOPED_AUTH:
+        return cms->d.authEnvelopedData->recipientInfos;
+
+    default:
+        return nullptr;
+    }
+}
+
+extern "C" void ossl_cms_RecipientInfos_set_cmsctx(CMS_ContentInfo *cms)
+{
+    int i;
+    CMS_RecipientInfo *ri;
+    const CMS_CTX *ctx = ossl_cms_get0_cmsctx(cms);
+    struct stack_st_CMS_RecipientInfo *rinfos = CMS_get0_RecipientInfos(cms);
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_RecipientInfo_sk_type(rinfos)); i++) {
+        ri = ((CMS_RecipientInfo *)OPENSSL_sk_value(ossl_check_const_CMS_RecipientInfo_sk_type(rinfos), (i)));
+        if (ri != nullptr) {
+            switch (ri->type) {
+            case 1:
+                ri->d.kari->cms_ctx = ctx;
+            case 0:
+                ri->d.ktri->cms_ctx = ctx;
+                ossl_x509_set0_libctx(ri->d.ktri->recip,
+                    ossl_cms_ctx_get0_libctx(ctx),
+                    ossl_cms_ctx_get0_propq(ctx));
+            case 2:
+                ri->d.kekri->cms_ctx = ctx;
+            case 3:
+                ri->d.pwri->cms_ctx = ctx;
+            default:
+            }
+        }
+    }
+}
+
+extern "C" int CMS_RecipientInfo_type(CMS_RecipientInfo *ri)
+{
+    return ri->type;
+}
+
+extern "C" EVP_PKEY_CTX *CMS_RecipientInfo_get0_pkey_ctx(CMS_RecipientInfo *ri)
+{
+    if (ri->type == 0)
+        return ri->d.ktri->pctx;
+    else if (ri->type == 1)
+        return ri->d.kari->pctx;
+    return nullptr;
+}
+
+extern "C" CMS_ContentInfo *CMS_EnvelopedData_create_ex(const EVP_CIPHER *cipher,
+    OSSL_LIB_CTX *libctx,
+    const char *propq)
+{
+    CMS_ContentInfo *cms;
+    CMS_EnvelopedData *env;
+
+    cms = CMS_ContentInfo_new_ex(libctx, propq);
+    if (cms == nullptr)
+        goto err;
+    env = cms_enveloped_data_init(cms);
+    if (env == nullptr)
+        goto err;
+
+    if (!ossl_cms_EncryptedContent_init(env->encryptedContentInfo, cipher, nullptr,
+            0, ossl_cms_get0_cmsctx(cms)))
+        goto err;
+    return cms;
+err:
+    CMS_ContentInfo_free(cms);
+    (ERR_new(),                                                           ERR_set_debug("cms_env.c", 244, "CMS_EnvelopedData_create_ex"),          ERR_set_error)((46), ((46          | (0x2 << 18L))), nullptr);
+    return nullptr;
+}
+
+extern "C" CMS_ContentInfo *CMS_EnvelopedData_create(const EVP_CIPHER *cipher)
+{
+    return CMS_EnvelopedData_create_ex(cipher, nullptr, nullptr);
+}
+
+extern "C" BIO *CMS_EnvelopedData_decrypt(CMS_EnvelopedData *env, BIO *detached_data,
+               EVP_PKEY *pkey, X509 *cert,
+               ASN1_OCTET_STRING *secret, unsigned int flags,
+               OSSL_LIB_CTX *libctx, const char *propq)
+{
+    CMS_ContentInfo *ci;
+    BIO *bio = nullptr;
+    int res = 0;
+
+    if (env == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 263, "CMS_EnvelopedData_decrypt"),          ERR_set_error)((46), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+
+    if ((ci = CMS_ContentInfo_new_ex(libctx, propq)) == nullptr
+        || (bio = BIO_new(BIO_s_mem())) == nullptr)
+        goto end;
+    ci->contentType = OBJ_nid2obj(23);
+    ci->d.envelopedData = env;
+    if (secret != nullptr
+        && CMS_decrypt_set1_password(ci, (unsigned char *)ASN1_STRING_get0_data(secret),
+               ASN1_STRING_length(secret))
+            != 1)
+        goto end;
+    res = CMS_decrypt(ci, secret == nullptr ? pkey : nullptr,
+        secret == nullptr ? cert : nullptr, detached_data, bio, flags);
+
+end:
+    if (ci != nullptr) {
+        ci->d.envelopedData = nullptr; /* do not indirectly free |env| */
+        ci->contentType = nullptr;
+    }
+    CMS_ContentInfo_free(ci);
+    if (!res) {
+        BIO_free(bio);
+        bio = nullptr;
+    }
+    return bio;
+}
+
+extern "C" CMS_ContentInfo *
+CMS_AuthEnvelopedData_create_ex(const EVP_CIPHER *cipher, OSSL_LIB_CTX *libctx,
+    const char *propq)
+{
+    CMS_ContentInfo *cms;
+    CMS_AuthEnvelopedData *aenv;
+
+    cms = CMS_ContentInfo_new_ex(libctx, propq);
+    if (cms == nullptr)
+        goto merr;
+    aenv = cms_auth_enveloped_data_init(cms);
+    if (aenv == nullptr)
+        goto merr;
+    if (!ossl_cms_EncryptedContent_init(aenv->authEncryptedContentInfo,
+            cipher, nullptr, 0,
+            ossl_cms_get0_cmsctx(cms)))
+        goto merr;
+    return cms;
+merr:
+    CMS_ContentInfo_free(cms);
+    (ERR_new(),                                                           ERR_set_debug("cms_env.c", 313, "CMS_AuthEnvelopedData_create_ex"),          ERR_set_error)((46), ((46          | (0x2 << 18L))), nullptr);
+    return nullptr;
+}
+
+extern "C" CMS_ContentInfo *CMS_AuthEnvelopedData_create(const EVP_CIPHER *cipher)
+{
+    return CMS_AuthEnvelopedData_create_ex(cipher, nullptr, nullptr);
+}
+
+/* Key Transport Recipient Info (KTRI) routines */
+
+/* Initialise a ktri based on passed certificate and key */
+
+private int cms_RecipientInfo_ktri_init(CMS_RecipientInfo *ri, X509 *recip,
+    EVP_PKEY *pk, unsigned int flags,
+    const CMS_CTX *ctx)
+{
+    CMS_KeyTransRecipientInfo *ktri;
+    int idtype;
+
+    ri->d.ktri = (CMS_KeyTransRecipientInfo *)ASN1_item_new((CMS_KeyTransRecipientInfo_it()));
+    if (!ri->d.ktri)
+        return 0;
+    ri->type = 0;
+
+    ktri = ri->d.ktri;
+    ktri->cms_ctx = ctx;
+
+    if (flags & 0x10000) {
+        ktri->version = 2;
+        idtype = 1;
+    } else {
+        ktri->version = 0;
+        idtype = 0;
+    }
+
+    /*
+     * Not a typo: RecipientIdentifier and SignerIdentifier are the same
+     * structure.
+     */
+
+    if (!ossl_cms_set1_SignerIdentifier(ktri->rid, recip, idtype, ctx))
+        return 0;
+
+    if (!X509_up_ref(recip))
+        return 0;
+    if (!EVP_PKEY_up_ref(pk)) {
+        X509_free(recip);
+        return 0;
+    }
+
+    ktri->pkey = pk;
+    ktri->recip = recip;
+
+    if (flags & 0x40000) {
+        ktri->pctx = EVP_PKEY_CTX_new_from_pkey(ossl_cms_ctx_get0_libctx(ctx),
+            ktri->pkey,
+            ossl_cms_ctx_get0_propq(ctx));
+        if (ktri->pctx == nullptr)
+            return 0;
+        if (EVP_PKEY_encrypt_init(ktri->pctx) <= 0)
+            return 0;
+    } else if (!ossl_cms_env_asn1_ctrl(ri, 0))
+        return 0;
+    return 1;
+}
+
+/*
+ * Add a recipient certificate using appropriate type of RecipientInfo
+ */
+
+extern "C" CMS_RecipientInfo *CMS_add1_recipient(CMS_ContentInfo *cms, X509 *recip,
+    EVP_PKEY *originatorPrivKey,
+    X509 *originator, unsigned int flags)
+{
+    CMS_RecipientInfo *ri = nullptr;
+    struct stack_st_CMS_RecipientInfo *ris;
+    EVP_PKEY *pk = nullptr;
+    const CMS_CTX *ctx = ossl_cms_get0_cmsctx(cms);
+
+    ris = CMS_get0_RecipientInfos(cms);
+    if (ris == nullptr)
+        goto err;
+
+    /* Initialize recipient info */
+    ri = (CMS_RecipientInfo *)ASN1_item_new((CMS_RecipientInfo_it()));
+    if (ri == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 400, "CMS_add1_recipient"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    pk = X509_get0_pubkey(recip);
+    if (pk == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 406, "CMS_add1_recipient"),          ERR_set_error)((46), (113), nullptr);
+        goto err;
+    }
+
+    switch (ossl_cms_pkey_get_ri_type(pk)) {
+    case 0:
+        if (!cms_RecipientInfo_ktri_init(ri, recip, pk, flags, ctx))
+            goto err;
+
+    case 1:
+        if (!ossl_cms_RecipientInfo_kari_init(ri, recip, pk, originator,
+                originatorPrivKey, flags, ctx))
+            goto err;
+
+    default:
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 424, "CMS_add1_recipient"),          ERR_set_error)((46), (125), nullptr);
+        goto err;
+    }
+
+    if (!OPENSSL_sk_push(ossl_check_CMS_RecipientInfo_sk_type(ris), ossl_check_CMS_RecipientInfo_type(ri))) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 429, "CMS_add1_recipient"),          ERR_set_error)((46), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    return ri;
+
+err:
+    ASN1_item_free((ASN1_VALUE*)((void *)(1 ? ri : (CMS_RecipientInfo *)0)), (CMS_RecipientInfo_it()));
+    return nullptr;
+}
+
+extern "C" CMS_RecipientInfo *CMS_add1_recipient_cert(CMS_ContentInfo *cms, X509 *recip,
+    unsigned int flags) { return CMS_add1_recipient(cms, recip, nullptr, nullptr, flags); }
+
+extern "C" int CMS_RecipientInfo_ktri_get0_algs(CMS_RecipientInfo *ri,
+               EVP_PKEY **pk, X509 **recip,
+               X509_ALGOR **palg)
+{
+    CMS_KeyTransRecipientInfo *ktri;
+    if (ri->type != 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 452, "CMS_RecipientInfo_ktri_get0_algs"),          ERR_set_error)((46), (124), nullptr);
+        return 0;
+    }
+
+    ktri = ri->d.ktri;
+
+    if (pk)
+        *pk = ktri->pkey;
+    if (recip)
+        *recip = ktri->recip;
+    if (palg)
+        *palg = ktri->keyEncryptionAlgorithm;
+    return 1;
+}
+
+extern "C" int CMS_RecipientInfo_ktri_get0_signer_id(CMS_RecipientInfo *ri,
+               ASN1_OCTET_STRING **keyid,
+               X509_NAME **issuer,
+               ASN1_INTEGER **sno)
+{
+    CMS_KeyTransRecipientInfo *ktri;
+    if (ri->type != 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 474, "CMS_RecipientInfo_ktri_get0_signer_id"),          ERR_set_error)((46), (124), nullptr);
+        return 0;
+    }
+    ktri = ri->d.ktri;
+
+    return ossl_cms_SignerIdentifier_get0_signer_id(ktri->rid, keyid, issuer,
+        sno);
+}
+
+extern "C" int CMS_RecipientInfo_ktri_cert_cmp(CMS_RecipientInfo *ri, X509 *cert)
+{
+    if (ri->type != 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 486, "CMS_RecipientInfo_ktri_cert_cmp"),          ERR_set_error)((46), (124), nullptr);
+        return -2;
+    }
+    return ossl_cms_SignerIdentifier_cert_cmp(ri->d.ktri->rid, cert);
+}
+
+extern "C" int CMS_RecipientInfo_set0_pkey(CMS_RecipientInfo *ri, EVP_PKEY *pkey)
+{
+    if (ri->type != 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 495, "CMS_RecipientInfo_set0_pkey"),          ERR_set_error)((46), (124), nullptr);
+        return 0;
+    }
+    EVP_PKEY_free(ri->d.ktri->pkey);
+    ri->d.ktri->pkey = pkey;
+    return 1;
+}
+
+/* Encrypt content key in key transport recipient info */
+
+private int cms_RecipientInfo_ktri_encrypt(const CMS_ContentInfo *cms,
+    CMS_RecipientInfo *ri)
+{
+    CMS_KeyTransRecipientInfo *ktri;
+    CMS_EncryptedContentInfo *ec;
+    EVP_PKEY_CTX *pctx;
+    unsigned char *ek = nullptr;
+    size_t eklen;
+    const CMS_CTX *ctx = ossl_cms_get0_cmsctx(cms);
+
+    int ret = 0;
+
+    if (ri->type != 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 518, "cms_RecipientInfo_ktri_encrypt"),          ERR_set_error)((46), (124), nullptr);
+        return 0;
+    }
+    ktri = ri->d.ktri;
+    ec = ossl_cms_get0_env_enc_content(cms);
+
+    pctx = ktri->pctx;
+
+    if (pctx) {
+        if (!ossl_cms_env_asn1_ctrl(ri, 0))
+            goto err;
+    } else {
+        pctx = EVP_PKEY_CTX_new_from_pkey(ossl_cms_ctx_get0_libctx(ctx),
+            ktri->pkey,
+            ossl_cms_ctx_get0_propq(ctx));
+        if (pctx == nullptr)
+            return 0;
+
+        if (EVP_PKEY_encrypt_init(pctx) <= 0)
+            goto err;
+    }
+
+    if (EVP_PKEY_encrypt(pctx, nullptr, &eklen, ec->key, ec->keylen) <= 0)
+        goto err;
+
+    ek = (unsigned char*)CRYPTO_malloc(eklen, "cms_env.c", 543);
+    if (ek == nullptr)
+        goto err;
+
+    if (EVP_PKEY_encrypt(pctx, ek, &eklen, ec->key, ec->keylen) <= 0)
+        goto err;
+
+    ASN1_STRING_set0(ktri->encryptedKey, ek, eklen);
+    ek = nullptr;
+
+    ret = 1;
+
+err:
+    EVP_PKEY_CTX_free(pctx);
+    ktri->pctx = nullptr;
+    CRYPTO_free(ek, "cms_env.c", 558);
+    return ret;
+}
+
+/* Decrypt content key from KTRI */
+
+private int cms_RecipientInfo_ktri_decrypt(CMS_ContentInfo *cms,
+    CMS_RecipientInfo *ri)
+{
+    CMS_KeyTransRecipientInfo *ktri = ri->d.ktri;
+    EVP_PKEY *pkey = ktri->pkey;
+    unsigned char *ek = nullptr;
+    size_t eklen;
+    int ret = 0;
+    size_t fixlen = 0;
+    const EVP_CIPHER *cipher = nullptr;
+    EVP_CIPHER *fetched_cipher = nullptr;
+    CMS_EncryptedContentInfo *ec;
+    const CMS_CTX *ctx = ossl_cms_get0_cmsctx(cms);
+    OSSL_LIB_CTX *libctx = ossl_cms_ctx_get0_libctx(ctx);
+    const char *propq = ossl_cms_ctx_get0_propq(ctx);
+
+    ec = ossl_cms_get0_env_enc_content(cms);
+
+    if (ktri->pkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 583, "cms_RecipientInfo_ktri_decrypt"),          ERR_set_error)((46), (133), nullptr);
+        return 0;
+    }
+
+    if (cms->d.envelopedData->encryptedContentInfo->havenocert
+        && !cms->d.envelopedData->encryptedContentInfo->debug) {
+        X509_ALGOR *calg = ec->contentEncryptionAlgorithm;
+        char name[50];
+
+        OBJ_obj2txt(name, sizeof(name), calg->algorithm, 0);
+
+        (void)ERR_set_mark();
+        fetched_cipher = EVP_CIPHER_fetch(libctx, name, propq);
+
+        if (fetched_cipher != nullptr)
+            cipher = fetched_cipher;
+        else
+            cipher = EVP_get_cipherbyname(OBJ_nid2sn(OBJ_obj2nid(calg->algorithm)));
+        if (cipher == nullptr) {
+            (void)ERR_clear_last_mark();
+            (ERR_new(),                                                           ERR_set_debug("cms_env.c", 603, "cms_RecipientInfo_ktri_decrypt"),          ERR_set_error)((46), (148), nullptr);
+            return 0;
+        }
+        (void)ERR_pop_to_mark();
+
+        fixlen = EVP_CIPHER_get_key_length(cipher);
+        EVP_CIPHER_free(fetched_cipher);
+    }
+
+    ktri->pctx = EVP_PKEY_CTX_new_from_pkey(libctx, pkey, propq);
+    if (ktri->pctx == nullptr)
+        goto err;
+
+    if (EVP_PKEY_decrypt_init(ktri->pctx) <= 0)
+        goto err;
+
+    if (!ossl_cms_env_asn1_ctrl(ri, 1))
+        goto err;
+
+    if (evp_pkey_decrypt_alloc(ktri->pctx, &ek, &eklen, fixlen,
+            ktri->encryptedKey->data,
+            ktri->encryptedKey->length)
+        <= 0)
+        goto err;
+
+    ret = 1;
+
+    CRYPTO_clear_free(ec->key, ec->keylen, "cms_env.c", 630);
+    ec->key = ek;
+    ec->keylen = eklen;
+
+err:
+    EVP_PKEY_CTX_free(ktri->pctx);
+    ktri->pctx = nullptr;
+    if (!ret)
+        CRYPTO_free(ek, "cms_env.c", 638);
+
+    return ret;
+}
+
+/* Key Encrypted Key (KEK) RecipientInfo routines */
+
+extern "C" int CMS_RecipientInfo_kekri_id_cmp(CMS_RecipientInfo *ri,
+               const unsigned char *id, size_t idlen)
+{
+    ASN1_OCTET_STRING tmp_os;
+    CMS_KEKRecipientInfo *kekri;
+    if (ri->type != 2) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 651, "CMS_RecipientInfo_kekri_id_cmp"),          ERR_set_error)((46), (123), nullptr);
+        return -2;
+    }
+    kekri = ri->d.kekri;
+    tmp_os.type = 4;
+    tmp_os.flags = 0;
+    tmp_os.data = (unsigned char *)id;
+    tmp_os.length = (int)idlen;
+    return ASN1_OCTET_STRING_cmp(&tmp_os, kekri->kekid->keyIdentifier);
+}
+
+/* For now hard code AES key wrap info */
+
+private size_t aes_wrap_keylen(int nid)
+{
+    switch (nid) {
+    case 788:
+        return 16;
+
+    case 789:
+        return 24;
+
+    case 790:
+        return 32;
+
+    default:
+        return 0;
+    }
+}
+
+extern "C" CMS_RecipientInfo *CMS_add0_recipient_key(CMS_ContentInfo *cms, int nid,
+    unsigned char *key, size_t keylen,
+    unsigned char *id, size_t idlen,
+    ASN1_GENERALIZEDTIME *date,
+    ASN1_OBJECT *otherTypeId,
+    ASN1_TYPE *otherType)
+{
+    CMS_RecipientInfo *ri = nullptr;
+    CMS_KEKRecipientInfo *kekri;
+    struct stack_st_CMS_RecipientInfo *ris = CMS_get0_RecipientInfos(cms);
+
+    if (ris == nullptr)
+        goto err;
+
+    if (nid == 0) {
+        switch (keylen) {
+        case 16:
+            nid = 788;
+
+        case 24:
+            nid = 789;
+
+        case 32:
+            nid = 790;
+
+        default:
+            (ERR_new(),                                                           ERR_set_debug("cms_env.c", 710, "CMS_add0_recipient_key"),          ERR_set_error)((46), (118), nullptr);
+            goto err;
+        }
+    } else {
+        size_t exp_keylen = aes_wrap_keylen(nid);
+
+        if (!exp_keylen) {
+            (ERR_new(),                                                           ERR_set_debug("cms_env.c", 719, "CMS_add0_recipient_key"),          ERR_set_error)((46), (153), nullptr);
+            goto err;
+        }
+
+        if (keylen != exp_keylen) {
+            (ERR_new(),                                                           ERR_set_debug("cms_env.c", 724, "CMS_add0_recipient_key"),          ERR_set_error)((46), (118), nullptr);
+            goto err;
+        }
+    }
+
+    /* Initialize recipient info */
+    ri = (CMS_RecipientInfo *)ASN1_item_new((CMS_RecipientInfo_it()));
+    if (!ri) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 732, "CMS_add0_recipient_key"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    ri->d.kekri = (CMS_KEKRecipientInfo *)ASN1_item_new((CMS_KEKRecipientInfo_it()));
+    if (!ri->d.kekri) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 738, "CMS_add0_recipient_key"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    ri->type = 2;
+
+    kekri = ri->d.kekri;
+
+    if (otherTypeId) {
+        kekri->kekid->other = (CMS_OtherKeyAttribute *)ASN1_item_new((CMS_OtherKeyAttribute_it()));
+        if (kekri->kekid->other == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cms_env.c", 748, "CMS_add0_recipient_key"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    }
+
+    if (!OPENSSL_sk_push(ossl_check_CMS_RecipientInfo_sk_type(ris), ossl_check_CMS_RecipientInfo_type(ri))) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 754, "CMS_add0_recipient_key"),          ERR_set_error)((46), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    /* After this point no calls can fail */
+
+    kekri->version = 4;
+
+    kekri->key = key;
+    kekri->keylen = keylen;
+
+    ASN1_STRING_set0(kekri->kekid->keyIdentifier, id, idlen);
+
+    kekri->kekid->date = date;
+
+    if (kekri->kekid->other) {
+        kekri->kekid->other->keyAttrId = otherTypeId;
+        kekri->kekid->other->keyAttr = otherType;
+    }
+
+    (void)X509_ALGOR_set0(kekri->keyEncryptionAlgorithm, OBJ_nid2obj(nid),
+        -1, nullptr); /* cannot fail */
+
+    return ri;
+
+err:
+    ASN1_item_free((ASN1_VALUE*)((void *)(1 ? ri : (CMS_RecipientInfo *)0)), (CMS_RecipientInfo_it()));
+    return nullptr;
+}
+
+extern "C" int CMS_RecipientInfo_kekri_get0_id(CMS_RecipientInfo *ri,
+               X509_ALGOR **palg,
+               ASN1_OCTET_STRING **pid,
+               ASN1_GENERALIZEDTIME **pdate,
+               ASN1_OBJECT **potherid,
+               ASN1_TYPE **pothertype)
+{
+    CMS_KEKIdentifier *rkid;
+    if (ri->type != 2) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 793, "CMS_RecipientInfo_kekri_get0_id"),          ERR_set_error)((46), (123), nullptr);
+        return 0;
+    }
+    rkid = ri->d.kekri->kekid;
+    if (palg)
+        *palg = ri->d.kekri->keyEncryptionAlgorithm;
+    if (pid)
+        *pid = rkid->keyIdentifier;
+    if (pdate)
+        *pdate = rkid->date;
+    if (potherid) {
+        if (rkid->other)
+            *potherid = rkid->other->keyAttrId;
+        else
+            *potherid = nullptr;
+    }
+    if (pothertype) {
+        if (rkid->other)
+            *pothertype = rkid->other->keyAttr;
+        else
+            *pothertype = nullptr;
+    }
+    return 1;
+}
+
+extern "C" int CMS_RecipientInfo_set0_key(CMS_RecipientInfo *ri,
+               unsigned char *key, size_t keylen)
+{
+    CMS_KEKRecipientInfo *kekri;
+    if (ri->type != 2) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 823, "CMS_RecipientInfo_set0_key"),          ERR_set_error)((46), (123), nullptr);
+        return 0;
+    }
+
+    kekri = ri->d.kekri;
+    kekri->key = key;
+    kekri->keylen = keylen;
+    return 1;
+}
+
+private EVP_CIPHER *cms_get_key_wrap_cipher(size_t keylen, const CMS_CTX *ctx)
+{
+    const char *alg = nullptr;
+
+    switch (keylen) {
+    case 16:
+        alg = "AES-128-WRAP";
+    case 24:
+        alg = "AES-192-WRAP";
+    case 32:
+        alg = "AES-256-WRAP";
+    default:
+        return nullptr;
+    }
+    return EVP_CIPHER_fetch(ossl_cms_ctx_get0_libctx(ctx), alg,
+        ossl_cms_ctx_get0_propq(ctx));
+}
+
+/* Encrypt content key in KEK recipient info */
+
+private int cms_RecipientInfo_kekri_encrypt(const CMS_ContentInfo *cms,
+    CMS_RecipientInfo *ri)
+{
+    CMS_EncryptedContentInfo *ec;
+    CMS_KEKRecipientInfo *kekri;
+    unsigned char *wkey = nullptr;
+    int wkeylen;
+    int r = 0;
+    EVP_CIPHER *cipher = nullptr;
+    int outlen = 0;
+    EVP_CIPHER_CTX *ctx = nullptr;
+    const CMS_CTX *cms_ctx = ossl_cms_get0_cmsctx(cms);
+
+    ec = ossl_cms_get0_env_enc_content(cms);
+    if (ec == nullptr)
+        return 0;
+
+    kekri = ri->d.kekri;
+
+    if (kekri->key == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 876, "cms_RecipientInfo_kekri_encrypt"),          ERR_set_error)((46), (130), nullptr);
+        return 0;
+    }
+
+    cipher = cms_get_key_wrap_cipher(kekri->keylen, cms_ctx);
+    if (cipher == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 882, "cms_RecipientInfo_kekri_encrypt"),          ERR_set_error)((46), (118), nullptr);
+        goto err;
+    }
+
+    /* 8 byte prefix for AES wrap ciphers */
+    wkey = (unsigned char*)CRYPTO_malloc(ec->keylen + 8, "cms_env.c", 887);
+    if (wkey == nullptr)
+        goto err;
+
+    ctx = EVP_CIPHER_CTX_new();
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 893, "cms_RecipientInfo_kekri_encrypt"),          ERR_set_error)((46), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    EVP_CIPHER_CTX_set_flags(ctx, 0x1);
+    if (!EVP_EncryptInit_ex(ctx, cipher, nullptr, kekri->key, nullptr)
+        || !EVP_EncryptUpdate(ctx, wkey, &wkeylen, ec->key, ec->keylen)
+        || !EVP_EncryptFinal_ex(ctx, wkey + wkeylen, &outlen)) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 901, "cms_RecipientInfo_kekri_encrypt"),          ERR_set_error)((46), (159), nullptr);
+        goto err;
+    }
+    wkeylen += outlen;
+    if (!__builtin_expect(!!(((size_t)wkeylen == ec->keylen + 8) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 906, "cms_RecipientInfo_kekri_encrypt"),          ERR_set_error)((46), (159), nullptr);
+        goto err;
+    }
+
+    ASN1_STRING_set0(kekri->encryptedKey, wkey, wkeylen);
+
+    r = 1;
+
+err:
+    EVP_CIPHER_free(cipher);
+    if (!r)
+        CRYPTO_free(wkey, "cms_env.c", 917);
+    EVP_CIPHER_CTX_free(ctx);
+
+    return r;
+}
+
+/* Decrypt content key in KEK recipient info */
+
+private int cms_RecipientInfo_kekri_decrypt(CMS_ContentInfo *cms,
+    CMS_RecipientInfo *ri)
+{
+    CMS_EncryptedContentInfo *ec;
+    CMS_KEKRecipientInfo *kekri;
+    unsigned char *ukey = nullptr;
+    size_t ukey_alloc_len = 0;
+    int ukeylen;
+    int r = 0, wrap_nid;
+    EVP_CIPHER *cipher = nullptr;
+    int outlen = 0;
+    EVP_CIPHER_CTX *ctx = nullptr;
+    const CMS_CTX *cms_ctx = ossl_cms_get0_cmsctx(cms);
+
+    ec = ossl_cms_get0_env_enc_content(cms);
+    if (ec == nullptr)
+        return 0;
+
+    kekri = ri->d.kekri;
+
+    if (!kekri->key) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 946, "cms_RecipientInfo_kekri_decrypt"),          ERR_set_error)((46), (130), nullptr);
+        return 0;
+    }
+
+    wrap_nid = OBJ_obj2nid(kekri->keyEncryptionAlgorithm->algorithm);
+    if (aes_wrap_keylen(wrap_nid) != kekri->keylen) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 952, "cms_RecipientInfo_kekri_decrypt"),          ERR_set_error)((46), (118), nullptr);
+        return 0;
+    }
+
+    /* If encrypted key length is invalid don't bother */
+
+    if (kekri->encryptedKey->length < 16) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 959, "cms_RecipientInfo_kekri_decrypt"),          ERR_set_error)((46), (117), nullptr);
+        goto err;
+    }
+
+    cipher = cms_get_key_wrap_cipher(kekri->keylen, cms_ctx);
+    if (cipher == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 965, "cms_RecipientInfo_kekri_decrypt"),          ERR_set_error)((46), (118), nullptr);
+        goto err;
+    }
+
+    ukey_alloc_len = (size_t)kekri->encryptedKey->length - 8;
+    ukey = (unsigned char*)CRYPTO_malloc(ukey_alloc_len, "cms_env.c", 970);
+    if (ukey == nullptr)
+        goto err;
+
+    ctx = EVP_CIPHER_CTX_new();
+    if (ctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 976, "cms_RecipientInfo_kekri_decrypt"),          ERR_set_error)((46), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (!EVP_DecryptInit_ex(ctx, cipher, nullptr, kekri->key, nullptr)
+        || !EVP_DecryptUpdate(ctx, ukey, &ukeylen,
+            kekri->encryptedKey->data,
+            kekri->encryptedKey->length)
+        || !EVP_DecryptFinal_ex(ctx, ukey + ukeylen, &outlen)) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 985, "cms_RecipientInfo_kekri_decrypt"),          ERR_set_error)((46), (157), nullptr);
+        goto err;
+    }
+    ukeylen += outlen;
+
+    CRYPTO_clear_free(ec->key, ec->keylen, "cms_env.c", 990);
+    ec->key = ukey;
+    ec->keylen = ukeylen;
+
+    r = 1;
+
+err:
+    EVP_CIPHER_free(cipher);
+    if (!r)
+        CRYPTO_clear_free(ukey, ukey_alloc_len, "cms_env.c", 999);
+    EVP_CIPHER_CTX_free(ctx);
+
+    return r;
+}
+
+extern "C" int CMS_RecipientInfo_decrypt(CMS_ContentInfo *cms, CMS_RecipientInfo *ri)
+{
+    switch (ri->type) {
+    case 0:
+        return cms_RecipientInfo_ktri_decrypt(cms, ri);
+
+    case 2:
+        return cms_RecipientInfo_kekri_decrypt(cms, ri);
+
+    case 3:
+        return ossl_cms_RecipientInfo_pwri_crypt(cms, ri, 0);
+
+    default:
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 1018, "CMS_RecipientInfo_decrypt"),          ERR_set_error)((46), (155), nullptr);
+        return 0;
+    }
+}
+
+extern "C" int CMS_RecipientInfo_encrypt(const CMS_ContentInfo *cms, CMS_RecipientInfo *ri)
+{
+    switch (ri->type) {
+    case 0:
+        return cms_RecipientInfo_ktri_encrypt(cms, ri);
+
+    case 1:
+        return ossl_cms_RecipientInfo_kari_encrypt(cms, ri);
+
+    case 2:
+        return cms_RecipientInfo_kekri_encrypt(cms, ri);
+
+    case 3:
+        return ossl_cms_RecipientInfo_pwri_crypt(cms, ri, 1);
+
+    default:
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 1039, "CMS_RecipientInfo_encrypt"),          ERR_set_error)((46), (154), nullptr);
+        return 0;
+    }
+}
+
+/* Check structures and fixup version numbers (if necessary) */
+
+private void cms_env_set_originfo_version(CMS_EnvelopedData *env)
+{
+    CMS_OriginatorInfo *org = env->originatorInfo;
+    int i;
+    if (org == nullptr)
+        return;
+    for (i = 0; i < sk_CMS_CertificateChoices_num(org->certificates); i++) {
+        CMS_CertificateChoices *cch;
+        cch = sk_CMS_CertificateChoices_value(org->certificates, i);
+        if (cch->type == 4) {
+            env->version = 4;
+            return;
+        } else if (cch->type == 3) {
+            if (env->version < 3)
+                env->version = 3;
+        }
+    }
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_RevocationInfoChoice_sk_type(org->crls)); i++) {
+        CMS_RevocationInfoChoice *rch;
+        rch = ((CMS_RevocationInfoChoice *)OPENSSL_sk_value(ossl_check_const_CMS_RevocationInfoChoice_sk_type(org->crls), (i)));
+        if (rch->type == 1) {
+            env->version = 4;
+            return;
+        }
+    }
+}
+
+private void cms_env_set_version(CMS_EnvelopedData *env)
+{
+    int i;
+    CMS_RecipientInfo *ri;
+
+    /*
+     * Can't set version higher than 4 so if 4 or more already nothing to do.
+     */
+    if (env->version >= 4)
+        return;
+
+    cms_env_set_originfo_version(env);
+
+    if (env->version >= 3)
+        return;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_RecipientInfo_sk_type(env->recipientInfos)); i++) {
+        ri = ((CMS_RecipientInfo *)OPENSSL_sk_value(ossl_check_const_CMS_RecipientInfo_sk_type(env->recipientInfos), (i)));
+        if (ri->type == 3 || ri->type == 4) {
+            env->version = 3;
+            return;
+        } else if (ri->type != 0
+            || ri->d.ktri->version != 0) {
+            env->version = 2;
+        }
+    }
+    if (env->originatorInfo || env->unprotectedAttrs)
+        env->version = 2;
+    if (env->version == 2)
+        return;
+    env->version = 0;
+}
+
+private int cms_env_encrypt_content_key(const CMS_ContentInfo *cms,
+    struct stack_st_CMS_RecipientInfo *ris)
+{
+    int i;
+    CMS_RecipientInfo *ri;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_RecipientInfo_sk_type(ris)); i++) {
+        ri = ((CMS_RecipientInfo *)OPENSSL_sk_value(ossl_check_const_CMS_RecipientInfo_sk_type(ris), (i)));
+        if (CMS_RecipientInfo_encrypt(cms, ri) <= 0)
+            return -1;
+    }
+    return 1;
+}
+
+private void cms_env_clear_ec(CMS_EncryptedContentInfo *ec)
+{
+    ec->cipher = nullptr;
+    CRYPTO_clear_free(ec->key, ec->keylen, "cms_env.c", 1124);
+    ec->key = nullptr;
+    ec->keylen = 0;
+}
+
+private BIO *cms_EnvelopedData_Decryption_init_bio(CMS_ContentInfo *cms)
+{
+    CMS_EncryptedContentInfo *ec = cms->d.envelopedData->encryptedContentInfo;
+    BIO *contentBio = ossl_cms_EncryptedContent_init_bio(ec,
+        ossl_cms_get0_cmsctx(cms),
+        0);
+    EVP_CIPHER_CTX *ctx = nullptr;
+
+    if (contentBio == nullptr)
+        return nullptr;
+
+    BIO_ctrl(contentBio, 129, 0, (&ctx));
+    if (ctx == nullptr) {
+        BIO_free(contentBio);
+        return nullptr;
+    }
+    /*
+     * If the selected cipher supports unprotected attributes,
+     * deal with it using special ctrl function
+     */
+    if ((EVP_CIPHER_get_flags(EVP_CIPHER_CTX_get0_cipher(ctx))
+            & 0x2000000)
+            != 0
+        && EVP_CIPHER_CTX_ctrl(ctx, 0x28, 0,
+               cms->d.envelopedData->unprotectedAttrs)
+            <= 0) {
+        BIO_free(contentBio);
+        return nullptr;
+    }
+    return contentBio;
+}
+
+private BIO *cms_EnvelopedData_Encryption_init_bio(CMS_ContentInfo *cms)
+{
+    CMS_EncryptedContentInfo *ec;
+    struct stack_st_CMS_RecipientInfo *rinfos;
+    int ok = 0;
+    BIO *ret;
+    CMS_EnvelopedData *env = cms->d.envelopedData;
+
+    /* Get BIO first to set up key */
+
+    ec = env->encryptedContentInfo;
+    ret = ossl_cms_EncryptedContent_init_bio(ec, ossl_cms_get0_cmsctx(cms), 0);
+
+    /* If error end of processing */
+    if (!ret)
+        return ret;
+
+    /* Now encrypt content key according to each RecipientInfo type */
+    rinfos = env->recipientInfos;
+    if (cms_env_encrypt_content_key(cms, rinfos) < 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 1181, "cms_EnvelopedData_Encryption_init_bio"),          ERR_set_error)((46), (116), nullptr);
+        goto err;
+    }
+
+    /* And finally set the version */
+    cms_env_set_version(env);
+
+    ok = 1;
+
+err:
+    cms_env_clear_ec(ec);
+    if (ok)
+        return ret;
+    BIO_free(ret);
+    return nullptr;
+}
+
+extern "C" BIO *ossl_cms_EnvelopedData_init_bio(CMS_ContentInfo *cms)
+{
+    if (cms->d.envelopedData->encryptedContentInfo->cipher != nullptr) {
+        /* If cipher is set it's encryption */
+        return cms_EnvelopedData_Encryption_init_bio(cms);
+    }
+
+    /* If cipher is not set it's decryption */
+    return cms_EnvelopedData_Decryption_init_bio(cms);
+}
+
+/* The DER encoding of authAttrs, with the universal SET OF tag, is the AAD */
+private int cms_AuthEnvelopedData_set_aad(BIO *b,
+    struct stack_st_X509_ATTRIBUTE *authAttrs)
+{
+    EVP_CIPHER_CTX *ctx;
+    unsigned char *aad = nullptr;
+    int aadlen, outl, ok = 0;
+    const ASN1_ITEM *item;
+
+    if (!BIO_ctrl(b, 129, 0, (&ctx)))
+        return 0;
+    item = EVP_CIPHER_CTX_is_encrypting(ctx)
+        ? (CMS_Attributes_Sign_it())
+        : (CMS_Attributes_Verify_it());
+    aadlen = ASN1_item_i2d((ASN1_VALUE *)authAttrs, &aad, item);
+    if (aadlen <= 0 || aad == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 1225, "cms_AuthEnvelopedData_set_aad"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    if (EVP_CipherUpdate(ctx, nullptr, &outl, aad, aadlen) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 1229, "cms_AuthEnvelopedData_set_aad"),          ERR_set_error)((46), (111), nullptr);
+        goto err;
+    }
+    ok = 1;
+err:
+    CRYPTO_free(aad, "cms_env.c", 1234);
+    return ok;
+}
+
+extern "C" BIO *ossl_cms_AuthEnvelopedData_init_bio(CMS_ContentInfo *cms)
+{
+    CMS_EncryptedContentInfo *ec;
+    struct stack_st_CMS_RecipientInfo *rinfos;
+    int ok = 0;
+    BIO *ret;
+    CMS_AuthEnvelopedData *aenv = cms->d.authEnvelopedData;
+
+    /* Get BIO first to set up key */
+    ec = aenv->authEncryptedContentInfo;
+    /* Set tag for decryption */
+    if (ec->cipher == nullptr) {
+        ec->tag = aenv->mac->data;
+        ec->taglen = aenv->mac->length;
+    }
+    ret = ossl_cms_EncryptedContent_init_bio(ec, ossl_cms_get0_cmsctx(cms), 1);
+    if (ret == nullptr)
+        return nullptr;
+
+    /* authAttrs, if present, are the AEAD associated data */
+    if (aenv->authAttrs != nullptr
+        && !cms_AuthEnvelopedData_set_aad(ret, aenv->authAttrs))
+        goto err;
+
+    /* If no cipher end of processing */
+    if (ec->cipher == nullptr)
+        return ret;
+
+    /* Now encrypt content key according to each RecipientInfo type */
+    rinfos = aenv->recipientInfos;
+    if (cms_env_encrypt_content_key(cms, rinfos) < 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 1269, "ossl_cms_AuthEnvelopedData_init_bio"),          ERR_set_error)((46), (116), nullptr);
+        goto err;
+    }
+
+    /* And finally set the version */
+    aenv->version = 0;
+
+    ok = 1;
+
+err:
+    cms_env_clear_ec(ec);
+    if (ok)
+        return ret;
+    BIO_free(ret);
+    return nullptr;
+}
+
+extern "C" int ossl_cms_EnvelopedData_final(CMS_ContentInfo *cms, BIO *chain)
+{
+    CMS_EnvelopedData *env = nullptr;
+    EVP_CIPHER_CTX *ctx = nullptr;
+    BIO *mbio = BIO_find_type(chain, (10 | 0x0200));
+
+    env = ossl_cms_get0_enveloped(cms);
+    if (env == nullptr)
+        return 0;
+
+    if (mbio == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 1297, "ossl_cms_EnvelopedData_final"),          ERR_set_error)((46), (105), nullptr);
+        return 0;
+    }
+
+    BIO_ctrl(mbio, 129, 0, (&ctx));
+
+    /*
+     * If the selected cipher supports unprotected attributes,
+     * deal with it using special ctrl function
+     */
+    if ((EVP_CIPHER_get_flags(EVP_CIPHER_CTX_get0_cipher(ctx))
+            & 0x2000000)
+        != 0) {
+        if (env->unprotectedAttrs == nullptr)
+            env->unprotectedAttrs = ((struct stack_st_X509_ATTRIBUTE *)OPENSSL_sk_new_null());
+
+        if (env->unprotectedAttrs == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cms_env.c", 1314, "ossl_cms_EnvelopedData_final"),          ERR_set_error)((46), ((15          | (0x2 << 18L))), nullptr);
+            return 0;
+        }
+
+        if (EVP_CIPHER_CTX_ctrl(ctx, 0x28,
+                1, env->unprotectedAttrs)
+            <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("cms_env.c", 1321, "ossl_cms_EnvelopedData_final"),          ERR_set_error)((46), (111), nullptr);
+            return 0;
+        }
+    }
+
+    cms_env_set_version(cms->d.envelopedData);
+    return 1;
+}
+
+extern "C" int ossl_cms_AuthEnvelopedData_final(CMS_ContentInfo *cms, BIO *cmsbio)
+{
+    EVP_CIPHER_CTX *ctx;
+    unsigned char *tag = nullptr;
+    int taglen, ok = 0;
+
+    BIO_ctrl(cmsbio, 129, 0, (&ctx));
+
+    /*
+     * The tag is set only for encryption. There is nothing to do for
+     * decryption.
+     */
+    if (!EVP_CIPHER_CTX_is_encrypting(ctx))
+        return 1;
+
+    taglen = EVP_CIPHER_CTX_get_tag_length(ctx);
+    if (taglen <= 0
+        || (tag = (unsigned char*)CRYPTO_malloc(taglen, "cms_env.c", 1347)) == nullptr
+        || EVP_CIPHER_CTX_ctrl(ctx, 0x10, taglen,
+               tag)
+            <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_env.c", 1351, "ossl_cms_AuthEnvelopedData_final"),          ERR_set_error)((46), (185), nullptr);
+        goto err;
+    }
+
+    if (!ASN1_OCTET_STRING_set(cms->d.authEnvelopedData->mac, tag, taglen))
+        goto err;
+
+    ok = 1;
+err:
+    CRYPTO_free(tag, "cms_env.c", 1360);
+    return ok;
+}
+
+/*
+ * Get RecipientInfo type (if any) supported by a key (public or private). To
+ * retain compatibility with previous behaviour if the ctrl value isn't
+ * supported we assume key transport.
+ */
+extern "C" int ossl_cms_pkey_get_ri_type(EVP_PKEY *pk)
+{
+    /* Check types that we know about */
+    if (EVP_PKEY_is_a(pk, "DH"))
+        return 1;
+    else if (EVP_PKEY_is_a(pk, "DHX"))
+        return 1;
+    else if (EVP_PKEY_is_a(pk, "DSA"))
+        return -1;
+    else if (EVP_PKEY_is_a(pk, "EC"))
+        return 1;
+    else if (EVP_PKEY_is_a(pk, "RSA"))
+        return 0;
+
+    /*
+     * Otherwise this might ben an engine implementation, so see if we can get
+     * the type from the ameth.
+     */
+    if (pk->ameth && pk->ameth->pkey_ctrl) {
+        int i, r;
+        i = pk->ameth->pkey_ctrl(pk, 0x8, 0, &r);
+        if (i > 0)
+            return r;
+    }
+    return 0;
+}
+
+extern "C" int ossl_cms_pkey_is_ri_type_supported(EVP_PKEY *pk, int ri_type)
+{
+    int supportedRiType;
+
+    if (pk->ameth != nullptr && pk->ameth->pkey_ctrl != nullptr) {
+        int i, r;
+
+        i = pk->ameth->pkey_ctrl(pk, 0xb,
+            ri_type, &r);
+        if (i > 0)
+            return r;
+    }
+
+    supportedRiType = ossl_cms_pkey_get_ri_type(pk);
+    if (supportedRiType < 0)
+        return 0;
+
+    return (supportedRiType == ri_type);
+}

@@ -1,0 +1,207 @@
+/*
+ * Copyright 1995-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * the following pointers may be changed as long as 'allow_customize' is set
+ */
+private int allow_customize = 1;
+private CRYPTO_malloc_fn malloc_impl = CRYPTO_malloc;
+private CRYPTO_realloc_fn realloc_impl = CRYPTO_realloc;
+private CRYPTO_free_fn free_impl = CRYPTO_free;
+
+extern "C" int CRYPTO_set_mem_functions(CRYPTO_malloc_fn malloc_fn,
+               CRYPTO_realloc_fn realloc_fn,
+               CRYPTO_free_fn free_fn)
+{
+    if (!allow_customize)
+        return 0;
+    if (malloc_fn != nullptr)
+        malloc_impl = malloc_fn;
+    if (realloc_fn != nullptr)
+        realloc_impl = realloc_fn;
+    if (free_fn != nullptr)
+        free_impl = free_fn;
+    return 1;
+}
+
+extern "C" void CRYPTO_get_mem_functions(CRYPTO_malloc_fn *malloc_fn,
+    CRYPTO_realloc_fn *realloc_fn,
+    CRYPTO_free_fn *free_fn)
+{
+    if (malloc_fn != nullptr)
+        *malloc_fn = malloc_impl;
+    if (realloc_fn != nullptr)
+        *realloc_fn = realloc_impl;
+    if (free_fn != nullptr)
+        *free_fn = free_impl;
+}
+
+extern "C" void *CRYPTO_malloc(size_t num, const char *file, int line)
+{
+    void *ptr;
+
+    if (malloc_impl != CRYPTO_malloc) {
+        ptr = malloc_impl(num, file, line);
+        if (ptr != nullptr || num == 0)
+            return ptr;
+        goto err;
+    }
+
+    if (num == 0)
+        return nullptr;
+
+    if (allow_customize) {
+        /*
+         * Disallow customization after the first allocation. We only set this
+         * if necessary to avoid a store to the same cache line on every
+         * allocation.
+         */
+        allow_customize = 0;
+    }
+
+    ptr = malloc(num);
+    if (ptr != nullptr)
+        return ptr;
+err:
+    /*
+     * ossl_err_get_state_int() in err.c uses CRYPTO_zalloc(num, NULL, 0) for
+     * ERR_STATE allocation. Prevent mem alloc error loop while reporting error.
+     */
+    if (file != nullptr || line != 0) {
+        ERR_new();
+        ERR_set_debug(file, line, nullptr);
+        ERR_set_error(15, (256 | ((0x1 << 18L) | (0x2 << 18L))), nullptr);
+    }
+    return nullptr;
+}
+
+extern "C" void *CRYPTO_zalloc(size_t num, const char *file, int line)
+{
+    void *ret;
+
+    ret = CRYPTO_malloc(num, file, line);
+    if (ret != nullptr)
+        memset(ret, 0, num);
+
+    return ret;
+}
+
+extern "C" void *CRYPTO_aligned_alloc(size_t num, size_t alignment, void **freeptr,
+    const char *file, int line)
+{
+    void *ret;
+
+    *freeptr = nullptr;
+
+    /* Allow non-malloc() allocations as long as no malloc_impl is provided. */
+    if (malloc_impl == CRYPTO_malloc) {
+        if (posix_memalign(&ret, alignment, num))
+            return nullptr;
+        *freeptr = ret;
+        return ret;
+    }
+
+    /* we have to do this the hard way */
+
+    /*
+     * Note: Windows supports an _aligned_malloc call, but we choose
+     * not to use it here, because allocations from that function
+     * require that they be freed via _aligned_free.  Given that
+     * we can't differentiate plain malloc blocks from blocks obtained
+     * via _aligned_malloc, just avoid its use entirely
+     */
+
+    /*
+     * Step 1: Allocate an amount of memory that is <alignment>
+     * bytes bigger than requested
+     */
+    *freeptr = CRYPTO_malloc(num + alignment, file, line);
+    if (*freeptr == nullptr)
+        return nullptr;
+
+    /*
+     * Step 2: Add <alignment - 1> bytes to the pointer
+     * This will cross the alignment boundary that is
+     * requested
+     */
+    ret = (void *)((char *)*freeptr + (alignment - 1));
+
+    /*
+     * Step 3: Use the alignment as a mask to translate the
+     * least significant bits of the allocation at the alignment
+     * boundary to 0.  ret now holds a pointer to the memory
+     * buffer at the requested alignment
+     * NOTE: It is a documented requirement that alignment be a
+     * power of 2, which is what allows this to work
+     */
+    ret = (void *)((uintptr_t)ret & (uintptr_t)(~(alignment - 1)));
+    return ret;
+}
+
+extern "C" void *CRYPTO_realloc(void *str, size_t num, const char *file, int line)
+{
+    if (realloc_impl != CRYPTO_realloc)
+        return realloc_impl(str, num, file, line);
+
+    if (str == nullptr)
+        return CRYPTO_malloc(num, file, line);
+
+    if (num == 0) {
+        CRYPTO_free(str, file, line);
+        return nullptr;
+    }
+
+    return realloc(str, num);
+}
+
+extern "C" void *CRYPTO_clear_realloc(void *str, size_t old_len, size_t num,
+    const char *file, int line)
+{
+    void *ret = nullptr;
+
+    if (str == nullptr)
+        return CRYPTO_malloc(num, file, line);
+
+    if (num == 0) {
+        CRYPTO_clear_free(str, old_len, file, line);
+        return nullptr;
+    }
+
+    /* Can't shrink the buffer since memcpy below copies |old_len| bytes. */
+    if (num < old_len) {
+        OPENSSL_cleanse((char *)str + num, old_len - num);
+        return str;
+    }
+
+    ret = CRYPTO_malloc(num, file, line);
+    if (ret != nullptr) {
+        memcpy(ret, str, old_len);
+        CRYPTO_clear_free(str, old_len, file, line);
+    }
+    return ret;
+}
+
+extern "C" void CRYPTO_free(void *str, const char *file, int line)
+{
+    if (free_impl != CRYPTO_free) {
+        free_impl(str, file, line);
+        return;
+    }
+
+    free(str);
+}
+
+extern "C" void CRYPTO_clear_free(void *str, size_t num, const char *file, int line)
+{
+    if (str == nullptr)
+        return;
+    if (num)
+        OPENSSL_cleanse(str, num);
+    CRYPTO_free(str, file, line);
+}

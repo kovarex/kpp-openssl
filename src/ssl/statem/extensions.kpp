@@ -1,0 +1,1649 @@
+/*
+ * Copyright 2016-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Structure to define a built-in extension */
+private typedef struct extensions_definition_st {
+    /* The defined type for the extension */
+    unsigned int type;
+    /*
+     * The context that this extension applies to, e.g. what messages and
+     * protocol versions
+     */
+    unsigned int context;
+    /*
+     * Initialise extension before parsing. Always called for relevant contexts
+     * even if extension not present
+     */
+    int (*init)(SSL_CONNECTION *s, unsigned int context);
+    /* Parse extension sent from client to server */
+    int (*parse_ctos)(SSL_CONNECTION *s, PACKET *pkt, unsigned int context,
+        X509 *x, size_t chainidx);
+    /* Parse extension send from server to client */
+    int (*parse_stoc)(SSL_CONNECTION *s, PACKET *pkt, unsigned int context,
+        X509 *x, size_t chainidx);
+    /* Construct extension sent from server to client */
+    EXT_RETURN (*construct_stoc)(SSL_CONNECTION *s, WPACKET *pkt,
+        unsigned int context,
+        X509 *x, size_t chainidx);
+    /* Construct extension sent from client to server */
+    EXT_RETURN (*construct_ctos)(SSL_CONNECTION *s, WPACKET *pkt,
+        unsigned int context,
+        X509 *x, size_t chainidx);
+    /*
+     * Finalise extension after parsing. Always called where an extensions was
+     * initialised even if the extension was not present. |sent| is set to 1 if
+     * the extension was seen, or 0 otherwise.
+     */
+    int (*final)(SSL_CONNECTION *s, unsigned int context, int sent);
+} EXTENSION_DEFINITION;
+
+/*
+ * Definitions of all built-in extensions. NOTE: Changes in the number or order
+ * of these extensions should be mirrored with equivalent changes to the
+ * indexes ( TLSEXT_IDX_* ) defined in ssl_local.h.
+ * Extensions should be added to test/ext_internal_test.c as well, as that
+ * tests the ordering of the extensions.
+ *
+ * Each extension has an initialiser, a client and
+ * server side parser and a finaliser. The initialiser is called (if the
+ * extension is relevant to the given context) even if we did not see the
+ * extension in the message that we received. The parser functions are only
+ * called if we see the extension in the message. The finalisers are always
+ * called if the initialiser was called.
+ * There are also server and client side constructor functions which are always
+ * called during message construction if the extension is relevant for the
+ * given context.
+ * The initialisation, parsing, finalisation and construction functions are
+ * always called in the order defined in this list. Some extensions may depend
+ * on others having been processed first, so the order of this list is
+ * significant.
+ * The extension context is defined by a series of flags which specify which
+ * messages the extension is relevant to. These flags also specify whether the
+ * extension is relevant to a particular protocol or protocol version.
+ *
+ * NOTE: WebSphere Application Server 7+ cannot handle empty extensions at
+ * the end, keep these extensions before signature_algorithm.
+ */
+// macro written out at its uses: INVALID_EXTENSION
+private const EXTENSION_DEFINITION ext_defs[] = {
+    { 0xff01,
+        0x00080 | 0x00100
+            | 0x00008 | 0x00010,
+        nullptr, tls_parse_ctos_renegotiate, tls_parse_stoc_renegotiate,
+        tls_construct_stoc_renegotiate, tls_construct_ctos_renegotiate,
+        final_renegotiate },
+    { 0,
+        0x00080 | 0x00100
+            | 0x00400,
+        init_server_name,
+        tls_parse_ctos_server_name, tls_parse_stoc_server_name,
+        tls_construct_stoc_server_name, tls_construct_ctos_server_name,
+        final_server_name },
+    { 1,
+        0x00080 | 0x00100
+            | 0x00400,
+        nullptr, tls_parse_ctos_maxfragmentlen, tls_parse_stoc_maxfragmentlen,
+        tls_construct_stoc_maxfragmentlen, tls_construct_ctos_maxfragmentlen,
+        final_maxfragmentlen },
+    { 12,
+        0x00080 | 0x00010,
+        init_srp, tls_parse_ctos_srp, nullptr, nullptr, tls_construct_ctos_srp, nullptr },
+    { 11,
+        0x00080 | 0x00100
+            | 0x00010,
+        init_ec_point_formats, tls_parse_ctos_ec_pt_formats, tls_parse_stoc_ec_pt_formats,
+        tls_construct_stoc_ec_pt_formats, tls_construct_ctos_ec_pt_formats,
+        final_ec_pt_formats },
+    { /*
+       * "supported_groups" is spread across several specifications.
+       * It was originally specified as "elliptic_curves" in RFC 4492,
+       * and broadened to include named FFDH groups by RFC 7919.
+       * Both RFCs 4492 and 7919 do not include a provision for the server
+       * to indicate to the client the complete list of groups supported
+       * by the server, with the server instead just indicating the
+       * selected group for this connection in the ServerKeyExchange
+       * message.  TLS 1.3 adds a scheme for the server to indicate
+       * to the client its list of supported groups in the
+       * EncryptedExtensions message, but none of the relevant
+       * specifications permit sending supported_groups in the ServerHello.
+       * Nonetheless (possibly due to the close proximity to the
+       * "ec_point_formats" extension, which is allowed in the ServerHello),
+       * there are several servers that send this extension in the
+       * ServerHello anyway.  Up to and including the 1.1.0 release,
+       * we did not check for the presence of nonpermitted extensions,
+       * so to avoid a regression, we must permit this extension in the
+       * TLS 1.2 ServerHello as well.
+       *
+       * Note that there is no tls_parse_stoc_supported_groups function,
+       * so we do not perform any additional parsing, validation, or
+       * processing on the server's group list -- this is just a minimal
+       * change to preserve compatibility with these misbehaving servers.
+       */
+        10,
+        0x00080 | 0x00400
+            | 0x00100,
+        nullptr, tls_parse_ctos_supported_groups, nullptr,
+        tls_construct_stoc_supported_groups,
+        tls_construct_ctos_supported_groups, nullptr },
+    { 35,
+        0x00080 | 0x00100
+            | 0x00010,
+        init_session_ticket, tls_parse_ctos_session_ticket,
+        tls_parse_stoc_session_ticket, tls_construct_stoc_session_ticket,
+        tls_construct_ctos_session_ticket, nullptr },
+    { 5,
+        0x00080 | 0x00100
+            | 0x01000 | 0x04000,
+        init_status_request, tls_parse_ctos_status_request,
+        tls_parse_stoc_status_request, tls_construct_stoc_status_request,
+        tls_construct_ctos_status_request, nullptr },
+    { 13172,
+        0x00080 | 0x00100
+            | 0x00010,
+        init_npn, tls_parse_ctos_npn, tls_parse_stoc_npn,
+        tls_construct_stoc_next_proto_neg, tls_construct_ctos_npn, nullptr },
+    { /*
+       * Must appear in this list after server_name so that finalisation
+       * happens after server_name callbacks
+       */
+        16,
+        0x00080 | 0x00100
+            | 0x00400,
+        init_alpn, tls_parse_ctos_alpn, tls_parse_stoc_alpn,
+        tls_construct_stoc_alpn, tls_construct_ctos_alpn, final_alpn },
+    { 14,
+        0x00080 | 0x00100
+            | 0x00400 | 0x00002,
+        init_srtp, tls_parse_ctos_use_srtp, tls_parse_stoc_use_srtp,
+        tls_construct_stoc_use_srtp, tls_construct_ctos_use_srtp, nullptr },
+    { 22,
+        0x00080 | 0x00100
+            | 0x00010,
+        init_etm, tls_parse_ctos_etm, tls_parse_stoc_etm,
+        tls_construct_stoc_etm, tls_construct_ctos_etm, nullptr },
+    { 18,
+        0x00080 | 0x00100
+            | 0x01000 | 0x04000,
+        nullptr,
+        /*
+         * No server side support for this, but can be provided by a custom
+         * extension. This is an exception to the rule that custom extensions
+         * cannot override built in ones.
+         */
+        nullptr, tls_parse_stoc_sct, nullptr, tls_construct_ctos_sct, nullptr },
+    { 23,
+        0x00080 | 0x00100
+            | 0x00010,
+        init_ems, tls_parse_ctos_ems, tls_parse_stoc_ems,
+        tls_construct_stoc_ems, tls_construct_ctos_ems, final_ems },
+    { 50,
+        0x00080 | 0x04000,
+        init_sig_algs_cert, tls_parse_ctos_sig_algs_cert,
+        tls_parse_ctos_sig_algs_cert,
+        /* We do not generate signature_algorithms_cert at present. */
+        nullptr, nullptr, nullptr },
+    {
+        49,
+        0x00080 | 0x00020,
+        init_post_handshake_auth,
+        tls_parse_ctos_post_handshake_auth,
+        nullptr,
+        nullptr,
+        tls_construct_ctos_post_handshake_auth,
+        nullptr,
+    },
+    { 19,
+        0x00080 | 0x00400
+            | 0x00100,
+        init_client_cert_type,
+        tls_parse_ctos_client_cert_type, tls_parse_stoc_client_cert_type,
+        tls_construct_stoc_client_cert_type, tls_construct_ctos_client_cert_type,
+        nullptr },
+    { 20,
+        0x00080 | 0x00400
+            | 0x00100,
+        init_server_cert_type,
+        tls_parse_ctos_server_cert_type, tls_parse_stoc_server_cert_type,
+        tls_construct_stoc_server_cert_type, tls_construct_ctos_server_cert_type,
+        nullptr },
+    { 13,
+        0x00080 | 0x04000,
+        init_sig_algs, tls_parse_ctos_sig_algs,
+        tls_parse_ctos_sig_algs, tls_construct_ctos_sig_algs,
+        tls_construct_ctos_sig_algs, final_sig_algs },
+    { 43,
+        0x00080 | 0x00200
+            | 0x00800 | 0x00004,
+        nullptr,
+        /* Processed inline as part of version selection */
+        nullptr, tls_parse_stoc_supported_versions,
+        tls_construct_stoc_supported_versions,
+        tls_construct_ctos_supported_versions, final_supported_versions },
+    { 45,
+        0x00080 | 0x00004
+            | 0x00020,
+        init_psk_kex_modes, tls_parse_ctos_psk_kex_modes, nullptr, nullptr,
+        tls_construct_ctos_psk_kex_modes, nullptr },
+    { /*
+       * Must be in this list after supported_groups. We need that to have
+       * been parsed before we do this one.
+       */
+        51,
+        0x00080 | 0x00200
+            | 0x00800 | 0x00004
+            | 0x00020,
+        nullptr, tls_parse_ctos_key_share, tls_parse_stoc_key_share,
+        tls_construct_stoc_key_share, tls_construct_ctos_key_share,
+        final_key_share },
+    { /* Must be after key_share */
+        44,
+        0x00080 | 0x00800
+            | 0x00004 | 0x00020,
+        nullptr, tls_parse_ctos_cookie, tls_parse_stoc_cookie,
+        tls_construct_stoc_cookie, tls_construct_ctos_cookie, nullptr },
+    { /*
+       * Special unsolicited ServerHello extension only used when
+       * SSL_OP_CRYPTOPRO_TLSEXT_BUG is set. We allow it in a ClientHello but
+       * ignore it.
+       */
+        0xfde8,
+        0x00080 | 0x00100
+            | 0x00010,
+        nullptr, nullptr, nullptr, tls_construct_stoc_cryptopro_bug, nullptr, nullptr },
+    { 27,
+        0x00080 | 0x04000
+            | 0x00004 | 0x00020,
+        tls_init_compress_certificate,
+        tls_parse_compress_certificate, tls_parse_compress_certificate,
+        tls_construct_compress_certificate, tls_construct_compress_certificate,
+        nullptr },
+    { 42,
+        0x00080 | 0x00400
+            | 0x02000 | 0x00020,
+        nullptr, tls_parse_ctos_early_data, tls_parse_stoc_early_data,
+        tls_construct_stoc_early_data, tls_construct_ctos_early_data,
+        final_early_data },
+    {
+        47,
+        0x00080 | 0x04000
+            | 0x00020,
+        init_certificate_authorities,
+        tls_parse_certificate_authorities,
+        tls_parse_certificate_authorities,
+        tls_construct_certificate_authorities,
+        tls_construct_certificate_authorities,
+        nullptr,
+    },
+    { /* Must be immediately before pre_shared_key */
+        21,
+        0x00080,
+        nullptr,
+        /* We send this, but don't read it */
+        nullptr, nullptr, nullptr, tls_construct_ctos_padding, nullptr },
+    { /* Required by the TLSv1.3 spec to always be the last extension */
+        41,
+        0x00080 | 0x00200
+            | 0x00004 | 0x00020,
+        nullptr, tls_parse_ctos_psk, tls_parse_stoc_psk, tls_construct_stoc_psk,
+        tls_construct_ctos_psk, final_psk }
+};
+
+/* Returns a TLSEXT_TYPE for the given index */
+extern "C" unsigned int ossl_get_extension_type(size_t idx)
+{
+    size_t num_exts = (sizeof(ext_defs) / sizeof((ext_defs)[0]));
+
+    if (idx >= num_exts)
+        return 0x10001;
+
+    return ext_defs[idx].type;
+}
+
+/* Check whether an extension's context matches the current context */
+private int validate_context(SSL_CONNECTION *s, unsigned int extctx,
+    unsigned int thisctx)
+{
+    /* Check we're allowed to use this extension in this context */
+    if ((thisctx & extctx) == 0)
+        return 0;
+
+    if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
+        if ((extctx & 0x00001) != 0)
+            return 0;
+    } else if ((extctx & 0x00002) != 0) {
+        return 0;
+    }
+
+    return 1;
+}
+
+extern "C" int tls_validate_all_contexts(SSL_CONNECTION *s, unsigned int thisctx,
+               RAW_EXTENSION *exts)
+{
+    size_t i, num_exts, builtin_num = (sizeof(ext_defs) / sizeof((ext_defs)[0])), offset;
+    RAW_EXTENSION *thisext;
+    unsigned int context;
+    ENDPOINT role = ENDPOINT_BOTH;
+
+    if ((thisctx & 0x00080) != 0)
+        role = ENDPOINT_SERVER;
+    else if ((thisctx & 0x00100) != 0)
+        role = ENDPOINT_CLIENT;
+
+    /* Calculate the number of extensions in the extensions list */
+    num_exts = builtin_num + s->cert->custext.meths_count;
+
+    for (thisext = exts, i = 0; i < num_exts; i++, thisext++) {
+        if (!thisext->present)
+            continue;
+
+        if (i < builtin_num) {
+            context = ext_defs[i].context;
+        } else {
+            custom_ext_method *meth = nullptr;
+
+            meth = custom_ext_find(&s->cert->custext, role, thisext->type,
+                &offset);
+            if (!__builtin_expect(!!((meth != nullptr) != 0), 1))
+                return 0;
+            context = meth->context;
+        }
+
+        if (!validate_context(s, context, thisctx))
+            return 0;
+    }
+
+    return 1;
+}
+
+/*
+ * Verify whether we are allowed to use the extension |type| in the current
+ * |context|. Returns 1 to indicate the extension is allowed or unknown or 0 to
+ * indicate the extension is not allowed. If returning 1 then |*found| is set to
+ * the definition for the extension we found.
+ */
+private int verify_extension(SSL_CONNECTION *s, unsigned int context,
+    unsigned int type, custom_ext_methods *meths,
+    RAW_EXTENSION *rawexlist, RAW_EXTENSION **found)
+{
+    size_t i;
+    size_t builtin_num = (sizeof(ext_defs) / sizeof((ext_defs)[0]));
+    const EXTENSION_DEFINITION *thisext;
+
+    for (i = 0, thisext = ext_defs; i < builtin_num; i++, thisext++) {
+        if (type == thisext->type) {
+            if (!validate_context(s, thisext->context, context))
+                return 0;
+
+            *found = &rawexlist[i];
+            return 1;
+        }
+    }
+
+    /* Check the custom extensions */
+    if (meths != nullptr) {
+        size_t offset = 0;
+        ENDPOINT role = ENDPOINT_BOTH;
+        custom_ext_method *meth = nullptr;
+
+        if ((context & 0x00080) != 0)
+            role = ENDPOINT_SERVER;
+        else if ((context & 0x00100) != 0)
+            role = ENDPOINT_CLIENT;
+
+        meth = custom_ext_find(meths, role, type, &offset);
+        if (meth != nullptr) {
+            if (!validate_context(s, meth->context, context))
+                return 0;
+            *found = &rawexlist[offset + builtin_num];
+            return 1;
+        }
+    }
+
+    /* Unknown extension. We allow it */
+    *found = nullptr;
+    return 1;
+}
+
+/*
+ * Check whether the context defined for an extension |extctx| means whether
+ * the extension is relevant for the current context |thisctx| or not. Returns
+ * 1 if the extension is relevant for this context, and 0 otherwise
+ */
+extern "C" int extension_is_relevant(SSL_CONNECTION *s, unsigned int extctx,
+               unsigned int thisctx)
+{
+    int is_tls13;
+
+    /*
+     * For HRR we haven't selected the version yet but we know it will be
+     * TLSv1.3
+     */
+    if ((thisctx & 0x00800) != 0)
+        is_tls13 = 1;
+    else
+        is_tls13 = (!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000);
+
+    if ((((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)
+            && (extctx & 0x00004) != 0)
+        || (s->version == 0x0300
+            && (extctx & 0x00008) == 0)
+        /*
+         * Note that SSL_IS_TLS13() means "TLS 1.3 has been negotiated",
+         * which is never true when generating the ClientHello.
+         * However, version negotiation *has* occurred by the time the
+         * ClientHello extensions are being parsed.
+         * Be careful to allow TLS 1.3-only extensions when generating
+         * the ClientHello.
+         */
+        || (is_tls13 && (extctx & 0x00010) != 0)
+        || (!is_tls13 && (extctx & 0x00020) != 0
+            && (thisctx & 0x00080) == 0)
+        || (s->server && !is_tls13 && (extctx & 0x00020) != 0)
+        || (s->hit && (extctx & 0x00040) != 0))
+        return 0;
+    return 1;
+}
+
+/*
+ * Gather a list of all the extensions from the data in |packet]. |context|
+ * tells us which message this extension is for. The raw extension data is
+ * stored in |*res| on success. We don't actually process the content of the
+ * extensions yet, except to check their types. This function also runs the
+ * initialiser functions for all known extensions if |init| is nonzero (whether
+ * we have collected them or not). If successful the caller is responsible for
+ * freeing the contents of |*res|.
+ *
+ * Per http://tools.ietf.org/html/rfc5246#section-7.4.1.4, there may not be
+ * more than one extension of the same type in a ClientHello or ServerHello.
+ * This function returns 1 if all extensions are unique and we have parsed their
+ * types, and 0 if the extensions contain duplicates, could not be successfully
+ * found, or an internal error occurred. We only check duplicates for
+ * extensions that we know about. We ignore others.
+ */
+extern "C" int tls_collect_extensions(SSL_CONNECTION *s, PACKET *packet,
+               unsigned int context,
+               RAW_EXTENSION **res, size_t *len, int init)
+{
+    PACKET extensions = *packet;
+    size_t i = 0;
+    size_t num_exts;
+    custom_ext_methods *exts = &s->cert->custext;
+    RAW_EXTENSION *raw_extensions = nullptr;
+    const EXTENSION_DEFINITION *thisexd;
+
+    *res = nullptr;
+
+    /*
+     * Initialise server side custom extensions. Client side is done during
+     * construction of extensions for the ClientHello.
+     */
+    if ((context & 0x00080) != 0)
+        custom_ext_init(&s->cert->custext);
+
+    num_exts = (sizeof(ext_defs) / sizeof((ext_defs)[0])) + (exts != nullptr ? exts->meths_count : 0);
+    raw_extensions = (RAW_EXTENSION*)CRYPTO_zalloc(num_exts * sizeof(*raw_extensions), "extensions.c", 579);
+    if (raw_extensions == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 581, "tls_collect_extensions"),          ossl_statem_fatal)((s), (80), ((15          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    i = 0;
+    while (PACKET_remaining(&extensions) > 0) {
+        unsigned int type, idx;
+        PACKET extension;
+        RAW_EXTENSION *thisex;
+
+        if (!PACKET_get_net_2(&extensions, &type) || !PACKET_get_length_prefixed_2(&extensions, &extension)) {
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 592, "tls_collect_extensions"),          ossl_statem_fatal)((s), (50), (110), nullptr);
+            goto err;
+        }
+        /*
+         * Verify this extension is allowed. We only check duplicates for
+         * extensions that we recognise. We also have a special case for the
+         * PSK extension, which must be the last one in the ClientHello.
+         */
+        if (!verify_extension(s, context, type, exts, raw_extensions, &thisex)
+            || (thisex != nullptr && thisex->present == 1)
+            || (type == 41
+                && (context & 0x00080) != 0
+                && PACKET_remaining(&extensions) != 0)) {
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 605, "tls_collect_extensions"),          ossl_statem_fatal)((s), (47), (110), nullptr);
+            goto err;
+        }
+
+        /* The server must tolerate the unknown extension and complete. */
+        if (thisex == nullptr)
+            continue;
+
+        idx = thisex - raw_extensions;
+        /*-
+         * Check that we requested this extension (if appropriate). Requests can
+         * be sent in the ClientHello and CertificateRequest. Unsolicited
+         * extensions can be sent in the NewSessionTicket. We only do this for
+         * the built-in extensions. Custom extensions have a different but
+         * similar check elsewhere.
+         * Special cases:
+         * - The HRR cookie extension is unsolicited
+         * - The renegotiate extension is unsolicited (the client signals
+         *   support via an SCSV)
+         * - The signed_certificate_timestamp extension can be provided by a
+         * custom extension or by the built-in version. We let the extension
+         * itself handle unsolicited response checks.
+         */
+        if (idx < (sizeof(ext_defs) / sizeof((ext_defs)[0]))
+            && (context & (0x00080 | 0x04000 | 0x02000)) == 0
+            && type != 44
+            && type != 0xff01
+            && type != 18
+            && (s->ext.extflags[idx] & 0x2) == 0
+            && !((context & 0x00100) != 0
+                && type == 0xfde8)
+        ) {
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 639, "tls_collect_extensions"),          ossl_statem_fatal)((s), (110), (217), nullptr);
+            goto err;
+        }
+        thisex->data = extension;
+        thisex->present = 1;
+        thisex->type = type;
+        thisex->received_order = i++;
+        if (s->ext.debug_cb)
+            s->ext.debug_cb(((s)->user_ssl), !s->server,
+                thisex->type, PACKET_data(&thisex->data),
+                (int)PACKET_remaining(&thisex->data),
+                s->ext.debug_arg);
+    }
+
+    if (init) {
+        /*
+         * Initialise all known extensions relevant to this context,
+         * whether we have found them or not
+         */
+        for (thisexd = ext_defs, i = 0; i < (sizeof(ext_defs) / sizeof((ext_defs)[0]));
+            i++, thisexd++) {
+            if (thisexd->init != nullptr && (thisexd->context & context) != 0
+                && extension_is_relevant(s, thisexd->context, context)
+                && !thisexd->init(s, context)) {
+                /* SSLfatal() already called */
+                goto err;
+            }
+        }
+    }
+
+    *res = raw_extensions;
+    if (len != nullptr)
+        *len = num_exts;
+    return 1;
+
+err:
+    CRYPTO_free(raw_extensions, "extensions.c", 676);
+    return 0;
+}
+
+/*
+ * Runs the parser for a given extension with index |idx|. |exts| contains the
+ * list of all parsed extensions previously collected by
+ * tls_collect_extensions(). The parser is only run if it is applicable for the
+ * given |context| and the parser has not already been run. If this is for a
+ * Certificate message, then we also provide the parser with the relevant
+ * Certificate |x| and its position in the |chainidx| with 0 being the first
+ * Certificate. Returns 1 on success or 0 on failure. If an extension is not
+ * present this counted as success.
+ */
+extern "C" int tls_parse_extension(SSL_CONNECTION *s, TLSEXT_INDEX idx, int context,
+               RAW_EXTENSION *exts, X509 *x, size_t chainidx)
+{
+    RAW_EXTENSION *currext = &exts[idx];
+    int (*parser)(SSL_CONNECTION *s, PACKET *pkt, unsigned int context, X509 *x,
+        size_t chainidx)
+        = nullptr;
+
+    /* Skip if the extension is not present */
+    if (!currext->present)
+        return 1;
+
+    /* Skip if we've already parsed this extension */
+    if (currext->parsed)
+        return 1;
+
+    currext->parsed = 1;
+
+    if (idx < (sizeof(ext_defs) / sizeof((ext_defs)[0]))) {
+        /* We are handling a built-in extension */
+        const EXTENSION_DEFINITION *extdef = &ext_defs[idx];
+
+        /* Check if extension is defined for our protocol. If not, skip */
+        if (!extension_is_relevant(s, extdef->context, context))
+            return 1;
+
+        parser = s->server ? extdef->parse_ctos : extdef->parse_stoc;
+
+        if (parser != nullptr)
+            return parser(s, &currext->data, context, x, chainidx);
+
+        /*
+         * If the parser is NULL we fall through to the custom extension
+         * processing
+         */
+    }
+
+    /* Parse custom extensions */
+    return custom_ext_parse(s, context, currext->type,
+        PACKET_data(&currext->data),
+        PACKET_remaining(&currext->data),
+        x, chainidx);
+}
+
+/*
+ * Parse all remaining extensions that have not yet been parsed. Also calls the
+ * finalisation for all extensions at the end if |fin| is nonzero, whether we
+ * collected them or not. Returns 1 for success or 0 for failure. If we are
+ * working on a Certificate message then we also pass the Certificate |x| and
+ * its position in the |chainidx|, with 0 being the first certificate.
+ */
+extern "C" int tls_parse_all_extensions(SSL_CONNECTION *s, int context,
+               RAW_EXTENSION *exts, X509 *x,
+               size_t chainidx, int fin)
+{
+    size_t i, numexts = (sizeof(ext_defs) / sizeof((ext_defs)[0]));
+    const EXTENSION_DEFINITION *thisexd;
+
+    /* Calculate the number of extensions in the extensions list */
+    numexts += s->cert->custext.meths_count;
+
+    /* Parse each extension in turn */
+    for (i = 0; i < numexts; i++) {
+        if (!tls_parse_extension(s, (TLSEXT_INDEX)i, context, exts, x, chainidx)) {
+            /* SSLfatal() already called */
+            return 0;
+        }
+    }
+
+    if (fin) {
+        /*
+         * Finalise all known extensions relevant to this context,
+         * whether we have found them or not
+         */
+        for (i = 0, thisexd = ext_defs; i < (sizeof(ext_defs) / sizeof((ext_defs)[0]));
+            i++, thisexd++) {
+            if (thisexd->final != nullptr && (thisexd->context & context) != 0
+                && !thisexd->final(s, context, exts[i].present)) {
+                /* SSLfatal() already called */
+                return 0;
+            }
+        }
+    }
+
+    return 1;
+}
+
+extern "C" int should_add_extension(SSL_CONNECTION *s, unsigned int extctx,
+               unsigned int thisctx, int max_version)
+{
+    /* Skip if not relevant for our context */
+    if ((extctx & thisctx) == 0)
+        return 0;
+
+    /* Check if this extension is defined for our protocol. If not, skip */
+    if (!extension_is_relevant(s, extctx, thisctx)
+        || ((extctx & 0x00020) != 0
+            && (thisctx & 0x00080) != 0
+            && (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) || max_version < 0x0304)))
+        return 0;
+
+    return 1;
+}
+
+/*
+ * Construct all the extensions relevant to the current |context| and write
+ * them to |pkt|. If this is an extension for a Certificate in a Certificate
+ * message, then |x| will be set to the Certificate we are handling, and
+ * |chainidx| will indicate the position in the chainidx we are processing (with
+ * 0 being the first in the chain). Returns 1 on success or 0 on failure. On a
+ * failure construction stops at the first extension to fail to construct.
+ */
+extern "C" int tls_construct_extensions(SSL_CONNECTION *s, WPACKET *pkt,
+               unsigned int context,
+               X509 *x, size_t chainidx)
+{
+    size_t i;
+    int min_version, max_version = 0, reason;
+    const EXTENSION_DEFINITION *thisexd;
+    int for_comp = (context & 0x08000) != 0;
+
+    if (!WPACKET_start_sub_packet_len__((pkt), 2)
+        /*
+         * If extensions are of zero length then we don't even add the
+         * extensions length bytes to a ClientHello/ServerHello
+         * (for non-TLSv1.3).
+         */
+        || ((context & (0x00080 | 0x00100)) != 0
+            && !WPACKET_set_flags(pkt,
+                2))) {
+        if (!for_comp)
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 821, "tls_construct_extensions"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if ((context & 0x00080) != 0) {
+        reason = ssl_get_min_max_version(s, &min_version, &max_version, nullptr);
+        if (reason != 0) {
+            if (!for_comp)
+                (ERR_new(),                                                           ERR_set_debug("extensions.c", 829, "tls_construct_extensions"),          ossl_statem_fatal)((s), (80), (reason), nullptr);
+            return 0;
+        }
+    }
+
+    /* Add custom extensions first */
+    if ((context & 0x00080) != 0) {
+        /* On the server side with initialise during ClientHello parsing */
+        custom_ext_init(&s->cert->custext);
+    }
+    if (!custom_ext_add(s, context, pkt, x, chainidx, max_version)) {
+        /* SSLfatal() already called */
+        return 0;
+    }
+
+    for (i = 0, thisexd = ext_defs; i < (sizeof(ext_defs) / sizeof((ext_defs)[0])); i++, thisexd++) {
+        EXT_RETURN (*construct)(SSL_CONNECTION *s, WPACKET *pkt,
+            unsigned int context,
+            X509 *x, size_t chainidx);
+        EXT_RETURN ret;
+
+        /* Skip if not relevant for our context */
+        if (!should_add_extension(s, thisexd->context, context, max_version))
+            continue;
+
+        construct = s->server ? thisexd->construct_stoc
+                              : thisexd->construct_ctos;
+
+        if (construct == nullptr)
+            continue;
+
+        ret = construct(s, pkt, context, x, chainidx);
+        if (ret == EXT_RETURN_FAIL) {
+            /* SSLfatal() already called */
+            return 0;
+        }
+        if (ret == EXT_RETURN_SENT
+            && (context & (0x00080 | 0x04000 | 0x02000)) != 0)
+            s->ext.extflags[i] |= 0x2;
+    }
+
+    if (!WPACKET_close(pkt)) {
+        if (!for_comp)
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 872, "tls_construct_extensions"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    return 1;
+}
+
+/*
+ * Built in extension finalisation and initialisation functions. All initialise
+ * or finalise the associated extension type for the given |context|. For
+ * finalisers |sent| is set to 1 if we saw the extension during parsing, and 0
+ * otherwise. These functions return 1 on success or 0 on failure.
+ */
+
+private int final_renegotiate(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context, int sent)
+{
+    if (!s->server) {
+        /*
+         * Check if we can connect to a server that doesn't support safe
+         * renegotiation
+         */
+        if (!(s->options & ((uint64_t)1 << (uint64_t)2))
+            && !(s->options & ((uint64_t)1 << (uint64_t)18))
+            && !sent) {
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 896, "final_renegotiate"),          ossl_statem_fatal)((s), (40), (338), nullptr);
+            return 0;
+        }
+
+        return 1;
+    }
+
+    /* Need RI if renegotiating */
+    if (s->renegotiate
+        && !(s->options & ((uint64_t)1 << (uint64_t)18))
+        && !sent) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 908, "final_renegotiate"),          ossl_statem_fatal)((s), (40), (338), nullptr);
+        return 0;
+    }
+
+    return 1;
+}
+
+private inline void ssl_tsan_decr(const SSL_CTX *ctx,
+    volatile int *stat)
+{
+    if (ssl_tsan_lock(ctx)) {
+        __atomic_fetch_add(((stat)), (-1), __ATOMIC_RELAXED);
+        ssl_tsan_unlock(ctx);
+    }
+}
+
+private int init_server_name(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    if (s->server) {
+        s->servername_done = 0;
+
+        CRYPTO_free(s->ext.hostname, "extensions.c", 930);
+        s->ext.hostname = nullptr;
+    }
+
+    return 1;
+}
+
+private int final_server_name(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context, int sent)
+{
+    int ret = 3;
+    int altmp = 112;
+    SSL *ssl = (&(s)->ssl);
+    SSL *ussl = ((s)->user_ssl);
+    SSL_CTX *sctx = ((s)->ssl.ctx);
+    int was_ticket = (SSL_get_options(ssl) & ((uint64_t)1 << (uint64_t)14)) == 0;
+
+    if (!__builtin_expect(!!((sctx != nullptr) != 0), 1) || !__builtin_expect(!!((s->session_ctx != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 947, "final_server_name"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (sctx->ext.servername_cb != nullptr)
+        ret = sctx->ext.servername_cb(ussl, &altmp,
+            sctx->ext.servername_arg);
+    else if (s->session_ctx->ext.servername_cb != nullptr)
+        ret = s->session_ctx->ext.servername_cb(ussl, &altmp,
+            s->session_ctx->ext.servername_arg);
+
+    /*
+     * For servers, propagate the SNI hostname from the temporary
+     * storage in the SSL to the persistent SSL_SESSION, now that we
+     * know we accepted it.
+     * Clients make this copy when parsing the server's response to
+     * the extension, which is when they find out that the negotiation
+     * was successful.
+     */
+    if (s->server) {
+        if (sent && ret == 0 && !s->hit) {
+            /* Only store the hostname in the session if we accepted it. */
+            CRYPTO_free(s->session->ext.hostname, "extensions.c", 969);
+            s->session->ext.hostname = CRYPTO_strdup(s->ext.hostname, "extensions.c", 970);
+            if (s->session->ext.hostname == nullptr && s->ext.hostname != nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("extensions.c", 972, "final_server_name"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            }
+        }
+    }
+
+    /*
+     * If we switched contexts (whether here or in the client_hello callback),
+     * move the sess_accept increment from the session_ctx to the new
+     * context, to avoid the confusing situation of having sess_accept_good
+     * exceed sess_accept (zero) for the new context.
+     */
+    if (((s)->s3.tmp.finish_md_len == 0 || (s)->s3.tmp.peer_finish_md_len == 0) && sctx != s->session_ctx
+        && s->hello_retry_request == ssl_connection_st::SSL_HRR_NONE) {
+        ssl_tsan_counter(sctx, &sctx->stats.sess_accept);
+        ssl_tsan_decr(s->session_ctx, &s->session_ctx->stats.sess_accept);
+    }
+
+    /*
+     * If we're expecting to send a ticket, and tickets were previously enabled,
+     * and now tickets are disabled, then turn off expected ticket.
+     * Also, if this is not a resumption, create a new session ID
+     */
+    if (ret == 0 && s->ext.ticket_expected
+        && was_ticket && (SSL_get_options(ssl) & ((uint64_t)1 << (uint64_t)14)) != 0) {
+        s->ext.ticket_expected = 0;
+        if (!s->hit) {
+            SSL_SESSION *ss = SSL_get_session(ssl);
+
+            if (ss != nullptr) {
+                CRYPTO_free(ss->ext.tick, "extensions.c", 1001);
+                ss->ext.tick = nullptr;
+                ss->ext.ticklen = 0;
+                ss->ext.tick_lifetime_hint = 0;
+                ss->ext.tick_age_add = 0;
+                if (!ssl_generate_session_id(s, ss)) {
+                    (ERR_new(),                                                           ERR_set_debug("extensions.c", 1007, "final_server_name"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                    return 0;
+                }
+            } else {
+                (ERR_new(),                                                           ERR_set_debug("extensions.c", 1011, "final_server_name"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                return 0;
+            }
+        }
+    }
+
+    switch (ret) {
+    case 2:
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1019, "final_server_name"),          ossl_statem_fatal)((s), (altmp), (234), nullptr);
+        return 0;
+
+    case 1:
+        /* TLSv1.3 doesn't have warning alerts so we suppress this */
+        if (!(!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000))
+            ssl3_send_alert(s, 1, altmp);
+        s->servername_done = 0;
+        return 1;
+
+    case 3:
+        s->servername_done = 0;
+        return 1;
+
+    default:
+        return 1;
+    }
+}
+
+private int final_ec_pt_formats(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context,
+    [[maybe_unused]] int sent)
+{
+    unsigned long alg_k, alg_a;
+
+    if (s->server)
+        return 1;
+
+    alg_k = s->s3.tmp.new_cipher->algorithm_mkey;
+    alg_a = s->s3.tmp.new_cipher->algorithm_auth;
+
+    /*
+     * If we are client and using an elliptic curve cryptography cipher
+     * suite, then if server returns an EC point formats lists extension it
+     * must contain uncompressed.
+     */
+    if (s->ext.ecpointformats != nullptr
+        && s->ext.ecpointformats_len > 0
+        && s->ext.peer_ecpointformats != nullptr
+        && s->ext.peer_ecpointformats_len > 0
+        && ((alg_k & 0x00000004U) || (alg_a & 0x00000008U))) {
+        /* we are using an ECC cipher */
+        size_t i;
+        unsigned char *list = s->ext.peer_ecpointformats;
+
+        for (i = 0; i < s->ext.peer_ecpointformats_len; i++) {
+            if (*list++ == 0)
+                break;
+        }
+        if (i == s->ext.peer_ecpointformats_len) {
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 1068, "final_ec_pt_formats"),          ossl_statem_fatal)((s), (47), (157), nullptr);
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+private int init_session_ticket(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    if (!s->server)
+        s->ext.ticket_expected = 0;
+
+    return 1;
+}
+
+private int init_status_request(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    if (s->server) {
+        s->ext.status_type = -1;
+    } else {
+        /*
+         * Ensure we get sensible values passed to tlsext_status_cb in the event
+         * that we don't receive a status message
+         */
+        CRYPTO_free(s->ext.ocsp.resp, "extensions.c", 1095);
+        s->ext.ocsp.resp = nullptr;
+        s->ext.ocsp.resp_len = 0;
+    }
+
+    return 1;
+}
+
+private int init_npn(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    s->s3.npn_seen = 0;
+
+    return 1;
+}
+
+private int init_alpn(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    CRYPTO_free(s->s3.alpn_selected, "extensions.c", 1115);
+    s->s3.alpn_selected = nullptr;
+    s->s3.alpn_selected_len = 0;
+    if (s->server) {
+        CRYPTO_free(s->s3.alpn_proposed, "extensions.c", 1119);
+        s->s3.alpn_proposed = nullptr;
+        s->s3.alpn_proposed_len = 0;
+    }
+    return 1;
+}
+
+private int final_alpn(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context, int sent)
+{
+    if (!s->server && !sent && s->session->ext.alpn_selected != nullptr)
+        s->ext.early_data_ok = 0;
+
+    if (!s->server || !(!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000))
+        return 1;
+
+    /*
+     * Call alpn_select callback if needed.  Has to be done after SNI and
+     * cipher negotiation (HTTP/2 restricts permitted ciphers). In TLSv1.3
+     * we also have to do this before we decide whether to accept early_data.
+     * In TLSv1.3 we've already negotiated our cipher so we do this call now.
+     * For < TLSv1.3 we defer it until after cipher negotiation.
+     *
+     * On failure SSLfatal() already called.
+     */
+    return tls_handle_alpn(s);
+}
+
+private int init_sig_algs(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    /* Clear any signature algorithms extension received */
+    CRYPTO_free(s->s3.tmp.peer_sigalgs, "extensions.c", 1149);
+    s->s3.tmp.peer_sigalgs = nullptr;
+    s->s3.tmp.peer_sigalgslen = 0;
+
+    return 1;
+}
+
+private int init_sig_algs_cert(SSL_CONNECTION *s,
+     [[maybe_unused]] unsigned int context)
+{
+    /* Clear any signature algorithms extension received */
+    CRYPTO_free(s->s3.tmp.peer_cert_sigalgs, "extensions.c", 1160);
+    s->s3.tmp.peer_cert_sigalgs = nullptr;
+    s->s3.tmp.peer_cert_sigalgslen = 0;
+
+    return 1;
+}
+
+private int init_srp(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    CRYPTO_free(s->srp_ctx.login, "extensions.c", 1170);
+    s->srp_ctx.login = nullptr;
+
+    return 1;
+}
+
+private int init_ec_point_formats(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    CRYPTO_free(s->ext.peer_ecpointformats, "extensions.c", 1179);
+    s->ext.peer_ecpointformats = nullptr;
+    s->ext.peer_ecpointformats_len = 0;
+
+    return 1;
+}
+
+private int init_etm(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    s->ext.use_etm = 0;
+
+    return 1;
+}
+
+private int init_ems(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    if (s->s3.flags & 0x0200) {
+        s->s3.flags &= ~0x0200;
+        s->s3.flags |= 0x1000;
+    }
+
+    return 1;
+}
+
+private int final_ems(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context, [[maybe_unused]] int sent)
+{
+    /*
+     * Check extended master secret extension is not dropped on
+     * renegotiation.
+     */
+    if (!(s->s3.flags & 0x0200)
+        && (s->s3.flags & 0x1000)) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1211, "final_ems"),          ossl_statem_fatal)((s), (40), (104), nullptr);
+        return 0;
+    }
+    if (!s->server && s->hit) {
+        /*
+         * Check extended master secret extension is consistent with
+         * original session.
+         */
+        if (!(s->s3.flags & 0x0200) != !(s->session->flags & 0x1)) {
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 1220, "final_ems"),          ossl_statem_fatal)((s), (40), (104), nullptr);
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+private int init_certificate_authorities(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    OPENSSL_sk_pop_free(ossl_check_X509_NAME_sk_type(s->s3.tmp.peer_ca_names),ossl_check_X509_NAME_freefunc_type(X509_NAME_free));
+    s->s3.tmp.peer_ca_names = nullptr;
+    return 1;
+}
+
+private EXT_RETURN tls_construct_certificate_authorities(SSL_CONNECTION *s,
+    WPACKET *pkt,
+    [[maybe_unused]] unsigned int context,
+    [[maybe_unused]] X509 *x,
+    [[maybe_unused]] size_t chainidx)
+{
+    const struct stack_st_X509_NAME *ca_sk = get_ca_names(s);
+
+    if (ca_sk == nullptr || OPENSSL_sk_num(ossl_check_const_X509_NAME_sk_type(ca_sk)) == 0)
+        return EXT_RETURN_NOT_SENT;
+
+    if (!WPACKET_put_bytes__((pkt), (47), 2)
+        || !WPACKET_start_sub_packet_len__((pkt), 2)) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1248, "tls_construct_certificate_authorities"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return EXT_RETURN_FAIL;
+    }
+
+    if (!construct_ca_names(s, ca_sk, pkt)) {
+        /* SSLfatal() already called */
+        return EXT_RETURN_FAIL;
+    }
+
+    if (!WPACKET_close(pkt)) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1258, "tls_construct_certificate_authorities"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return EXT_RETURN_FAIL;
+    }
+
+    return EXT_RETURN_SENT;
+}
+
+private int tls_parse_certificate_authorities(SSL_CONNECTION *s, PACKET *pkt,
+    [[maybe_unused]] unsigned int context, [[maybe_unused]] X509 *x,
+    [[maybe_unused]] size_t chainidx)
+{
+    if (!parse_ca_names(s, pkt))
+        return 0;
+    if (PACKET_remaining(pkt) != 0) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1272, "tls_parse_certificate_authorities"),          ossl_statem_fatal)((s), (50), (110), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+private int init_srtp(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    if (s->server)
+        s->srtp_profile = nullptr;
+
+    return 1;
+}
+
+private int final_sig_algs(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context, int sent)
+{
+    if (!sent && (!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000) && !s->hit) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1291, "final_sig_algs"),          ossl_statem_fatal)((s), (109), (112), nullptr);
+        return 0;
+    }
+
+    return 1;
+}
+
+private int final_supported_versions(SSL_CONNECTION *s, unsigned int context,
+    int sent)
+{
+    if (!sent && context == 0x00800) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1303, "final_supported_versions"),          ossl_statem_fatal)((s), (109), (420), nullptr);
+        return 0;
+    }
+
+    return 1;
+}
+
+private int final_key_share(SSL_CONNECTION *s, unsigned int context, int sent)
+{
+    if (!(!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000))
+        return 1;
+
+    /* Nothing to do for key_share in an HRR */
+    if ((context & 0x00800) != 0)
+        return 1;
+
+    /*
+     * If
+     *     we are a client
+     *     AND
+     *     we have no key_share
+     *     AND
+     *     (we are not resuming
+     *      OR the kex_mode doesn't allow non key_share resumes)
+     * THEN
+     *     fail;
+     */
+    if (!s->server
+        && !sent) {
+        if ((s->ext.psk_kex_mode & 1) == 0) {
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 1335, "final_key_share"),          ossl_statem_fatal)((s), (47), (101), nullptr);
+            return 0;
+        }
+        if (!s->hit) {
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 1339, "final_key_share"),          ossl_statem_fatal)((s), (109), (101), nullptr);
+            return 0;
+        }
+    }
+    /*
+     * IF
+     *     we are a server
+     * THEN
+     *     IF
+     *         we have a suitable key_share
+     *     THEN
+     *         IF
+     *             we are stateless AND we have no cookie
+     *         THEN
+     *             send a HelloRetryRequest
+     *     ELSE
+     *         IF
+     *             we didn't already send a HelloRetryRequest
+     *             AND
+     *             the client sent a key_share extension
+     *             AND
+     *             (we are not resuming
+     *              OR the kex_mode allows key_share resumes)
+     *             AND
+     *             a shared group exists
+     *         THEN
+     *             send a HelloRetryRequest
+     *         ELSE IF
+     *             we are not resuming
+     *             OR
+     *             the kex_mode doesn't allow non key_share resumes
+     *         THEN
+     *             fail
+     *         ELSE IF
+     *             we are stateless AND we have no cookie
+     *         THEN
+     *             send a HelloRetryRequest
+     */
+    if (s->server) {
+        if (s->s3.peer_tmp != nullptr) {
+            /* We have a suitable key_share */
+            if ((s->s3.flags & 0x0800) != 0
+                && !s->ext.cookieok) {
+                if (!__builtin_expect(!!((s->hello_retry_request == ssl_connection_st::SSL_HRR_NONE) != 0), 1)) {
+                    /*
+                     * If we are stateless then we wouldn't know about any
+                     * previously sent HRR - so how can this be anything other
+                     * than 0?
+                     */
+                    (ERR_new(),                                                           ERR_set_debug("extensions.c", 1388, "final_key_share"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                    return 0;
+                }
+                s->hello_retry_request = ssl_connection_st::SSL_HRR_PENDING;
+                return 1;
+            }
+        } else {
+            /* No suitable key_share */
+            if (s->hello_retry_request == ssl_connection_st::SSL_HRR_NONE && sent
+                && (!s->hit
+                    || (s->ext.psk_kex_mode & 2) != 0)) {
+                /* Did we detect group overlap in tls_parse_ctos_key_share ? */
+                if (s->s3.group_id_candidate != 0) {
+                    /* A shared group exists so send a HelloRetryRequest */
+                    s->s3.group_id = s->s3.group_id_candidate;
+                    s->hello_retry_request = ssl_connection_st::SSL_HRR_PENDING;
+                    return 1;
+                }
+            }
+            if (!s->hit
+                || (s->ext.psk_kex_mode & 1) == 0) {
+                /* Nothing left we can do - just fail */
+                (ERR_new(),                                                           ERR_set_debug("extensions.c", 1411, "final_key_share"),          ossl_statem_fatal)((s), (sent ? 40 : 109), (101), nullptr);
+                return 0;
+            }
+
+            if ((s->s3.flags & 0x0800) != 0
+                && !s->ext.cookieok) {
+                if (!__builtin_expect(!!((s->hello_retry_request == ssl_connection_st::SSL_HRR_NONE) != 0), 1)) {
+                    /*
+                     * If we are stateless then we wouldn't know about any
+                     * previously sent HRR - so how can this be anything other
+                     * than 0?
+                     */
+                    (ERR_new(),                                                           ERR_set_debug("extensions.c", 1424, "final_key_share"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                    return 0;
+                }
+                s->hello_retry_request = ssl_connection_st::SSL_HRR_PENDING;
+                return 1;
+            }
+        }
+
+        /*
+         * We have a key_share so don't send any more HelloRetryRequest
+         * messages
+         */
+        if (s->hello_retry_request == ssl_connection_st::SSL_HRR_PENDING)
+            s->hello_retry_request = ssl_connection_st::SSL_HRR_COMPLETE;
+    } else {
+        /*
+         * For a client side resumption with no key_share we need to generate
+         * the handshake secret (otherwise this is done during key_share
+         * processing).
+         */
+        if (!sent && !tls13_generate_handshake_secret(s, nullptr, 0)) {
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 1445, "final_key_share"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+private int init_psk_kex_modes(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context)
+{
+    s->ext.psk_kex_mode = 0;
+    return 1;
+}
+
+extern "C" int tls_psk_do_binder(SSL_CONNECTION *s, const EVP_MD *md,
+               const unsigned char *msgstart,
+               size_t binderoffset, const unsigned char *binderin,
+               unsigned char *binderout, SSL_SESSION *sess, int sign,
+               int external)
+{
+    EVP_PKEY *mackey = nullptr;
+    EVP_MD_CTX *mctx = nullptr;
+    unsigned char hash[64], binderkey[64];
+    unsigned char finishedkey[64], tmpbinder[64];
+    unsigned char *early_secret;
+    /* ASCII: "res binder", in hex for EBCDIC compatibility */
+    static const unsigned char resumption_label[] = "\x72\x65\x73\x20\x62\x69\x6E\x64\x65\x72";
+    /* ASCII: "ext binder", in hex for EBCDIC compatibility */
+    static const unsigned char external_label[] = "\x65\x78\x74\x20\x62\x69\x6E\x64\x65\x72";
+    const unsigned char *label;
+    size_t bindersize, labelsize, hashsize;
+    int hashsizei = EVP_MD_get_size(md);
+    int ret = -1;
+    int usepskfored = 0;
+    SSL_CTX *sctx = ((s)->ssl.ctx);
+
+    /* Ensure cast to size_t is safe */
+    if (!__builtin_expect(!!((hashsizei > 0) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1483, "tls_psk_do_binder"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+    hashsize = (size_t)hashsizei;
+
+    if (external
+        && s->early_data_state == SSL_EARLY_DATA_CONNECTING
+        && s->session->ext.max_early_data == 0
+        && sess->ext.max_early_data > 0)
+        usepskfored = 1;
+
+    if (external) {
+        label = external_label;
+        labelsize = sizeof(external_label) - 1;
+    } else {
+        label = resumption_label;
+        labelsize = sizeof(resumption_label) - 1;
+    }
+
+    /*
+     * Generate the early_secret. On the server side we've selected a PSK to
+     * resume with (internal or external) so we always do this. On the client
+     * side we do this for a non-external (i.e. resumption) PSK or external PSK
+     * that will be used for early_data so that it is in place for sending early
+     * data. For client side external PSK not being used for early_data we
+     * generate it but store it away for later use.
+     */
+    if (s->server || !external || usepskfored)
+        early_secret = (unsigned char *)s->early_secret;
+    else
+        early_secret = (unsigned char *)sess->early_secret;
+
+    if (!tls13_generate_secret(s, md, nullptr, sess->master_key,
+            sess->master_key_length, early_secret)) {
+        /* SSLfatal() already called */
+        goto err;
+    }
+
+    /*
+     * Create the handshake hash for the binder key...the messages so far are
+     * empty!
+     */
+    mctx = EVP_MD_CTX_new();
+    if (mctx == nullptr
+        || EVP_DigestInit_ex(mctx, md, nullptr) <= 0
+        || EVP_DigestFinal_ex(mctx, hash, nullptr) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1529, "tls_psk_do_binder"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    /* Generate the binder key */
+    if (!tls13_hkdf_expand(s, md, early_secret, label, labelsize, hash,
+            hashsize, binderkey, hashsize, 1)) {
+        /* SSLfatal() already called */
+        goto err;
+    }
+
+    /* Generate the finished key */
+    if (!tls13_derive_finishedkey(s, md, binderkey, finishedkey, hashsize)) {
+        /* SSLfatal() already called */
+        goto err;
+    }
+
+    if (EVP_DigestInit_ex(mctx, md, nullptr) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1547, "tls_psk_do_binder"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    /*
+     * Get a hash of the ClientHello up to the start of the binders. If we are
+     * following a HelloRetryRequest then this includes the hash of the first
+     * ClientHello and the HelloRetryRequest itself.
+     */
+    if (s->hello_retry_request == ssl_connection_st::SSL_HRR_PENDING) {
+        size_t hdatalen;
+        long hdatalen_l;
+        void *hdata;
+
+        hdatalen = hdatalen_l = BIO_ctrl(s->s3.handshake_buffer, 3, 0, (char *)(&hdata));
+        if (hdatalen_l <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 1563, "tls_psk_do_binder"),          ossl_statem_fatal)((s), (80), (332), nullptr);
+            goto err;
+        }
+
+        /*
+         * For servers the handshake buffer data will include the second
+         * ClientHello - which we don't want - so we need to take that bit off.
+         */
+        if (s->server) {
+            PACKET hashprefix, msg;
+
+            /* Find how many bytes are left after the first two messages */
+            if (!PACKET_buf_init(&hashprefix, (const unsigned char*)hdata, hdatalen)
+                || !PACKET_forward(&hashprefix, 1)
+                || !PACKET_get_length_prefixed_3(&hashprefix, &msg)
+                || !PACKET_forward(&hashprefix, 1)
+                || !PACKET_get_length_prefixed_3(&hashprefix, &msg)) {
+                (ERR_new(),                                                           ERR_set_debug("extensions.c", 1580, "tls_psk_do_binder"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                goto err;
+            }
+            hdatalen -= PACKET_remaining(&hashprefix);
+        }
+
+        if (EVP_DigestUpdate(mctx, hdata, hdatalen) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 1587, "tls_psk_do_binder"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+            goto err;
+        }
+    }
+
+    if (EVP_DigestUpdate(mctx, msgstart, binderoffset) <= 0
+        || EVP_DigestFinal_ex(mctx, hash, nullptr) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1594, "tls_psk_do_binder"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    mackey = EVP_PKEY_new_raw_private_key_ex(sctx->libctx, "HMAC",
+        sctx->propq, finishedkey,
+        hashsize);
+    if (mackey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1602, "tls_psk_do_binder"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    if (!sign)
+        binderout = tmpbinder;
+
+    bindersize = hashsize;
+    if (EVP_DigestSignInit_ex(mctx, nullptr, EVP_MD_get0_name(md), sctx->libctx,
+            sctx->propq, mackey, nullptr)
+            <= 0
+        || EVP_DigestSignUpdate(mctx, hash, hashsize) <= 0
+        || EVP_DigestSignFinal(mctx, binderout, &bindersize) <= 0
+        || bindersize != hashsize) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1616, "tls_psk_do_binder"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+
+    if (sign) {
+        ret = 1;
+    } else {
+        /* HMAC keys can't do EVP_DigestVerify* - use CRYPTO_memcmp instead */
+        ret = (CRYPTO_memcmp(binderin, binderout, hashsize) == 0);
+        if (!ret)
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 1626, "tls_psk_do_binder"),          ossl_statem_fatal)((s), (51), (253), nullptr);
+    }
+
+err:
+    OPENSSL_cleanse(binderkey, sizeof(binderkey));
+    OPENSSL_cleanse(finishedkey, sizeof(finishedkey));
+    EVP_PKEY_free(mackey);
+    EVP_MD_CTX_free(mctx);
+
+    return ret;
+}
+
+private int final_early_data(SSL_CONNECTION *s, unsigned int context, int sent)
+{
+    if (!sent)
+        return 1;
+
+    if (!s->server) {
+        if (context == 0x00400
+            && sent
+            && !s->ext.early_data_ok) {
+            /*
+             * If we get here then the server accepted our early_data but we
+             * later realised that it shouldn't have done (e.g. inconsistent
+             * ALPN)
+             */
+            (ERR_new(),                                                           ERR_set_debug("extensions.c", 1652, "final_early_data"),          ossl_statem_fatal)((s), (47), (233), nullptr);
+            return 0;
+        }
+
+        return 1;
+    }
+
+    if (s->max_early_data == 0
+        || !s->hit
+        || s->early_data_state != SSL_EARLY_DATA_ACCEPTING
+        || !s->ext.early_data_ok
+        || s->hello_retry_request != ssl_connection_st::SSL_HRR_NONE
+        || (s->allow_early_data_cb != nullptr
+            && !s->allow_early_data_cb(((s)->user_ssl),
+                s->allow_early_data_cb_data))) {
+        s->ext.early_data = 1;
+    } else {
+        s->ext.early_data = 2;
+
+        if (!tls13_change_cipher_state(s,
+                0x040 | (0x020 | 0x001))) {
+            /* SSLfatal() already called */
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+private int final_maxfragmentlen(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context,
+    [[maybe_unused]] int sent)
+{
+    if (s->session == nullptr)
+        return 1;
+
+    /* MaxFragmentLength defaults to disabled */
+    if (s->session->ext.max_fragment_len_mode == 255)
+        s->session->ext.max_fragment_len_mode = 0;
+
+    if ((((s->session->ext.max_fragment_len_mode) >= 1) && ((s->session->ext.max_fragment_len_mode) <= 4))) {
+        s->rlayer.rrlmethod->set_max_frag_len(s->rlayer.rrl,
+            (512U << (s->session->ext.max_fragment_len_mode - 1)));
+        s->rlayer.wrlmethod->set_max_frag_len(s->rlayer.wrl,
+            ssl_get_max_send_fragment(s));
+    }
+
+    return 1;
+}
+
+private int init_post_handshake_auth(SSL_CONNECTION *s,
+     [[maybe_unused]] unsigned int context)
+{
+    s->post_handshake_auth = SSL_PHA_NONE;
+
+    return 1;
+}
+
+/*
+ * If clients offer "pre_shared_key" without a "psk_key_exchange_modes"
+ * extension, servers MUST abort the handshake.
+ */
+private int final_psk(SSL_CONNECTION *s, [[maybe_unused]] unsigned int context, int sent)
+{
+    if (s->server && sent && s->clienthello != nullptr
+        && !s->clienthello->pre_proc_exts[TLSEXT_IDX_psk_kex_modes].present) {
+        (ERR_new(),                                                           ERR_set_debug("extensions.c", 1717, "final_psk"),          ossl_statem_fatal)((s), (109), (310), nullptr);
+        return 0;
+    }
+
+    return 1;
+}
+
+private int tls_init_compress_certificate(SSL_CONNECTION *sc, [[maybe_unused]] unsigned int context)
+{
+    memset(sc->ext.compress_certificate_from_peer, 0,
+        sizeof(sc->ext.compress_certificate_from_peer));
+    return 1;
+}
+
+/* The order these are put into the packet imply a preference order: [brotli, zlib, zstd] */
+private EXT_RETURN tls_construct_compress_certificate([[maybe_unused]] SSL_CONNECTION *sc, [[maybe_unused]] WPACKET *pkt,
+    [[maybe_unused]] unsigned int context,
+    [[maybe_unused]] X509 *x, [[maybe_unused]] size_t chainidx) { return EXT_RETURN_NOT_SENT; }
+
+private int tls_parse_compress_certificate([[maybe_unused]] SSL_CONNECTION *sc, [[maybe_unused]] PACKET *pkt, [[maybe_unused]] unsigned int context,
+            [[maybe_unused]] X509 *x, [[maybe_unused]] size_t chainidx) { return 1; }
+
+private int init_server_cert_type(SSL_CONNECTION *sc, [[maybe_unused]] unsigned int context)
+{
+    /* Only reset when parsing client hello */
+    if (sc->server) {
+        sc->ext.server_cert_type_ctos = 0;
+        sc->ext.server_cert_type = 0;
+    }
+    return 1;
+}
+
+private int init_client_cert_type(SSL_CONNECTION *sc, [[maybe_unused]] unsigned int context)
+{
+    /* Only reset when parsing client hello */
+    if (sc->server) {
+        sc->ext.client_cert_type_ctos = 0;
+        sc->ext.client_cert_type = 0;
+    }
+    return 1;
+}

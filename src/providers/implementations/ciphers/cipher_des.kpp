@@ -1,0 +1,219 @@
+/*
+ * Copyright 2019-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+typedef struct prov_des_ctx_st {
+    PROV_CIPHER_CTX base; /* Must be first */
+
+    union {
+        double align;                  ossl_uintmax_t align_int;      void *align_ptr;
+        DES_key_schedule ks;
+    } dks;
+
+    union {
+        void (*cbc)(const void *, void *, size_t,
+            const DES_key_schedule *, unsigned char *);
+    } dstream;
+} PROV_DES_CTX;
+
+const PROV_CIPHER_HW *ossl_prov_cipher_hw_des_cbc(void);
+const PROV_CIPHER_HW *ossl_prov_cipher_hw_des_ecb(void);
+const PROV_CIPHER_HW *ossl_prov_cipher_hw_des_ofb64(void);
+const PROV_CIPHER_HW *ossl_prov_cipher_hw_des_cfb64(void);
+const PROV_CIPHER_HW *ossl_prov_cipher_hw_des_cfb1(void);
+const PROV_CIPHER_HW *ossl_prov_cipher_hw_des_cfb8(void);
+
+/*
+ * Copyright 2019-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * DES low level APIs are deprecated for public use, but still ok for internal
+ * use.
+ */
+
+private const auto DES_FLAGS = 0x0010;
+
+private void *des_newctx(void *provctx, size_t kbits, size_t blkbits,
+    size_t ivbits, unsigned int mode, uint64_t flags,
+    const PROV_CIPHER_HW *hw)
+{
+    PROV_DES_CTX *ctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    ctx = (PROV_DES_CTX*)CRYPTO_zalloc(sizeof(*ctx), "cipher_des.c", 40);
+    if (ctx != nullptr)
+        ossl_cipher_generic_initkey(ctx, kbits, blkbits, ivbits, mode, flags,
+            hw, provctx);
+    return ctx;
+}
+
+private void *des_dupctx(void *ctx)
+{
+    PROV_DES_CTX *in = (PROV_DES_CTX *)ctx;
+    PROV_DES_CTX *ret;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    ret = (PROV_DES_CTX*)CRYPTO_malloc(sizeof(*ret), "cipher_des.c", 55);
+    if (ret == nullptr)
+        return nullptr;
+    in->base.hw->copyctx(&ret->base, &in->base);
+
+    return ret;
+}
+
+private void des_freectx(void *vctx)
+{
+    PROV_DES_CTX *ctx = (PROV_DES_CTX *)vctx;
+
+    ossl_cipher_generic_reset_ctx((PROV_CIPHER_CTX *)vctx);
+    CRYPTO_clear_free(ctx, sizeof(*ctx), "cipher_des.c", 68);
+}
+
+private int des_init(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params, int enc)
+{
+    PROV_CIPHER_CTX *ctx = (PROV_CIPHER_CTX *)vctx;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    ctx->num = 0;
+    ctx->bufsz = 0;
+    ctx->enc = enc;
+
+    if (iv != nullptr) {
+        if (!ossl_cipher_generic_initiv(ctx, iv, ivlen))
+            return 0;
+    } else if (ctx->iv_set) {
+        /* reset IV to keep compatibility with 1.1.1 */
+        memcpy(ctx->iv, ctx->oiv, ctx->ivlen);
+    }
+
+    if (key != nullptr) {
+        if (keylen != ctx->keylen) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_des.c", 94, "des_init"),          ERR_set_error)((57), (105), nullptr);
+            return 0;
+        }
+        if (!ctx->hw->init(ctx, key, keylen))
+            return 0;
+        ctx->key_set = 1;
+    }
+    return ossl_cipher_generic_set_ctx_params(ctx, params);
+}
+
+private int des_einit(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params) { return des_init(vctx, key, keylen, iv, ivlen, params, 1); }
+
+private int des_dinit(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params) { return des_init(vctx, key, keylen, iv, ivlen, params, 0); }
+
+private int des_generatekey(PROV_CIPHER_CTX *ctx, void *ptr)
+{
+    DES_cblock *deskey = (DES_cblock*)ptr;
+    size_t kl = ctx->keylen;
+
+    if (kl == 0 || RAND_priv_bytes_ex(ctx->libctx, (unsigned char*)ptr, kl, 0) <= 0)
+        return 0;
+    DES_set_odd_parity(deskey);
+    return 1;
+}
+
+private const OSSL_PARAM des_known_gettable_ctx_params[] = { { (("keylen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) }, { (("ivlen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) }, { (("padding")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) }, { (("num")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) }, { (("iv")), (5), ((nullptr)), (0), ((size_t)-1) }, { (("updated-iv")), (5), ((nullptr)), (0), ((size_t)-1) }, 
+{ (("randkey")), (5), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 } } ; private const OSSL_PARAM *des_gettable_ctx_params( [[maybe_unused]] void *cctx,  [[maybe_unused]] void *provctx) { return des_known_gettable_ctx_params; }
+
+        private int des_get_ctx_params(void *vctx, OSSL_PARAM *params)
+{
+    PROV_CIPHER_CTX *ctx = (PROV_CIPHER_CTX *)vctx;
+    OSSL_PARAM *p;
+
+    if (!ossl_cipher_generic_get_ctx_params(vctx, params))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "randkey");
+    if (p != nullptr && !des_generatekey(ctx, p->data)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_des.c", 144, "des_get_ctx_params"),          ERR_set_error)((57), (121), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+/* ossl_des_ecb_functions */
+private void *des_ecb_newctx(void *provctx)
+{
+  return des_newctx(provctx, 64, 64, 0, 0x1, DES_FLAGS, ossl_prov_cipher_hw_des_ecb());
+}
+
+private int des_ecb_get_params(OSSL_PARAM *params) { return ossl_cipher_generic_get_params(params, 0x1, DES_FLAGS, 64, 64, 0); }
+extern "C" const OSSL_DISPATCH ossl_des_ecb_functions[] = { { 2, (void (*)(void))des_einit }, { 3, (void (*)(void))des_dinit }, { 4, (void (*)(void))ossl_cipher_generic_block_update }, { 5, (void (*)(void))ossl_cipher_generic_block_final }, { 6, (void (*)(void))ossl_cipher_generic_cipher }, { 1, (void (*)(void))des_ecb_newctx }, { 8, (void (*)(void))des_dupctx }, { 7, (void (*)(void))des_freectx }, { 9, (void (*)(void))des_ecb_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))des_get_ctx_params }, { 13, (void (*)(void))des_gettable_ctx_params }, { 11, (void (*)(void))ossl_cipher_generic_set_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+/* ossl_des_cbc_functions */
+ private void *des_cbc_newctx(void *provctx)
+ {
+   return des_newctx(provctx, 64, 64, 64, 0x2, DES_FLAGS, ossl_prov_cipher_hw_des_cbc());
+ }
+
+ private int des_cbc_get_params(OSSL_PARAM *params) { return ossl_cipher_generic_get_params(params, 0x2, DES_FLAGS, 64, 64, 64); }
+ extern "C" const OSSL_DISPATCH ossl_des_cbc_functions[] = { { 2, (void (*)(void))des_einit }, { 3, (void (*)(void))des_dinit }, { 4, (void (*)(void))ossl_cipher_generic_block_update }, { 5, (void (*)(void))ossl_cipher_generic_block_final }, { 6, (void (*)(void))ossl_cipher_generic_cipher }, { 1, (void (*)(void))des_cbc_newctx }, { 8, (void (*)(void))des_dupctx }, { 7, (void (*)(void))des_freectx }, { 9, (void (*)(void))des_cbc_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))des_get_ctx_params }, { 13, (void (*)(void))des_gettable_ctx_params }, { 11, (void (*)(void))ossl_cipher_generic_set_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+/* ossl_des_ofb64_functions */
+ private void *des_ofb64_newctx(void *provctx)
+ {
+   return des_newctx(provctx, 64, 8, 64, 0x4, DES_FLAGS, ossl_prov_cipher_hw_des_ofb64());
+ }
+
+ private int des_ofb64_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x4, DES_FLAGS, 64, 8, 64);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_des_ofb64_functions[] = { { 2, (void (*)(void))des_einit }, { 3, (void (*)(void))des_dinit }, { 4, (void (*)(void))ossl_cipher_generic_stream_update }, { 5, (void (*)(void))ossl_cipher_generic_stream_final }, { 6, (void (*)(void))ossl_cipher_generic_cipher }, { 1, (void (*)(void))des_ofb64_newctx }, { 8, (void (*)(void))des_dupctx }, { 7, (void (*)(void))des_freectx }, { 9, (void (*)(void))des_ofb64_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))des_get_ctx_params }, { 13, (void (*)(void))des_gettable_ctx_params }, { 11, (void (*)(void))ossl_cipher_generic_set_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+/* ossl_des_cfb64_functions */
+ private void *des_cfb64_newctx(void *provctx)
+ {
+   return des_newctx(provctx, 64, 8, 64, 0x3, DES_FLAGS, ossl_prov_cipher_hw_des_cfb64());
+ }
+
+ private int des_cfb64_get_params(OSSL_PARAM *params)
+ {
+   return ossl_cipher_generic_get_params(params, 0x3, DES_FLAGS, 64, 8, 64);
+ }
+
+ extern "C" const OSSL_DISPATCH ossl_des_cfb64_functions[] = { { 2, (void (*)(void))des_einit }, { 3, (void (*)(void))des_dinit }, { 4, (void (*)(void))ossl_cipher_generic_stream_update }, { 5, (void (*)(void))ossl_cipher_generic_stream_final }, { 6, (void (*)(void))ossl_cipher_generic_cipher }, { 1, (void (*)(void))des_cfb64_newctx }, { 8, (void (*)(void))des_dupctx }, { 7, (void (*)(void))des_freectx }, { 9, (void (*)(void))des_cfb64_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))des_get_ctx_params }, { 13, (void (*)(void))des_gettable_ctx_params }, { 11, (void (*)(void))ossl_cipher_generic_set_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+/* ossl_des_cfb1_functions */
+ private void *des_cfb1_newctx(void *provctx)
+ {
+   return des_newctx(provctx, 64, 8, 64, 0x3, DES_FLAGS, ossl_prov_cipher_hw_des_cfb1());
+ }
+
+ private int des_cfb1_get_params(OSSL_PARAM *params) { return ossl_cipher_generic_get_params(params, 0x3, DES_FLAGS, 64, 8, 64); }
+ extern "C" const OSSL_DISPATCH ossl_des_cfb1_functions[] = { { 2, (void (*)(void))des_einit }, { 3, (void (*)(void))des_dinit }, { 4, (void (*)(void))ossl_cipher_generic_stream_update }, { 5, (void (*)(void))ossl_cipher_generic_stream_final }, { 6, (void (*)(void))ossl_cipher_generic_cipher }, { 1, (void (*)(void))des_cfb1_newctx }, { 8, (void (*)(void))des_dupctx }, { 7, (void (*)(void))des_freectx }, { 9, (void (*)(void))des_cfb1_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))des_get_ctx_params }, { 13, (void (*)(void))des_gettable_ctx_params }, { 11, (void (*)(void))ossl_cipher_generic_set_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };
+
+/* ossl_des_cfb8_functions */
+ private void *des_cfb8_newctx(void *provctx)
+ {
+   return des_newctx(provctx, 64, 8, 64, 0x3, DES_FLAGS, ossl_prov_cipher_hw_des_cfb8());
+ }
+
+ private int des_cfb8_get_params(OSSL_PARAM *params) { return ossl_cipher_generic_get_params(params, 0x3, DES_FLAGS, 64, 8, 64); }
+ extern "C" const OSSL_DISPATCH ossl_des_cfb8_functions[] = { { 2, (void (*)(void))des_einit }, { 3, (void (*)(void))des_dinit }, { 4, (void (*)(void))ossl_cipher_generic_stream_update }, { 5, (void (*)(void))ossl_cipher_generic_stream_final }, { 6, (void (*)(void))ossl_cipher_generic_cipher }, { 1, (void (*)(void))des_cfb8_newctx }, { 8, (void (*)(void))des_dupctx }, { 7, (void (*)(void))des_freectx }, { 9, (void (*)(void))des_cfb8_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))des_get_ctx_params }, { 13, (void (*)(void))des_gettable_ctx_params }, { 11, (void (*)(void))ossl_cipher_generic_set_ctx_params }, { 14, (void (*)(void))ossl_cipher_generic_settable_ctx_params }, { 0, nullptr } };

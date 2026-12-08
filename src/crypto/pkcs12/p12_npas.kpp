@@ -1,0 +1,240 @@
+/*
+ * Copyright 1999-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* PKCS#12 password change routine */
+
+/*
+ * Change the password on a PKCS#12 structure.
+ */
+
+extern "C" int PKCS12_newpass(PKCS12 *p12, const char *oldpass, const char *newpass)
+{
+    /* Check for NULL PKCS12 structure */
+
+    if (p12 == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("p12_npas.c", 39, "PKCS12_newpass"),          ERR_set_error)((35), (105), nullptr);
+        return 0;
+    }
+
+    /* Check the mac */
+    if (p12->mac != nullptr) {
+        if (!PKCS12_verify_mac(p12, oldpass, -1)) {
+            (ERR_new(),                                                           ERR_set_debug("p12_npas.c", 46, "PKCS12_newpass"),          ERR_set_error)((35), (113), nullptr);
+            return 0;
+        }
+    }
+    if (!newpass_p12(p12, oldpass, newpass)) {
+        (ERR_new(),                                                           ERR_set_debug("p12_npas.c", 51, "PKCS12_newpass"),          ERR_set_error)((35), (114), nullptr);
+        return 0;
+    }
+
+    return 1;
+}
+
+/* Parse the outer PKCS#12 structure */
+
+private int newpass_p12(PKCS12 *p12, const char *oldpass, const char *newpass)
+{
+    struct stack_st_PKCS7 *asafes = nullptr, *newsafes = nullptr;
+    struct stack_st_PKCS12_SAFEBAG *bags = nullptr;
+    int i, bagnid, pbe_nid = 0, pbe_iter = 0, pbe_saltlen = 0, cipherid = 0;
+    PKCS7 *p7, *p7new;
+    ASN1_OCTET_STRING *p12_data_tmp = nullptr, *macoct = nullptr;
+    unsigned char mac[64];
+    unsigned int maclen;
+    int rv = 0;
+
+    if ((asafes = PKCS12_unpack_authsafes(p12)) == nullptr)
+        goto err;
+    if ((newsafes = ((struct stack_st_PKCS7 *)OPENSSL_sk_new_null())) == nullptr)
+        goto err;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_PKCS7_sk_type(asafes)); i++) {
+        p7 = ((PKCS7 *)OPENSSL_sk_value(ossl_check_const_PKCS7_sk_type(asafes), (i)));
+
+        bagnid = OBJ_obj2nid(p7->type);
+        if (bagnid == 21) {
+            bags = PKCS12_unpack_p7data(p7);
+        } else if (bagnid == 26) {
+            bags = PKCS12_unpack_p7encdata(p7, oldpass, -1);
+            if (p7->d.encrypted == nullptr
+                || !alg_get(p7->d.encrypted->enc_data->algorithm,
+                    &pbe_nid, &pbe_iter, &pbe_saltlen, &cipherid))
+                goto err;
+        } else {
+            continue;
+        }
+        if (bags == nullptr)
+            goto err;
+        if (!newpass_bags(bags, oldpass, newpass,
+                p7->ctx.libctx, p7->ctx.propq))
+            goto err;
+        /* Repack bag in same form with new password */
+        if (bagnid == 21)
+            p7new = PKCS12_pack_p7data(bags);
+        else
+            p7new = PKCS12_pack_p7encdata_ex(pbe_nid, newpass, -1, nullptr,
+                pbe_saltlen, pbe_iter, bags,
+                p7->ctx.libctx, p7->ctx.propq);
+        if (p7new == nullptr || !OPENSSL_sk_push(ossl_check_PKCS7_sk_type(newsafes), ossl_check_PKCS7_type(p7new)))
+            goto err;
+        OPENSSL_sk_pop_free(ossl_check_PKCS12_SAFEBAG_sk_type(bags),ossl_check_PKCS12_SAFEBAG_freefunc_type(PKCS12_SAFEBAG_free));
+        bags = nullptr;
+    }
+
+    /* Repack safe: save old safe in case of error */
+
+    p12_data_tmp = p12->authsafes->d.data;
+    if ((p12->authsafes->d.data = ASN1_OCTET_STRING_new()) == nullptr)
+        goto err;
+    if (!PKCS12_pack_authsafes(p12, newsafes))
+        goto err;
+
+    if (p12->mac != nullptr) {
+        if (!PKCS12_gen_mac(p12, newpass, -1, mac, &maclen))
+            goto err;
+        X509_SIG_getm(p12->mac->dinfo, nullptr, &macoct);
+        if (!ASN1_OCTET_STRING_set(macoct, mac, maclen))
+            goto err;
+    }
+
+    rv = 1;
+
+err:
+    /* Restore old safe if necessary */
+    if (rv == 1) {
+        ASN1_OCTET_STRING_free(p12_data_tmp);
+    } else if (p12_data_tmp != nullptr) {
+        ASN1_OCTET_STRING_free(p12->authsafes->d.data);
+        p12->authsafes->d.data = p12_data_tmp;
+    }
+    OPENSSL_sk_pop_free(ossl_check_PKCS12_SAFEBAG_sk_type(bags),ossl_check_PKCS12_SAFEBAG_freefunc_type(PKCS12_SAFEBAG_free));
+    OPENSSL_sk_pop_free(ossl_check_PKCS7_sk_type(asafes),ossl_check_PKCS7_freefunc_type(PKCS7_free));
+    OPENSSL_sk_pop_free(ossl_check_PKCS7_sk_type(newsafes),ossl_check_PKCS7_freefunc_type(PKCS7_free));
+    return rv;
+}
+
+private int newpass_bags(struct stack_st_PKCS12_SAFEBAG *bags, const char *oldpass,
+    const char *newpass,
+    OSSL_LIB_CTX *libctx, const char *propq)
+{
+    int i;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_PKCS12_SAFEBAG_sk_type(bags)); i++) {
+        if (!newpass_bag(((PKCS12_SAFEBAG *)OPENSSL_sk_value(ossl_check_const_PKCS12_SAFEBAG_sk_type(bags), (i))), oldpass, newpass,
+                libctx, propq))
+            return 0;
+    }
+    return 1;
+}
+
+/* Change password of safebag: only needs handle shrouded keybags */
+
+private int newpass_bag(PKCS12_SAFEBAG *bag, const char *oldpass,
+    const char *newpass,
+    OSSL_LIB_CTX *libctx, const char *propq)
+{
+    EVP_CIPHER *cipher = nullptr;
+    PKCS8_PRIV_KEY_INFO *p8;
+    X509_SIG *p8new;
+    int p8_nid, p8_saltlen, p8_iter, cipherid = 0;
+    const X509_ALGOR *shalg;
+
+    if (PKCS12_SAFEBAG_get_nid(bag) != 151)
+        return 1;
+
+    if ((p8 = PKCS8_decrypt_ex(bag->value.shkeybag, oldpass, -1,
+             libctx, propq))
+        == nullptr)
+        return 0;
+    X509_SIG_get0(bag->value.shkeybag, &shalg, nullptr);
+    if (!alg_get(shalg, &p8_nid, &p8_iter, &p8_saltlen, &cipherid)) {
+        PKCS8_PRIV_KEY_INFO_free(p8);
+        return 0;
+    }
+    if (cipherid != 0) {
+        cipher = EVP_CIPHER_fetch(libctx, OBJ_nid2sn(cipherid), propq);
+        if (cipher == nullptr) {
+            PKCS8_PRIV_KEY_INFO_free(p8);
+            return 0;
+        }
+    }
+    p8new = PKCS8_encrypt_ex(p8_nid, cipher, newpass, -1, nullptr, p8_saltlen,
+        p8_iter, p8, libctx, propq);
+    PKCS8_PRIV_KEY_INFO_free(p8);
+    EVP_CIPHER_free(cipher);
+    if (p8new == nullptr)
+        return 0;
+    X509_SIG_free(bag->value.shkeybag);
+    bag->value.shkeybag = p8new;
+    return 1;
+}
+
+private int alg_get(const X509_ALGOR *alg, int *pnid, int *piter,
+    int *psaltlen, int *cipherid)
+{
+    int ret = 0, pbenid, aparamtype;
+    int encnid, prfnid;
+    const ASN1_OBJECT *aoid;
+    const void *aparam;
+    PBEPARAM *pbe = nullptr;
+    PBE2PARAM *pbe2 = nullptr;
+    PBKDF2PARAM *kdf = nullptr;
+
+    X509_ALGOR_get0(&aoid, &aparamtype, &aparam, alg);
+    pbenid = OBJ_obj2nid(aoid);
+
+    switch (pbenid) {
+    case 161:
+        if (aparamtype == 16)
+            pbe2 = (PBE2PARAM*)ASN1_item_unpack((const ASN1_STRING*)aparam, (PBE2PARAM_it()));
+        if (pbe2 == nullptr)
+            goto done;
+
+        X509_ALGOR_get0(nullptr, &aparamtype, &aparam, pbe2->keyfunc);
+        X509_ALGOR_get0(&aoid, nullptr, nullptr, pbe2->encryption);
+        encnid = OBJ_obj2nid(aoid);
+
+        if (aparamtype == 16)
+            kdf = (PBKDF2PARAM*)ASN1_item_unpack((const ASN1_STRING*)aparam, (PBKDF2PARAM_it()));
+        if (kdf == nullptr)
+            goto done;
+
+        /* Only OCTET_STRING is supported */
+        if (kdf->salt->type != 4)
+            goto done;
+
+        if (kdf->prf == nullptr) {
+            prfnid = 163;
+        } else {
+            X509_ALGOR_get0(&aoid, nullptr, nullptr, kdf->prf);
+            prfnid = OBJ_obj2nid(aoid);
+        }
+        *psaltlen = kdf->salt->value.octet_string->length;
+        *piter = ASN1_INTEGER_get(kdf->iter);
+        *pnid = prfnid;
+        *cipherid = encnid;
+    default:
+        pbe = (PBEPARAM*)ASN1_TYPE_unpack_sequence((PBEPARAM_it()), alg->parameter);
+        if (pbe == nullptr)
+            goto done;
+        *pnid = OBJ_obj2nid(alg->algorithm);
+        *piter = ASN1_INTEGER_get(pbe->iter);
+        *psaltlen = pbe->salt->length;
+        *cipherid = 0;
+        ret = 1;
+    }
+    ret = 1;
+done:
+    if (kdf != nullptr)
+        PBKDF2PARAM_free(kdf);
+    if (pbe2 != nullptr)
+        PBE2PARAM_free(pbe2);
+    if (pbe != nullptr)
+        PBEPARAM_free(pbe);
+    return ret;
+}

@@ -1,0 +1,461 @@
+/*
+ * Copyright 1995-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* We need to use some deprecated APIs */
+// macro written out at its uses: OPENSSL_SUPPRESS_DEPRECATED
+
+private EVP_PKEY *pem_read_bio_key_decoder(BIO *bp, EVP_PKEY **x,
+    pem_password_cb *cb, void *u,
+    OSSL_LIB_CTX *libctx,
+    const char *propq,
+    int selection)
+{
+    EVP_PKEY *pkey = nullptr;
+    OSSL_DECODER_CTX *dctx = nullptr;
+    int pos, newpos;
+
+    if ((pos = (int)BIO_ctrl(bp, 133, 0, nullptr)) < 0)
+        /* We can depend on BIO_tell() thanks to the BIO_f_readbuffer() */
+        return nullptr;
+
+    dctx = OSSL_DECODER_CTX_new_for_pkey(&pkey, "PEM", nullptr, nullptr,
+        selection, libctx, propq);
+
+    if (dctx == nullptr)
+        return nullptr;
+
+    if (cb == nullptr)
+        cb = PEM_def_callback;
+
+    if (!OSSL_DECODER_CTX_set_pem_password_cb(dctx, cb, u))
+        goto err;
+
+    ERR_set_mark();
+    while (!OSSL_DECODER_from_bio(dctx, bp) || pkey == nullptr)
+        if ((int)BIO_ctrl(bp, 2, 0, nullptr) != 0 || (newpos = (int)BIO_ctrl(bp, 133, 0, nullptr)) < 0 || newpos <= pos) {
+            ERR_clear_last_mark();
+            goto err;
+        } else {
+            if (ERR_GET_REASON(ERR_peek_error()) == (268 | (0x2 << 18L))) {
+                /* unsupported PEM data, try again */
+                ERR_pop_to_mark();
+                ERR_set_mark();
+            } else {
+                /* other error, bail out */
+                ERR_clear_last_mark();
+                goto err;
+            }
+            pos = newpos;
+        }
+    ERR_pop_to_mark();
+
+    /* if we were asked for private key, the public key is optional */
+    if ((selection & 0x01) != 0)
+        selection = selection & ~0x02;
+
+    if (!evp_keymgmt_util_has(pkey, selection)) {
+        EVP_PKEY_free(pkey);
+        pkey = nullptr;
+        (ERR_new(),                                                           ERR_set_debug("pem_pkey.c", 85, "pem_read_bio_key_decoder"),          ERR_set_error)((9), (126), nullptr);
+        goto err;
+    }
+
+    if (x != nullptr) {
+        EVP_PKEY_free(*x);
+        *x = pkey;
+    }
+
+err:
+    OSSL_DECODER_CTX_free(dctx);
+    return pkey;
+}
+
+private EVP_PKEY *pem_read_bio_key_legacy(BIO *bp, EVP_PKEY **x,
+    pem_password_cb *cb, void *u,
+    OSSL_LIB_CTX *libctx,
+    const char *propq,
+    int selection)
+{
+    char *nm = nullptr;
+    const unsigned char *p = nullptr;
+    unsigned char *data = nullptr;
+    long len;
+    int slen;
+    EVP_PKEY *ret = nullptr;
+
+    ERR_set_mark(); /* not interested in PEM read errors */
+    if ((selection & 0x01) != 0) {
+        if (!PEM_bytes_read_bio_secmem(&data, &len, &nm,
+                "ANY PRIVATE KEY",
+                bp, cb, u)) {
+            ERR_pop_to_mark();
+            return nullptr;
+        }
+    } else {
+        const char *pem_string = "PARAMETERS";
+
+        if ((selection & 0x02) != 0)
+            pem_string = "PUBLIC KEY";
+        if (!PEM_bytes_read_bio(&data, &len, &nm,
+                pem_string,
+                bp, cb, u)) {
+            ERR_pop_to_mark();
+            return nullptr;
+        }
+    }
+    ERR_clear_last_mark();
+    p = data;
+
+    if (strcmp(nm, "PRIVATE KEY") == 0) {
+        PKCS8_PRIV_KEY_INFO *p8inf;
+
+        if ((p8inf = d2i_PKCS8_PRIV_KEY_INFO(nullptr, &p, len)) == nullptr)
+            goto p8err;
+        ret = evp_pkcs82pkey_legacy(p8inf, libctx, propq);
+        if (x != nullptr) {
+            EVP_PKEY_free(*x);
+            *x = ret;
+        }
+        PKCS8_PRIV_KEY_INFO_free(p8inf);
+    } else if (strcmp(nm, "ENCRYPTED PRIVATE KEY") == 0) {
+        PKCS8_PRIV_KEY_INFO *p8inf;
+        X509_SIG *p8;
+        int klen;
+        char psbuf[1024];
+
+        if ((p8 = d2i_X509_SIG(nullptr, &p, len)) == nullptr)
+            goto p8err;
+        if (cb != nullptr)
+            klen = cb(psbuf, 1024, 0, u);
+        else
+            klen = PEM_def_callback(psbuf, 1024, 0, u);
+        if (klen < 0) {
+            (ERR_new(),                                                           ERR_set_debug("pem_pkey.c", 159, "pem_read_bio_key_legacy"),          ERR_set_error)((9), (104), nullptr);
+            X509_SIG_free(p8);
+            goto err;
+        }
+        p8inf = PKCS8_decrypt(p8, psbuf, klen);
+        X509_SIG_free(p8);
+        OPENSSL_cleanse(psbuf, klen);
+        if (p8inf == nullptr)
+            goto p8err;
+        ret = evp_pkcs82pkey_legacy(p8inf, libctx, propq);
+        if (x != nullptr) {
+            EVP_PKEY_free(*x);
+            *x = ret;
+        }
+        PKCS8_PRIV_KEY_INFO_free(p8inf);
+    } else if ((slen = ossl_pem_check_suffix(nm, "PRIVATE KEY")) > 0) {
+        const EVP_PKEY_ASN1_METHOD *ameth;
+        ameth = EVP_PKEY_asn1_find_str(nullptr, nm, slen);
+        if (ameth == nullptr || ameth->old_priv_decode == nullptr)
+            goto p8err;
+        ret = ossl_d2i_PrivateKey_legacy(ameth->pkey_id, x, &p, len, libctx,
+            propq);
+    } else if ((selection & 0x01) == 0
+        && (selection & 0x02) != 0) {
+        /* Trying legacy PUBKEY decoding only if we do not want private key. */
+        ret = ossl_d2i_PUBKEY_legacy(x, &p, len);
+    } else if ((selection & ((((0x04          | 0x80)) | 0x02) | 0x01)) == 0
+        && (slen = ossl_pem_check_suffix(nm, "PARAMETERS")) > 0) {
+        /* Trying legacy params decoding only if we do not want a key. */
+        ret = EVP_PKEY_new();
+        if (ret == nullptr)
+            goto err;
+        if (!EVP_PKEY_set_type_str(ret, nm, slen)
+            || !ret->ameth->param_decode
+            || !ret->ameth->param_decode(ret, &p, len)) {
+            EVP_PKEY_free(ret);
+            ret = nullptr;
+            goto err;
+        }
+        if (x) {
+            EVP_PKEY_free(*x);
+            *x = ret;
+        }
+    }
+
+p8err:
+    if (ret == nullptr && ERR_peek_last_error() == 0)
+        /* ensure some error is reported but do not hide the real one */
+        (ERR_new(),                                                           ERR_set_debug("pem_pkey.c", 207, "pem_read_bio_key_legacy"),          ERR_set_error)((9), ((13          | (0x2 << 18L))), nullptr);
+err:
+    CRYPTO_secure_free(nm, "pem_pkey.c", 209);
+    CRYPTO_secure_clear_free(data, len, "pem_pkey.c", 210);
+    return ret;
+}
+
+private EVP_PKEY *pem_read_bio_key(BIO *bp, EVP_PKEY **x,
+    pem_password_cb *cb, void *u,
+    OSSL_LIB_CTX *libctx,
+    const char *propq,
+    int selection)
+{
+    EVP_PKEY *ret = nullptr;
+    BIO *new_bio = nullptr;
+    int pos;
+    struct ossl_passphrase_data_st pwdata = { (decltype(ossl_passphrase_data_st::is_expl_passphrase))0 };
+
+    if ((pos = (int)BIO_ctrl(bp, 133, 0, nullptr)) < 0) {
+        new_bio = BIO_new(BIO_f_readbuffer());
+        if (new_bio == nullptr)
+            return nullptr;
+        bp = BIO_push(new_bio, bp);
+        pos = (int)BIO_ctrl(bp, 133, 0, nullptr);
+    }
+
+    if (cb == nullptr)
+        cb = PEM_def_callback;
+
+    if (!ossl_pw_set_pem_password_cb(&pwdata, cb, u)
+        || !ossl_pw_enable_passphrase_caching(&pwdata))
+        goto err;
+
+    ERR_set_mark();
+    ret = pem_read_bio_key_decoder(bp, x, ossl_pw_pem_password, &pwdata,
+        libctx, propq, selection);
+    if (ret == nullptr
+        && ((int)BIO_ctrl(bp, 128, pos, nullptr) < 0
+            || (ret = pem_read_bio_key_legacy(bp, x,
+                    ossl_pw_pem_password, &pwdata,
+                    libctx, propq,
+                    selection))
+                == nullptr))
+        ERR_clear_last_mark();
+    else
+        ERR_pop_to_mark();
+
+err:
+    ossl_pw_clear_passphrase_data(&pwdata);
+    if (new_bio != nullptr) {
+        BIO_pop(new_bio);
+        BIO_free(new_bio);
+    }
+    return ret;
+}
+
+extern "C" EVP_PKEY *PEM_read_bio_PUBKEY_ex(BIO *bp, EVP_PKEY **x,
+    pem_password_cb *cb, void *u,
+    OSSL_LIB_CTX *libctx, const char *propq)
+{
+    return pem_read_bio_key(bp, x, cb, u, libctx, propq,
+        (((0x04          | 0x80)) | 0x02));
+}
+
+extern "C" EVP_PKEY *PEM_read_bio_PUBKEY(BIO *bp, EVP_PKEY **x, pem_password_cb *cb,
+    void *u) { return PEM_read_bio_PUBKEY_ex(bp, x, cb, u, nullptr, nullptr); }
+
+extern "C" EVP_PKEY *PEM_read_PUBKEY_ex(FILE *fp, EVP_PKEY **x,
+    pem_password_cb *cb, void *u,
+    OSSL_LIB_CTX *libctx, const char *propq)
+{
+    BIO *b;
+    EVP_PKEY *ret;
+
+    if ((b = BIO_new(BIO_s_file())) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pem_pkey.c", 286, "PEM_read_PUBKEY_ex"),          ERR_set_error)((9), ((7         | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+    BIO_ctrl(b, 106, 0x00, (char *)(fp));
+    ret = PEM_read_bio_PUBKEY_ex(b, x, cb, u, libctx, propq);
+    BIO_free(b);
+    return ret;
+}
+
+extern "C" EVP_PKEY *PEM_read_PUBKEY(FILE *fp, EVP_PKEY **x, pem_password_cb *cb, void *u)
+{
+    return PEM_read_PUBKEY_ex(fp, x, cb, u, nullptr, nullptr);
+}
+
+extern "C" EVP_PKEY *PEM_read_bio_PrivateKey_ex(BIO *bp, EVP_PKEY **x,
+    pem_password_cb *cb, void *u,
+    OSSL_LIB_CTX *libctx, const char *propq)
+{
+    return pem_read_bio_key(bp, x, cb, u, libctx, propq,
+        /* we also want the public key, if available */
+        ((((0x04          | 0x80)) | 0x02) | 0x01));
+}
+
+extern "C" EVP_PKEY *PEM_read_bio_PrivateKey(BIO *bp, EVP_PKEY **x, pem_password_cb *cb,
+    void *u) { return PEM_read_bio_PrivateKey_ex(bp, x, cb, u, nullptr, nullptr); }
+
+extern "C" int PEM_write_bio_PrivateKey_ex(BIO *out, const EVP_PKEY *x, const EVP_CIPHER *enc, const unsigned char *kstr, int klen, pem_password_cb *cb, void *u, [[maybe_unused]] OSSL_LIB_CTX *libctx, const char *propq)
+{
+  int ret = 0;
+  OSSL_ENCODER_CTX *ctx = OSSL_ENCODER_CTX_new_for_pkey(x, ((((0x04 | 0x80)) | 0x02) | 0x01), "PEM", "PrivateKeyInfo", (propq));
+
+  if (OSSL_ENCODER_CTX_get_num_encoders(ctx) == 0)
+  {
+    OSSL_ENCODER_CTX_free(ctx);
+    goto legacy;
+  };
+
+    ret = 1;
+
+    if (kstr == nullptr && cb == nullptr)
+    {
+      if (u != nullptr)
+      {
+        kstr = (const unsigned char*)u;
+        klen = strlen((const char*)u);
+      }
+      else
+      {
+        cb = PEM_def_callback;
+      }
+    }
+
+    if (enc != nullptr)
+    {
+      ret = 0;
+      if (OSSL_ENCODER_CTX_set_cipher(ctx, EVP_CIPHER_get0_name(enc), nullptr))
+      {
+        ret = 1;
+        if (kstr != nullptr && !OSSL_ENCODER_CTX_set_passphrase(ctx, kstr, klen))
+          ret = 0;
+        else if (cb != nullptr && !OSSL_ENCODER_CTX_set_pem_password_cb(ctx, cb, u))
+          ret = 0;
+      }
+    }
+
+    if (!ret)
+    {
+      OSSL_ENCODER_CTX_free(ctx);
+      return 0;
+    };
+
+    ret = OSSL_ENCODER_to_bio(ctx, out); OSSL_ENCODER_CTX_free(ctx); return ret;
+
+legacy:
+    if (x != nullptr && (x->ameth == nullptr || x->ameth->priv_encode != nullptr))
+        return PEM_write_bio_PKCS8PrivateKey(out, x, enc,
+            (const char *)kstr, klen, cb, u);
+    return PEM_write_bio_PrivateKey_traditional(out, x, enc, kstr, klen, cb, u);
+}
+
+extern "C" int PEM_write_bio_PrivateKey(BIO *out, const EVP_PKEY *x, const EVP_CIPHER *enc, const unsigned char *kstr, int klen, pem_password_cb *cb, void *u)
+{
+    return PEM_write_bio_PrivateKey_ex(out, x, enc, kstr, klen, cb, u,
+        nullptr, nullptr);
+}
+
+/*
+ * Note: there is no way to tell a provided pkey encoder to use "traditional"
+ * encoding.  Therefore, if the pkey is provided, we try to take a copy
+ */
+extern "C" int PEM_write_bio_PrivateKey_traditional(BIO *bp, const EVP_PKEY *x,
+               const EVP_CIPHER *enc,
+               const unsigned char *kstr, int klen,
+               pem_password_cb *cb, void *u)
+{
+    char pem_str[80];
+    EVP_PKEY *copy = nullptr;
+    int ret;
+
+    if (x == nullptr)
+        return 0;
+
+    if (((x)->pkey.ptr != nullptr || (x)->keydata != nullptr)
+        && ((x)->keymgmt != nullptr)
+        && evp_pkey_copy_downgraded(&copy, x))
+        x = copy;
+
+    if (x->ameth == nullptr || x->ameth->old_priv_encode == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pem_pkey.c", 358, "PEM_write_bio_PrivateKey_traditional"),          ERR_set_error)((9), (110), nullptr);
+        EVP_PKEY_free(copy);
+        return 0;
+    }
+    BIO_snprintf(pem_str, 80, "%s PRIVATE KEY", x->ameth->pem_str);
+    ret = PEM_ASN1_write_bio((i2d_of_void *)i2d_PrivateKey,
+        pem_str, bp, x, enc, kstr, klen, cb, u);
+
+    EVP_PKEY_free(copy);
+    return ret;
+}
+
+private int no_password_cb([[maybe_unused]] char *buf, [[maybe_unused]] int num, [[maybe_unused]] int rwflag, [[maybe_unused]] void *userdata) { return -1; }
+
+extern "C" EVP_PKEY *PEM_read_bio_Parameters_ex(BIO *bp, EVP_PKEY **x,
+    OSSL_LIB_CTX *libctx, const char *propq)
+{
+    /*
+     * PEM_read_bio_Parameters(_ex) should never ask for a password. Any attempt
+     * to get a password just fails.
+     */
+    return pem_read_bio_key(bp, x, no_password_cb, nullptr, libctx, propq,
+        ((0x04          | 0x80)));
+}
+
+extern "C" EVP_PKEY *PEM_read_bio_Parameters(BIO *bp, EVP_PKEY **x)
+{
+    return PEM_read_bio_Parameters_ex(bp, x, nullptr, nullptr);
+}
+
+extern "C" int PEM_write_bio_Parameters(BIO *out, const EVP_PKEY *x)
+{
+    char pem_str[80];
+    int ret = 0;
+    OSSL_ENCODER_CTX *ctx = OSSL_ENCODER_CTX_new_for_pkey(x, ((0x04 | 0x80)), "PEM", "type-specific", (nullptr));
+
+    if (OSSL_ENCODER_CTX_get_num_encoders(ctx) == 0)
+    {
+      OSSL_ENCODER_CTX_free(ctx);
+      goto legacy;
+    };
+
+    ret = OSSL_ENCODER_to_bio(ctx, out); OSSL_ENCODER_CTX_free(ctx); return ret;
+
+legacy:
+    if (!x->ameth || !x->ameth->param_encode)
+        return 0;
+
+    BIO_snprintf(pem_str, 80, "%s PARAMETERS", x->ameth->pem_str);
+    return PEM_ASN1_write_bio((i2d_of_void *)x->ameth->param_encode,
+        pem_str, out, x, nullptr, nullptr, 0, nullptr, nullptr);
+}
+
+extern "C" EVP_PKEY *PEM_read_PrivateKey_ex(FILE *fp, EVP_PKEY **x, pem_password_cb *cb,
+    void *u, OSSL_LIB_CTX *libctx,
+    const char *propq)
+{
+    BIO *b;
+    EVP_PKEY *ret;
+
+    if ((b = BIO_new(BIO_s_file())) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pem_pkey.c", 416, "PEM_read_PrivateKey_ex"),          ERR_set_error)((9), ((7         | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+    BIO_ctrl(b, 106, 0x00, (char *)(fp));
+    ret = PEM_read_bio_PrivateKey_ex(b, x, cb, u, libctx, propq);
+    BIO_free(b);
+    return ret;
+}
+
+extern "C" EVP_PKEY *PEM_read_PrivateKey(FILE *fp, EVP_PKEY **x, pem_password_cb *cb,
+    void *u) { return PEM_read_PrivateKey_ex(fp, x, cb, u, nullptr, nullptr); }
+
+extern "C" int PEM_write_PrivateKey_ex(FILE *out, const EVP_PKEY *x, const EVP_CIPHER *enc, const unsigned char *kstr, int klen, pem_password_cb *cb, void *u, OSSL_LIB_CTX *libctx, const char *propq)
+{
+    BIO *b;
+    int ret;
+
+    if ((b = BIO_new_fp(out, 0x00)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("pem_pkey.c", 437, "PEM_write_PrivateKey_ex"),          ERR_set_error)((9), ((7         | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    ret = PEM_write_bio_PrivateKey_ex(b, x, enc, kstr, klen, cb, u,
+        libctx, propq);
+    BIO_free(b);
+    return ret;
+}
+
+extern "C" int PEM_write_PrivateKey(FILE *out, const EVP_PKEY *x, const EVP_CIPHER *enc, const unsigned char *kstr, int klen, pem_password_cb *cb, void *u)
+{
+    return PEM_write_PrivateKey_ex(out, x, enc, kstr, klen, cb, u, nullptr, nullptr);
+}

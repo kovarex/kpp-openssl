@@ -1,0 +1,156 @@
+/*
+ * Copyright 1995-2020 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * RSA low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+extern "C" int RSA_bits(const RSA *r)
+{
+    return BN_num_bits(r->n);
+}
+
+extern "C" int RSA_size(const RSA *r)
+{
+    return ((BN_num_bits(r->n) + 7) / 8);
+}
+
+extern "C" int RSA_public_encrypt(int flen, const unsigned char *from, unsigned char *to,
+               RSA *rsa, int padding) { return rsa->meth->rsa_pub_enc(flen, from, to, rsa, padding); }
+
+extern "C" int RSA_private_encrypt(int flen, const unsigned char *from,
+               unsigned char *to, RSA *rsa, int padding) { return rsa->meth->rsa_priv_enc(flen, from, to, rsa, padding); }
+
+extern "C" int RSA_private_decrypt(int flen, const unsigned char *from,
+               unsigned char *to, RSA *rsa, int padding) { return rsa->meth->rsa_priv_dec(flen, from, to, rsa, padding); }
+
+extern "C" int RSA_public_decrypt(int flen, const unsigned char *from, unsigned char *to,
+               RSA *rsa, int padding) { return rsa->meth->rsa_pub_dec(flen, from, to, rsa, padding); }
+
+extern "C" int RSA_flags(const RSA *r)
+{
+    return r == nullptr ? 0 : r->meth->flags;
+}
+
+extern "C" void RSA_blinding_off(RSA *rsa)
+{
+    BN_BLINDING_free(rsa->blinding);
+    rsa->blinding = nullptr;
+    rsa->flags &= ~0x0008;
+    rsa->flags |= 0x0080;
+}
+
+extern "C" int RSA_blinding_on(RSA *rsa, BN_CTX *ctx)
+{
+    int ret = 0;
+
+    if (rsa->blinding != nullptr)
+        RSA_blinding_off(rsa);
+
+    rsa->blinding = RSA_setup_blinding(rsa, ctx);
+    if (rsa->blinding == nullptr)
+        goto err;
+
+    rsa->flags |= 0x0008;
+    rsa->flags &= ~0x0080;
+    ret = 1;
+err:
+    return ret;
+}
+
+private BIGNUM *rsa_get_public_exp(const BIGNUM *d, const BIGNUM *p,
+    const BIGNUM *q, BN_CTX *ctx)
+{
+    BIGNUM *ret = nullptr, *r0, *r1, *r2;
+
+    if (d == nullptr || p == nullptr || q == nullptr)
+        return nullptr;
+
+    BN_CTX_start(ctx);
+    r0 = BN_CTX_get(ctx);
+    r1 = BN_CTX_get(ctx);
+    r2 = BN_CTX_get(ctx);
+    if (r2 == nullptr)
+        goto err;
+
+    if (!BN_sub(r1, p, BN_value_one()))
+        goto err;
+    if (!BN_sub(r2, q, BN_value_one()))
+        goto err;
+    if (!BN_mul(r0, r1, r2, ctx))
+        goto err;
+
+    ret = BN_mod_inverse(nullptr, d, r0, ctx);
+err:
+    BN_CTX_end(ctx);
+    return ret;
+}
+
+extern "C" BN_BLINDING *RSA_setup_blinding(RSA *rsa, BN_CTX *in_ctx)
+{
+    BIGNUM *e;
+    BN_CTX *ctx;
+    BN_BLINDING *ret = nullptr;
+
+    if (in_ctx == nullptr) {
+        if ((ctx = BN_CTX_new_ex(rsa->libctx)) == nullptr)
+            return nullptr;
+    } else {
+        ctx = in_ctx;
+    }
+
+    BN_CTX_start(ctx);
+    e = BN_CTX_get(ctx);
+    if (e == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_crpt.c", 132, "RSA_setup_blinding"),          ERR_set_error)((4), ((3         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (rsa->e == nullptr) {
+        e = rsa_get_public_exp(rsa->d, rsa->p, rsa->q, ctx);
+        if (e == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_crpt.c", 139, "RSA_setup_blinding"),          ERR_set_error)((4), (140), nullptr);
+            goto err;
+        }
+    } else {
+        e = rsa->e;
+    }
+
+    {
+        BIGNUM *n = BN_new();
+
+        if (n == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("rsa_crpt.c", 150, "RSA_setup_blinding"),          ERR_set_error)((4), ((3         | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        BN_with_flags(n, rsa->n, 0x04);
+
+        ret = BN_BLINDING_create_param(nullptr, e, n, ctx, rsa->meth->bn_mod_exp,
+            rsa->_method_mod_n);
+        /* We MUST free n before any further use of rsa->n */
+        BN_free(n);
+    }
+
+    if (ret == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("rsa_crpt.c", 161, "RSA_setup_blinding"),          ERR_set_error)((4), ((3         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    BN_BLINDING_set_current_thread(ret);
+
+err:
+    BN_CTX_end(ctx);
+    if (ctx != in_ctx)
+        BN_CTX_free(ctx);
+    if (e != rsa->e)
+        BN_free(e);
+
+    return ret;
+}

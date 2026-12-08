@@ -1,0 +1,658 @@
+/*
+ * Copyright 2019-2024 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright (c) 2019, Oracle and/or its affiliates.  All rights reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Refer to https://csrc.nist.gov/publications/detail/sp/800-56c/rev-1/final
+ * Section 4.1.
+ *
+ * The Single Step KDF algorithm is given by:
+ *
+ * Result(0) = empty bit string (i.e., the null string).
+ * For i = 1 to reps, do the following:
+ *   Increment counter by 1.
+ *   Result(i) = Result(i - 1) || H(counter || Z || FixedInfo).
+ * DKM = LeftmostBits(Result(reps), L))
+ *
+ * NOTES:
+ *   Z is a shared secret required to produce the derived key material.
+ *   counter is a 4 byte buffer.
+ *   FixedInfo is a bit string containing context specific data.
+ *   DKM is the output derived key material.
+ *   L is the required size of the DKM.
+ *   reps = [L / H_outputBits]
+ *   H(x) is the auxiliary function that can be either a hash, HMAC or KMAC.
+ *   H_outputBits is the length of the output of the auxiliary function H(x).
+ *
+ * Currently there is not a comprehensive list of test vectors for this
+ * algorithm, especially for H(x) = HMAC and H(x) = KMAC.
+ * Test vectors for H(x) = Hash are indirectly used by CAVS KAS tests.
+ */
+
+private typedef struct {
+    void *provctx;
+    EVP_MAC_CTX *macctx; /* H(x) = HMAC_hash OR H(x) = KMAC */
+    PROV_DIGEST digest; /* H(x) = hash(x) */
+    unsigned char *secret;
+    size_t secret_len;
+    unsigned char *info;
+    size_t info_len;
+    unsigned char *salt;
+    size_t salt_len;
+    size_t out_len; /* optional KMAC parameter */
+    int is_kmac;
+} KDF_SSKDF;
+
+private const auto SSKDF_MAX_INLEN = (1 << 30);
+private const auto SSKDF_KMAC128_DEFAULT_SALT_SIZE = (168 - 4);
+private const auto SSKDF_KMAC256_DEFAULT_SALT_SIZE = (136 - 4);
+
+/* KMAC uses a Customisation string of 'KDF' */
+private const unsigned char kmac_custom_str[] = { 0x4B, 0x44, 0x46 };
+
+/* Settable context parameters that are common across SSKDF and X963 KDF */
+// macro written out at its uses: SSKDF_COMMON_SETTABLES
+
+/* Gettable context parameters that are common across SSKDF and X963 KDF */
+
+/*
+ * Refer to https://csrc.nist.gov/publications/detail/sp/800-56c/rev-1/final
+ * Section 4. One-Step Key Derivation using H(x) = hash(x)
+ * Note: X9.63 also uses this code with the only difference being that the
+ * counter is appended to the secret 'z'.
+ * i.e.
+ *   result[i] = Hash(counter || z || info) for One Step OR
+ *   result[i] = Hash(z || counter || info) for X9.63.
+ */
+private int SSKDF_hash_kdm(const EVP_MD *kdf_md,
+    const unsigned char *z, size_t z_len,
+    const unsigned char *info, size_t info_len,
+    unsigned int append_ctr,
+    unsigned char *derived_key, size_t derived_key_len)
+{
+    int ret = 0, hlen;
+    size_t counter, out_len, len = derived_key_len;
+    unsigned char c[4];
+    unsigned char mac[64];
+    unsigned char *out = derived_key;
+    EVP_MD_CTX *ctx = nullptr, *ctx_init = nullptr;
+
+    if (z_len > SSKDF_MAX_INLEN || info_len > SSKDF_MAX_INLEN
+        || derived_key_len > SSKDF_MAX_INLEN
+        || derived_key_len == 0)
+        return 0;
+
+    hlen = EVP_MD_get_size(kdf_md);
+    if (hlen <= 0)
+        return 0;
+    out_len = (size_t)hlen;
+
+    ctx = EVP_MD_CTX_new();
+    ctx_init = EVP_MD_CTX_new();
+    if (ctx == nullptr || ctx_init == nullptr)
+        goto end;
+
+    if (!EVP_DigestInit(ctx_init, kdf_md))
+        goto end;
+
+    for (counter = 1;; counter++) {
+        c[0] = (unsigned char)((counter >> 24) & 0xff);
+        c[1] = (unsigned char)((counter >> 16) & 0xff);
+        c[2] = (unsigned char)((counter >> 8) & 0xff);
+        c[3] = (unsigned char)(counter & 0xff);
+
+        if (!(EVP_MD_CTX_copy_ex(ctx, ctx_init)
+                && (append_ctr || EVP_DigestUpdate(ctx, c, sizeof(c)))
+                && EVP_DigestUpdate(ctx, z, z_len)
+                && (!append_ctr || EVP_DigestUpdate(ctx, c, sizeof(c)))
+                && EVP_DigestUpdate(ctx, info, info_len)))
+            goto end;
+        if (len >= out_len) {
+            if (!EVP_DigestFinal_ex(ctx, out, nullptr))
+                goto end;
+            out += out_len;
+            len -= out_len;
+            if (len == 0)
+                break;
+        } else {
+            if (!EVP_DigestFinal_ex(ctx, mac, nullptr))
+                goto end;
+            memcpy(out, mac, len);
+            break;
+        }
+    }
+    ret = 1;
+end:
+    EVP_MD_CTX_free((ctx));
+    EVP_MD_CTX_free((ctx_init));
+    OPENSSL_cleanse(mac, sizeof(mac));
+    return ret;
+}
+
+private int kmac_init(EVP_MAC_CTX *ctx, const unsigned char *custom,
+    size_t custom_len, size_t kmac_out_len,
+    size_t derived_key_len, unsigned char **out)
+{
+    OSSL_PARAM params[2];
+
+    /* Only KMAC has custom data - so return if not KMAC */
+    if (custom == nullptr)
+        return 1;
+
+    params[0] = OSSL_PARAM_construct_octet_string("custom",
+        (void *)custom, custom_len);
+    params[1] = OSSL_PARAM_construct_end();
+
+    if (!EVP_MAC_CTX_set_params(ctx, params))
+        return 0;
+
+    /* By default only do one iteration if kmac_out_len is not specified */
+    if (kmac_out_len == 0)
+        kmac_out_len = derived_key_len;
+    /* otherwise check the size is valid */
+    else if (!(kmac_out_len == derived_key_len
+                 || kmac_out_len == 20
+                 || kmac_out_len == 28
+                 || kmac_out_len == 32
+                 || kmac_out_len == 48
+                 || kmac_out_len == 64))
+        return 0;
+
+    params[0] = OSSL_PARAM_construct_size_t("size",
+        &kmac_out_len);
+
+    if (EVP_MAC_CTX_set_params(ctx, params) <= 0)
+        return 0;
+
+    /*
+     * For kmac the output buffer can be larger than EVP_MAX_MD_SIZE: so
+     * alloc a buffer for this case.
+     */
+    if (kmac_out_len > 64) {
+        *out = (unsigned char*)CRYPTO_zalloc(kmac_out_len, "sskdf.c", 222);
+        if (*out == nullptr)
+            return 0;
+    }
+    return 1;
+}
+
+/*
+ * Refer to https://csrc.nist.gov/publications/detail/sp/800-56c/rev-1/final
+ * Section 4. One-Step Key Derivation using MAC: i.e either
+ *     H(x) = HMAC-hash(salt, x) OR
+ *     H(x) = KMAC#(salt, x, outbits, CustomString='KDF')
+ */
+private int SSKDF_mac_kdm(EVP_MAC_CTX *ctx_init,
+    const unsigned char *kmac_custom,
+    size_t kmac_custom_len, size_t kmac_out_len,
+    const unsigned char *salt, size_t salt_len,
+    const unsigned char *z, size_t z_len,
+    const unsigned char *info, size_t info_len,
+    unsigned char *derived_key, size_t derived_key_len)
+{
+    int ret = 0;
+    size_t counter, out_len, len;
+    unsigned char c[4];
+    unsigned char mac_buf[64];
+    unsigned char *out = derived_key;
+    EVP_MAC_CTX *ctx = nullptr;
+    unsigned char *mac = mac_buf, *kmac_buffer = nullptr;
+
+    if (z_len > SSKDF_MAX_INLEN || info_len > SSKDF_MAX_INLEN
+        || derived_key_len > SSKDF_MAX_INLEN
+        || derived_key_len == 0)
+        return 0;
+
+    if (!kmac_init(ctx_init, kmac_custom, kmac_custom_len, kmac_out_len,
+            derived_key_len, &kmac_buffer))
+        goto end;
+    if (kmac_buffer != nullptr)
+        mac = kmac_buffer;
+
+    if (!EVP_MAC_init(ctx_init, salt, salt_len, nullptr))
+        goto end;
+
+    out_len = EVP_MAC_CTX_get_mac_size(ctx_init); /* output size */
+    if (out_len <= 0 || (mac == mac_buf && out_len > sizeof(mac_buf)))
+        goto end;
+    len = derived_key_len;
+
+    for (counter = 1;; counter++) {
+        c[0] = (unsigned char)((counter >> 24) & 0xff);
+        c[1] = (unsigned char)((counter >> 16) & 0xff);
+        c[2] = (unsigned char)((counter >> 8) & 0xff);
+        c[3] = (unsigned char)(counter & 0xff);
+
+        ctx = EVP_MAC_CTX_dup(ctx_init);
+        if (!(ctx != nullptr
+                && EVP_MAC_update(ctx, c, sizeof(c))
+                && EVP_MAC_update(ctx, z, z_len)
+                && EVP_MAC_update(ctx, info, info_len)))
+            goto end;
+        if (len >= out_len) {
+            if (!EVP_MAC_final(ctx, out, nullptr, len))
+                goto end;
+            out += out_len;
+            len -= out_len;
+            if (len == 0)
+                break;
+        } else {
+            if (!EVP_MAC_final(ctx, mac, nullptr, out_len))
+                goto end;
+            memcpy(out, mac, len);
+            break;
+        }
+        EVP_MAC_CTX_free(ctx);
+        ctx = nullptr;
+    }
+    ret = 1;
+end:
+    if (kmac_buffer != nullptr)
+        CRYPTO_clear_free(kmac_buffer, kmac_out_len, "sskdf.c", 301);
+    else
+        OPENSSL_cleanse(mac_buf, sizeof(mac_buf));
+
+    EVP_MAC_CTX_free(ctx);
+    return ret;
+}
+
+private void *sskdf_new(void *provctx)
+{
+    KDF_SSKDF *ctx;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    if ((ctx = (KDF_SSKDF*)CRYPTO_zalloc(sizeof(*ctx), "sskdf.c", 316)) != nullptr) {
+        ctx->provctx = provctx;
+    }
+    return ctx;
+}
+
+private void sskdf_reset(void *vctx)
+{
+    KDF_SSKDF *ctx = (KDF_SSKDF *)vctx;
+    void *provctx = ctx->provctx;
+
+    EVP_MAC_CTX_free(ctx->macctx);
+    ossl_prov_digest_reset(&ctx->digest);
+    CRYPTO_clear_free(ctx->secret, ctx->secret_len, "sskdf.c", 330);
+    CRYPTO_clear_free(ctx->info, ctx->info_len, "sskdf.c", 331);
+    CRYPTO_clear_free(ctx->salt, ctx->salt_len, "sskdf.c", 332);
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->provctx = provctx;
+}
+
+private void sskdf_free(void *vctx)
+{
+    KDF_SSKDF *ctx = (KDF_SSKDF *)vctx;
+
+    if (ctx != nullptr) {
+        sskdf_reset(ctx);
+        CRYPTO_free(ctx, "sskdf.c", 343);
+    }
+}
+
+private void *sskdf_dup(void *vctx)
+{
+    const KDF_SSKDF *src = (const KDF_SSKDF *)vctx;
+    KDF_SSKDF *dest;
+
+    dest = (KDF_SSKDF*)sskdf_new(src->provctx);
+    if (dest != nullptr) {
+        if (src->macctx != nullptr) {
+            dest->macctx = EVP_MAC_CTX_dup(src->macctx);
+            if (dest->macctx == nullptr)
+                goto err;
+        }
+        if (!ossl_prov_memdup(src->info, src->info_len,
+                &dest->info, &dest->info_len)
+            || !ossl_prov_memdup(src->salt, src->salt_len,
+                &dest->salt, &dest->salt_len)
+            || !ossl_prov_memdup(src->secret, src->secret_len,
+                &dest->secret, &dest->secret_len)
+            || !ossl_prov_digest_copy(&dest->digest, &src->digest))
+            goto err;
+        dest->out_len = src->out_len;
+        dest->is_kmac = src->is_kmac;
+    }
+    return dest;
+
+err:
+    sskdf_free(dest);
+    return nullptr;
+}
+
+private size_t sskdf_size(KDF_SSKDF *ctx)
+{
+    int len;
+    const EVP_MD *md = nullptr;
+
+    if (ctx->is_kmac)
+        return SIZE_MAX;
+
+    md = ossl_prov_digest_md(&ctx->digest);
+    if (md == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("sskdf.c", 388, "sskdf_size"),          ERR_set_error)((57), (129), nullptr);
+        return 0;
+    }
+    len = EVP_MD_get_size(md);
+    return (len <= 0) ? 0 : (size_t)len;
+}
+
+private int sskdf_derive(void *vctx, unsigned char *key, size_t keylen,
+    const OSSL_PARAM *params)
+{
+    KDF_SSKDF *ctx = (KDF_SSKDF *)vctx;
+    const EVP_MD *md;
+
+    if (!ossl_prov_is_running() || !sskdf_set_ctx_params(ctx, params))
+        return 0;
+    if (ctx->secret == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("sskdf.c", 422, "sskdf_derive"),          ERR_set_error)((57), (132), nullptr);
+        return 0;
+    }
+
+    md = ossl_prov_digest_md(&ctx->digest);
+
+    if (ctx->macctx != nullptr) {
+        /* H(x) = KMAC or H(x) = HMAC */
+        int ret;
+        const unsigned char *custom = nullptr;
+        size_t custom_len = 0;
+        int default_salt_len;
+        EVP_MAC *mac = EVP_MAC_CTX_get0_mac(ctx->macctx);
+
+        if (EVP_MAC_is_a(mac, "HMAC")) {
+            /* H(x) = HMAC(x, salt, hash) */
+            if (md == nullptr) {
+                (ERR_new(),                                                           ERR_set_debug("sskdf.c", 439, "sskdf_derive"),          ERR_set_error)((57), (129), nullptr);
+                return 0;
+            }
+            default_salt_len = EVP_MD_get_size(md);
+            if (default_salt_len <= 0)
+                return 0;
+        } else if (ctx->is_kmac) {
+            /* H(x) = KMACzzz(x, salt, custom) */
+            custom = kmac_custom_str;
+            custom_len = sizeof(kmac_custom_str);
+            if (EVP_MAC_is_a(mac, "KMAC128"))
+                default_salt_len = SSKDF_KMAC128_DEFAULT_SALT_SIZE;
+            else
+                default_salt_len = SSKDF_KMAC256_DEFAULT_SALT_SIZE;
+        } else {
+            (ERR_new(),                                                           ERR_set_debug("sskdf.c", 454, "sskdf_derive"),          ERR_set_error)((57), (137), nullptr);
+            return 0;
+        }
+        /* If no salt is set then use a default_salt of zeros */
+        if (ctx->salt == nullptr || ctx->salt_len <= 0) {
+            ctx->salt = (unsigned char*)CRYPTO_zalloc(default_salt_len, "sskdf.c", 459);
+            if (ctx->salt == nullptr)
+                return 0;
+            ctx->salt_len = default_salt_len;
+        }
+        ret = SSKDF_mac_kdm(ctx->macctx,
+            custom, custom_len, ctx->out_len,
+            ctx->salt, ctx->salt_len,
+            ctx->secret, ctx->secret_len,
+            ctx->info, ctx->info_len, key, keylen);
+        return ret;
+    } else {
+        /* H(x) = hash */
+        if (md == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("sskdf.c", 473, "sskdf_derive"),          ERR_set_error)((57), (129), nullptr);
+            return 0;
+        }
+        return SSKDF_hash_kdm(md, ctx->secret, ctx->secret_len,
+            ctx->info, ctx->info_len, 0, key, keylen);
+    }
+}
+
+private int x963kdf_derive(void *vctx, unsigned char *key, size_t keylen,
+    const OSSL_PARAM *params)
+{
+    KDF_SSKDF *ctx = (KDF_SSKDF *)vctx;
+    const EVP_MD *md;
+
+    if (!ossl_prov_is_running() || !x963kdf_set_ctx_params(ctx, params))
+        return 0;
+
+    if (ctx->secret == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("sskdf.c", 532, "x963kdf_derive"),          ERR_set_error)((57), (132), nullptr);
+        return 0;
+    }
+
+    if (ctx->macctx != nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("sskdf.c", 537, "x963kdf_derive"),          ERR_set_error)((57), (136), nullptr);
+        return 0;
+    }
+
+    /* H(x) = hash */
+    md = ossl_prov_digest_md(&ctx->digest);
+    if (md == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("sskdf.c", 544, "x963kdf_derive"),          ERR_set_error)((57), (129), nullptr);
+        return 0;
+    }
+
+    return SSKDF_hash_kdm(md, ctx->secret, ctx->secret_len,
+        ctx->info, ctx->info_len, 1, key, keylen);
+}
+
+private int sskdf_common_set_ctx_params(KDF_SSKDF *ctx, const OSSL_PARAM *params)
+{
+    const OSSL_PARAM *p;
+    OSSL_LIB_CTX *libctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(ctx->provctx));
+    const EVP_MD *md = nullptr;
+    size_t sz;
+    int r;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if (!ossl_prov_macctx_load_from_params(&ctx->macctx, params,
+            nullptr, nullptr, nullptr, libctx))
+        return 0;
+    if (ctx->macctx != nullptr) {
+        if (EVP_MAC_is_a(EVP_MAC_CTX_get0_mac(ctx->macctx),
+                "KMAC128")
+            || EVP_MAC_is_a(EVP_MAC_CTX_get0_mac(ctx->macctx),
+                "KMAC256")) {
+            ctx->is_kmac = 1;
+        }
+    }
+
+    if (OSSL_PARAM_locate_const(params, "digest") != nullptr) {
+        if (!ossl_prov_digest_load_from_params(&ctx->digest, params, libctx))
+            return 0;
+
+        md = ossl_prov_digest_md(&ctx->digest);
+        if (EVP_MD_xof(md)) {
+            (ERR_new(),                                                           ERR_set_debug("sskdf.c", 581, "sskdf_common_set_ctx_params"),          ERR_set_error)((57), (183), nullptr);
+            return 0;
+        }
+    }
+
+    r = ossl_param_get1_octet_string(params, "secret",
+        &ctx->secret, &ctx->secret_len);
+    if (r == -1)
+        r = ossl_param_get1_octet_string(params, "key",
+            &ctx->secret, &ctx->secret_len);
+    if (r == 0)
+        return 0;
+
+    if (ossl_param_get1_concat_octet_string(params, "info",
+            &ctx->info, &ctx->info_len, 0)
+        == 0)
+        return 0;
+
+    if (ossl_param_get1_octet_string(params, "salt",
+            &ctx->salt, &ctx->salt_len)
+        == 0)
+        return 0;
+
+    if ((p = OSSL_PARAM_locate_const(params, "maclen"))
+        != nullptr) {
+        if (!OSSL_PARAM_get_size_t(p, &sz) || sz == 0)
+            return 0;
+        ctx->out_len = sz;
+    }
+    return 1;
+}
+
+private int sskdf_set_ctx_params(void *vctx, const OSSL_PARAM *params)
+{
+    KDF_SSKDF *ctx = (KDF_SSKDF *)vctx;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if (!1)
+        return 0;
+
+    if (!sskdf_common_set_ctx_params(ctx, params))
+        return 0;
+
+    return 1;
+}
+
+private const OSSL_PARAM *sskdf_settable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM known_settable_ctx_params[] = {
+        { (("secret")), (5), ((nullptr)), (0), ((size_t)-1) },                 { (("key")), (5), ((nullptr)), (0), ((size_t)-1) },                { (("info")), (5), ((nullptr)), (0), ((size_t)-1) },               { (("properties")), (4), ((nullptr)), (0), ((size_t)-1) },          { (("digest")), (4), ((nullptr)), (0), ((size_t)-1) },              { (("mac")), (4), ((nullptr)), (0), ((size_t)-1) },                 { (("salt")), (5), ((nullptr)), (0), ((size_t)-1) },               { (("maclen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+
+            { nullptr, 0, nullptr, 0, 0 }
+    };
+    return known_settable_ctx_params;
+}
+
+private int sskdf_common_get_ctx_params(KDF_SSKDF *ctx, OSSL_PARAM *params)
+{
+    OSSL_PARAM *p;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if ((p = OSSL_PARAM_locate(params, "size")) != nullptr) {
+        if (!OSSL_PARAM_set_size_t(p, sskdf_size(ctx)))
+            return 0;
+    }
+
+    return 1;
+}
+
+private int sskdf_get_ctx_params(void *vctx, OSSL_PARAM *params)
+{
+    KDF_SSKDF *ctx = (KDF_SSKDF *)vctx;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if (!sskdf_common_get_ctx_params(ctx, params))
+        return 0;
+
+    if (!1)
+        return 0;
+
+    return 1;
+}
+
+private const OSSL_PARAM *sskdf_gettable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM known_gettable_ctx_params[] = {
+        { (("size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+
+            { nullptr, 0, nullptr, 0, 0 }
+    };
+    return known_gettable_ctx_params;
+}
+
+private int x963kdf_set_ctx_params(void *vctx, const OSSL_PARAM *params)
+{
+    KDF_SSKDF *ctx = (KDF_SSKDF *)vctx;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    if (!1)
+        return 0;
+    if (!1)
+        return 0;
+
+    if (!sskdf_common_set_ctx_params(ctx, params))
+        return 0;
+
+    return 1;
+}
+
+private const OSSL_PARAM *x963kdf_settable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM known_settable_ctx_params[] = {
+        { (("secret")), (5), ((nullptr)), (0), ((size_t)-1) },                 { (("key")), (5), ((nullptr)), (0), ((size_t)-1) },                { (("info")), (5), ((nullptr)), (0), ((size_t)-1) },               { (("properties")), (4), ((nullptr)), (0), ((size_t)-1) },          { (("digest")), (4), ((nullptr)), (0), ((size_t)-1) },              { (("mac")), (4), ((nullptr)), (0), ((size_t)-1) },                 { (("salt")), (5), ((nullptr)), (0), ((size_t)-1) },               { (("maclen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+
+                { nullptr, 0, nullptr, 0, 0 }
+    };
+    return known_settable_ctx_params;
+}
+
+private int x963kdf_get_ctx_params(void *vctx, OSSL_PARAM *params)
+{
+    KDF_SSKDF *ctx = (KDF_SSKDF *)vctx;
+
+    if (!sskdf_common_get_ctx_params(ctx, params))
+        return 0;
+
+    if (!1)
+        return 0;
+
+    return 1;
+}
+
+private const OSSL_PARAM *x963kdf_gettable_ctx_params( [[maybe_unused]] void *ctx,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM known_gettable_ctx_params[] = {
+        { (("size")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+
+            { nullptr, 0, nullptr, 0, 0 }
+    };
+    return known_gettable_ctx_params;
+}
+
+extern "C" const OSSL_DISPATCH ossl_kdf_sskdf_functions[] = {
+    { 1, (void (*)(void))sskdf_new },
+    { 2, (void (*)(void))sskdf_dup },
+    { 3, (void (*)(void))sskdf_free },
+    { 4, (void (*)(void))sskdf_reset },
+    { 5, (void (*)(void))sskdf_derive },
+    { 8,
+        (void (*)(void))sskdf_settable_ctx_params },
+    { 11, (void (*)(void))sskdf_set_ctx_params },
+    { 7,
+        (void (*)(void))sskdf_gettable_ctx_params },
+    { 10, (void (*)(void))sskdf_get_ctx_params },
+    { 0, nullptr }
+           };
+
+extern "C" const OSSL_DISPATCH ossl_kdf_x963_kdf_functions[] = {
+    { 1, (void (*)(void))sskdf_new },
+    { 2, (void (*)(void))sskdf_dup },
+    { 3, (void (*)(void))sskdf_free },
+    { 4, (void (*)(void))sskdf_reset },
+    { 5, (void (*)(void))x963kdf_derive },
+    { 8,
+        (void (*)(void))x963kdf_settable_ctx_params },
+    { 11, (void (*)(void))x963kdf_set_ctx_params },
+    { 7,
+        (void (*)(void))x963kdf_gettable_ctx_params },
+    { 10, (void (*)(void))x963kdf_get_ctx_params },
+    { 0, nullptr }
+           };

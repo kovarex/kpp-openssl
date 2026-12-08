@@ -1,0 +1,179 @@
+/*
+ * Copyright 2020-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Context used for EncryptedPrivateKeyInfo to PrivateKeyInfo decoding.
+ */
+private struct epki2pki_ctx_st {
+    PROV_CTX *provctx;
+    char propq[256];
+};
+
+private void *epki2pki_newctx(void *provctx)
+{
+    struct epki2pki_ctx_st *ctx = (epki2pki_ctx_st*)CRYPTO_zalloc(sizeof(*ctx), "decode_epki2pki.c", 43);
+
+    if (ctx != nullptr)
+        ctx->provctx = (PROV_CTX*)provctx;
+    return ctx;
+}
+
+private void epki2pki_freectx(void *vctx)
+{
+    struct epki2pki_ctx_st *ctx = (epki2pki_ctx_st*)vctx;
+
+    CRYPTO_free(ctx, "decode_epki2pki.c", 54);
+}
+
+private const OSSL_PARAM *epki2pki_settable_ctx_params( [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM settables[] = {
+        { (("properties")), (4), ((nullptr)), (0), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+    return settables;
+}
+
+private int epki2pki_set_ctx_params(void *vctx, const OSSL_PARAM *params)
+{
+    struct epki2pki_ctx_st *ctx = (epki2pki_ctx_st*)vctx;
+    const OSSL_PARAM *p;
+    char *str = ctx->propq;
+
+    p = OSSL_PARAM_locate_const(params, "properties");
+    if (p != nullptr && !OSSL_PARAM_get_utf8_string(p, &str, sizeof(ctx->propq)))
+        return 0;
+
+    return 1;
+}
+
+/*
+ * The selection parameter in epki2pki_decode() is not used by this function
+ * because it's not relevant just to decode EncryptedPrivateKeyInfo to
+ * PrivateKeyInfo.
+ */
+private int epki2pki_decode(void *vctx, OSSL_CORE_BIO *cin, int selection,
+    OSSL_CALLBACK *data_cb, void *data_cbarg,
+    OSSL_PASSPHRASE_CALLBACK *pw_cb, void *pw_cbarg)
+{
+    struct epki2pki_ctx_st *ctx = (epki2pki_ctx_st*)vctx;
+    BUF_MEM *mem = nullptr;
+    unsigned char *der = nullptr;
+    long der_len = 0;
+    BIO *in = ossl_bio_new_from_core_bio(ctx->provctx, cin);
+    int ok = 0;
+
+    if (in == nullptr)
+        return 0;
+
+    ok = (asn1_d2i_read_bio(in, &mem) >= 0);
+    BIO_free(in);
+
+    /* We return "empty handed".  This is not an error. */
+    if (!ok)
+        return 1;
+
+    der = (unsigned char *)mem->data;
+    der_len = (long)mem->length;
+    CRYPTO_free(mem, "decode_epki2pki.c", 107);
+
+    ok = ossl_epki2pki_der_decode(der, der_len, selection, data_cb, data_cbarg,
+        pw_cb, pw_cbarg, ossl_prov_ctx_get0_libctx((ctx->provctx)),
+        ctx->propq);
+    CRYPTO_free(der, "decode_epki2pki.c", 112);
+    return ok;
+}
+
+extern "C" int ossl_epki2pki_der_decode(unsigned char *der, long der_len, [[maybe_unused]] int selection,
+               OSSL_CALLBACK *data_cb, void *data_cbarg,
+               OSSL_PASSPHRASE_CALLBACK *pw_cb, void *pw_cbarg,
+               OSSL_LIB_CTX *libctx, const char *propq)
+{
+    const unsigned char *pder = der;
+    unsigned char *new_der = nullptr;
+    X509_SIG *p8 = nullptr;
+    PKCS8_PRIV_KEY_INFO *p8inf = nullptr;
+    const X509_ALGOR *alg = nullptr;
+    int ok = 1; /* Assume good */
+
+    ERR_set_mark();
+    if ((p8 = d2i_X509_SIG(nullptr, &pder, der_len)) != nullptr) {
+        char pbuf[1024];
+        size_t plen = 0;
+
+        ERR_clear_last_mark();
+
+        if (!pw_cb(pbuf, sizeof(pbuf), &plen, nullptr, pw_cbarg)) {
+            (ERR_new(),                                                           ERR_set_debug("decode_epki2pki.c", 136, "ossl_epki2pki_der_decode"),          ERR_set_error)((57), (159), nullptr);
+            ok = 0;
+        } else {
+            const ASN1_OCTET_STRING *oct;
+            int new_der_len = 0;
+
+            X509_SIG_get0(p8, &alg, &oct);
+            if (!PKCS12_pbe_crypt_ex(alg, pbuf, plen,
+                    oct->data, oct->length,
+                    &new_der, &new_der_len, 0,
+                    libctx, propq)) {
+                ok = 0;
+            } else {
+                der = new_der;
+                der_len = new_der_len;
+            }
+            alg = nullptr;
+        }
+        X509_SIG_free(p8);
+    } else {
+        ERR_pop_to_mark();
+    }
+
+    ERR_set_mark();
+    pder = der;
+    p8inf = d2i_PKCS8_PRIV_KEY_INFO(nullptr, &pder, der_len);
+    ERR_pop_to_mark();
+
+    if (p8inf != nullptr && PKCS8_pkey_get0(nullptr, nullptr, nullptr, &alg, p8inf)) {
+        /*
+         * We have something and recognised it as PrivateKeyInfo, so let's
+         * pass all the applicable data to the callback.
+         */
+        char keytype[50];
+        OSSL_PARAM params[6], *p = params;
+        int objtype = 2;
+
+        OBJ_obj2txt(keytype, sizeof(keytype), alg->algorithm, 0);
+
+        *p++ = OSSL_PARAM_construct_utf8_string("data-type",
+            keytype, 0);
+        *p++ = OSSL_PARAM_construct_utf8_string("input-type",
+            (char*)"DER", 0);
+        *p++ = OSSL_PARAM_construct_utf8_string("data-structure",
+            (char*)"PrivateKeyInfo", 0);
+        *p++ = OSSL_PARAM_construct_octet_string("data",
+            der, der_len);
+        *p++ = OSSL_PARAM_construct_int("type", &objtype);
+        *p = OSSL_PARAM_construct_end();
+
+        ok = data_cb(params, data_cbarg);
+    }
+    PKCS8_PRIV_KEY_INFO_free(p8inf);
+    CRYPTO_free(new_der, "decode_epki2pki.c", 189);
+    return ok;
+}
+
+extern "C" const OSSL_DISPATCH ossl_EncryptedPrivateKeyInfo_der_to_der_decoder_functions[] = {
+    { 1, (void (*)(void))epki2pki_newctx },
+    { 2, (void (*)(void))epki2pki_freectx },
+    { 11, (void (*)(void))epki2pki_decode },
+    { 6,
+        (void (*)(void))epki2pki_settable_ctx_params },
+    { 5,
+        (void (*)(void))epki2pki_set_ctx_params },
+    { 0, nullptr }
+           };

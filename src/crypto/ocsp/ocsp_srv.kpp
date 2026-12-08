@@ -1,0 +1,314 @@
+/*
+ * Copyright 2001-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Utility functions related to sending OCSP responses and extracting
+ * relevant information from the request.
+ */
+extern "C" int OCSP_request_onereq_count(OCSP_REQUEST *req)
+{
+    return OPENSSL_sk_num(ossl_check_const_OCSP_ONEREQ_sk_type(req->tbsRequest.requestList));
+}
+
+extern "C" OCSP_ONEREQ *OCSP_request_onereq_get0(OCSP_REQUEST *req, int i)
+{
+    return ((OCSP_ONEREQ *)OPENSSL_sk_value(ossl_check_const_OCSP_ONEREQ_sk_type(req->tbsRequest.requestList), (i)));
+}
+
+extern "C" OCSP_CERTID *OCSP_onereq_get0_id(OCSP_ONEREQ *one)
+{
+    return one->reqCert;
+}
+
+extern "C" int OCSP_id_get0_info(ASN1_OCTET_STRING **piNameHash, ASN1_OBJECT **pmd,
+               ASN1_OCTET_STRING **pikeyHash,
+               ASN1_INTEGER **pserial, OCSP_CERTID *cid)
+{
+    if (!cid)
+        return 0;
+    if (pmd)
+        *pmd = cid->hashAlgorithm.algorithm;
+    if (piNameHash)
+        *piNameHash = &cid->issuerNameHash;
+    if (pikeyHash)
+        *pikeyHash = &cid->issuerKeyHash;
+    if (pserial)
+        *pserial = &cid->serialNumber;
+    return 1;
+}
+
+extern "C" int OCSP_request_is_signed(OCSP_REQUEST *req)
+{
+    if (req->optionalSignature)
+        return 1;
+    return 0;
+}
+
+/* Create an OCSP response and encode an optional basic response */
+extern "C" OCSP_RESPONSE *OCSP_response_create(int status, OCSP_BASICRESP *bs)
+{
+    OCSP_RESPONSE *rsp = nullptr;
+
+    if ((rsp = OCSP_RESPONSE_new()) == nullptr)
+        goto err;
+    if (!(ASN1_ENUMERATED_set(rsp->responseStatus, status)))
+        goto err;
+    if (!bs)
+        return rsp;
+    if ((rsp->responseBytes = OCSP_RESPBYTES_new()) == nullptr)
+        goto err;
+    rsp->responseBytes->responseType = OBJ_nid2obj(365);
+    if (!ASN1_item_pack(bs, (OCSP_BASICRESP_it()), &rsp->responseBytes->response))
+        goto err;
+    return rsp;
+err:
+    OCSP_RESPONSE_free(rsp);
+    return nullptr;
+}
+
+extern "C" OCSP_SINGLERESP *OCSP_basic_add1_status(OCSP_BASICRESP *rsp,
+    OCSP_CERTID *cid,
+    int status, int reason,
+    ASN1_TIME *revtime,
+    ASN1_TIME *thisupd,
+    ASN1_TIME *nextupd)
+{
+    OCSP_SINGLERESP *single = nullptr;
+    OCSP_CERTSTATUS *cs;
+    OCSP_REVOKEDINFO *ri;
+
+    if (rsp->tbsResponseData.responses == nullptr
+        && (rsp->tbsResponseData.responses
+               = ((struct stack_st_OCSP_SINGLERESP *)OPENSSL_sk_new_null()))
+            == nullptr)
+        goto err;
+
+    if ((single = OCSP_SINGLERESP_new()) == nullptr)
+        goto err;
+
+    if (!ASN1_TIME_to_generalizedtime(thisupd, &single->thisUpdate))
+        goto err;
+    if (nextupd && !ASN1_TIME_to_generalizedtime(nextupd, &single->nextUpdate))
+        goto err;
+
+    OCSP_CERTID_free(single->certId);
+
+    if ((single->certId = OCSP_CERTID_dup(cid)) == nullptr)
+        goto err;
+
+    cs = single->certStatus;
+    switch (cs->type = status) {
+    case 1:
+        if (!revtime) {
+            (ERR_new(),                                                           ERR_set_debug("ocsp_srv.c", 118, "OCSP_basic_add1_status"),          ERR_set_error)((39), (109), nullptr);
+            goto err;
+        }
+        if ((cs->value.revoked = ri = OCSP_REVOKEDINFO_new()) == nullptr)
+            goto err;
+        if (!ASN1_TIME_to_generalizedtime(revtime, &ri->revocationTime))
+            goto err;
+        if (reason != -1) {
+            if ((ri->revocationReason = ASN1_ENUMERATED_new()) == nullptr)
+                goto err;
+            if (!(ASN1_ENUMERATED_set(ri->revocationReason, reason)))
+                goto err;
+        }
+
+    case 0:
+        if ((cs->value.good = ASN1_NULL_new()) == nullptr)
+            goto err;
+
+    case 2:
+        if ((cs->value.unknown = ASN1_NULL_new()) == nullptr)
+            goto err;
+
+    default:
+        goto err;
+    }
+    if (!(OPENSSL_sk_push(ossl_check_OCSP_SINGLERESP_sk_type(rsp->tbsResponseData.responses), ossl_check_OCSP_SINGLERESP_type(single))))
+        goto err;
+    return single;
+err:
+    OCSP_SINGLERESP_free(single);
+    return nullptr;
+}
+
+/* Add a certificate to an OCSP request */
+extern "C" int OCSP_basic_add1_cert(OCSP_BASICRESP *resp, X509 *cert)
+{
+    return ossl_x509_add_cert_new(&resp->certs, cert, 0x1);
+}
+
+/*
+ * Sign an OCSP response using the parameters contained in the digest context,
+ * set the responderID to the subject name in the signer's certificate, and
+ * include one or more optional certificates in the response.
+ */
+extern "C" int OCSP_basic_sign_ctx(OCSP_BASICRESP *brsp,
+               X509 *signer, EVP_MD_CTX *ctx,
+               struct stack_st_X509 *certs, unsigned long flags)
+{
+    OCSP_RESPID *rid;
+    EVP_PKEY *pkey;
+
+    if (ctx == nullptr || EVP_MD_CTX_get_pkey_ctx(ctx) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_srv.c", 173, "OCSP_basic_sign_ctx"),          ERR_set_error)((39), (130), nullptr);
+        goto err;
+    }
+
+    pkey = EVP_PKEY_CTX_get0_pkey(EVP_MD_CTX_get_pkey_ctx(ctx));
+    if (pkey == nullptr || !X509_check_private_key(signer, pkey)) {
+        (ERR_new(),                                                           ERR_set_debug("ocsp_srv.c", 179, "OCSP_basic_sign_ctx"),          ERR_set_error)((39), (110), nullptr);
+        goto err;
+    }
+
+    if (!(flags & 0x1)) {
+        if (!OCSP_basic_add1_cert(brsp, signer)
+            || !X509_add_certs(brsp->certs, certs, 0x1))
+            goto err;
+    }
+
+    rid = &brsp->tbsResponseData.responderId;
+    if (flags & 0x400) {
+        if (!OCSP_RESPID_set_by_key(rid, signer))
+            goto err;
+    } else if (!OCSP_RESPID_set_by_name(rid, signer)) {
+        goto err;
+    }
+
+    if (!(flags & 0x800) && !X509_gmtime_adj(brsp->tbsResponseData.producedAt, 0))
+        goto err;
+
+    /*
+     * Right now, I think that not doing double hashing is the right thing.
+     * -- Richard Levitte
+     */
+    if (!ASN1_item_sign_ctx((OCSP_RESPDATA_it()), &(brsp)->signatureAlgorithm, nullptr, (brsp)->signature, &(brsp)->tbsResponseData, ctx))
+        goto err;
+
+    return 1;
+err:
+    return 0;
+}
+
+extern "C" int OCSP_basic_sign(OCSP_BASICRESP *brsp,
+               X509 *signer, EVP_PKEY *key, const EVP_MD *dgst,
+               struct stack_st_X509 *certs, unsigned long flags)
+{
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    EVP_PKEY_CTX *pkctx = nullptr;
+    int i;
+
+    if (ctx == nullptr)
+        return 0;
+
+    if (!EVP_DigestSignInit_ex(ctx, &pkctx, EVP_MD_get0_name(dgst),
+            signer->libctx, signer->propq, key, nullptr)) {
+        EVP_MD_CTX_free(ctx);
+        return 0;
+    }
+    i = OCSP_basic_sign_ctx(brsp, signer, ctx, certs, flags);
+    EVP_MD_CTX_free(ctx);
+    return i;
+}
+
+extern "C" int OCSP_RESPID_set_by_name(OCSP_RESPID *respid, X509 *cert)
+{
+    if (!X509_NAME_set(&respid->value.byName, X509_get_subject_name(cert)))
+        return 0;
+
+    respid->type = 0;
+
+    return 1;
+}
+
+extern "C" int OCSP_RESPID_set_by_key_ex(OCSP_RESPID *respid, X509 *cert,
+               OSSL_LIB_CTX *libctx, const char *propq)
+{
+    ASN1_OCTET_STRING *byKey = nullptr;
+    unsigned char md[20];
+    EVP_MD *sha1 = EVP_MD_fetch(libctx, "SHA1", propq);
+    int ret = 0;
+
+    if (sha1 == nullptr)
+        return 0;
+
+    /* RFC2560 requires SHA1 */
+    if (!X509_pubkey_digest(cert, sha1, md, nullptr))
+        goto err;
+
+    byKey = ASN1_OCTET_STRING_new();
+    if (byKey == nullptr)
+        goto err;
+
+    if (!(ASN1_OCTET_STRING_set(byKey, md, 20))) {
+        ASN1_OCTET_STRING_free(byKey);
+        goto err;
+    }
+
+    respid->type = 1;
+    respid->value.byKey = byKey;
+
+    ret = 1;
+err:
+    EVP_MD_free(sha1);
+    return ret;
+}
+
+extern "C" int OCSP_RESPID_set_by_key(OCSP_RESPID *respid, X509 *cert)
+{
+    if (cert == nullptr)
+        return 0;
+    return OCSP_RESPID_set_by_key_ex(respid, cert, cert->libctx, cert->propq);
+}
+
+extern "C" int OCSP_RESPID_match_ex(OCSP_RESPID *respid, X509 *cert, OSSL_LIB_CTX *libctx,
+               const char *propq)
+{
+    EVP_MD *sha1 = nullptr;
+    int ret = 0;
+
+    if (respid->type == 1) {
+        unsigned char md[20];
+
+        sha1 = EVP_MD_fetch(libctx, "SHA1", propq);
+        if (sha1 == nullptr)
+            goto err;
+
+        if (respid->value.byKey == nullptr)
+            goto err;
+
+        /* RFC2560 requires SHA1 */
+        if (!X509_pubkey_digest(cert, sha1, md, nullptr))
+            goto err;
+
+        ret = (ASN1_STRING_length(respid->value.byKey) == 20)
+            && (memcmp(ASN1_STRING_get0_data(respid->value.byKey), md,
+                    20)
+                == 0);
+    } else if (respid->type == 0) {
+        if (respid->value.byName == nullptr)
+            return 0;
+
+        return X509_NAME_cmp(respid->value.byName,
+                   X509_get_subject_name(cert))
+            == 0;
+    }
+
+err:
+    EVP_MD_free(sha1);
+    return ret;
+}
+
+extern "C" int OCSP_RESPID_match(OCSP_RESPID *respid, X509 *cert)
+{
+    if (cert == nullptr)
+        return 0;
+    return OCSP_RESPID_match_ex(respid, cert, cert->libctx, cert->propq);
+}

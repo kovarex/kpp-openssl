@@ -1,0 +1,312 @@
+/*
+ * Copyright 2020-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private typedef struct {
+    void *provctx;
+    unsigned int generate;
+    int state;
+    unsigned int strength;
+    size_t max_request;
+    unsigned char *entropy, *nonce;
+    size_t entropy_len, entropy_pos, nonce_len;
+    CRYPTO_RWLOCK *lock;
+    uint32_t seed;
+} PROV_TEST_RNG;
+
+private void *test_rng_new(void *provctx, [[maybe_unused]] void *parent,
+    [[maybe_unused]] const OSSL_DISPATCH *parent_dispatch)
+{
+    PROV_TEST_RNG *t;
+
+    t = (PROV_TEST_RNG*)CRYPTO_zalloc(sizeof(*t), "test_rng.c", 59);
+    if (t == nullptr)
+        return nullptr;
+
+    t->max_request = INT_MAX;
+    t->provctx = provctx;
+    t->state = 0;
+    return t;
+}
+
+private void test_rng_free(void *vtest)
+{
+    PROV_TEST_RNG *t = (PROV_TEST_RNG *)vtest;
+
+    if (t == nullptr)
+        return;
+    CRYPTO_free(t->entropy, "test_rng.c", 75);
+    CRYPTO_free(t->nonce, "test_rng.c", 76);
+    CRYPTO_THREAD_lock_free(t->lock);
+    CRYPTO_free(t, "test_rng.c", 78);
+}
+
+private int test_rng_instantiate(void *vtest, unsigned int strength,
+    [[maybe_unused]] int prediction_resistance,
+    [[maybe_unused]] const unsigned char *pstr, [[maybe_unused]] size_t pstr_len,
+    const OSSL_PARAM *params)
+{
+    PROV_TEST_RNG *t = (PROV_TEST_RNG *)vtest;
+
+    if (!test_rng_set_ctx_params(t, params) || strength > t->strength)
+        return 0;
+
+    t->state = 1;
+    t->entropy_pos = 0;
+    t->seed = 221953166; /* Value doesn't matter, so long as it isn't zero */
+
+    return 1;
+}
+
+private int test_rng_uninstantiate(void *vtest)
+{
+    PROV_TEST_RNG *t = (PROV_TEST_RNG *)vtest;
+
+    t->entropy_pos = 0;
+    t->state = 0;
+    return 1;
+}
+
+private unsigned char gen_byte(PROV_TEST_RNG *t)
+{
+    uint32_t n;
+
+    /*
+     * Implement the 32 bit xorshift as suggested by George Marsaglia in:
+     *      https://doi.org/10.18637/jss.v008.i14
+     *
+     * This is a very fast PRNG so there is no need to extract bytes one at a
+     * time and use the entire value each time.
+     */
+    n = t->seed;
+    n ^= n << 13;
+    n ^= n >> 17;
+    n ^= n << 5;
+    t->seed = n;
+
+    return n & 0xff;
+}
+
+private int test_rng_generate(void *vtest, unsigned char *out, size_t outlen,
+    unsigned int strength, [[maybe_unused]] int prediction_resistance,
+    [[maybe_unused]] const unsigned char *adin, [[maybe_unused]] size_t adin_len)
+{
+    PROV_TEST_RNG *t = (PROV_TEST_RNG *)vtest;
+    size_t i;
+
+    if (strength > t->strength)
+        return 0;
+    if (t->generate) {
+        for (i = 0; i < outlen; i++)
+            out[i] = gen_byte(t);
+    } else {
+        if (t->entropy_len - t->entropy_pos < outlen)
+            return 0;
+
+        memcpy(out, t->entropy + t->entropy_pos, outlen);
+        t->entropy_pos += outlen;
+    }
+    return 1;
+}
+
+private int test_rng_reseed( [[maybe_unused]] void *vtest,
+     [[maybe_unused]] int prediction_resistance,
+     [[maybe_unused]] const unsigned char *ent,
+     [[maybe_unused]] size_t ent_len,
+     [[maybe_unused]] const unsigned char *adin,
+     [[maybe_unused]] size_t adin_len) { return 1; }
+
+private size_t test_rng_nonce(void *vtest, unsigned char *out,
+    unsigned int strength, size_t min_noncelen,
+    size_t max_noncelen)
+{
+    PROV_TEST_RNG *t = (PROV_TEST_RNG *)vtest;
+    size_t i;
+
+    if (strength > t->strength)
+        return 0;
+
+    if (t->generate) {
+        for (i = 0; i < min_noncelen; i++)
+            out[i] = gen_byte(t);
+        return min_noncelen;
+    }
+
+    if (t->nonce == nullptr)
+        return 0;
+    i = t->nonce_len > max_noncelen ? max_noncelen : t->nonce_len;
+    if (out != nullptr)
+        memcpy(out, t->nonce, i);
+    return i;
+}
+
+private int test_rng_get_ctx_params(void *vtest, OSSL_PARAM *params)
+{
+    PROV_TEST_RNG *t = (PROV_TEST_RNG *)vtest;
+    OSSL_PARAM *p;
+
+    p = OSSL_PARAM_locate(params, "state");
+    if (p != nullptr && !OSSL_PARAM_set_int(p, t->state))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "strength");
+    if (p != nullptr && !OSSL_PARAM_set_int(p, t->strength))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "max_request");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, t->max_request))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "generate");
+    if (p != nullptr && !OSSL_PARAM_set_uint(p, t->generate))
+        return 0;
+
+    return 1;
+}
+
+private const OSSL_PARAM *test_rng_gettable_ctx_params( [[maybe_unused]] void *vtest,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM known_gettable_ctx_params[] = {
+        { (("state")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+        { (("strength")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+        { (("max_request")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+        { (("generate")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+
+            { nullptr, 0, nullptr, 0, 0 }
+    };
+    return known_gettable_ctx_params;
+}
+
+private int test_rng_set_ctx_params(void *vtest, const OSSL_PARAM *params)
+{
+    PROV_TEST_RNG *t = (PROV_TEST_RNG *)vtest;
+    const OSSL_PARAM *p;
+    void *ptr = nullptr;
+    size_t size = 0;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    p = OSSL_PARAM_locate_const(params, "strength");
+    if (p != nullptr && !OSSL_PARAM_get_uint(p, &t->strength))
+        return 0;
+
+    p = OSSL_PARAM_locate_const(params, "test_entropy");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_get_octet_string(p, &ptr, 0, &size))
+            return 0;
+        CRYPTO_free(t->entropy, "test_rng.c", 244);
+        t->entropy = (unsigned char*)ptr;
+        t->entropy_len = size;
+        t->entropy_pos = 0;
+        ptr = nullptr;
+    }
+
+    p = OSSL_PARAM_locate_const(params, "test_nonce");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_get_octet_string(p, &ptr, 0, &size))
+            return 0;
+        CRYPTO_free(t->nonce, "test_rng.c", 255);
+        t->nonce = (unsigned char*)ptr;
+        t->nonce_len = size;
+    }
+
+    p = OSSL_PARAM_locate_const(params, "max_request");
+    if (p != nullptr && !OSSL_PARAM_get_size_t(p, &t->max_request))
+        return 0;
+
+    p = OSSL_PARAM_locate_const(params, "generate");
+    if (p != nullptr && !OSSL_PARAM_get_uint(p, &t->generate))
+        return 0;
+    return 1;
+}
+
+private const OSSL_PARAM *test_rng_settable_ctx_params( [[maybe_unused]] void *vtest,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM known_settable_ctx_params[] = {
+        { (("test_entropy")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { (("test_nonce")), (5), ((nullptr)), (0), ((size_t)-1) },
+        { (("strength")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+        { (("max_request")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+        { (("generate")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+    return known_settable_ctx_params;
+}
+
+private int test_rng_verify_zeroization( [[maybe_unused]] void *vtest) { return 1; }
+
+private size_t test_rng_get_seed(void *vtest, unsigned char **pout,
+    [[maybe_unused]] int entropy, [[maybe_unused]] size_t min_len, size_t max_len,
+     [[maybe_unused]] int prediction_resistance,
+     [[maybe_unused]] const unsigned char *adin,
+     [[maybe_unused]] size_t adin_len)
+{
+    PROV_TEST_RNG *t = (PROV_TEST_RNG *)vtest;
+
+    *pout = t->entropy;
+    return t->entropy_len > max_len ? max_len : t->entropy_len;
+}
+
+private int test_rng_enable_locking(void *vtest)
+{
+    PROV_TEST_RNG *t = (PROV_TEST_RNG *)vtest;
+
+    if (t != nullptr && t->lock == nullptr) {
+        t->lock = CRYPTO_THREAD_lock_new();
+        if (t->lock == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("test_rng.c", 308, "test_rng_enable_locking"),          ERR_set_error)((57), (180), nullptr);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+private int test_rng_lock(void *vtest)
+{
+    PROV_TEST_RNG *t = (PROV_TEST_RNG *)vtest;
+
+    if (t == nullptr || t->lock == nullptr)
+        return 1;
+    return CRYPTO_THREAD_write_lock(t->lock);
+}
+
+private void test_rng_unlock(void *vtest)
+{
+    PROV_TEST_RNG *t = (PROV_TEST_RNG *)vtest;
+
+    if (t != nullptr && t->lock != nullptr)
+        CRYPTO_THREAD_unlock(t->lock);
+}
+
+extern "C" const OSSL_DISPATCH ossl_test_rng_functions[] = {
+    { 1, (void (*)(void))test_rng_new },
+    { 2, (void (*)(void))test_rng_free },
+    { 3,
+        (void (*)(void))test_rng_instantiate },
+    { 4,
+        (void (*)(void))test_rng_uninstantiate },
+    { 5, (void (*)(void))test_rng_generate },
+    { 6, (void (*)(void))test_rng_reseed },
+    { 7, (void (*)(void))test_rng_nonce },
+    { 8, (void (*)(void))test_rng_enable_locking },
+    { 9, (void (*)(void))test_rng_lock },
+    { 10, (void (*)(void))test_rng_unlock },
+    { 13,
+        (void (*)(void))test_rng_settable_ctx_params },
+    { 16, (void (*)(void))test_rng_set_ctx_params },
+    { 12,
+        (void (*)(void))test_rng_gettable_ctx_params },
+    { 15, (void (*)(void))test_rng_get_ctx_params },
+    { 17,
+        (void (*)(void))test_rng_verify_zeroization },
+    { 18, (void (*)(void))test_rng_get_seed },
+    { 0, nullptr }
+           };

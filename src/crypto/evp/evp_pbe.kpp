@@ -1,0 +1,304 @@
+/*
+ * Copyright 1999-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Password based encryption (PBE) functions */
+
+/* Setup a cipher context from a PBE algorithm */
+
+struct evp_pbe_st {
+    int pbe_type;
+    int pbe_nid;
+    int cipher_nid;
+    int md_nid;
+    EVP_PBE_KEYGEN *keygen;
+    EVP_PBE_KEYGEN_EX *keygen_ex;
+};
+
+private struct stack_st_EVP_PBE_CTL *pbe_algs;
+
+private const EVP_PBE_CTL builtin_pbe[] = {
+    { 0x0, 9,
+        31, 3, PKCS5_PBE_keyivgen, PKCS5_PBE_keyivgen_ex },
+    { 0x0, 10,
+        31, 4, PKCS5_PBE_keyivgen, PKCS5_PBE_keyivgen_ex },
+    { 0x0, 68,
+        166, 64, PKCS5_PBE_keyivgen, PKCS5_PBE_keyivgen_ex },
+
+    { 0x0, 69, -1, -1, PKCS5_v2_PBKDF2_keyivgen,
+        PKCS5_v2_PBKDF2_keyivgen_ex },
+
+    { 0x0, 144,
+        5, 64, PKCS12_PBE_keyivgen, &PKCS12_PBE_keyivgen_ex },
+    { 0x0, 145,
+        97, 64, PKCS12_PBE_keyivgen, &PKCS12_PBE_keyivgen_ex },
+    { 0x0, 146,
+        44, 64, PKCS12_PBE_keyivgen, &PKCS12_PBE_keyivgen_ex },
+    { 0x0, 147,
+        43, 64, PKCS12_PBE_keyivgen, &PKCS12_PBE_keyivgen_ex },
+    { 0x0, 148,
+        37, 64, PKCS12_PBE_keyivgen, &PKCS12_PBE_keyivgen_ex },
+    { 0x0, 149,
+        98, 64, PKCS12_PBE_keyivgen, &PKCS12_PBE_keyivgen_ex },
+
+    { 0x0, 161, -1, -1, PKCS5_v2_PBE_keyivgen, &PKCS5_v2_PBE_keyivgen_ex },
+
+    { 0x0, 168,
+        166, 3, PKCS5_PBE_keyivgen, PKCS5_PBE_keyivgen_ex },
+    { 0x0, 169,
+        166, 4, PKCS5_PBE_keyivgen, PKCS5_PBE_keyivgen_ex },
+    { 0x0, 170,
+        31, 64, PKCS5_PBE_keyivgen, PKCS5_PBE_keyivgen_ex },
+
+    { 0x1, 163, -1, 64, 0 },
+    { 0x1, 780, -1, 4, 0 },
+    { 0x1, 781, -1, 64, 0 },
+    { 0x1, 797, -1, 4, 0 },
+    { 0x1, 798, -1, 675, 0 },
+    { 0x1, 799, -1, 672, 0 },
+    { 0x1, 800, -1, 673, 0 },
+    { 0x1, 801, -1, 674, 0 },
+    { 0x1, 810, -1, 809, 0 },
+    { 0x1, 988, -1,
+        982, 0 },
+    { 0x1, 989, -1,
+        983, 0 },
+    { 0x1, 1102, -1, 1096, 0 },
+    { 0x1, 1103, -1, 1097, 0 },
+    { 0x1, 1104, -1, 1098, 0 },
+    { 0x1, 1105, -1, 1099, 0 },
+    { 0x1, 1193, -1, 1094, 0 },
+    { 0x1, 1194, -1, 1095, 0 },
+    { 0x1, 1281, -1, 1143, 0 },
+    { 0x2, 69, -1, -1, PKCS5_v2_PBKDF2_keyivgen, &PKCS5_v2_PBKDF2_keyivgen_ex },
+    { 0x2, 973, -1, -1, PKCS5_v2_scrypt_keyivgen, &PKCS5_v2_scrypt_keyivgen_ex }
+};
+
+extern "C" int EVP_PBE_CipherInit_ex(ASN1_OBJECT *pbe_obj, const char *pass, int passlen,
+               ASN1_TYPE *param, EVP_CIPHER_CTX *ctx, int en_de,
+               OSSL_LIB_CTX *libctx, const char *propq)
+{
+    const EVP_CIPHER *cipher = nullptr;
+    EVP_CIPHER *cipher_fetch = nullptr;
+    const EVP_MD *md = nullptr;
+    EVP_MD *md_fetch = nullptr;
+    int ret = 0, cipher_nid, md_nid;
+    EVP_PBE_KEYGEN_EX *keygen_ex;
+    EVP_PBE_KEYGEN *keygen;
+
+    if (!EVP_PBE_find_ex(0x0, OBJ_obj2nid(pbe_obj),
+            &cipher_nid, &md_nid, &keygen, &keygen_ex)) {
+        char obj_tmp[80];
+
+        if (pbe_obj == nullptr)
+            OPENSSL_strlcpy(obj_tmp, "NULL", sizeof(obj_tmp));
+        else
+            i2t_ASN1_OBJECT(obj_tmp, sizeof(obj_tmp), pbe_obj);
+        (ERR_new(),                                                           ERR_set_debug("evp_pbe.c", 116, "EVP_PBE_CipherInit_ex"),          ERR_set_error)(6, 121,
+            "TYPE=%s", obj_tmp);
+        goto err;
+    }
+
+    if (pass == nullptr)
+        passlen = 0;
+    else if (passlen == -1)
+        passlen = strlen(pass);
+
+    if (cipher_nid != -1) {
+        (void)ERR_set_mark();
+        cipher = cipher_fetch = EVP_CIPHER_fetch(libctx, OBJ_nid2sn(cipher_nid), propq);
+        /* Fallback to legacy method */
+        if (cipher == nullptr)
+            cipher = EVP_get_cipherbyname(OBJ_nid2sn(cipher_nid));
+        if (cipher == nullptr) {
+            (void)ERR_clear_last_mark();
+            (ERR_new(),                                                           ERR_set_debug("evp_pbe.c", 134, "EVP_PBE_CipherInit_ex"),          ERR_set_error)(6, 160,
+                OBJ_nid2sn(cipher_nid));
+            goto err;
+        }
+        (void)ERR_pop_to_mark();
+    }
+
+    if (md_nid != -1) {
+        (void)ERR_set_mark();
+        md = md_fetch = EVP_MD_fetch(libctx, OBJ_nid2sn(md_nid), propq);
+        /* Fallback to legacy method */
+        if (md == nullptr)
+            md = EVP_get_digestbyname(OBJ_nid2sn(md_nid));
+
+        if (md == nullptr) {
+            (void)ERR_clear_last_mark();
+            (ERR_new(),                                                           ERR_set_debug("evp_pbe.c", 150, "EVP_PBE_CipherInit_ex"),          ERR_set_error)((6), (161), nullptr);
+            goto err;
+        }
+        (void)ERR_pop_to_mark();
+    }
+
+    /* Try extended keygen with libctx/propq first, fall back to legacy keygen */
+    if (keygen_ex != nullptr)
+        ret = keygen_ex(ctx, pass, passlen, param, cipher, md, en_de, libctx, propq);
+    else
+        ret = keygen(ctx, pass, passlen, param, cipher, md, en_de);
+
+err:
+    EVP_CIPHER_free(cipher_fetch);
+    EVP_MD_free(md_fetch);
+
+    return ret;
+}
+
+extern "C" int EVP_PBE_CipherInit(ASN1_OBJECT *pbe_obj, const char *pass, int passlen,
+               ASN1_TYPE *param, EVP_CIPHER_CTX *ctx, int en_de)
+{
+    return EVP_PBE_CipherInit_ex(pbe_obj, pass, passlen, param, ctx, en_de, nullptr, nullptr);
+}
+
+private int pbe2_cmp(const EVP_PBE_CTL *pbe1, const EVP_PBE_CTL *pbe2)
+{
+    int ret = pbe1->pbe_type - pbe2->pbe_type;
+    if (ret)
+        return ret;
+    else
+        return pbe1->pbe_nid - pbe2->pbe_nid;
+}
+
+private int pbe2_cmp_BSEARCH_CMP_FN(const void *a_, const void *b_)
+{
+  const EVP_PBE_CTL *a = (const EVP_PBE_CTL*)a_;
+  const EVP_PBE_CTL *b = (const EVP_PBE_CTL*)b_;
+  return pbe2_cmp(a, b);
+}
+
+private EVP_PBE_CTL *OBJ_bsearch_pbe2(EVP_PBE_CTL *key, const EVP_PBE_CTL *base, int num)
+{
+  return (EVP_PBE_CTL *)OBJ_bsearch_(key, base, num, sizeof(EVP_PBE_CTL), pbe2_cmp_BSEARCH_CMP_FN);
+}
+
+private int pbe_cmp(const EVP_PBE_CTL *const *a, const EVP_PBE_CTL *const *b)
+{
+    int ret = (*a)->pbe_type - (*b)->pbe_type;
+    if (ret)
+        return ret;
+    else
+        return (*a)->pbe_nid - (*b)->pbe_nid;
+}
+
+/* Add a PBE algorithm */
+
+extern "C" int EVP_PBE_alg_add_type(int pbe_type, int pbe_nid, int cipher_nid,
+               int md_nid, EVP_PBE_KEYGEN *keygen)
+{
+    EVP_PBE_CTL *pbe_tmp = nullptr;
+
+    if (pbe_algs == nullptr) {
+        pbe_algs = sk_EVP_PBE_CTL_new(pbe_cmp);
+        if (pbe_algs == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("evp_pbe.c", 207, "EVP_PBE_alg_add_type"),          ERR_set_error)((6), ((15          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    }
+
+    if ((pbe_tmp = (EVP_PBE_CTL*)CRYPTO_zalloc(sizeof(*pbe_tmp), "evp_pbe.c", 212)) == nullptr)
+        goto err;
+
+    pbe_tmp->pbe_type = pbe_type;
+    pbe_tmp->pbe_nid = pbe_nid;
+    pbe_tmp->cipher_nid = cipher_nid;
+    pbe_tmp->md_nid = md_nid;
+    pbe_tmp->keygen = keygen;
+
+    if (!sk_EVP_PBE_CTL_push(pbe_algs, pbe_tmp)) {
+        (ERR_new(),                                                           ERR_set_debug("evp_pbe.c", 222, "EVP_PBE_alg_add_type"),          ERR_set_error)((6), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    return 1;
+
+err:
+    CRYPTO_free(pbe_tmp, "evp_pbe.c", 228);
+    return 0;
+}
+
+extern "C" int EVP_PBE_alg_add(int nid, const EVP_CIPHER *cipher, const EVP_MD *md,
+               EVP_PBE_KEYGEN *keygen)
+{
+    int cipher_nid, md_nid;
+
+    if (cipher)
+        cipher_nid = EVP_CIPHER_get_nid(cipher);
+    else
+        cipher_nid = -1;
+    if (md)
+        md_nid = EVP_MD_get_type(md);
+    else
+        md_nid = -1;
+
+    return EVP_PBE_alg_add_type(0x0, nid,
+        cipher_nid, md_nid, keygen);
+}
+
+extern "C" int EVP_PBE_find_ex(int type, int pbe_nid, int *pcnid, int *pmnid,
+               EVP_PBE_KEYGEN **pkeygen, EVP_PBE_KEYGEN_EX **pkeygen_ex)
+{
+    EVP_PBE_CTL *pbetmp = nullptr, pbelu;
+    int i;
+    if (pbe_nid == 0)
+        return 0;
+
+    pbelu.pbe_type = type;
+    pbelu.pbe_nid = pbe_nid;
+
+    if (pbe_algs != nullptr) {
+        /* Ideally, this would be done under lock */
+        sk_EVP_PBE_CTL_sort(pbe_algs);
+        i = sk_EVP_PBE_CTL_find(pbe_algs, &pbelu);
+        pbetmp = sk_EVP_PBE_CTL_value(pbe_algs, i);
+    }
+    if (pbetmp == nullptr) {
+        pbetmp = OBJ_bsearch_pbe2(&pbelu, builtin_pbe, (sizeof(builtin_pbe) / sizeof((builtin_pbe)[0])));
+    }
+    if (pbetmp == nullptr)
+        return 0;
+    if (pcnid != nullptr)
+        *pcnid = pbetmp->cipher_nid;
+    if (pmnid != nullptr)
+        *pmnid = pbetmp->md_nid;
+    if (pkeygen != nullptr)
+        *pkeygen = pbetmp->keygen;
+    if (pkeygen_ex != nullptr)
+        *pkeygen_ex = pbetmp->keygen_ex;
+    return 1;
+}
+
+extern "C" int EVP_PBE_find(int type, int pbe_nid,
+               int *pcnid, int *pmnid, EVP_PBE_KEYGEN **pkeygen)
+{
+    return EVP_PBE_find_ex(type, pbe_nid, pcnid, pmnid, pkeygen, nullptr);
+}
+
+private void free_evp_pbe_ctl(EVP_PBE_CTL *pbe) { CRYPTO_free(pbe, "evp_pbe.c", 291); }
+
+extern "C" void EVP_PBE_cleanup(void)
+{
+    sk_EVP_PBE_CTL_pop_free(pbe_algs, free_evp_pbe_ctl);
+    pbe_algs = nullptr;
+}
+
+extern "C" int EVP_PBE_get(int *ptype, int *ppbe_nid, size_t num)
+{
+    const EVP_PBE_CTL *tpbe;
+
+    if (num >= (sizeof(builtin_pbe) / sizeof((builtin_pbe)[0])))
+        return 0;
+
+    tpbe = builtin_pbe + num;
+    if (ptype)
+        *ptype = tpbe->pbe_type;
+    if (ppbe_nid)
+        *ppbe_nid = tpbe->pbe_nid;
+    return 1;
+}

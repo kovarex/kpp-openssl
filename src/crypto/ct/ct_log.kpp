@@ -1,0 +1,319 @@
+/*
+ * Copyright 2016-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Information about a CT log server.
+ */
+struct ctlog_st {
+    OSSL_LIB_CTX *libctx;
+    char *propq;
+    char *name;
+    uint8_t log_id[32];
+    EVP_PKEY *public_key;
+};
+
+/*
+ * A store for multiple CTLOG instances.
+ * It takes ownership of any CTLOG instances added to it.
+ */
+struct ctlog_store_st {
+    OSSL_LIB_CTX *libctx;
+    char *propq;
+    struct stack_st_CTLOG *logs;
+};
+
+/* The context when loading a CT log list from a CONF file. */
+private typedef struct ctlog_store_load_ctx_st {
+    CTLOG_STORE *log_store;
+    CONF *conf;
+    size_t invalid_log_entries;
+} CTLOG_STORE_LOAD_CTX;
+
+/*
+ * Creates an empty context for loading a CT log store.
+ * It should be populated before use.
+ */
+
+/*
+ * Deletes a CT log store load context.
+ * Does not delete any of the fields.
+ */
+
+private CTLOG_STORE_LOAD_CTX *ctlog_store_load_ctx_new(void)
+{
+    CTLOG_STORE_LOAD_CTX *ctx = (CTLOG_STORE_LOAD_CTX*)CRYPTO_zalloc(sizeof(*ctx), "ct_log.c", 63);
+
+    return ctx;
+}
+
+private void ctlog_store_load_ctx_free(CTLOG_STORE_LOAD_CTX *ctx) { CRYPTO_free(ctx, "ct_log.c", 70); }
+
+/* Converts a log's public key into a SHA256 log ID */
+private int ct_v1_log_id_from_pkey(CTLOG *log, EVP_PKEY *pkey)
+{
+    int ret = 0;
+    unsigned char *pkey_der = nullptr;
+    int pkey_der_len = i2d_PUBKEY(pkey, &pkey_der);
+    unsigned int len;
+    EVP_MD *sha256 = nullptr;
+
+    if (pkey_der_len <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("ct_log.c", 83, "ct_v1_log_id_from_pkey"),          ERR_set_error)((50), (113), nullptr);
+        goto err;
+    }
+    sha256 = EVP_MD_fetch(log->libctx, "SHA2-256", log->propq);
+    if (sha256 == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ct_log.c", 88, "ct_v1_log_id_from_pkey"),          ERR_set_error)((50), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    ret = EVP_Digest(pkey_der, pkey_der_len, log->log_id, &len, sha256,
+        nullptr);
+err:
+    EVP_MD_free(sha256);
+    CRYPTO_free(pkey_der, "ct_log.c", 96);
+    return ret;
+}
+
+extern "C" CTLOG_STORE *CTLOG_STORE_new_ex(OSSL_LIB_CTX *libctx, const char *propq)
+{
+    CTLOG_STORE *ret = (CTLOG_STORE*)CRYPTO_zalloc(sizeof(*ret), "ct_log.c", 102);
+
+    if (ret == nullptr)
+        return nullptr;
+
+    ret->libctx = libctx;
+    if (propq != nullptr) {
+        ret->propq = CRYPTO_strdup(propq, "ct_log.c", 109);
+        if (ret->propq == nullptr)
+            goto err;
+    }
+
+    ret->logs = ((struct stack_st_CTLOG *)OPENSSL_sk_new_null());
+    if (ret->logs == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ct_log.c", 116, "CTLOG_STORE_new_ex"),          ERR_set_error)((50), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    return ret;
+err:
+    CTLOG_STORE_free(ret);
+    return nullptr;
+}
+
+extern "C" CTLOG_STORE *CTLOG_STORE_new(void)
+{
+    return CTLOG_STORE_new_ex(nullptr, nullptr);
+}
+
+extern "C" void CTLOG_STORE_free(CTLOG_STORE *store)
+{
+    if (store != nullptr) {
+        CRYPTO_free(store->propq, "ct_log.c", 134);
+        OPENSSL_sk_pop_free(ossl_check_CTLOG_sk_type(store->logs),ossl_check_CTLOG_freefunc_type(CTLOG_free));
+        CRYPTO_free(store, "ct_log.c", 136);
+    }
+}
+
+private int ctlog_new_from_conf(CTLOG_STORE *store, CTLOG **ct_log,
+    const CONF *conf, const char *section)
+{
+    const char *description = NCONF_get_string(conf, section, "description");
+    char *pkey_base64;
+
+    if (description == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ct_log.c", 147, "ctlog_new_from_conf"),          ERR_set_error)((50), (111), nullptr);
+        return 0;
+    }
+
+    pkey_base64 = NCONF_get_string(conf, section, "key");
+    if (pkey_base64 == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ct_log.c", 153, "ctlog_new_from_conf"),          ERR_set_error)((50), (112), nullptr);
+        return 0;
+    }
+
+    return CTLOG_new_from_base64_ex(ct_log, pkey_base64, description,
+        store->libctx, store->propq);
+}
+
+extern "C" int CTLOG_STORE_load_default_file(CTLOG_STORE *store)
+{
+    const char *fpath = ossl_safe_getenv("CTLOG_FILE");
+
+    if (fpath == nullptr)
+        fpath = "/etc/ssl" "/ct_log_list.cnf";
+
+    return CTLOG_STORE_load_file(store, fpath);
+}
+
+/*
+ * Called by CONF_parse_list, which stops if this returns <= 0,
+ * Otherwise, one bad log entry would stop loading of any of
+ * the following log entries.
+ * It may stop parsing and returns -1 on any internal (malloc) error.
+ */
+private int ctlog_store_load_log(const char *log_name, int log_name_len,
+    void *arg)
+{
+    CTLOG_STORE_LOAD_CTX *load_ctx = (CTLOG_STORE_LOAD_CTX*)arg;
+    CTLOG *ct_log = nullptr;
+    /* log_name may not be null-terminated, so fix that before using it */
+    char *tmp;
+    int ret = 0;
+
+    /* log_name will be NULL for empty list entries */
+    if (log_name == nullptr)
+        return 1;
+
+    tmp = CRYPTO_strndup(log_name, log_name_len, "ct_log.c", 190);
+    if (tmp == nullptr)
+        return -1;
+
+    ret = ctlog_new_from_conf(load_ctx->log_store, &ct_log, load_ctx->conf, tmp);
+    CRYPTO_free(tmp, "ct_log.c", 195);
+
+    if (ret < 0) {
+        /* Propagate any internal error */
+        return ret;
+    }
+    if (ret == 0) {
+        /* If we can't load this log, record that fact and skip it */
+        ++load_ctx->invalid_log_entries;
+        return 1;
+    }
+
+    if (!OPENSSL_sk_push(ossl_check_CTLOG_sk_type(load_ctx->log_store->logs), ossl_check_CTLOG_type(ct_log))) {
+        CTLOG_free(ct_log);
+        (ERR_new(),                                                           ERR_set_debug("ct_log.c", 209, "ctlog_store_load_log"),          ERR_set_error)((50), ((15          | (0x2 << 18L))), nullptr);
+        return -1;
+    }
+    return 1;
+}
+
+extern "C" int CTLOG_STORE_load_file(CTLOG_STORE *store, const char *file)
+{
+    int ret = 0;
+    char *enabled_logs;
+    CTLOG_STORE_LOAD_CTX *load_ctx = ctlog_store_load_ctx_new();
+
+    if (load_ctx == nullptr)
+        return 0;
+    load_ctx->log_store = store;
+    load_ctx->conf = NCONF_new(nullptr);
+    if (load_ctx->conf == nullptr)
+        goto end;
+
+    if (NCONF_load(load_ctx->conf, file, nullptr) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("ct_log.c", 229, "CTLOG_STORE_load_file"),          ERR_set_error)((50), (109), nullptr);
+        goto end;
+    }
+
+    enabled_logs = NCONF_get_string(load_ctx->conf, nullptr, "enabled_logs");
+    if (enabled_logs == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("ct_log.c", 235, "CTLOG_STORE_load_file"),          ERR_set_error)((50), (109), nullptr);
+        goto end;
+    }
+
+    if (!CONF_parse_list(enabled_logs, ',', 1, ctlog_store_load_log, load_ctx) || load_ctx->invalid_log_entries > 0) {
+        (ERR_new(),                                                           ERR_set_debug("ct_log.c", 240, "CTLOG_STORE_load_file"),          ERR_set_error)((50), (109), nullptr);
+        goto end;
+    }
+
+    ret = 1;
+end:
+    NCONF_free(load_ctx->conf);
+    ctlog_store_load_ctx_free(load_ctx);
+    return ret;
+}
+
+/*
+ * Initialize a new CTLOG object.
+ * Takes ownership of the public key.
+ * Copies the name.
+ */
+extern "C" CTLOG *CTLOG_new_ex(EVP_PKEY *public_key, const char *name, OSSL_LIB_CTX *libctx,
+    const char *propq)
+{
+    CTLOG *ret = (CTLOG*)CRYPTO_zalloc(sizeof(*ret), "ct_log.c", 259);
+
+    if (ret == nullptr)
+        return nullptr;
+
+    ret->libctx = libctx;
+    if (propq != nullptr) {
+        ret->propq = CRYPTO_strdup(propq, "ct_log.c", 266);
+        if (ret->propq == nullptr)
+            goto err;
+    }
+
+    ret->name = CRYPTO_strdup(name, "ct_log.c", 271);
+    if (ret->name == nullptr)
+        goto err;
+
+    if (ct_v1_log_id_from_pkey(ret, public_key) != 1)
+        goto err;
+
+    ret->public_key = public_key;
+    return ret;
+err:
+    CTLOG_free(ret);
+    return nullptr;
+}
+
+extern "C" CTLOG *CTLOG_new(EVP_PKEY *public_key, const char *name)
+{
+    return CTLOG_new_ex(public_key, name, nullptr, nullptr);
+}
+
+/* Frees CT log and associated structures */
+extern "C" void CTLOG_free(CTLOG *log)
+{
+    if (log != nullptr) {
+        CRYPTO_free(log->name, "ct_log.c", 294);
+        EVP_PKEY_free(log->public_key);
+        CRYPTO_free(log->propq, "ct_log.c", 296);
+        CRYPTO_free(log, "ct_log.c", 297);
+    }
+}
+
+extern "C" const char *CTLOG_get0_name(const CTLOG *log)
+{
+    return log->name;
+}
+
+extern "C" void CTLOG_get0_log_id(const CTLOG *log, const uint8_t **log_id,
+    size_t *log_id_len)
+{
+    *log_id = log->log_id;
+    *log_id_len = 32;
+}
+
+extern "C" EVP_PKEY *CTLOG_get0_public_key(const CTLOG *log)
+{
+    return log->public_key;
+}
+
+/*
+ * Given a log ID, finds the matching log.
+ * Returns NULL if no match found.
+ */
+extern "C" const CTLOG *CTLOG_STORE_get0_log_by_id(const CTLOG_STORE *store,
+    const uint8_t *log_id,
+    size_t log_id_len)
+{
+    int i;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CTLOG_sk_type(store->logs)); ++i) {
+        const CTLOG *log = ((CTLOG *)OPENSSL_sk_value(ossl_check_const_CTLOG_sk_type(store->logs), (i)));
+        if (memcmp(log->log_id, log_id, log_id_len) == 0)
+            return log;
+    }
+
+    return nullptr;
+}

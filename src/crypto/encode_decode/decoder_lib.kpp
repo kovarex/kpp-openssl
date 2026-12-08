@@ -1,0 +1,1261 @@
+/*
+ * Copyright 2020-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private struct decoder_process_data_st {
+    OSSL_DECODER_CTX *ctx;
+
+    /* Current BIO */
+    BIO *bio;
+
+    /* Index of the current decoder instance to be processed */
+    size_t current_decoder_inst_index;
+    /* For tracing, count recursion level */
+    size_t recursion;
+
+    /*-
+     * Flags
+     */
+    unsigned int flag_next_level_called : 1;
+    unsigned int flag_construct_called : 1;
+    unsigned int flag_input_structure_checked : 1;
+};
+
+extern "C" int OSSL_DECODER_from_bio(OSSL_DECODER_CTX *ctx, BIO *in)
+{
+    struct decoder_process_data_st data;
+    int ok = 0;
+    BIO *new_bio = nullptr;
+    unsigned long lasterr;
+
+    if (in == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 55, "OSSL_DECODER_from_bio"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    if (OSSL_DECODER_CTX_get_num_decoders(ctx) == 0) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 60, "OSSL_DECODER_from_bio"),          ERR_set_error)(60, 102,
+            "No decoders were found. For standard decoders you need "
+            "at least one of the default or base providers "
+            "available. Did you forget to load them?");
+        return 0;
+    }
+
+    lasterr = ERR_peek_last_error();
+
+    if ((int)BIO_ctrl(in, 133, 0, nullptr) < 0) {
+        new_bio = BIO_new(BIO_f_readbuffer());
+        if (new_bio == nullptr)
+            return 0;
+        in = BIO_push(new_bio, in);
+    }
+    memset(&data, 0, sizeof(data));
+    data.ctx = ctx;
+    data.bio = in;
+
+    /* Enable passphrase caching */
+    (void)ossl_pw_enable_passphrase_caching(&ctx->pwdata);
+
+    ok = decoder_process(nullptr, &data);
+
+    if (!data.flag_construct_called) {
+        const char *spaces
+            = ctx->start_input_type != nullptr && ctx->input_structure != nullptr
+            ? " "
+            : "";
+        const char *input_type_label
+            = ctx->start_input_type != nullptr ? "Input type: " : "";
+        const char *input_structure_label
+            = ctx->input_structure != nullptr ? "Input structure: " : "";
+        const char *comma
+            = ctx->start_input_type != nullptr && ctx->input_structure != nullptr
+            ? ", "
+            : "";
+        const char *input_type
+            = ctx->start_input_type != nullptr ? ctx->start_input_type : "";
+        const char *input_structure
+            = ctx->input_structure != nullptr ? ctx->input_structure : "";
+
+        if (ERR_peek_last_error() == lasterr || ERR_peek_error() == 0)
+            /* Prevent spurious decoding error but add at least something */
+            (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 104, "OSSL_DECODER_from_bio"),          ERR_set_error)(60, (268 | (0x2 << 18L)),
+                "No supported data to decode. %s%s%s%s%s%s",
+                spaces, input_type_label, input_type, comma,
+                input_structure_label, input_structure);
+        ok = 0;
+    }
+
+    /* Clear any internally cached passphrase */
+    (void)ossl_pw_clear_passphrase_cache(&ctx->pwdata);
+
+    if (new_bio != nullptr) {
+        BIO_pop(new_bio);
+        BIO_free(new_bio);
+    }
+    return ok;
+}
+
+private BIO *bio_from_file(FILE *fp)
+{
+    BIO *b;
+
+    if ((b = BIO_new(BIO_s_file())) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 127, "bio_from_file"),          ERR_set_error)((60), ((32          | (0x2 << 18L))), nullptr);
+        return nullptr;
+    }
+    BIO_ctrl(b, 106, 0x00, (char *)(fp));
+    return b;
+}
+
+extern "C" int OSSL_DECODER_from_fp(OSSL_DECODER_CTX *ctx, FILE *fp)
+{
+    BIO *b = bio_from_file(fp);
+    int ret = 0;
+
+    if (b != nullptr)
+        ret = OSSL_DECODER_from_bio(ctx, b);
+
+    BIO_free(b);
+    return ret;
+}
+
+extern "C" int OSSL_DECODER_from_data(OSSL_DECODER_CTX *ctx, const unsigned char **pdata,
+               size_t *pdata_len)
+{
+    BIO *membio;
+    int ret = 0;
+
+    if (pdata == nullptr || *pdata == nullptr || pdata_len == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 154, "OSSL_DECODER_from_data"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    membio = BIO_new_mem_buf(*pdata, (int)*pdata_len);
+    if (OSSL_DECODER_from_bio(ctx, membio)) {
+        *pdata_len = (size_t)BIO_ctrl(membio, 3, 0, (char *)(pdata));
+        ret = 1;
+    }
+    BIO_free(membio);
+
+    return ret;
+}
+
+extern "C" int OSSL_DECODER_CTX_set_selection(OSSL_DECODER_CTX *ctx, int selection)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 171, "OSSL_DECODER_CTX_set_selection"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    /*
+     * 0 is a valid selection, and means that the caller leaves
+     * it to code to discover what the selection is.
+     */
+    ctx->selection = selection;
+    return 1;
+}
+
+extern "C" int OSSL_DECODER_CTX_set_input_type(OSSL_DECODER_CTX *ctx,
+               const char *input_type)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 187, "OSSL_DECODER_CTX_set_input_type"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    /*
+     * NULL is a valid starting input type, and means that the caller leaves
+     * it to code to discover what the starting input type is.
+     */
+    ctx->start_input_type = input_type;
+    return 1;
+}
+
+extern "C" int OSSL_DECODER_CTX_set_input_structure(OSSL_DECODER_CTX *ctx,
+               const char *input_structure)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 203, "OSSL_DECODER_CTX_set_input_structure"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    /*
+     * NULL is a valid starting input structure, and means that the caller
+     * leaves it to code to discover what the starting input structure is.
+     */
+    ctx->input_structure = input_structure;
+    return 1;
+}
+
+extern "C" OSSL_DECODER_INSTANCE *
+ossl_decoder_instance_new_forprov(OSSL_DECODER *decoder, void *provctx,
+    const char *input_structure)
+{
+    void *decoderctx;
+
+    if (!__builtin_expect(!!((decoder != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 222, "ossl_decoder_instance_new_forprov"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+
+    decoderctx = decoder->newctx(provctx);
+    if (decoderctx == nullptr)
+        return nullptr;
+    if (input_structure != nullptr && decoder->set_ctx_params != nullptr) {
+        OSSL_PARAM params[] = { { nullptr, 0, nullptr, 0, 0 }, { nullptr, 0, nullptr, 0, 0 } };
+
+        params[0] = OSSL_PARAM_construct_utf8_string("data-structure",
+            (char *)input_structure, 0);
+        if (!decoder->set_ctx_params(decoderctx, params)) {
+            decoder->freectx(decoderctx);
+            return nullptr;
+        }
+    }
+    return ossl_decoder_instance_new(decoder, decoderctx);
+}
+
+extern "C" OSSL_DECODER_INSTANCE *ossl_decoder_instance_new(OSSL_DECODER *decoder,
+    void *decoderctx)
+{
+    OSSL_DECODER_INSTANCE *decoder_inst = nullptr;
+    const OSSL_PROVIDER *prov;
+    OSSL_LIB_CTX *libctx;
+    const OSSL_PROPERTY_LIST *props;
+    const OSSL_PROPERTY_DEFINITION *prop;
+
+    if (!__builtin_expect(!!((decoder != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 252, "ossl_decoder_instance_new"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+
+    if ((decoder_inst = (OSSL_DECODER_INSTANCE*)CRYPTO_zalloc(sizeof(*decoder_inst), "decoder_lib.c", 256)) == nullptr)
+        return nullptr;
+
+    prov = OSSL_DECODER_get0_provider(decoder);
+    libctx = ossl_provider_libctx(prov);
+    props = ossl_decoder_parsed_properties(decoder);
+    if (props == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 263, "ossl_decoder_instance_new"),          ERR_set_error)(60, (270 | (0x2 << 18L)),
+            "there are no property definitions with decoder %s",
+            OSSL_DECODER_get0_name(decoder));
+        goto err;
+    }
+
+    /* The "input" property is mandatory */
+    prop = ossl_property_find_property(props, libctx, "input");
+    decoder_inst->input_type = ossl_property_get_string_value(libctx, prop);
+    decoder_inst->input_type_id = 0;
+    if (decoder_inst->input_type == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 274, "ossl_decoder_instance_new"),          ERR_set_error)(60, (270 | (0x2 << 18L)),
+            "the mandatory 'input' property is missing "
+            "for decoder %s (properties: %s)",
+            OSSL_DECODER_get0_name(decoder),
+            OSSL_DECODER_get0_properties(decoder));
+        goto err;
+    }
+
+    /* The "structure" property is optional */
+    prop = ossl_property_find_property(props, libctx, "structure");
+    if (prop != nullptr) {
+        decoder_inst->input_structure
+            = ossl_property_get_string_value(libctx, prop);
+    }
+
+    if (!OSSL_DECODER_up_ref(decoder)) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 290, "ossl_decoder_instance_new"),          ERR_set_error)((60), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+    decoder_inst->decoder = decoder;
+    decoder_inst->decoderctx = decoderctx;
+    return decoder_inst;
+err:
+    ossl_decoder_instance_free(decoder_inst);
+    return nullptr;
+}
+
+extern "C" void ossl_decoder_instance_free(OSSL_DECODER_INSTANCE *decoder_inst)
+{
+    if (decoder_inst != nullptr) {
+        if (decoder_inst->decoder != nullptr)
+            decoder_inst->decoder->freectx(decoder_inst->decoderctx);
+        decoder_inst->decoderctx = nullptr;
+        OSSL_DECODER_free(decoder_inst->decoder);
+        decoder_inst->decoder = nullptr;
+        CRYPTO_free(decoder_inst, "decoder_lib.c", 309);
+    }
+}
+
+extern "C" OSSL_DECODER_INSTANCE *ossl_decoder_instance_dup(const OSSL_DECODER_INSTANCE *src)
+{
+    OSSL_DECODER_INSTANCE *dest;
+    const OSSL_PROVIDER *prov;
+    void *provctx;
+
+    if ((dest = (OSSL_DECODER_INSTANCE*)CRYPTO_zalloc(sizeof(*dest), "decoder_lib.c", 319)) == nullptr)
+        return nullptr;
+
+    *dest = *src;
+    if (!OSSL_DECODER_up_ref(dest->decoder)) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 324, "ossl_decoder_instance_dup"),          ERR_set_error)((60), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        goto err;
+    }
+    prov = OSSL_DECODER_get0_provider(dest->decoder);
+    provctx = OSSL_PROVIDER_get0_provider_ctx(prov);
+
+    dest->decoderctx = dest->decoder->newctx(provctx);
+    if (dest->decoderctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 332, "ossl_decoder_instance_dup"),          ERR_set_error)((60), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        OSSL_DECODER_free(dest->decoder);
+        goto err;
+    }
+
+    return dest;
+
+err:
+    CRYPTO_free(dest, "decoder_lib.c", 340);
+    return nullptr;
+}
+
+extern "C" void ossl_decoder_ctx_set_harderr(OSSL_DECODER_CTX *ctx)
+{
+    ctx->harderr = 1;
+}
+
+extern "C" int ossl_decoder_ctx_get_harderr(const OSSL_DECODER_CTX *ctx)
+{
+    return ctx->harderr;
+}
+
+extern "C" int ossl_decoder_ctx_add_decoder_inst(OSSL_DECODER_CTX *ctx,
+               OSSL_DECODER_INSTANCE *di)
+{
+    int ok;
+
+    if (ctx->decoder_insts == nullptr
+        && (ctx->decoder_insts = sk_OSSL_DECODER_INSTANCE_new_null()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 361, "ossl_decoder_ctx_add_decoder_inst"),          ERR_set_error)((60), ((15          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    ok = (sk_OSSL_DECODER_INSTANCE_push(ctx->decoder_insts, di) > 0);
+    if (ok) {
+        do { BIO *trc_out = nullptr; if (0)
+        {
+            BIO_printf(trc_out,
+                "(ctx %p) Added decoder instance %p for decoder %p\n"
+                "    %s with %s\n",
+                (void *)ctx, (void *)di, (void *)di->decoder,
+                OSSL_DECODER_get0_name(di->decoder),
+                OSSL_DECODER_get0_properties(di->decoder));
+        }
+        } while (0);
+    }
+    return ok;
+}
+
+extern "C" int OSSL_DECODER_CTX_add_decoder(OSSL_DECODER_CTX *ctx, OSSL_DECODER *decoder)
+{
+    OSSL_DECODER_INSTANCE *decoder_inst = nullptr;
+    const OSSL_PROVIDER *prov = nullptr;
+    void *decoderctx = nullptr;
+    void *provctx = nullptr;
+
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1) || !__builtin_expect(!!((decoder != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 389, "OSSL_DECODER_CTX_add_decoder"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    prov = OSSL_DECODER_get0_provider(decoder);
+    provctx = OSSL_PROVIDER_get0_provider_ctx(prov);
+
+    if ((decoderctx = decoder->newctx(provctx)) == nullptr
+        || (decoder_inst = ossl_decoder_instance_new(decoder, decoderctx)) == nullptr)
+        goto err;
+    /* Avoid double free of decoderctx on further errors */
+    decoderctx = nullptr;
+
+    if (!ossl_decoder_ctx_add_decoder_inst(ctx, decoder_inst))
+        goto err;
+
+    return 1;
+err:
+    ossl_decoder_instance_free(decoder_inst);
+    if (decoderctx != nullptr)
+        decoder->freectx(decoderctx);
+    return 0;
+}
+
+private struct collect_extra_decoder_data_st {
+    OSSL_DECODER_CTX *ctx;
+    const char *output_type;
+    int output_type_id;
+
+    /*
+     * 0 to check that the decoder's input type is the same as the decoder name
+     * 1 to check that the decoder's input type differs from the decoder name
+     */
+    enum { IS_SAME = 0,
+        IS_DIFFERENT = 1 } type_check;
+
+    size_t w_prev_start, w_prev_end; /* "previous" decoders */
+    size_t w_new_start, w_new_end; /* "new" decoders */
+};
+
+struct stack_st_OSSL_DECODER;
+private typedef int (*sk_OSSL_DECODER_compfunc)(const OSSL_DECODER *const *a, const OSSL_DECODER *const *b);
+private typedef void (*sk_OSSL_DECODER_freefunc)(OSSL_DECODER * a);
+private typedef OSSL_DECODER *(*sk_OSSL_DECODER_copyfunc)(const OSSL_DECODER *a);
+
+private inline int sk_OSSL_DECODER_num(const struct stack_st_OSSL_DECODER *sk)
+{
+  return OPENSSL_sk_num((const OPENSSL_STACK *)sk);
+}
+
+private inline OSSL_DECODER *sk_OSSL_DECODER_value(const struct stack_st_OSSL_DECODER *sk, int idx)
+{
+  return (OSSL_DECODER *)OPENSSL_sk_value((const OPENSSL_STACK *)sk, idx);
+}
+
+private inline struct stack_st_OSSL_DECODER *sk_OSSL_DECODER_new(sk_OSSL_DECODER_compfunc compare)
+{
+  return (struct stack_st_OSSL_DECODER *)OPENSSL_sk_new((OPENSSL_sk_compfunc)compare);
+}
+
+private inline struct stack_st_OSSL_DECODER *sk_OSSL_DECODER_new_null(void)
+{
+  return (struct stack_st_OSSL_DECODER *)OPENSSL_sk_new_null();
+}
+
+private inline struct stack_st_OSSL_DECODER *sk_OSSL_DECODER_new_reserve(sk_OSSL_DECODER_compfunc compare, int n)
+{
+  return (struct stack_st_OSSL_DECODER *)OPENSSL_sk_new_reserve((OPENSSL_sk_compfunc)compare, n);
+}
+
+private inline int sk_OSSL_DECODER_reserve(struct stack_st_OSSL_DECODER *sk, int n)
+{
+  return OPENSSL_sk_reserve((OPENSSL_STACK *)sk, n);
+}
+
+private inline void sk_OSSL_DECODER_free(struct stack_st_OSSL_DECODER *sk) { OPENSSL_sk_free((OPENSSL_STACK *)sk); }
+private inline void sk_OSSL_DECODER_zero(struct stack_st_OSSL_DECODER *sk) { OPENSSL_sk_zero((OPENSSL_STACK *)sk); }
+
+private inline OSSL_DECODER *sk_OSSL_DECODER_delete(struct stack_st_OSSL_DECODER *sk, int i)
+{
+  return (OSSL_DECODER *)OPENSSL_sk_delete((OPENSSL_STACK *)sk, i);
+}
+
+private inline OSSL_DECODER *sk_OSSL_DECODER_delete_ptr(struct stack_st_OSSL_DECODER *sk, OSSL_DECODER *ptr)
+{
+  return (OSSL_DECODER *)OPENSSL_sk_delete_ptr((OPENSSL_STACK *)sk, (const void *)ptr);
+}
+
+private inline int sk_OSSL_DECODER_push(struct stack_st_OSSL_DECODER *sk, OSSL_DECODER *ptr)
+{
+  return OPENSSL_sk_push((OPENSSL_STACK *)sk, (const void *)ptr);
+}
+
+private inline int sk_OSSL_DECODER_unshift(struct stack_st_OSSL_DECODER *sk, OSSL_DECODER *ptr)
+{
+  return OPENSSL_sk_unshift((OPENSSL_STACK *)sk, (const void *)ptr);
+}
+
+private inline OSSL_DECODER *sk_OSSL_DECODER_pop(struct stack_st_OSSL_DECODER *sk)
+{
+  return (OSSL_DECODER *)OPENSSL_sk_pop((OPENSSL_STACK *)sk);
+}
+
+private inline OSSL_DECODER *sk_OSSL_DECODER_shift(struct stack_st_OSSL_DECODER *sk)
+{
+  return (OSSL_DECODER *)OPENSSL_sk_shift((OPENSSL_STACK *)sk);
+}
+
+private inline void sk_OSSL_DECODER_pop_free(struct stack_st_OSSL_DECODER *sk, sk_OSSL_DECODER_freefunc freefunc)
+{
+  OPENSSL_sk_pop_free((OPENSSL_STACK *)sk, (OPENSSL_sk_freefunc)freefunc);
+}
+
+private inline int sk_OSSL_DECODER_insert(struct stack_st_OSSL_DECODER *sk, OSSL_DECODER *ptr, int idx)
+{
+  return OPENSSL_sk_insert((OPENSSL_STACK *)sk, (const void *)ptr, idx);
+}
+
+private inline OSSL_DECODER *sk_OSSL_DECODER_set(struct stack_st_OSSL_DECODER *sk, int idx, OSSL_DECODER *ptr)
+{
+  return (OSSL_DECODER *)OPENSSL_sk_set((OPENSSL_STACK *)sk, idx, (const void *)ptr);
+}
+
+private inline int sk_OSSL_DECODER_find(struct stack_st_OSSL_DECODER *sk, OSSL_DECODER *ptr)
+{
+  return OPENSSL_sk_find((OPENSSL_STACK *)sk, (const void *)ptr);
+}
+
+private inline int sk_OSSL_DECODER_find_ex(struct stack_st_OSSL_DECODER *sk, OSSL_DECODER *ptr)
+{
+  return OPENSSL_sk_find_ex((OPENSSL_STACK *)sk, (const void *)ptr);
+}
+
+private inline int sk_OSSL_DECODER_find_all(struct stack_st_OSSL_DECODER *sk, OSSL_DECODER *ptr, int *pnum)
+{
+  return OPENSSL_sk_find_all((OPENSSL_STACK *)sk, (const void *)ptr, pnum);
+}
+
+private inline void sk_OSSL_DECODER_sort(struct stack_st_OSSL_DECODER *sk) { OPENSSL_sk_sort((OPENSSL_STACK *)sk); }
+
+private inline int sk_OSSL_DECODER_is_sorted(const struct stack_st_OSSL_DECODER *sk)
+{
+  return OPENSSL_sk_is_sorted((const OPENSSL_STACK *)sk);
+}
+
+private inline struct stack_st_OSSL_DECODER *sk_OSSL_DECODER_dup(const struct stack_st_OSSL_DECODER *sk)
+{
+  return (struct stack_st_OSSL_DECODER *)OPENSSL_sk_dup((const OPENSSL_STACK *)sk);
+}
+
+private inline struct stack_st_OSSL_DECODER *sk_OSSL_DECODER_deep_copy(const struct stack_st_OSSL_DECODER *sk, sk_OSSL_DECODER_copyfunc copyfunc, sk_OSSL_DECODER_freefunc freefunc)
+{
+  return (struct stack_st_OSSL_DECODER *)OPENSSL_sk_deep_copy((const OPENSSL_STACK *)sk, (OPENSSL_sk_copyfunc)copyfunc, (OPENSSL_sk_freefunc)freefunc);
+}
+
+private inline sk_OSSL_DECODER_compfunc sk_OSSL_DECODER_set_cmp_func(struct stack_st_OSSL_DECODER *sk, sk_OSSL_DECODER_compfunc compare)
+{
+  return (sk_OSSL_DECODER_compfunc)OPENSSL_sk_set_cmp_func((OPENSSL_STACK *)sk, (OPENSSL_sk_compfunc)compare);
+}
+
+private void collect_all_decoders(OSSL_DECODER *decoder, void *arg)
+{
+    struct stack_st_OSSL_DECODER *skdecoders = (stack_st_OSSL_DECODER*)arg;
+
+    if (OSSL_DECODER_up_ref(decoder)
+        && !sk_OSSL_DECODER_push(skdecoders, decoder))
+        OSSL_DECODER_free(decoder);
+}
+
+private void collect_extra_decoder(OSSL_DECODER *decoder, void *arg)
+{
+    struct collect_extra_decoder_data_st *data = (collect_extra_decoder_data_st*)arg;
+    size_t j;
+    const OSSL_PROVIDER *prov = OSSL_DECODER_get0_provider(decoder);
+    void *provctx = OSSL_PROVIDER_get0_provider_ctx(prov);
+
+    if (ossl_decoder_fast_is_a(decoder, data->output_type, &data->output_type_id)) {
+        void *decoderctx = nullptr;
+        OSSL_DECODER_INSTANCE *di = nullptr;
+
+        do { BIO *trc_out = nullptr; if (0)
+        {
+            BIO_printf(trc_out,
+                "(ctx %p) [%d] Checking out decoder %p:\n"
+                "    %s with %s\n",
+                (void *)data->ctx, data->type_check, (void *)decoder,
+                OSSL_DECODER_get0_name(decoder),
+                OSSL_DECODER_get0_properties(decoder));
+        }
+        } while (0);
+
+        /*
+         * Check that we don't already have this decoder in our stack,
+         * starting with the previous windows but also looking at what
+         * we have added in the current window.
+         */
+        for (j = data->w_prev_start; j < data->w_new_end; j++) {
+            OSSL_DECODER_INSTANCE *check_inst = sk_OSSL_DECODER_INSTANCE_value(data->ctx->decoder_insts, j);
+
+            if (decoder->base.algodef == check_inst->decoder->base.algodef) {
+                /* We found it, so don't do anything more */
+                do { BIO *trc_out = nullptr; if (0)
+                {
+                    BIO_printf(trc_out,
+                        "    REJECTED: already exists in the chain\n");
+                }
+                } while (0);
+                return;
+            }
+        }
+
+        if ((decoderctx = decoder->newctx(provctx)) == nullptr)
+            return;
+
+        if (decoder->set_ctx_params != nullptr
+            && data->ctx->input_structure != nullptr) {
+            OSSL_PARAM params[] = { { nullptr, 0, nullptr, 0, 0 }, { nullptr, 0, nullptr, 0, 0 } };
+            const char *str = data->ctx->input_structure;
+
+            params[0] = OSSL_PARAM_construct_utf8_string("data-structure",
+                (char *)str, 0);
+            if (!decoder->set_ctx_params(decoderctx, params)) {
+                decoder->freectx(decoderctx);
+                return;
+            }
+        }
+
+        if ((di = ossl_decoder_instance_new(decoder, decoderctx)) == nullptr) {
+            decoder->freectx(decoderctx);
+            return;
+        }
+
+        switch (data->type_check) {
+        case collect_extra_decoder_data_st::IS_SAME:
+            /* If it differs, this is not a decoder to add for now. */
+            if (!ossl_decoder_fast_is_a(decoder,
+                    OSSL_DECODER_INSTANCE_get_input_type(di),
+                    &di->input_type_id)) {
+                ossl_decoder_instance_free(di);
+                do { BIO *trc_out = nullptr; if (0)
+                {
+                    BIO_printf(trc_out,
+                        "    REJECTED: input type doesn't match output type\n");
+                }
+                } while (0);
+                return;
+            }
+        case collect_extra_decoder_data_st::IS_DIFFERENT:
+            /* If it's the same, this is not a decoder to add for now. */
+            if (ossl_decoder_fast_is_a(decoder,
+                    OSSL_DECODER_INSTANCE_get_input_type(di),
+                    &di->input_type_id)) {
+                ossl_decoder_instance_free(di);
+                do { BIO *trc_out = nullptr; if (0)
+                {
+                    BIO_printf(trc_out,
+                        "    REJECTED: input type matches output type\n");
+                }
+                } while (0);
+                return;
+            }
+        }
+
+        /*
+         * Apart from keeping w_new_end up to date, We don't care about
+         * errors here.  If it doesn't collect, then it doesn't...
+         */
+        if (!ossl_decoder_ctx_add_decoder_inst(data->ctx, di)) {
+            ossl_decoder_instance_free(di);
+            return;
+        }
+
+        data->w_new_end++;
+    }
+}
+
+private int decoder_sk_cmp(const OSSL_DECODER_INSTANCE *const *a,
+    const OSSL_DECODER_INSTANCE *const *b)
+{
+    if ((*a)->score == (*b)->score)
+        return (*a)->order - (*b)->order;
+    return (*a)->score - (*b)->score;
+}
+
+extern "C" int OSSL_DECODER_CTX_add_extra(OSSL_DECODER_CTX *ctx,
+               OSSL_LIB_CTX *libctx, const char *propq)
+{
+    /*
+     * This function goes through existing decoder methods in
+     * |ctx->decoder_insts|, and tries to fetch new decoders that produce
+     * what the existing ones want as input, and push those newly fetched
+     * decoders on top of the same stack.
+     * Then it does the same again, but looping over the newly fetched
+     * decoders, until there are no more decoders to be fetched, or
+     * when we have done this 10 times.
+     *
+     * we do this with sliding windows on the stack by keeping track of indexes
+     * and of the end.
+     *
+     * +----------------+
+     * |   DER to RSA   | <--- w_prev_start
+     * +----------------+
+     * |   DER to DSA   |
+     * +----------------+
+     * |   DER to DH    |
+     * +----------------+
+     * |   PEM to DER   | <--- w_prev_end, w_new_start
+     * +----------------+
+     *                    <--- w_new_end
+     */
+    struct collect_extra_decoder_data_st data;
+    size_t depth = 0; /* Counts the number of iterations */
+    size_t count; /* Calculates how many were added in each iteration */
+    size_t numdecoders;
+    struct stack_st_OSSL_DECODER *skdecoders;
+
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 589, "OSSL_DECODER_CTX_add_extra"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    /*
+     * If there is no stack of OSSL_DECODER_INSTANCE, we have nothing
+     * more to add.  That's fine.
+     */
+    if (ctx->decoder_insts == nullptr)
+        return 1;
+
+    do { BIO *trc_out = nullptr; if (0)
+    {
+        BIO_printf(trc_out, "(ctx %p) Looking for extra decoders\n",
+            (void *)ctx);
+    }
+    } while (0);
+
+    skdecoders = sk_OSSL_DECODER_new_null();
+    if (skdecoders == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 609, "OSSL_DECODER_CTX_add_extra"),          ERR_set_error)((60), ((15          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+    OSSL_DECODER_do_all_provided(libctx, collect_all_decoders, skdecoders);
+    numdecoders = sk_OSSL_DECODER_num(skdecoders);
+
+    /*
+     * If there are provided or default properties, sort the initial decoder list
+     * by property matching score so that the highest scored provider is selected
+     * first.
+     */
+    if (propq != nullptr || ossl_ctx_global_properties(libctx, 0) != nullptr) {
+        int num_decoder_insts = sk_OSSL_DECODER_INSTANCE_num(ctx->decoder_insts);
+        int i;
+        OSSL_DECODER_INSTANCE *di;
+        sk_OSSL_DECODER_INSTANCE_compfunc old_cmp = sk_OSSL_DECODER_INSTANCE_set_cmp_func(ctx->decoder_insts, decoder_sk_cmp);
+
+        for (i = 0; i < num_decoder_insts; i++) {
+            di = sk_OSSL_DECODER_INSTANCE_value(ctx->decoder_insts, i);
+            di->order = i;
+        }
+        sk_OSSL_DECODER_INSTANCE_sort(ctx->decoder_insts);
+        sk_OSSL_DECODER_INSTANCE_set_cmp_func(ctx->decoder_insts, old_cmp);
+    }
+
+    memset(&data, 0, sizeof(data));
+    data.ctx = ctx;
+    data.w_prev_start = 0;
+    data.w_prev_end = sk_OSSL_DECODER_INSTANCE_num(ctx->decoder_insts);
+    do {
+        size_t i, j;
+
+        data.w_new_start = data.w_new_end = data.w_prev_end;
+
+        /*
+         * Two iterations:
+         * 0.  All decoders that have the same name as their input type.
+         *     This allows for decoders that unwrap some data in a specific
+         *     encoding, and pass the result on with the same encoding.
+         * 1.  All decoders that a different name than their input type.
+         */
+        for (data.type_check = collect_extra_decoder_data_st::IS_SAME;
+            data.type_check <= collect_extra_decoder_data_st::IS_DIFFERENT;
+            data.type_check = (decltype(data.type_check))(data.type_check + 1)) {
+            for (i = data.w_prev_start; i < data.w_prev_end; i++) {
+                OSSL_DECODER_INSTANCE *decoder_inst = sk_OSSL_DECODER_INSTANCE_value(ctx->decoder_insts, i);
+
+                data.output_type
+                    = OSSL_DECODER_INSTANCE_get_input_type(decoder_inst);
+
+                data.output_type_id = 0;
+
+                for (j = 0; j < numdecoders; j++)
+                    collect_extra_decoder(sk_OSSL_DECODER_value(skdecoders, j),
+                        &data);
+            }
+        }
+        /* How many were added in this iteration */
+        count = data.w_new_end - data.w_new_start;
+
+        /* Slide the "previous decoder" windows */
+        data.w_prev_start = data.w_new_start;
+        data.w_prev_end = data.w_new_end;
+
+        depth++;
+    } while (count != 0 && depth <= 10);
+
+    sk_OSSL_DECODER_pop_free(skdecoders, OSSL_DECODER_free);
+    return 1;
+}
+
+extern "C" int OSSL_DECODER_CTX_get_num_decoders(OSSL_DECODER_CTX *ctx)
+{
+    if (ctx == nullptr || ctx->decoder_insts == nullptr)
+        return 0;
+    return sk_OSSL_DECODER_INSTANCE_num(ctx->decoder_insts);
+}
+
+extern "C" int OSSL_DECODER_CTX_set_construct(OSSL_DECODER_CTX *ctx,
+               OSSL_DECODER_CONSTRUCT *construct)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 691, "OSSL_DECODER_CTX_set_construct"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    ctx->construct = construct;
+    return 1;
+}
+
+extern "C" int OSSL_DECODER_CTX_set_construct_data(OSSL_DECODER_CTX *ctx,
+               void *construct_data)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 702, "OSSL_DECODER_CTX_set_construct_data"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    ctx->construct_data = construct_data;
+    return 1;
+}
+
+extern "C" int OSSL_DECODER_CTX_set_cleanup(OSSL_DECODER_CTX *ctx,
+               OSSL_DECODER_CLEANUP *cleanup)
+{
+    if (!__builtin_expect(!!((ctx != nullptr) != 0), 1)) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 713, "OSSL_DECODER_CTX_set_cleanup"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+    ctx->cleanup = cleanup;
+    return 1;
+}
+
+extern "C" OSSL_DECODER_CONSTRUCT *
+OSSL_DECODER_CTX_get_construct(OSSL_DECODER_CTX *ctx)
+{
+    if (ctx == nullptr)
+        return nullptr;
+    return ctx->construct;
+}
+
+extern "C" void *OSSL_DECODER_CTX_get_construct_data(OSSL_DECODER_CTX *ctx)
+{
+    if (ctx == nullptr)
+        return nullptr;
+    return ctx->construct_data;
+}
+
+extern "C" OSSL_DECODER_CLEANUP *
+OSSL_DECODER_CTX_get_cleanup(OSSL_DECODER_CTX *ctx)
+{
+    if (ctx == nullptr)
+        return nullptr;
+    return ctx->cleanup;
+}
+
+extern "C" int OSSL_DECODER_export(OSSL_DECODER_INSTANCE *decoder_inst,
+               void *reference, size_t reference_sz,
+               OSSL_CALLBACK *export_cb, void *export_cbarg)
+{
+    OSSL_DECODER *decoder = nullptr;
+    void *decoderctx = nullptr;
+
+    if (!(__builtin_expect(!!((decoder_inst != nullptr) != 0), 1)
+            && __builtin_expect(!!((reference != nullptr) != 0), 1)
+            && __builtin_expect(!!((export_cb != nullptr) != 0), 1)
+            && __builtin_expect(!!((export_cbarg != nullptr) != 0), 1))) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 754, "OSSL_DECODER_export"),          ERR_set_error)((60), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return 0;
+    }
+
+    decoder = OSSL_DECODER_INSTANCE_get_decoder(decoder_inst);
+    decoderctx = OSSL_DECODER_INSTANCE_get_decoder_ctx(decoder_inst);
+    return decoder->export_object(decoderctx, reference, reference_sz,
+        export_cb, export_cbarg);
+}
+
+extern "C" OSSL_DECODER *
+OSSL_DECODER_INSTANCE_get_decoder(OSSL_DECODER_INSTANCE *decoder_inst)
+{
+    if (decoder_inst == nullptr)
+        return nullptr;
+    return decoder_inst->decoder;
+}
+
+extern "C" void *
+OSSL_DECODER_INSTANCE_get_decoder_ctx(OSSL_DECODER_INSTANCE *decoder_inst)
+{
+    if (decoder_inst == nullptr)
+        return nullptr;
+    return decoder_inst->decoderctx;
+}
+
+extern "C" const char *
+OSSL_DECODER_INSTANCE_get_input_type(OSSL_DECODER_INSTANCE *decoder_inst)
+{
+    if (decoder_inst == nullptr)
+        return nullptr;
+    return decoder_inst->input_type;
+}
+
+extern "C" const char *
+OSSL_DECODER_INSTANCE_get_input_structure(OSSL_DECODER_INSTANCE *decoder_inst,
+    int *was_set)
+{
+    if (decoder_inst == nullptr)
+        return nullptr;
+    *was_set = decoder_inst->flag_input_structure_was_set;
+    return decoder_inst->input_structure;
+}
+
+private int decoder_process(const OSSL_PARAM *params, void *arg)
+{
+    struct decoder_process_data_st *data = (decoder_process_data_st*)arg;
+    OSSL_DECODER_CTX *ctx = data->ctx;
+    OSSL_DECODER_INSTANCE *decoder_inst = nullptr;
+    OSSL_DECODER *decoder = nullptr;
+    OSSL_CORE_BIO *cbio = nullptr;
+    BIO *bio = data->bio;
+    long loc;
+    size_t i;
+    int ok = 0;
+    /* For recursions */
+    struct decoder_process_data_st new_data;
+    const char *data_type = nullptr;
+    const char *data_structure = nullptr;
+    /* Saved to restore on return, mutated in PEM->DER transition. */
+    const char *start_input_type = ctx->start_input_type;
+
+    /*
+     * This is an indicator up the call stack that something was indeed
+     * decoded, leading to a recursive call of this function.
+     */
+    data->flag_next_level_called = 1;
+
+    memset(&new_data, 0, sizeof(new_data));
+    new_data.ctx = data->ctx;
+    new_data.recursion = data->recursion + 1;
+
+// TODO(kpp) macro: #define LEVEL (new_data.recursion < sizeof(LEVEL_STR)            \
+//         ? &LEVEL_STR[sizeof(LEVEL_STR) - new_data.recursion - 1] \
+//         : LEVEL_STR "...")
+
+    if (params == nullptr) {
+        /* First iteration, where we prepare for what is to come */
+
+        do { BIO *trc_out = nullptr; if (0)
+        {
+            BIO_printf(trc_out,
+                "(ctx %p) starting to walk the decoder chain\n",
+                (void *)new_data.ctx);
+        }
+        } while (0);
+
+        data->current_decoder_inst_index = OSSL_DECODER_CTX_get_num_decoders(ctx);
+
+        bio = data->bio;
+    } else {
+        const OSSL_PARAM *p;
+        const char *trace_data_structure;
+
+        decoder_inst = sk_OSSL_DECODER_INSTANCE_value(ctx->decoder_insts,
+            data->current_decoder_inst_index);
+        decoder = OSSL_DECODER_INSTANCE_get_decoder(decoder_inst);
+
+        data->flag_construct_called = 0;
+        if (ctx->construct != nullptr) {
+            int rv;
+
+            do { BIO *trc_out = nullptr; if (0)
+            {
+                BIO_printf(trc_out,
+                    "(ctx %p) %s Running constructor\n",
+                    (void *)new_data.ctx, (new_data.recursion < sizeof(">>>>>>>>>>>>>>>>")                     ? &">>>>>>>>>>>>>>>>"[sizeof(">>>>>>>>>>>>>>>>") - new_data.recursion - 1]          : ">>>>>>>>>>>>>>>>" "..."));
+            }
+            } while (0);
+
+            rv = ctx->construct(decoder_inst, params, ctx->construct_data);
+
+            do { BIO *trc_out = nullptr; if (0)
+            {
+                BIO_printf(trc_out,
+                    "(ctx %p) %s Running constructor => %d\n",
+                    (void *)new_data.ctx, (new_data.recursion < sizeof(">>>>>>>>>>>>>>>>")                     ? &">>>>>>>>>>>>>>>>"[sizeof(">>>>>>>>>>>>>>>>") - new_data.recursion - 1]          : ">>>>>>>>>>>>>>>>" "..."), rv);
+            }
+            } while (0);
+
+            ok = (rv > 0);
+            if (ok) {
+                data->flag_construct_called = 1;
+                goto end;
+            }
+        }
+
+        /* The constructor didn't return success */
+
+        /*
+         * so we try to use the object we got and feed it to any next
+         * decoder that will take it.  Object references are not
+         * allowed for this.
+         * If this data isn't present, decoding has failed.
+         */
+
+        p = OSSL_PARAM_locate_const(params, "data");
+        if (p == nullptr || p->data_type != 5)
+            goto end;
+        new_data.bio = BIO_new_mem_buf(p->data, (int)p->data_size);
+        if (new_data.bio == nullptr)
+            goto end;
+        bio = new_data.bio;
+
+        /* Get the data type if there is one */
+        p = OSSL_PARAM_locate_const(params, "data-type");
+        if (p != nullptr && !OSSL_PARAM_get_utf8_string_ptr(p, &data_type))
+            goto end;
+
+        /* Get the data structure if there is one */
+        p = OSSL_PARAM_locate_const(params, "data-structure");
+        if (p != nullptr && !OSSL_PARAM_get_utf8_string_ptr(p, &data_structure))
+            goto end;
+
+        /* Get the new input type if there is one */
+        p = OSSL_PARAM_locate_const(params, "input-type");
+        if (p != nullptr) {
+            if (!OSSL_PARAM_get_utf8_string_ptr(p, &ctx->start_input_type))
+                goto end;
+            /*
+             * When switching PKCS8 from PEM to DER we decrypt the data if needed
+             * and then determine the algorithm OID.  Likewise, with SPKI, only
+             * this time sans decryption.
+             */
+            if (ctx->input_structure != nullptr
+                && (OPENSSL_strcasecmp(ctx->input_structure, "SubjectPublicKeyInfo") == 0
+                    || OPENSSL_strcasecmp(data_structure, "PrivateKeyInfo") == 0
+                    || OPENSSL_strcasecmp(ctx->input_structure, "PrivateKeyInfo") == 0))
+                data->flag_input_structure_checked = 1;
+        }
+
+        /*
+         * If the data structure is "type-specific" and the data type is
+         * given, we drop the data structure.  The reasoning is that the
+         * data type is already enough to find the applicable next decoder,
+         * so an additional "type-specific" data structure is extraneous.
+         *
+         * Furthermore, if the OSSL_DECODER caller asked for a type specific
+         * structure under another name, such as "DH", we get a mismatch
+         * if the data structure we just received is "type-specific".
+         * There's only so much you can do without infusing this code with
+         * too special knowledge.
+         */
+        trace_data_structure = data_structure;
+        if (data_type != nullptr && data_structure != nullptr
+            && OPENSSL_strcasecmp(data_structure, "type-specific") == 0)
+            data_structure = nullptr;
+
+        do { BIO *trc_out = nullptr; if (0)
+        {
+            BIO_printf(trc_out,
+                "(ctx %p) %s incoming from previous decoder (%p):\n"
+                "    data type: %s, data structure: %s%s\n",
+                (void *)new_data.ctx, (new_data.recursion < sizeof(">>>>>>>>>>>>>>>>")                     ? &">>>>>>>>>>>>>>>>"[sizeof(">>>>>>>>>>>>>>>>") - new_data.recursion - 1]          : ">>>>>>>>>>>>>>>>" "..."), (void *)decoder,
+                data_type, trace_data_structure,
+                (trace_data_structure == data_structure
+                        ? ""
+                        : " (dropped)"));
+        }
+        } while (0);
+    }
+
+    /*
+     * If we have no more decoders to look through at this point,
+     * we failed
+     */
+    if (data->current_decoder_inst_index == 0)
+        goto end;
+
+    if ((loc = (int)BIO_ctrl(bio, 133, 0, nullptr)) < 0) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 965, "decoder_process"),          ERR_set_error)((60), ((32          | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+
+    if ((cbio = ossl_core_bio_new_from_bio(bio)) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("decoder_lib.c", 970, "decoder_process"),          ERR_set_error)((60), ((32          | (0x2 << 18L))), nullptr);
+        goto end;
+    }
+
+    for (i = data->current_decoder_inst_index; i-- > 0;) {
+        OSSL_DECODER_INSTANCE *new_decoder_inst = sk_OSSL_DECODER_INSTANCE_value(ctx->decoder_insts, i);
+        OSSL_DECODER *new_decoder = OSSL_DECODER_INSTANCE_get_decoder(new_decoder_inst);
+        const char *new_decoder_name = nullptr;
+        void *new_decoderctx = OSSL_DECODER_INSTANCE_get_decoder_ctx(new_decoder_inst);
+        const char *new_input_type = OSSL_DECODER_INSTANCE_get_input_type(new_decoder_inst);
+        int n_i_s_was_set = 0; /* We don't care here */
+        const char *new_input_structure = OSSL_DECODER_INSTANCE_get_input_structure(new_decoder_inst,
+            &n_i_s_was_set);
+
+        do { BIO *trc_out = nullptr; if (0)
+        {
+            new_decoder_name = OSSL_DECODER_get0_name(new_decoder);
+            BIO_printf(trc_out,
+                "(ctx %p) %s [%u] Considering decoder instance %p (decoder %p):\n"
+                "    %s with %s\n",
+                (void *)new_data.ctx, (new_data.recursion < sizeof(">>>>>>>>>>>>>>>>")                     ? &">>>>>>>>>>>>>>>>"[sizeof(">>>>>>>>>>>>>>>>") - new_data.recursion - 1]          : ">>>>>>>>>>>>>>>>" "..."), (unsigned int)i,
+                (void *)new_decoder_inst, (void *)new_decoder,
+                new_decoder_name,
+                OSSL_DECODER_get0_properties(new_decoder));
+        }
+        } while (0);
+
+        /*
+         * If |decoder| is NULL, it means we've just started, and the caller
+         * may have specified what it expects the initial input to be.  If
+         * that's the case, we do this extra check.
+         */
+        if (decoder == nullptr && ctx->start_input_type != nullptr
+            && OPENSSL_strcasecmp(ctx->start_input_type, new_input_type) != 0) {
+            do { BIO *trc_out = nullptr; if (0)
+            {
+                BIO_printf(trc_out,
+                    "(ctx %p) %s [%u] the start input type '%s' doesn't match the input type of the considered decoder, skipping...\n",
+                    (void *)new_data.ctx, (new_data.recursion < sizeof(">>>>>>>>>>>>>>>>")                     ? &">>>>>>>>>>>>>>>>"[sizeof(">>>>>>>>>>>>>>>>") - new_data.recursion - 1]          : ">>>>>>>>>>>>>>>>" "..."), (unsigned int)i,
+                    ctx->start_input_type);
+            }
+            } while (0);
+            continue;
+        }
+
+        /*
+         * If we have a previous decoder, we check that the input type
+         * of the next to be used matches the type of this previous one.
+         * |new_input_type| holds the value of the "input-type" parameter
+         * for the decoder we're currently considering.
+         */
+        if (decoder != nullptr && !ossl_decoder_fast_is_a(decoder, new_input_type, &new_decoder_inst->input_type_id)) {
+            do { BIO *trc_out = nullptr; if (0)
+            {
+                BIO_printf(trc_out,
+                    "(ctx %p) %s [%u] the input type doesn't match the name of the previous decoder (%p), skipping...\n",
+                    (void *)new_data.ctx, (new_data.recursion < sizeof(">>>>>>>>>>>>>>>>")                     ? &">>>>>>>>>>>>>>>>"[sizeof(">>>>>>>>>>>>>>>>") - new_data.recursion - 1]          : ">>>>>>>>>>>>>>>>" "..."), (unsigned int)i,
+                    (void *)decoder);
+            }
+            } while (0);
+            continue;
+        }
+
+        /*
+         * If the previous decoder gave us a data type, we check to see
+         * if that matches the decoder we're currently considering.
+         */
+        if (data_type != nullptr && !OSSL_DECODER_is_a(new_decoder, data_type)) {
+            do { BIO *trc_out = nullptr; if (0)
+            {
+                BIO_printf(trc_out,
+                    "(ctx %p) %s [%u] the previous decoder's data type doesn't match the name of the considered decoder, skipping...\n",
+                    (void *)new_data.ctx, (new_data.recursion < sizeof(">>>>>>>>>>>>>>>>")                     ? &">>>>>>>>>>>>>>>>"[sizeof(">>>>>>>>>>>>>>>>") - new_data.recursion - 1]          : ">>>>>>>>>>>>>>>>" "..."), (unsigned int)i);
+            }
+            } while (0);
+            continue;
+        }
+
+        /*
+         * If the previous decoder gave us a data structure name, we check
+         * to see that it matches the input data structure of the decoder
+         * we're currently considering.
+         */
+        if (data_structure != nullptr
+            && (new_input_structure == nullptr
+                || OPENSSL_strcasecmp(data_structure,
+                       new_input_structure)
+                    != 0)) {
+            do { BIO *trc_out = nullptr; if (0)
+            {
+                BIO_printf(trc_out,
+                    "(ctx %p) %s [%u] the previous decoder's data structure doesn't match the input structure of the considered decoder, skipping...\n",
+                    (void *)new_data.ctx, (new_data.recursion < sizeof(">>>>>>>>>>>>>>>>")                     ? &">>>>>>>>>>>>>>>>"[sizeof(">>>>>>>>>>>>>>>>") - new_data.recursion - 1]          : ">>>>>>>>>>>>>>>>" "..."), (unsigned int)i);
+            }
+            } while (0);
+            continue;
+        }
+
+        /*
+         * If the decoder we're currently considering specifies a structure,
+         * and this check hasn't already been done earlier in this chain of
+         * decoder_process() calls, check that it matches the user provided
+         * input structure, if one is given.
+         */
+        if (!data->flag_input_structure_checked
+            && ctx->input_structure != nullptr
+            && new_input_structure != nullptr) {
+            data->flag_input_structure_checked = 1;
+            if (OPENSSL_strcasecmp(new_input_structure,
+                    ctx->input_structure)
+                != 0) {
+                do { BIO *trc_out = nullptr; if (0)
+                {
+                    BIO_printf(trc_out,
+                        "(ctx %p) %s [%u] the previous decoder's data structure doesn't match the input structure given by the user, skipping...\n",
+                        (void *)new_data.ctx, (new_data.recursion < sizeof(">>>>>>>>>>>>>>>>")                     ? &">>>>>>>>>>>>>>>>"[sizeof(">>>>>>>>>>>>>>>>") - new_data.recursion - 1]          : ">>>>>>>>>>>>>>>>" "..."), (unsigned int)i);
+                }
+                } while (0);
+                continue;
+            }
+        }
+
+        /*
+         * Checking the return value of BIO_reset() or BIO_seek() is unsafe.
+         * Furthermore, BIO_reset() is unsafe to use if the source BIO happens
+         * to be a BIO_s_mem(), because the earlier BIO_tell() gives us zero
+         * no matter where we are in the underlying buffer we're reading from.
+         *
+         * So, we simply do a BIO_seek(), and use BIO_tell() that we're back
+         * at the same position.  This is a best effort attempt, but BIO_seek()
+         * and BIO_tell() should come as a pair...
+         */
+        (void)(int)BIO_ctrl(bio, 128, loc, nullptr);
+        if ((int)BIO_ctrl(bio, 133, 0, nullptr) != loc)
+            goto end;
+
+        /* Recurse */
+        do { BIO *trc_out = nullptr; if (0)
+        {
+            BIO_printf(trc_out,
+                "(ctx %p) %s [%u] Running decoder instance %s (%p)\n",
+                (void *)new_data.ctx, (new_data.recursion < sizeof(">>>>>>>>>>>>>>>>")                     ? &">>>>>>>>>>>>>>>>"[sizeof(">>>>>>>>>>>>>>>>") - new_data.recursion - 1]          : ">>>>>>>>>>>>>>>>" "..."), (unsigned int)i,
+                new_decoder_name, (void *)new_decoder_inst);
+        }
+        } while (0);
+
+        /*
+         * We only care about errors reported from decoder implementations
+         * if it returns false (i.e. there was a fatal error).
+         */
+        ERR_set_mark();
+
+        new_data.current_decoder_inst_index = i;
+        new_data.flag_input_structure_checked
+            = data->flag_input_structure_checked;
+        ok = new_decoder->decode(new_decoderctx, cbio,
+            new_data.ctx->selection,
+            decoder_process, &new_data,
+            ossl_pw_passphrase_callback_dec,
+            &new_data.ctx->pwdata);
+
+        do { BIO *trc_out = nullptr; if (0)
+        {
+            BIO_printf(trc_out,
+                "(ctx %p) %s [%u] Running decoder instance %s (%p) => %d"
+                " (recursed further: %s, construct called: %s)\n",
+                (void *)new_data.ctx, (new_data.recursion < sizeof(">>>>>>>>>>>>>>>>")                     ? &">>>>>>>>>>>>>>>>"[sizeof(">>>>>>>>>>>>>>>>") - new_data.recursion - 1]          : ">>>>>>>>>>>>>>>>" "..."), (unsigned int)i,
+                new_decoder_name, (void *)new_decoder_inst, ok,
+                new_data.flag_next_level_called ? "yes" : "no",
+                new_data.flag_construct_called ? "yes" : "no");
+        }
+        } while (0);
+
+        data->flag_construct_called = new_data.flag_construct_called;
+
+        /* Break on error or if we tried to construct an object already */
+        if (!ok || data->flag_construct_called) {
+            ERR_clear_last_mark();
+            break;
+        }
+        ERR_pop_to_mark();
+
+        /*
+         * Break if the decoder implementation that we called recursed, since
+         * that indicates that it successfully decoded something.
+         */
+        if (new_data.flag_next_level_called)
+            break;
+    }
+
+end:
+    ossl_core_bio_free(cbio);
+    BIO_free(new_data.bio);
+    ctx->start_input_type = start_input_type;
+    return ok;
+}

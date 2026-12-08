@@ -1,0 +1,270 @@
+/*
+ * Copyright 2022-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+typedef void(*OSSL_sm4_xts_stream_fn) (const unsigned char *in, unsigned char *out, size_t len, const SM4_KEY *key1, const SM4_KEY *key2, const unsigned char *iv, const int enc)
+
+;
+
+typedef struct prov_sm4_xts_ctx_st {
+    /* Must be first */
+    PROV_CIPHER_CTX base;
+
+    /* SM4 key schedules to use */
+    union {
+        double align;                  ossl_uintmax_t align_int;      void *align_ptr;
+        SM4_KEY ks;
+    } ks1, ks2;
+
+    /*-
+     * XTS standard to use with SM4-XTS algorithm
+     *
+     * Must be 0 or 1,
+     * 0 for XTS mode specified by GB/T 17964-2021
+     * 1 for XTS mode specified by IEEE Std 1619-2007
+     */
+    int xts_standard;
+
+    XTS128_CONTEXT xts;
+
+    /* Stream function for XTS mode specified by GB/T 17964-2021 */
+    OSSL_sm4_xts_stream_fn stream_gb;
+    /* Stream function for XTS mode specified by IEEE Std 1619-2007 */
+    OSSL_sm4_xts_stream_fn stream;
+} PROV_SM4_XTS_CTX;
+
+/*
+ * Copyright 2022-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Dispatch functions for SM4 XTS mode */
+
+private const auto SM4_XTS_FLAGS = 0x0002;
+private const auto SM4_XTS_IV_BITS = 128;
+private const auto SM4_XTS_BLOCK_BITS = 8;
+
+/* forward declarations */
+
+/*-
+ * Provider dispatch functions
+ */
+private int sm4_xts_init(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params, int enc)
+{
+    PROV_SM4_XTS_CTX *xctx = (PROV_SM4_XTS_CTX *)vctx;
+    PROV_CIPHER_CTX *ctx = &xctx->base;
+
+    if (!ossl_prov_is_running())
+        return 0;
+
+    ctx->enc = enc;
+
+    if (iv != nullptr) {
+        if (!ossl_cipher_generic_initiv((PROV_CIPHER_CTX*)vctx, iv, ivlen))
+            return 0;
+    }
+    if (key != nullptr) {
+        if (keylen != ctx->keylen) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_sm4_xts.c", 54, "sm4_xts_init"),          ERR_set_error)((57), (105), nullptr);
+            return 0;
+        }
+        if (!ctx->hw->init(ctx, key, keylen))
+            return 0;
+    }
+    return sm4_xts_set_ctx_params(xctx, params);
+}
+
+private int sm4_xts_einit(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params) { return sm4_xts_init(vctx, key, keylen, iv, ivlen, params, 1); }
+
+private int sm4_xts_dinit(void *vctx, const unsigned char *key, size_t keylen,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params) { return sm4_xts_init(vctx, key, keylen, iv, ivlen, params, 0); }
+
+private void *sm4_xts_newctx([[maybe_unused]] void *provctx, unsigned int mode, uint64_t flags,
+    size_t kbits, size_t blkbits, size_t ivbits)
+{
+    PROV_SM4_XTS_CTX *ctx = (PROV_SM4_XTS_CTX*)CRYPTO_zalloc(sizeof(*ctx), "cipher_sm4_xts.c", 80);
+
+    if (ctx != nullptr) {
+        ossl_cipher_generic_initkey(&ctx->base, kbits, blkbits, ivbits, mode,
+            flags, ossl_prov_cipher_hw_sm4_xts(kbits),
+            nullptr);
+    }
+    return ctx;
+}
+
+private void sm4_xts_freectx(void *vctx)
+{
+    PROV_SM4_XTS_CTX *ctx = (PROV_SM4_XTS_CTX *)vctx;
+
+    ossl_cipher_generic_reset_ctx((PROV_CIPHER_CTX *)vctx);
+    CRYPTO_clear_free(ctx, sizeof(*ctx), "cipher_sm4_xts.c", 95);
+}
+
+private void *sm4_xts_dupctx(void *vctx)
+{
+    PROV_SM4_XTS_CTX *in = (PROV_SM4_XTS_CTX *)vctx;
+    PROV_SM4_XTS_CTX *ret = nullptr;
+
+    if (!ossl_prov_is_running())
+        return nullptr;
+
+    if (in->xts.key1 != nullptr) {
+        if (in->xts.key1 != &in->ks1)
+            return nullptr;
+    }
+    if (in->xts.key2 != nullptr) {
+        if (in->xts.key2 != &in->ks2)
+            return nullptr;
+    }
+    ret = (PROV_SM4_XTS_CTX*)CRYPTO_malloc(sizeof(*ret), "cipher_sm4_xts.c", 114);
+    if (ret == nullptr)
+        return nullptr;
+    in->base.hw->copyctx(&ret->base, &in->base);
+    return ret;
+}
+
+private int sm4_xts_cipher(void *vctx, unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize, const unsigned char *in, size_t inl)
+{
+    PROV_SM4_XTS_CTX *ctx = (PROV_SM4_XTS_CTX *)vctx;
+
+    if (!ossl_prov_is_running()
+        || ctx->xts.key1 == nullptr
+        || ctx->xts.key2 == nullptr
+        || !ctx->base.iv_set
+        || out == nullptr
+        || in == nullptr
+        || inl < 16)
+        return 0;
+
+    /*
+     * Impose a limit of 2^20 blocks per data unit as specified by
+     * IEEE Std 1619-2018.  The earlier and obsolete IEEE Std 1619-2007
+     * indicated that this was a SHOULD NOT rather than a MUST NOT.
+     * NIST SP 800-38E mandates the same limit.
+     */
+    if (inl > (1 << 20) * 16) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_sm4_xts.c", 142, "sm4_xts_cipher"),          ERR_set_error)((57), (148), nullptr);
+        return 0;
+    }
+    if (ctx->xts_standard) {
+        if (ctx->stream != nullptr)
+            (*ctx->stream)(in, out, inl, (const SM4_KEY*)ctx->xts.key1, (const SM4_KEY*)ctx->xts.key2,
+                ctx->base.iv, ctx->base.enc);
+        else if (CRYPTO_xts128_encrypt(&ctx->xts, ctx->base.iv, in, out, inl,
+                     ctx->base.enc))
+            return 0;
+    } else {
+        if (ctx->stream_gb != nullptr)
+            (*ctx->stream_gb)(in, out, inl, (const SM4_KEY*)ctx->xts.key1, (const SM4_KEY*)ctx->xts.key2,
+                ctx->base.iv, ctx->base.enc);
+        else if (ossl_crypto_xts128gb_encrypt(&ctx->xts, ctx->base.iv, in, out,
+                     inl, ctx->base.enc))
+            return 0;
+    }
+    *outl = inl;
+    return 1;
+}
+
+private int sm4_xts_stream_update(void *vctx, unsigned char *out, size_t *outl,
+    size_t outsize, const unsigned char *in,
+    size_t inl)
+{
+    PROV_SM4_XTS_CTX *ctx = (PROV_SM4_XTS_CTX *)vctx;
+
+    if (outsize < inl) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_sm4_xts.c", 171, "sm4_xts_stream_update"),          ERR_set_error)((57), (106), nullptr);
+        return 0;
+    }
+
+    if (!sm4_xts_cipher(ctx, out, outl, outsize, in, inl)) {
+        (ERR_new(),                                                           ERR_set_debug("cipher_sm4_xts.c", 176, "sm4_xts_stream_update"),          ERR_set_error)((57), (102), nullptr);
+        return 0;
+    }
+
+    return 1;
+}
+
+private int sm4_xts_stream_final([[maybe_unused]] void *vctx, [[maybe_unused]] unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize)
+{
+    if (!ossl_prov_is_running())
+        return 0;
+    *outl = 0;
+    return 1;
+}
+
+private const OSSL_PARAM sm4_xts_known_settable_ctx_params[] = {
+    { (("xts_standard")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *sm4_xts_settable_ctx_params( [[maybe_unused]] void *cctx,
+     [[maybe_unused]] void *provctx) { return sm4_xts_known_settable_ctx_params; }
+
+private int sm4_xts_set_ctx_params(void *vxctx, const OSSL_PARAM *params)
+{
+    PROV_SM4_XTS_CTX *xctx = (PROV_SM4_XTS_CTX *)vxctx;
+    const OSSL_PARAM *p;
+
+    if (ossl_param_is_empty(params))
+        return 1;
+
+    /*-
+     * Sets the XTS standard to use with SM4-XTS algorithm.
+     *
+     * Must be utf8 string "GB" or "IEEE",
+     * "GB" means the GB/T 17964-2021 standard
+     * "IEEE" means the IEEE Std 1619-2007 standard
+     */
+    p = OSSL_PARAM_locate_const(params, "xts_standard");
+
+    if (p != nullptr) {
+        const char *xts_standard = nullptr;
+
+        if (p->data_type != 4)
+            return 0;
+
+        if (!OSSL_PARAM_get_utf8_string_ptr(p, &xts_standard)) {
+            (ERR_new(),                                                           ERR_set_debug("cipher_sm4_xts.c", 227, "sm4_xts_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
+            return 0;
+        }
+        if (OPENSSL_strcasecmp(xts_standard, "GB") == 0) {
+            xctx->xts_standard = 0;
+        } else if (OPENSSL_strcasecmp(xts_standard, "IEEE") == 0) {
+            xctx->xts_standard = 1;
+        } else {
+            (ERR_new(),                                                           ERR_set_debug("cipher_sm4_xts.c", 235, "sm4_xts_set_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+/* ossl_sm4128xts_functions */
+private int sm4_128_xts_get_params(OSSL_PARAM *params)
+{
+  return ossl_cipher_generic_get_params(params, 0x10001, SM4_XTS_FLAGS, 2 * 128, SM4_XTS_BLOCK_BITS, SM4_XTS_IV_BITS);
+}
+
+private void *sm4_128_xts_newctx(void *provctx)
+{
+  return sm4_xts_newctx(provctx, 0x10001, SM4_XTS_FLAGS, 2 * 128, SM4_XTS_BLOCK_BITS, SM4_XTS_IV_BITS);
+}
+
+extern "C" const OSSL_DISPATCH ossl_sm4128xts_functions[] = { { 1, (void (*)(void))sm4_128_xts_newctx }, { 2, (void (*)(void))sm4_xts_einit }, { 3, (void (*)(void))sm4_xts_dinit }, { 4, (void (*)(void))sm4_xts_stream_update }, { 5, (void (*)(void))sm4_xts_stream_final }, { 6, (void (*)(void))sm4_xts_cipher }, { 7, (void (*)(void))sm4_xts_freectx }, { 8, (void (*)(void))sm4_xts_dupctx }, { 9, (void (*)(void))sm4_128_xts_get_params }, { 12, (void (*)(void))ossl_cipher_generic_gettable_params }, { 10, (void (*)(void))ossl_cipher_generic_get_ctx_params }, { 13, (void (*)(void))ossl_cipher_generic_gettable_ctx_params }, { 11, (void (*)(void))sm4_xts_set_ctx_params }, { 14, (void (*)(void))sm4_xts_settable_ctx_params }, { 0, nullptr } };

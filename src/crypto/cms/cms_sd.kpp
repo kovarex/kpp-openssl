@@ -1,0 +1,1218 @@
+/*
+ * Copyright 2008-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* CMS SignedData Utilities */
+
+private CMS_SignedData *cms_get0_signed(CMS_ContentInfo *cms)
+{
+    if (OBJ_obj2nid(cms->contentType) != 22) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 30, "cms_get0_signed"),          ERR_set_error)((46), (108), nullptr);
+        return nullptr;
+    }
+    return cms->d.signedData;
+}
+
+private CMS_SignedData *cms_signed_data_init(CMS_ContentInfo *cms)
+{
+    if (cms->d.other == nullptr) {
+        cms->d.signedData = (CMS_SignedData *)ASN1_item_new((CMS_SignedData_it()));
+        if (!cms->d.signedData) {
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 41, "cms_signed_data_init"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+            return nullptr;
+        }
+        cms->d.signedData->version = 1;
+        cms->d.signedData->encapContentInfo->eContentType = OBJ_nid2obj(21);
+        cms->d.signedData->encapContentInfo->partial = 1;
+        ASN1_OBJECT_free(cms->contentType);
+        cms->contentType = OBJ_nid2obj(22);
+        return cms->d.signedData;
+    }
+    return cms_get0_signed(cms);
+}
+
+/* Just initialise SignedData e.g. for certs only structure */
+extern "C" int CMS_SignedData_init(CMS_ContentInfo *cms)
+{
+    if (cms_signed_data_init(cms))
+        return 1;
+    else
+        return 0;
+}
+
+/* Check structures and fixup version numbers (if necessary) */
+private void cms_sd_set_version(CMS_SignedData *sd)
+{
+    int i;
+    CMS_CertificateChoices *cch;
+    CMS_RevocationInfoChoice *rch;
+    CMS_SignerInfo *si;
+
+    for (i = 0; i < sk_CMS_CertificateChoices_num(sd->certificates); i++) {
+        cch = sk_CMS_CertificateChoices_value(sd->certificates, i);
+        if (cch->type == 4) {
+            if (sd->version < 5)
+                sd->version = 5;
+        } else if (cch->type == 3) {
+            if (sd->version < 4)
+                sd->version = 4;
+        } else if (cch->type == 2) {
+            if (sd->version < 3)
+                sd->version = 3;
+        }
+    }
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_RevocationInfoChoice_sk_type(sd->crls)); i++) {
+        rch = ((CMS_RevocationInfoChoice *)OPENSSL_sk_value(ossl_check_const_CMS_RevocationInfoChoice_sk_type(sd->crls), (i)));
+        if (rch->type == 1) {
+            if (sd->version < 5)
+                sd->version = 5;
+        }
+    }
+
+    if ((OBJ_obj2nid(sd->encapContentInfo->eContentType) != 21)
+        && (sd->version < 3))
+        sd->version = 3;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_SignerInfo_sk_type(sd->signerInfos)); i++) {
+        si = ((CMS_SignerInfo *)OPENSSL_sk_value(ossl_check_const_CMS_SignerInfo_sk_type(sd->signerInfos), (i)));
+        if (si->sid->type == 1) {
+            if (si->version < 3)
+                si->version = 3;
+            if (sd->version < 3)
+                sd->version = 3;
+        } else if (si->version < 1) {
+            si->version = 1;
+        }
+    }
+
+    if (sd->version < 1)
+        sd->version = 1;
+}
+
+/*
+ * RFC 5652 Section 11.1 Content Type
+ * The content-type attribute within signed-data MUST
+ *   1) be present if there are signed attributes
+ *   2) match the content type in the signed-data,
+ *   3) be a signed attribute.
+ *   4) not have more than one copy of the attribute.
+ *
+ * Note that since the CMS_SignerInfo_sign() always adds the "signing time"
+ * attribute, the content type attribute MUST be added also.
+ * Assumptions: This assumes that the attribute does not already exist.
+ */
+private int cms_set_si_contentType_attr(CMS_ContentInfo *cms, CMS_SignerInfo *si)
+{
+    ASN1_OBJECT *ctype = cms->d.signedData->encapContentInfo->eContentType;
+
+    /* Add the contentType attribute */
+    return CMS_signed_add1_attr_by_NID(si, 50,
+               6, ctype, -1)
+        > 0;
+}
+
+/* Copy an existing messageDigest value */
+private int cms_copy_messageDigest(CMS_ContentInfo *cms, CMS_SignerInfo *si)
+{
+    struct stack_st_CMS_SignerInfo *sinfos;
+    CMS_SignerInfo *sitmp;
+    int i;
+
+    sinfos = CMS_get0_SignerInfos(cms);
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_SignerInfo_sk_type(sinfos)); i++) {
+        ASN1_OCTET_STRING *messageDigest;
+
+        sitmp = ((CMS_SignerInfo *)OPENSSL_sk_value(ossl_check_const_CMS_SignerInfo_sk_type(sinfos), (i)));
+        if (sitmp == si)
+            continue;
+        if (CMS_signed_get_attr_count(sitmp) < 0)
+            continue;
+        if (OBJ_cmp(si->digestAlgorithm->algorithm,
+                sitmp->digestAlgorithm->algorithm))
+            continue;
+        messageDigest = (ASN1_OCTET_STRING*)CMS_signed_get0_data_by_OBJ(sitmp,
+            OBJ_nid2obj(51),
+            -3, 4);
+        if (!messageDigest) {
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 158, "cms_copy_messageDigest"),          ERR_set_error)((46), (114), nullptr);
+            return 0;
+        }
+
+        if (CMS_signed_add1_attr_by_NID(si, 51,
+                4,
+                messageDigest, -1))
+            return 1;
+        else
+            return 0;
+    }
+    (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 169, "cms_copy_messageDigest"),          ERR_set_error)((46), (131), nullptr);
+    return 0;
+}
+
+extern "C" int ossl_cms_set1_SignerIdentifier(CMS_SignerIdentifier *sid, X509 *cert,
+               int type, [[maybe_unused]] const CMS_CTX *ctx)
+{
+    switch (type) {
+    case 0:
+        if (!ossl_cms_set1_ias(&sid->d.issuerAndSerialNumber, cert))
+            return 0;
+
+    case 1:
+        if (!ossl_cms_set1_keyid(&sid->d.subjectKeyIdentifier, cert))
+            return 0;
+
+    default:
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 188, "ossl_cms_set1_SignerIdentifier"),          ERR_set_error)((46), (150), nullptr);
+        return 0;
+    }
+
+    sid->type = type;
+
+    return 1;
+}
+
+extern "C" int ossl_cms_SignerIdentifier_get0_signer_id(CMS_SignerIdentifier *sid,
+               ASN1_OCTET_STRING **keyid,
+               X509_NAME **issuer,
+               ASN1_INTEGER **sno)
+{
+    if (sid->type == 0) {
+        if (issuer)
+            *issuer = sid->d.issuerAndSerialNumber->issuer;
+        if (sno)
+            *sno = sid->d.issuerAndSerialNumber->serialNumber;
+    } else if (sid->type == 1) {
+        if (keyid)
+            *keyid = sid->d.subjectKeyIdentifier;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" int ossl_cms_SignerIdentifier_cert_cmp(CMS_SignerIdentifier *sid, X509 *cert)
+{
+    if (sid->type == 0)
+        return ossl_cms_ias_cert_cmp(sid->d.issuerAndSerialNumber, cert);
+    else if (sid->type == 1)
+        return ossl_cms_keyid_cert_cmp(sid->d.subjectKeyIdentifier, cert);
+    else
+        return -1;
+}
+
+private int cms_signature_nomd(EVP_PKEY *pkey)
+{
+    char def_md[80];
+
+    return EVP_PKEY_get_default_digest_name(pkey, def_md, sizeof(def_md)) == 2
+            && strcmp(def_md, "UNDEF") == 0
+        ? 1
+        : 0;
+}
+
+/* Method to map any, incl. provider-implemented PKEY types to OIDs */
+/* (EC)DSA and all provider-delivered signatures implementation is the same */
+private int cms_generic_sign(CMS_SignerInfo *si, int verify)
+{
+    if (!__builtin_expect(!!((verify == 0 || verify == 1) != 0), 1))
+        return -1;
+
+    if (!verify) {
+        EVP_PKEY *pkey = si->pkey;
+        int snid, hnid, pknid = EVP_PKEY_get_id(pkey);
+        X509_ALGOR *alg1, *alg2;
+
+        CMS_SignerInfo_get0_algs(si, nullptr, nullptr, &alg1, &alg2);
+        if (alg1 == nullptr || alg1->algorithm == nullptr)
+            return -1;
+        hnid = OBJ_obj2nid(alg1->algorithm);
+        if (hnid == 0)
+            return -1;
+        if (pknid <= 0) { /* check whether a provider registered a NID */
+            const char *typename_ = EVP_PKEY_get0_type_name(pkey);
+
+            if (typename_ != nullptr)
+                pknid = OBJ_txt2nid(typename_);
+        }
+        if (pknid > 0 && cms_signature_nomd(pkey))
+            snid = pknid;
+        else if (!OBJ_find_sigid_by_algs(&snid, hnid, pknid))
+            return -1;
+        return X509_ALGOR_set0(alg2, OBJ_nid2obj(snid), -1, nullptr);
+    }
+    return 1;
+}
+
+private int cms_sd_asn1_ctrl(CMS_SignerInfo *si, int cmd)
+{
+    EVP_PKEY *pkey = si->pkey;
+    int i;
+
+    if (EVP_PKEY_is_a(pkey, "DSA") || EVP_PKEY_is_a(pkey, "EC"))
+        return cms_generic_sign(si, cmd) > 0;
+    else if (EVP_PKEY_is_a(pkey, "RSA") || EVP_PKEY_is_a(pkey, "RSA-PSS"))
+        return ossl_cms_rsa_sign(si, cmd) > 0;
+
+    /* Now give engines, providers, etc a chance to handle this */
+    if (pkey->ameth == nullptr || pkey->ameth->pkey_ctrl == nullptr)
+        return cms_generic_sign(si, cmd) > 0;
+    i = pkey->ameth->pkey_ctrl(pkey, 0x5, cmd, si);
+    if (i == -2) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 284, "cms_sd_asn1_ctrl"),          ERR_set_error)((46), (125), nullptr);
+        return 0;
+    }
+    if (i <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 288, "cms_sd_asn1_ctrl"),          ERR_set_error)((46), (111), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+/* Add SigningCertificate signed attribute to the signer info. */
+private int ossl_cms_add1_signing_cert(CMS_SignerInfo *si,
+    const ESS_SIGNING_CERT *sc)
+{
+    ASN1_STRING *seq = nullptr;
+    unsigned char *p, *pp = nullptr;
+    int ret, len = i2d_ESS_SIGNING_CERT(sc, nullptr);
+
+    if (len <= 0 || (pp = (unsigned char*)CRYPTO_malloc(len, "cms_sd.c", 302)) == nullptr)
+        return 0;
+
+    p = pp;
+    i2d_ESS_SIGNING_CERT(sc, &p);
+    if (!(seq = ASN1_STRING_new()) || !ASN1_STRING_set(seq, pp, len)) {
+        ASN1_STRING_free(seq);
+        CRYPTO_free(pp, "cms_sd.c", 309);
+        return 0;
+    }
+    CRYPTO_free(pp, "cms_sd.c", 312);
+    ret = CMS_signed_add1_attr_by_NID(si, 223,
+        16, seq, -1);
+    ASN1_STRING_free(seq);
+    return ret;
+}
+
+/* Add SigningCertificateV2 signed attribute to the signer info. */
+private int ossl_cms_add1_signing_cert_v2(CMS_SignerInfo *si,
+    const ESS_SIGNING_CERT_V2 *sc)
+{
+    ASN1_STRING *seq = nullptr;
+    unsigned char *p, *pp = nullptr;
+    int ret, len = i2d_ESS_SIGNING_CERT_V2(sc, nullptr);
+
+    if (len <= 0 || (pp = (unsigned char*)CRYPTO_malloc(len, "cms_sd.c", 327)) == nullptr)
+        return 0;
+
+    p = pp;
+    i2d_ESS_SIGNING_CERT_V2(sc, &p);
+    if (!(seq = ASN1_STRING_new()) || !ASN1_STRING_set(seq, pp, len)) {
+        ASN1_STRING_free(seq);
+        CRYPTO_free(pp, "cms_sd.c", 334);
+        return 0;
+    }
+    CRYPTO_free(pp, "cms_sd.c", 337);
+    ret = CMS_signed_add1_attr_by_NID(si, 1086,
+        16, seq, -1);
+    ASN1_STRING_free(seq);
+    return ret;
+}
+
+extern "C" CMS_SignerInfo *CMS_add1_signer(CMS_ContentInfo *cms,
+    X509 *signer, EVP_PKEY *pk, const EVP_MD *md,
+    unsigned int flags)
+{
+    CMS_SignedData *sd;
+    CMS_SignerInfo *si = nullptr;
+    X509_ALGOR *alg;
+    int i, type;
+    const CMS_CTX *ctx = ossl_cms_get0_cmsctx(cms);
+
+    if (!X509_check_private_key(signer, pk)) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 355, "CMS_add1_signer"),          ERR_set_error)((46), (136), nullptr);
+        return nullptr;
+    }
+    sd = cms_signed_data_init(cms);
+    if (!sd)
+        goto err;
+    si = (CMS_SignerInfo *)ASN1_item_new((CMS_SignerInfo_it()));
+    if (!si) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 363, "CMS_add1_signer"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    /* Call for side-effect of computing hash and caching extensions */
+    X509_check_purpose(signer, -1, -1);
+
+    if (!X509_up_ref(signer))
+        goto err;
+    if (!EVP_PKEY_up_ref(pk)) {
+        X509_free(signer);
+        goto err;
+    }
+
+    si->cms_ctx = ctx;
+    si->pkey = pk;
+    si->signer = signer;
+    si->mctx = EVP_MD_CTX_new();
+    si->pctx = nullptr;
+    si->omit_signing_time = 0;
+
+    if (si->mctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 384, "CMS_add1_signer"),          ERR_set_error)((46), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (flags & 0x10000) {
+        si->version = 3;
+        if (sd->version < 3)
+            sd->version = 3;
+        type = 1;
+    } else {
+        type = 0;
+        si->version = 1;
+    }
+
+    if (!ossl_cms_set1_SignerIdentifier(si->sid, signer, type, ctx))
+        goto err;
+
+    if (md == nullptr) {
+        int def_nid;
+
+        if (EVP_PKEY_get_default_digest_nid(pk, &def_nid) <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 405, "CMS_add1_signer"),          ERR_set_error)(46, 128,
+                "pkey nid=%d", EVP_PKEY_get_id(pk));
+            goto err;
+        }
+        md = EVP_get_digestbyname(OBJ_nid2sn(def_nid));
+        if (md == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 411, "CMS_add1_signer"),          ERR_set_error)(46, 128,
+                "default md nid=%d", def_nid);
+            goto err;
+        }
+    }
+
+    X509_ALGOR_set_md(si->digestAlgorithm, md);
+
+    /* See if digest is present in digestAlgorithms */
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_ALGOR_sk_type(sd->digestAlgorithms)); i++) {
+        const ASN1_OBJECT *aoid;
+        char name[50];
+
+        alg = ((X509_ALGOR *)OPENSSL_sk_value(ossl_check_const_X509_ALGOR_sk_type(sd->digestAlgorithms), (i)));
+        X509_ALGOR_get0(&aoid, nullptr, nullptr, alg);
+        OBJ_obj2txt(name, sizeof(name), aoid, 0);
+        if (EVP_MD_is_a(md, name))
+            break;
+    }
+
+    if (i == OPENSSL_sk_num(ossl_check_const_X509_ALGOR_sk_type(sd->digestAlgorithms))) {
+        if ((alg = X509_ALGOR_new()) == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 433, "CMS_add1_signer"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+        X509_ALGOR_set_md(alg, md);
+        if (!OPENSSL_sk_push(ossl_check_X509_ALGOR_sk_type(sd->digestAlgorithms), ossl_check_X509_ALGOR_type(alg))) {
+            X509_ALGOR_free(alg);
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 439, "CMS_add1_signer"),          ERR_set_error)((46), ((15          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    }
+
+    if (!(flags & 0x40000) && !cms_sd_asn1_ctrl(si, 0)) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 445, "CMS_add1_signer"),          ERR_set_error)(46, 195,
+            "pkey nid=%d", EVP_PKEY_get_id(pk));
+        goto err;
+    }
+    if (!(flags & 0x100)) {
+        /*
+         * Initialize signed attributes structure so other attributes
+         * such as signing time etc are added later even if we add none here.
+         */
+        if (!si->signedAttrs) {
+            si->signedAttrs = ((struct stack_st_X509_ATTRIBUTE *)OPENSSL_sk_new_null());
+            if (!si->signedAttrs) {
+                (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 457, "CMS_add1_signer"),          ERR_set_error)((46), ((15          | (0x2 << 18L))), nullptr);
+                goto err;
+            }
+        }
+
+        if (!(flags & 0x200)) {
+            struct stack_st_X509_ALGOR *smcap = nullptr;
+
+            i = CMS_add_standard_smimecap(&smcap);
+            if (i)
+                i = CMS_add_smimecap(si, smcap);
+            OPENSSL_sk_pop_free(ossl_check_X509_ALGOR_sk_type(smcap),ossl_check_X509_ALGOR_freefunc_type(X509_ALGOR_free));
+            if (!i) {
+                (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 470, "CMS_add1_signer"),          ERR_set_error)((46), ((46          | (0x2 << 18L))), nullptr);
+                goto err;
+            }
+        }
+        if ((flags & 0x400000) != 0) {
+            /*
+             * The signing-time signed attribute (NID_pkcs9_signingTime)
+             * would normally be added later, in CMS_SignerInfo_sign(),
+             * unless we set this flag here
+             */
+            si->omit_signing_time = 1;
+        }
+        if (flags & 0x100000) {
+            ESS_SIGNING_CERT *sc = nullptr;
+            ESS_SIGNING_CERT_V2 *sc2 = nullptr;
+            int add_sc;
+
+            if (md == nullptr || EVP_MD_is_a(md, "SHA1")) {
+                if ((sc = OSSL_ESS_signing_cert_new_init(signer,
+                         nullptr, 1))
+                    == nullptr)
+                    goto err;
+                add_sc = ossl_cms_add1_signing_cert(si, sc);
+                ESS_SIGNING_CERT_free(sc);
+            } else {
+                if ((sc2 = OSSL_ESS_signing_cert_v2_new_init(md, signer,
+                         nullptr, 1))
+                    == nullptr)
+                    goto err;
+                add_sc = ossl_cms_add1_signing_cert_v2(si, sc2);
+                ESS_SIGNING_CERT_V2_free(sc2);
+            }
+            if (!add_sc)
+                goto err;
+        }
+        if (flags & 0x8000) {
+            if (!cms_copy_messageDigest(cms, si))
+                goto err;
+            if (!cms_set_si_contentType_attr(cms, si))
+                goto err;
+            if (!(flags & (0x4000 | 0x40000)) && !CMS_SignerInfo_sign(si))
+                goto err;
+        }
+    }
+
+    if (!(flags & 0x2)) {
+        /* NB ignore -1 return for duplicate cert */
+        if (!CMS_add1_cert(cms, signer)) {
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 518, "CMS_add1_signer"),          ERR_set_error)((46), ((46          | (0x2 << 18L))), nullptr);
+            goto err;
+        }
+    }
+
+    if (flags & 0x40000) {
+        if (flags & 0x100) {
+            si->pctx = EVP_PKEY_CTX_new_from_pkey(ossl_cms_ctx_get0_libctx(ctx),
+                si->pkey,
+                ossl_cms_ctx_get0_propq(ctx));
+            if (si->pctx == nullptr)
+                goto err;
+            if (EVP_PKEY_sign_init(si->pctx) <= 0)
+                goto err;
+            if (EVP_PKEY_CTX_set_signature_md(si->pctx, md) <= 0)
+                goto err;
+        } else if (EVP_DigestSignInit_ex(si->mctx, &si->pctx,
+                       EVP_MD_get0_name(md),
+                       ossl_cms_ctx_get0_libctx(ctx),
+                       ossl_cms_ctx_get0_propq(ctx),
+                       pk, nullptr)
+            <= 0) {
+            si->pctx = nullptr;
+            goto err;
+        } else {
+            EVP_MD_CTX_set_flags(si->mctx, 0x0400);
+        }
+    }
+
+    if (sd->signerInfos == nullptr)
+        sd->signerInfos = ((struct stack_st_CMS_SignerInfo *)OPENSSL_sk_new_null());
+    if (sd->signerInfos == nullptr || !OPENSSL_sk_push(ossl_check_CMS_SignerInfo_sk_type(sd->signerInfos), ossl_check_CMS_SignerInfo_type(si))) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 550, "CMS_add1_signer"),          ERR_set_error)((46), ((15          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    return si;
+
+err:
+    ASN1_item_free((ASN1_VALUE*)((void *)(1 ? si : (CMS_SignerInfo *)0)), (CMS_SignerInfo_it()));
+    return nullptr;
+}
+
+extern "C" void ossl_cms_SignerInfos_set_cmsctx(CMS_ContentInfo *cms)
+{
+    int i;
+    CMS_SignerInfo *si;
+    struct stack_st_CMS_SignerInfo *sinfos;
+    const CMS_CTX *ctx = ossl_cms_get0_cmsctx(cms);
+
+    ERR_set_mark();
+    sinfos = CMS_get0_SignerInfos(cms);
+    ERR_pop_to_mark(); /* removes error in case sinfos == NULL */
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_SignerInfo_sk_type(sinfos)); i++) {
+        si = ((CMS_SignerInfo *)OPENSSL_sk_value(ossl_check_const_CMS_SignerInfo_sk_type(sinfos), (i)));
+        if (si != nullptr)
+            si->cms_ctx = ctx;
+    }
+}
+
+private int cms_add1_signingTime(CMS_SignerInfo *si, ASN1_TIME *t)
+{
+    ASN1_TIME *tt;
+    int r = 0;
+
+    if (t != nullptr)
+        tt = t;
+    else
+        tt = X509_gmtime_adj(nullptr, 0);
+
+    if (tt == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 590, "cms_add1_signingTime"),          ERR_set_error)((46), ((11          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    if (CMS_signed_add1_attr_by_NID(si, 52,
+            tt->type, tt, -1)
+        <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 597, "cms_add1_signingTime"),          ERR_set_error)((46), ((46          | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+
+    r = 1;
+err:
+    if (t == nullptr)
+        ASN1_TIME_free(tt);
+
+    return r;
+}
+
+extern "C" EVP_PKEY_CTX *CMS_SignerInfo_get0_pkey_ctx(CMS_SignerInfo *si)
+{
+    return si->pctx;
+}
+
+extern "C" EVP_MD_CTX *CMS_SignerInfo_get0_md_ctx(CMS_SignerInfo *si)
+{
+    return si->mctx;
+}
+
+extern "C" struct stack_st_CMS_SignerInfo *CMS_get0_SignerInfos(CMS_ContentInfo *cms)
+{
+    CMS_SignedData *sd = cms_get0_signed(cms);
+
+    return sd != nullptr ? sd->signerInfos : nullptr;
+}
+
+extern "C" struct stack_st_X509 *CMS_get0_signers(CMS_ContentInfo *cms)
+{
+    struct stack_st_X509 *signers = nullptr;
+    struct stack_st_CMS_SignerInfo *sinfos;
+    CMS_SignerInfo *si;
+    int i;
+
+    sinfos = CMS_get0_SignerInfos(cms);
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_SignerInfo_sk_type(sinfos)); i++) {
+        si = ((CMS_SignerInfo *)OPENSSL_sk_value(ossl_check_const_CMS_SignerInfo_sk_type(sinfos), (i)));
+        if (si->signer != nullptr) {
+            if (!ossl_x509_add_cert_new(&signers, si->signer,
+                    0)) {
+                OPENSSL_sk_free(ossl_check_X509_sk_type(signers));
+                return nullptr;
+            }
+        }
+    }
+    return signers;
+}
+
+extern "C" void CMS_SignerInfo_set1_signer_cert(CMS_SignerInfo *si, X509 *signer)
+{
+    if (signer != nullptr) {
+        if (!X509_up_ref(signer))
+            return;
+        EVP_PKEY_free(si->pkey);
+        si->pkey = X509_get_pubkey(signer);
+    }
+    X509_free(si->signer);
+    si->signer = signer;
+}
+
+extern "C" int CMS_SignerInfo_get0_signer_id(CMS_SignerInfo *si,
+               ASN1_OCTET_STRING **keyid,
+               X509_NAME **issuer, ASN1_INTEGER **sno)
+{
+    return ossl_cms_SignerIdentifier_get0_signer_id(si->sid, keyid, issuer, sno);
+}
+
+extern "C" int CMS_SignerInfo_cert_cmp(CMS_SignerInfo *si, X509 *cert)
+{
+    return ossl_cms_SignerIdentifier_cert_cmp(si->sid, cert);
+}
+
+extern "C" int CMS_set1_signers_certs(CMS_ContentInfo *cms, struct stack_st_X509 *scerts,
+               unsigned int flags)
+{
+    CMS_SignedData *sd;
+    CMS_SignerInfo *si;
+    CMS_CertificateChoices *cch;
+    struct stack_st_CMS_CertificateChoices *certs;
+    X509 *x;
+    int i, j;
+    int ret = 0;
+
+    sd = cms_get0_signed(cms);
+    if (sd == nullptr)
+        return -1;
+    certs = sd->certificates;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_SignerInfo_sk_type(sd->signerInfos)); i++) {
+        si = ((CMS_SignerInfo *)OPENSSL_sk_value(ossl_check_const_CMS_SignerInfo_sk_type(sd->signerInfos), (i)));
+        if (si->signer != nullptr)
+            continue;
+
+        for (j = 0; j < OPENSSL_sk_num(ossl_check_const_X509_sk_type(scerts)); j++) {
+            x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(scerts), (j)));
+            if (CMS_SignerInfo_cert_cmp(si, x) == 0) {
+                CMS_SignerInfo_set1_signer_cert(si, x);
+                ret++;
+                break;
+            }
+        }
+
+        if (si->signer != nullptr || (flags & 0x10))
+            continue;
+
+        for (j = 0; j < sk_CMS_CertificateChoices_num(certs); j++) {
+            cch = sk_CMS_CertificateChoices_value(certs, j);
+            if (cch->type != 0)
+                continue;
+            x = cch->d.certificate;
+            if (CMS_SignerInfo_cert_cmp(si, x) == 0) {
+                CMS_SignerInfo_set1_signer_cert(si, x);
+                ret++;
+                break;
+            }
+        }
+    }
+    return ret;
+}
+
+extern "C" void CMS_SignerInfo_get0_algs(CMS_SignerInfo *si, EVP_PKEY **pk,
+    X509 **signer, X509_ALGOR **pdig,
+    X509_ALGOR **psig)
+{
+    if (pk != nullptr)
+        *pk = si->pkey;
+    if (signer != nullptr)
+        *signer = si->signer;
+    if (pdig != nullptr)
+        *pdig = si->digestAlgorithm;
+    if (psig != nullptr)
+        *psig = si->signatureAlgorithm;
+}
+
+extern "C" ASN1_OCTET_STRING *CMS_SignerInfo_get0_signature(CMS_SignerInfo *si)
+{
+    return si->signature;
+}
+
+private int cms_SignerInfo_content_sign(CMS_ContentInfo *cms,
+    CMS_SignerInfo *si, BIO *chain,
+    const unsigned char *md,
+    unsigned int mdlen)
+{
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    int r = 0;
+    EVP_PKEY_CTX *pctx = nullptr;
+    const CMS_CTX *ctx = ossl_cms_get0_cmsctx(cms);
+
+    if (mctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 748, "cms_SignerInfo_content_sign"),          ERR_set_error)((46), ((46          | (0x2 << 18L))), nullptr);
+        return 0;
+    }
+
+    if (si->pkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 753, "cms_SignerInfo_content_sign"),          ERR_set_error)((46), (133), nullptr);
+        goto err;
+    }
+
+    if (!ossl_cms_DigestAlgorithm_find_ctx(mctx, chain, si->digestAlgorithm))
+        goto err;
+    /* Set SignerInfo algorithm details if we used custom parameter */
+    if (si->pctx && !cms_sd_asn1_ctrl(si, 0))
+        goto err;
+
+    /*
+     * If any signed attributes calculate and add messageDigest attribute
+     */
+    if (CMS_signed_get_attr_count(si) >= 0) {
+        unsigned char computed_md[64];
+
+        if (md == nullptr) {
+            if (!EVP_DigestFinal_ex(mctx, computed_md, &mdlen))
+                goto err;
+            md = computed_md;
+        }
+        if (!CMS_signed_add1_attr_by_NID(si, 51,
+                4, md, mdlen))
+            goto err;
+        /* Copy content type across */
+        if (!cms_set_si_contentType_attr(cms, si))
+            goto err;
+
+        if (!CMS_SignerInfo_sign(si))
+            goto err;
+    } else if (si->pctx) {
+        unsigned char *sig;
+        size_t siglen;
+        unsigned char computed_md[64];
+
+        pctx = si->pctx;
+        si->pctx = nullptr;
+        if (md == nullptr) {
+            if (!EVP_DigestFinal_ex(mctx, computed_md, &mdlen))
+                goto err;
+            md = computed_md;
+        }
+        siglen = EVP_PKEY_get_size(si->pkey);
+        if (siglen == 0 || (sig = (unsigned char*)CRYPTO_malloc(siglen, "cms_sd.c", 796)) == nullptr)
+            goto err;
+        if (EVP_PKEY_sign(pctx, sig, &siglen, md, mdlen) <= 0) {
+            CRYPTO_free(sig, "cms_sd.c", 799);
+            goto err;
+        }
+        ASN1_STRING_set0(si->signature, sig, siglen);
+    } else {
+        unsigned char *sig;
+        unsigned int siglen;
+
+        if (md != nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 808, "cms_SignerInfo_content_sign"),          ERR_set_error)((46), (182), nullptr);
+            goto err;
+        }
+        siglen = EVP_PKEY_get_size(si->pkey);
+        if (siglen == 0 || (sig = (unsigned char*)CRYPTO_malloc(siglen, "cms_sd.c", 812)) == nullptr)
+            goto err;
+        if (!EVP_SignFinal_ex(mctx, sig, &siglen, si->pkey,
+                ossl_cms_ctx_get0_libctx(ctx),
+                ossl_cms_ctx_get0_propq(ctx))) {
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 817, "cms_SignerInfo_content_sign"),          ERR_set_error)((46), (139), nullptr);
+            CRYPTO_free(sig, "cms_sd.c", 818);
+            goto err;
+        }
+        ASN1_STRING_set0(si->signature, sig, siglen);
+    }
+
+    r = 1;
+
+err:
+    EVP_MD_CTX_free(mctx);
+    EVP_PKEY_CTX_free(pctx);
+    return r;
+}
+
+extern "C" int ossl_cms_SignedData_final(CMS_ContentInfo *cms, BIO *chain,
+               const unsigned char *precomp_md,
+               unsigned int precomp_mdlen)
+{
+    struct stack_st_CMS_SignerInfo *sinfos;
+    CMS_SignerInfo *si;
+    int i;
+
+    sinfos = CMS_get0_SignerInfos(cms);
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_SignerInfo_sk_type(sinfos)); i++) {
+        si = ((CMS_SignerInfo *)OPENSSL_sk_value(ossl_check_const_CMS_SignerInfo_sk_type(sinfos), (i)));
+        if (!cms_SignerInfo_content_sign(cms, si, chain,
+                precomp_md, precomp_mdlen))
+            return 0;
+    }
+    cms->d.signedData->encapContentInfo->partial = 0;
+    return 1;
+}
+
+extern "C" int CMS_SignerInfo_sign(CMS_SignerInfo *si)
+{
+    EVP_MD_CTX *mctx = si->mctx;
+    EVP_PKEY_CTX *pctx = nullptr;
+    unsigned char *abuf = nullptr;
+    int alen;
+    size_t siglen;
+    const CMS_CTX *ctx = si->cms_ctx;
+    char md_name_buf[50], *md_name;
+
+    if (OBJ_obj2txt(md_name_buf, sizeof(md_name_buf),
+            si->digestAlgorithm->algorithm, 0)
+        <= 0)
+        return 0;
+    md_name = cms_signature_nomd(si->pkey) ? nullptr : md_name_buf;
+
+    if (!si->omit_signing_time
+        && CMS_signed_get_attr_by_NID(si, 52, -1) < 0) {
+        if (!cms_add1_signingTime(si, nullptr))
+            goto err;
+    }
+
+    if (!ossl_cms_si_check_attributes(si))
+        goto err;
+
+    if (si->pctx) {
+        pctx = si->pctx;
+    } else {
+        EVP_MD_CTX_reset(mctx);
+        if (EVP_DigestSignInit_ex(mctx, &pctx, md_name,
+                ossl_cms_ctx_get0_libctx(ctx),
+                ossl_cms_ctx_get0_propq(ctx), si->pkey,
+                nullptr)
+            <= 0)
+            goto err;
+        EVP_MD_CTX_set_flags(mctx, 0x0400);
+        si->pctx = pctx;
+    }
+
+    if (md_name == nullptr) {
+        if (ASN1_item_sign_ctx((CMS_Attributes_Sign_it()), nullptr,
+                nullptr, si->signature, si->signedAttrs, mctx)
+            <= 0)
+            goto err;
+        return 1;
+    }
+
+    alen = ASN1_item_i2d((ASN1_VALUE *)si->signedAttrs, &abuf,
+        (CMS_Attributes_Sign_it()));
+    if (alen < 0 || abuf == nullptr)
+        goto err;
+    if (EVP_DigestSignUpdate(mctx, abuf, alen) <= 0)
+        goto err;
+    if (EVP_DigestSignFinal(mctx, nullptr, &siglen) <= 0)
+        goto err;
+    CRYPTO_free(abuf, "cms_sd.c", 906);
+    abuf = (unsigned char*)CRYPTO_malloc(siglen, "cms_sd.c", 907);
+    if (abuf == nullptr)
+        goto err;
+    if (EVP_DigestSignFinal(mctx, abuf, &siglen) <= 0)
+        goto err;
+
+    EVP_MD_CTX_reset(mctx);
+
+    ASN1_STRING_set0(si->signature, abuf, siglen);
+
+    return 1;
+
+err:
+    CRYPTO_free(abuf, "cms_sd.c", 920);
+    EVP_MD_CTX_reset(mctx);
+    return 0;
+}
+
+extern "C" int CMS_SignerInfo_verify(CMS_SignerInfo *si)
+{
+    EVP_MD_CTX *mctx = nullptr;
+    unsigned char *abuf = nullptr;
+    int alen, r = -1;
+    char name[50];
+    const EVP_MD *md;
+    EVP_MD *fetched_md = nullptr;
+    const CMS_CTX *ctx = si->cms_ctx;
+    OSSL_LIB_CTX *libctx = ossl_cms_ctx_get0_libctx(ctx);
+    const char *propq = ossl_cms_ctx_get0_propq(ctx);
+
+    if (si->pkey == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 938, "CMS_SignerInfo_verify"),          ERR_set_error)((46), (134), nullptr);
+        return -1;
+    }
+
+    if (!ossl_cms_si_check_attributes(si))
+        return -1;
+
+    if (cms_signature_nomd(si->pkey)) {
+        r = ASN1_item_verify_ex((CMS_Attributes_Sign_it()),
+            si->signatureAlgorithm, si->signature,
+            si->signedAttrs, nullptr, si->pkey,
+            libctx, propq);
+        if (r <= 0)
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 951, "CMS_SignerInfo_verify"),          ERR_set_error)((46), (158), nullptr);
+        return r;
+    }
+
+    OBJ_obj2txt(name, sizeof(name), si->digestAlgorithm->algorithm, 0);
+
+    (void)ERR_set_mark();
+    fetched_md = EVP_MD_fetch(libctx, name, propq);
+
+    if (fetched_md != nullptr)
+        md = fetched_md;
+    else
+        md = EVP_get_digestbyname(OBJ_nid2sn(OBJ_obj2nid(si->digestAlgorithm->algorithm)));
+    if (md == nullptr) {
+        (void)ERR_clear_last_mark();
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 966, "CMS_SignerInfo_verify"),          ERR_set_error)((46), (149), nullptr);
+        return -1;
+    }
+    (void)ERR_pop_to_mark();
+
+    if (si->mctx == nullptr && (si->mctx = EVP_MD_CTX_new()) == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 972, "CMS_SignerInfo_verify"),          ERR_set_error)((46), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    mctx = si->mctx;
+    if (si->pctx != nullptr) {
+        EVP_PKEY_CTX_free(si->pctx);
+        si->pctx = nullptr;
+    }
+    if (EVP_DigestVerifyInit_ex(mctx, &si->pctx, EVP_MD_get0_name(md), libctx,
+            propq, si->pkey, nullptr)
+        <= 0) {
+        si->pctx = nullptr;
+        goto err;
+    }
+    EVP_MD_CTX_set_flags(mctx, 0x0400);
+
+    if (!cms_sd_asn1_ctrl(si, 1))
+        goto err;
+
+    alen = ASN1_item_i2d((ASN1_VALUE *)si->signedAttrs, &abuf,
+        (CMS_Attributes_Verify_it()));
+    if (abuf == nullptr || alen < 0)
+        goto err;
+    r = EVP_DigestVerifyUpdate(mctx, abuf, alen);
+    CRYPTO_free(abuf, "cms_sd.c", 996);
+    if (r <= 0) {
+        r = -1;
+        goto err;
+    }
+    r = EVP_DigestVerifyFinal(mctx,
+        si->signature->data, si->signature->length);
+    if (r <= 0)
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 1004, "CMS_SignerInfo_verify"),          ERR_set_error)((46), (158), nullptr);
+err:
+    EVP_MD_free(fetched_md);
+    EVP_MD_CTX_reset(mctx);
+    return r;
+}
+
+/* Create a chain of digest BIOs from a CMS ContentInfo */
+extern "C" BIO *ossl_cms_SignedData_init_bio(CMS_ContentInfo *cms)
+{
+    int i;
+    CMS_SignedData *sd;
+    BIO *chain = nullptr;
+
+    sd = cms_get0_signed(cms);
+    if (sd == nullptr)
+        return nullptr;
+    if (cms->d.signedData->encapContentInfo->partial)
+        cms_sd_set_version(sd);
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_ALGOR_sk_type(sd->digestAlgorithms)); i++) {
+        X509_ALGOR *digestAlgorithm;
+        BIO *mdbio;
+
+        digestAlgorithm = ((X509_ALGOR *)OPENSSL_sk_value(ossl_check_const_X509_ALGOR_sk_type(sd->digestAlgorithms), (i)));
+        mdbio = ossl_cms_DigestAlgorithm_init_bio(digestAlgorithm,
+            ossl_cms_get0_cmsctx(cms));
+        if (mdbio == nullptr)
+            goto err;
+        if (chain != nullptr)
+            BIO_push(chain, mdbio);
+        else
+            chain = mdbio;
+    }
+    return chain;
+err:
+    BIO_free_all(chain);
+    return nullptr;
+}
+
+extern "C" int CMS_SignerInfo_verify_content(CMS_SignerInfo *si, BIO *chain)
+{
+    ASN1_OCTET_STRING *os = nullptr;
+    EVP_MD_CTX *mctx = EVP_MD_CTX_new();
+    EVP_PKEY_CTX *pkctx = nullptr;
+    int r = -1;
+    unsigned char mval[64];
+    unsigned int mlen;
+
+    if (mctx == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 1053, "CMS_SignerInfo_verify_content"),          ERR_set_error)((46), ((6         | (0x2 << 18L))), nullptr);
+        goto err;
+    }
+    /* If we have any signed attributes look for messageDigest value */
+    if (CMS_signed_get_attr_count(si) >= 0) {
+        os = (ASN1_OCTET_STRING*)CMS_signed_get0_data_by_OBJ(si,
+            OBJ_nid2obj(51),
+            -3, 4);
+        if (os == nullptr) {
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 1062, "CMS_SignerInfo_verify_content"),          ERR_set_error)((46), (114), nullptr);
+            goto err;
+        }
+    }
+
+    if (!ossl_cms_DigestAlgorithm_find_ctx(mctx, chain, si->digestAlgorithm))
+        goto err;
+
+    if (EVP_DigestFinal_ex(mctx, mval, &mlen) <= 0) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 1071, "CMS_SignerInfo_verify_content"),          ERR_set_error)((46), (147), nullptr);
+        goto err;
+    }
+
+    /* If messageDigest found compare it */
+    if (os != nullptr) {
+        if (mlen != (unsigned int)os->length) {
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 1078, "CMS_SignerInfo_verify_content"),          ERR_set_error)((46), (120), nullptr);
+            goto err;
+        }
+
+        if (memcmp(mval, os->data, mlen)) {
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 1083, "CMS_SignerInfo_verify_content"),          ERR_set_error)((46), (158), nullptr);
+            r = 0;
+        } else {
+            r = 1;
+        }
+    } else {
+        const EVP_MD *md = EVP_MD_CTX_get0_md(mctx);
+        const CMS_CTX *ctx = si->cms_ctx;
+
+        pkctx = EVP_PKEY_CTX_new_from_pkey(ossl_cms_ctx_get0_libctx(ctx),
+            si->pkey,
+            ossl_cms_ctx_get0_propq(ctx));
+        if (pkctx == nullptr)
+            goto err;
+        if (EVP_PKEY_verify_init(pkctx) <= 0)
+            goto err;
+        if (EVP_PKEY_CTX_set_signature_md(pkctx, md) <= 0)
+            goto err;
+        si->pctx = pkctx;
+        if (!cms_sd_asn1_ctrl(si, 1)) {
+            si->pctx = nullptr;
+            goto err;
+        }
+        si->pctx = nullptr;
+        r = EVP_PKEY_verify(pkctx, si->signature->data,
+            si->signature->length, mval, mlen);
+        if (r <= 0) {
+            (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 1110, "CMS_SignerInfo_verify_content"),          ERR_set_error)((46), (158), nullptr);
+            r = 0;
+        }
+    }
+
+err:
+    EVP_PKEY_CTX_free(pkctx);
+    EVP_MD_CTX_free(mctx);
+    return r;
+}
+
+extern "C" BIO *CMS_SignedData_verify(CMS_SignedData *sd, BIO *detached_data,
+               struct stack_st_X509 *scerts, X509_STORE *store,
+               struct stack_st_X509 *extra, struct stack_st_X509_CRL *crls,
+               unsigned int flags,
+               OSSL_LIB_CTX *libctx, const char *propq)
+{
+    CMS_ContentInfo *ci;
+    BIO *bio = nullptr;
+    int i, res = 0;
+
+    if (sd == nullptr) {
+        (ERR_new(),                                                           ERR_set_debug("cms_sd.c", 1132, "CMS_SignedData_verify"),          ERR_set_error)((46), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+        return nullptr;
+    }
+
+    if ((ci = CMS_ContentInfo_new_ex(libctx, propq)) == nullptr)
+        return nullptr;
+    if ((bio = BIO_new(BIO_s_mem())) == nullptr)
+        goto end;
+    ci->contentType = OBJ_nid2obj(22);
+    ci->d.signedData = sd;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(extra)); i++)
+        if (!CMS_add1_cert(ci, ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(extra), (i)))))
+            goto end;
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_CRL_sk_type(crls)); i++)
+        if (!CMS_add1_crl(ci, ((X509_CRL *)OPENSSL_sk_value(ossl_check_const_X509_CRL_sk_type(crls), (i)))))
+            goto end;
+    res = CMS_verify(ci, scerts, store, detached_data, bio, flags);
+
+end:
+    if (ci != nullptr)
+        ci->d.signedData = nullptr; /* do not indirectly free |sd| */
+    CMS_ContentInfo_free(ci);
+    if (!res) {
+        BIO_free(bio);
+        bio = nullptr;
+    }
+    return bio;
+}
+
+extern "C" int CMS_add_smimecap(CMS_SignerInfo *si, struct stack_st_X509_ALGOR *algs)
+{
+    unsigned char *smder = nullptr;
+    int smderlen, r;
+
+    smderlen = i2d_X509_ALGORS(algs, &smder);
+    if (smderlen <= 0)
+        return 0;
+    r = CMS_signed_add1_attr_by_NID(si, 167,
+        16, smder, smderlen);
+    CRYPTO_free(smder, "cms_sd.c", 1172);
+    return r;
+}
+
+extern "C" int CMS_add_simple_smimecap(struct stack_st_X509_ALGOR **algs,
+               int algnid, int keysize)
+{
+    X509_ALGOR *alg;
+    ASN1_INTEGER *key = nullptr;
+
+    if (keysize > 0) {
+        key = ASN1_INTEGER_new();
+        if (key == nullptr || !ASN1_INTEGER_set(key, keysize)) {
+            ASN1_INTEGER_free(key);
+            return 0;
+        }
+    }
+    alg = ossl_X509_ALGOR_from_nid(algnid, key != nullptr ? 2 : -1, key);
+    if (alg == nullptr) {
+        ASN1_INTEGER_free(key);
+        return 0;
+    }
+
+    if (*algs == nullptr)
+        *algs = ((struct stack_st_X509_ALGOR *)OPENSSL_sk_new_null());
+    if (*algs == nullptr || !OPENSSL_sk_push(ossl_check_X509_ALGOR_sk_type(*algs), ossl_check_X509_ALGOR_type(alg))) {
+        X509_ALGOR_free(alg);
+        return 0;
+    }
+    return 1;
+}
+
+/* Check to see if a cipher exists and if so add S/MIME capabilities */
+private int cms_add_cipher_smcap(struct stack_st_X509_ALGOR **sk, int nid, int arg)
+{
+    if (EVP_get_cipherbyname(OBJ_nid2sn(nid)))
+        return CMS_add_simple_smimecap(sk, nid, arg);
+    return 1;
+}
+
+private int cms_add_digest_smcap(struct stack_st_X509_ALGOR **sk, int nid, int arg)
+{
+    if (EVP_get_digestbyname(OBJ_nid2sn(nid)))
+        return CMS_add_simple_smimecap(sk, nid, arg);
+    return 1;
+}
+
+extern "C" int CMS_add_standard_smimecap(struct stack_st_X509_ALGOR **smcap)
+{
+    if (!cms_add_cipher_smcap(smcap, 427, -1)
+        || !cms_add_digest_smcap(smcap, 982, -1)
+        || !cms_add_digest_smcap(smcap, 983, -1)
+        || !cms_add_digest_smcap(smcap, 809, -1)
+        || !cms_add_cipher_smcap(smcap, 813, -1)
+        || !cms_add_cipher_smcap(smcap, 423, -1)
+        || !cms_add_cipher_smcap(smcap, 419, -1)
+        || !cms_add_cipher_smcap(smcap, 44, -1)
+        || !cms_add_cipher_smcap(smcap, 37, 128)
+        || !cms_add_cipher_smcap(smcap, 37, 64)
+        || !cms_add_cipher_smcap(smcap, 31, -1)
+        || !cms_add_cipher_smcap(smcap, 37, 40))
+        return 0;
+    return 1;
+}
