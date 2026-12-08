@@ -1,0 +1,153 @@
+/*
+ * Copyright 2015-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private int test_sec_mem(void)
+{
+    int testresult = 0;
+    char *p = nullptr, *q = nullptr, *r = nullptr, *s = nullptr;
+
+    test_info("secmemtest.c", 21, "Secure memory is implemented.");
+
+    s = (char*)CRYPTO_secure_malloc(20, "secmemtest.c", 23);
+    /* s = non-secure 20 */
+    if (!test_ptr("secmemtest.c", 25, "s", s)
+        || !test_false("secmemtest.c", 26, "CRYPTO_secure_allocated(s)", (CRYPTO_secure_allocated(s)) != 0))
+        goto end;
+    r = (char*)CRYPTO_secure_malloc(20, "secmemtest.c", 28);
+    /* r = non-secure 20, s = non-secure 20 */
+    if (!test_ptr("secmemtest.c", 30, "r", r)
+        || !test_true("secmemtest.c", 31, "CRYPTO_secure_malloc_init(4096, 32)", (CRYPTO_secure_malloc_init(4096, 32)) != 0)
+        || !test_false("secmemtest.c", 32, "CRYPTO_secure_allocated(r)", (CRYPTO_secure_allocated(r)) != 0))
+        goto end;
+    p = (char*)CRYPTO_secure_malloc(20, "secmemtest.c", 34);
+    if (!test_ptr("secmemtest.c", 35, "p", p)
+        /* r = non-secure 20, p = secure 20, s = non-secure 20 */
+        || !test_true("secmemtest.c", 37, "CRYPTO_secure_allocated(p)", (CRYPTO_secure_allocated(p)) != 0)
+        /* 20 secure -> 32-byte minimum allocation unit */
+        || !test_size_t_eq("secmemtest.c", 39, "CRYPTO_secure_used()", "32", CRYPTO_secure_used(), 32))
+        goto end;
+    q = (char*)CRYPTO_malloc(20, "secmemtest.c", 41);
+    if (!test_ptr("secmemtest.c", 42, "q", q))
+        goto end;
+    /* r = non-secure 20, p = secure 20, q = non-secure 20, s = non-secure 20 */
+    if (!test_false("secmemtest.c", 45, "CRYPTO_secure_allocated(q)", (CRYPTO_secure_allocated(q)) != 0))
+        goto end;
+    CRYPTO_secure_clear_free(s, 20, "secmemtest.c", 47);
+    s = (char*)CRYPTO_secure_malloc(20, "secmemtest.c", 48);
+    if (!test_ptr("secmemtest.c", 49, "s", s)
+        /* r = non-secure 20, p = secure 20, q = non-secure 20, s = secure 20 */
+        || !test_true("secmemtest.c", 51, "CRYPTO_secure_allocated(s)", (CRYPTO_secure_allocated(s)) != 0)
+        /* 2 * 20 secure -> 64 bytes allocated */
+        || !test_size_t_eq("secmemtest.c", 53, "CRYPTO_secure_used()", "64", CRYPTO_secure_used(), 64))
+        goto end;
+    CRYPTO_secure_clear_free(p, 20, "secmemtest.c", 55);
+    p = nullptr;
+    /* 20 secure -> 32 bytes allocated */
+    if (!test_size_t_eq("secmemtest.c", 58, "CRYPTO_secure_used()", "32", CRYPTO_secure_used(), 32))
+        goto end;
+    CRYPTO_free(q, "secmemtest.c", 60);
+    q = nullptr;
+    /* should not complete, as secure memory is still allocated */
+    if (!test_false("secmemtest.c", 63, "CRYPTO_secure_malloc_done()", (CRYPTO_secure_malloc_done()) != 0)
+        || !test_true("secmemtest.c", 64, "CRYPTO_secure_malloc_initialized()", (CRYPTO_secure_malloc_initialized()) != 0))
+        goto end;
+    CRYPTO_secure_free(s, "secmemtest.c", 66);
+    s = nullptr;
+    /* secure memory should now be 0, so done should complete */
+    if (!test_size_t_eq("secmemtest.c", 69, "CRYPTO_secure_used()", "0", CRYPTO_secure_used(), 0)
+        || !test_true("secmemtest.c", 70, "CRYPTO_secure_malloc_done()", (CRYPTO_secure_malloc_done()) != 0)
+        || !test_false("secmemtest.c", 71, "CRYPTO_secure_malloc_initialized()", (CRYPTO_secure_malloc_initialized()) != 0))
+        goto end;
+
+    test_info("secmemtest.c", 74, "Possible infinite loop: allocate more than available");
+    if (!test_true("secmemtest.c", 75, "CRYPTO_secure_malloc_init(32768, 16)", (CRYPTO_secure_malloc_init(32768, 16)) != 0))
+        goto end;
+    test_ptr_null("secmemtest.c", 77, "OPENSSL_secure_malloc((size_t)-1)", CRYPTO_secure_malloc((size_t)-1, "secmemtest.c", 77));
+    test_true("secmemtest.c", 78, "CRYPTO_secure_malloc_done()", (CRYPTO_secure_malloc_done()) != 0);
+
+    /*
+     * If init fails, then initialized should be false, if not, this
+     * could cause an infinite loop secure_malloc, but we don't test it
+     */
+    if (!test_true("secmemtest.c", 84, "CRYPTO_secure_malloc_init(16, 16)", (CRYPTO_secure_malloc_init(16, 16)) != 0) && !test_false("secmemtest.c", 84, "CRYPTO_secure_malloc_initialized()", (CRYPTO_secure_malloc_initialized()) != 0)) {
+        test_true("secmemtest.c", 85, "CRYPTO_secure_malloc_done()", (CRYPTO_secure_malloc_done()) != 0);
+        goto end;
+    }
+
+    /*-
+     * There was also a possible infinite loop when the number of
+     * elements was 1<<31, as |int i| was set to that, which is a
+     * negative number. However, it requires minimum input values:
+     *
+     * CRYPTO_secure_malloc_init((size_t)1<<34, 1<<4);
+     *
+     * Which really only works on 64-bit systems, since it took 16 GB
+     * secure memory arena to trigger the problem. It naturally takes
+     * corresponding amount of available virtual and physical memory
+     * for test to be feasible/representative. Since we can't assume
+     * that every system is equipped with that much memory, the test
+     * remains disabled. If the reader of this comment really wants
+     * to make sure that infinite loop is fixed, they can enable the
+     * code below.
+     */
+
+    /* this can complete - it was not really secure */
+    testresult = 1;
+end:
+    CRYPTO_secure_free(p, "secmemtest.c", 123);
+    CRYPTO_free(q, "secmemtest.c", 124);
+    CRYPTO_secure_free(r, "secmemtest.c", 125);
+    CRYPTO_secure_free(s, "secmemtest.c", 126);
+    return testresult;
+}
+
+private int test_sec_mem_clear(void)
+{
+    const int size = 64;
+    unsigned char *p = nullptr;
+    int i, res = 0;
+
+    if (!test_true("secmemtest.c", 142, "CRYPTO_secure_malloc_init(4096, 32)", (CRYPTO_secure_malloc_init(4096, 32)) != 0)
+        || !test_ptr("secmemtest.c", 143, "p = OPENSSL_secure_malloc(size)", p = (unsigned char*)CRYPTO_secure_malloc(size, "secmemtest.c", 143)))
+        goto err;
+
+    for (i = 0; i < size; i++)
+        if (!test_uchar_eq("secmemtest.c", 147, "p[i]", "0", p[i], 0))
+            goto err;
+
+    for (i = 0; i < size; i++)
+        p[i] = (unsigned char)(i + ' ' + 1);
+
+    CRYPTO_secure_free(p, "secmemtest.c", 153);
+
+    /*
+     * A deliberate use after free here to verify that the memory has been
+     * cleared properly.  Since secure free doesn't return the memory to
+     * libc's memory pool, it technically isn't freed.  However, the header
+     * bytes have to be skipped and these consist of two pointers in the
+     * current implementation.
+     */
+    for (i = sizeof(void *) * 2; i < size; i++)
+        if (!test_uchar_eq("secmemtest.c", 163, "p[i]", "0", p[i], 0))
+            return 0;
+
+    res = 1;
+    p = nullptr;
+err:
+    CRYPTO_secure_free(p, "secmemtest.c", 169);
+    CRYPTO_secure_malloc_done();
+    return res;
+}
+
+int secmemtest_setup_tests(void)
+{
+    add_test("test_sec_mem", test_sec_mem);
+    add_test("test_sec_mem_clear", test_sec_mem_clear);
+    return 1;
+}

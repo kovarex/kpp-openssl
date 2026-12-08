@@ -1,0 +1,491 @@
+// OpenSSL's own tests, its test programs (upstream's test/*.c) converted with the library into converted/ (README.md,
+// "Tests"), as kpp tests: Programs.kpp's suites, one for each run of a program, with a test for each test that the
+// program's setup_tests registers (ADD_TEST, and ADD_ALL_TESTS, whose test runs each of its cases), in the order it
+// registers them. A test fails when the C program's verdict on it is "not ok".
+//
+// A run's tests run in a process of the run's own, as the C program's do: OpenSSL keeps state for its process (its
+// default library context's random generator, providers and configuration), which each C program starts without. The
+// run's first test here starts this test program again as `--openssl-serve RUN ROOT COMMANDS ANSWERS`, which does
+// what testutil's main.c does before its tests (global_init, setup_test_framework with the run's arguments, then
+// setup_tests), then runs each test it is sent as the C program does with `-test NUMBER`; after the run's last test it
+// ends as main.c does (cleanup_tests, opt_check_usage, pulldown_test_framework) and exits with what that gives, which
+// fails that last test when it is not 0. A run's process that ends while a test runs (a crash, a failed assertion)
+// fails the test, and the run's next test starts the run again. What OpenSSL's tests print, their TAP lines and
+// their diagnostics, is shown when a test fails, or all of it as it is printed with the runner's argument
+// --openssl-output (`kpp --test -- --openssl-output`).
+//
+// The programs run as C's `make test` runs them (test/run_tests.pl, util/wrap.pl): each process of the tests makes a
+// scratch tree in the temporary directory as C's build tree is, ROOT/openssl-3.5.10 (a link to
+// upstream/openssl-3.5.10, which a run's arguments name as ../../../openssl-3.5.10/...) and ROOT/build, and a run
+// runs in its directory there, ROOT/build/test-runs/RECIPE, with the environment C's harness gives it (OPENSSL_CONF,
+// OPENSSL_CONF_INCLUDE, OPENSSL_MODULES, OPENSSL_ENGINES, CTLOG_FILE and OPENSSL_RUNNING_UNIT_TESTS).
+//
+// `--openssl-program RUN` runs one of Programs.kpp's runs as its C program runs: all its tests, printing what the C
+// program prints, its exit code the C program's (tests/harness/run.sh compares the two).
+
+extern "C" import "unistd.h";
+extern "C" import "stdlib.h";
+extern "C" import "sys/wait.h";
+
+// A run of one of OpenSSL's test programs: its name in Programs.kpp (its suite's), the program's name (its argv[0]),
+// the directory it runs in below the build tree (C's test-runs/RECIPE), its arguments, the count of tests its program
+// registers, and the program's own functions. Each program's are renamed with its file's name
+// (convert/tests/private-names.txt); a program that defines none of one has testutil's: testutil_init.c's
+// global_init, test_options.c's test_get_options, test_cleanup.c's cleanup_tests.
+struct OpenSSLTestProgram
+{
+  const char* run;
+  const char* name;
+  const char* directory;
+  std::Vector<const char*> arguments;
+  int tests;
+  int (*globalInit)();
+  const OPTIONS* (*options)();
+  int (*setup)();
+  void (*cleanup)();
+};
+
+// This process's scratch tree (ROOT).
+private std::String scratchRoot;
+// Whether OpenSSL's output goes to this process's stdout and stderr as it is printed (--openssl-output).
+private bool outputShown = false;
+
+private const OpenSSLTestProgram* findRun(const std::Vector<OpenSSLTestProgram>& runs, const std::String& run)
+{
+  for (const OpenSSLTestProgram& p : runs)
+    if (run == p.run)
+      return &p;
+  return nullptr;
+}
+
+// The port's directory: the one that holds tests/, this file's. (A release build names this file from the port's
+// directory, `tests/OpenSSLTests.kpp`, where kpp --test runs the tests: the working directory makes it whole.)
+private std::String portDirectory(std::CallerLocation here = caller)
+{
+  return std::filesystem::absolute(std::filesystem::path(here.file_name())).parent_path().parent_path().string();
+}
+
+// A setup that cannot go on (testsSetup's, outside any test): what is wrong, and the runner's exit.
+private void setupFailed(const std::String& text)
+{
+  fprintf(stderr, "OpenSSL's tests: %s\n", text.c_str());
+  exit(2);
+}
+
+// The scratch tree, as C's tests have their source and build trees side by side, and the environment C's harness gives
+// the programs (test/run_tests.pl's, util/wrap.pl's OPENSSL_RUNNING_UNIT_TESTS), which the runs' processes inherit.
+private void makeScratchTree()
+{
+  std::String upstream = portDirectory() + "/upstream/openssl-3.5.10";
+  if (!std::filesystem::is_directory(upstream))
+    setupFailed(upstream + " is no directory: OpenSSL's tests read upstream's files");
+  const char* temporary = getenv("TMPDIR");
+  std::String pattern = std::String(temporary != nullptr && temporary[0] != 0 ? temporary : "/tmp") + "/kpp-openssl-tests-XXXXXX";
+  if (mkdtemp(pattern.data()) == nullptr)
+    setupFailed("no scratch directory " + pattern + " for OpenSSL's tests");
+  scratchRoot = pattern;
+  std::filesystem::create_directory_symlink(upstream, scratchRoot + "/openssl-3.5.10");
+  std::filesystem::create_directories(scratchRoot + "/build/test");
+  setenv("OPENSSL_CONF", (upstream + "/apps/openssl.cnf").c_str(), 1);
+  setenv("OPENSSL_CONF_INCLUDE", (scratchRoot + "/build/test").c_str(), 1);
+  setenv("OPENSSL_MODULES", (scratchRoot + "/build/providers").c_str(), 1);
+  setenv("OPENSSL_ENGINES", (scratchRoot + "/build/engines").c_str(), 1);
+  setenv("CTLOG_FILE", (upstream + "/test/ct/log_list.cnf").c_str(), 1);
+  setenv("OPENSSL_RUNNING_UNIT_TESTS", "yes", 1);
+}
+
+private void removeScratchTree()
+{
+  if (scratchRoot.empty())
+    return;
+  std::filesystem::remove_all(scratchRoot);
+  scratchRoot = "";
+}
+
+// A run's directory below the build tree, made if it is not there yet; the process works there from then on.
+private void enterRunDirectory(const OpenSSLTestProgram& program)
+{
+  std::String full = scratchRoot + "/build/" + program.directory;
+  std::filesystem::create_directories(full);
+  std::filesystem::current_path(full);
+}
+
+// The argv of a run, which the program's options keep while it runs (opt.c keeps the pointer): its program's name, then
+// its arguments.
+private std::Vector<char*> runArguments;
+private char** runArgv(const OpenSSLTestProgram& program)
+{
+  runArguments.clear();
+  runArguments.push_back(strdup(program.name));
+  for (const char* argument : program.arguments)
+    runArguments.push_back(strdup(argument));
+  runArguments.push_back(nullptr);
+  return runArguments.data();
+}
+
+// All of a text through a pipe.
+private bool writeText(int file, const std::String& text)
+{
+  const char* at = text.data();
+  size_t left = text.size();
+  while (left > 0)
+  {
+    i64 written = write(file, at, left);
+    if (written <= 0)
+      return false;
+    at += written;
+    left -= size_t(written);
+  }
+  return true;
+}
+
+// A line from a pipe, without its '\n': false when the pipe ends first.
+private bool readLine(int file, std::String& line)
+{
+  line = "";
+  for (char c = 0;;)
+  {
+    if (read(file, &c, 1) != 1)
+      return false;
+    if (c == '\n')
+      return true;
+    line.push_back(c);
+  }
+}
+
+// ---- A run's own process (--openssl-serve)
+
+// The run's setup, then each test that comes through `commands` (`NUMBER NAME`), each answered through `answers`
+// (`ok`, `not ok`, or `name REGISTERED` where the program's test of that number has another name); when the tests'
+// pipe ends, the end of the run and its exit code. Its first answer is the setup's, `setup N`, N setup_tests' result
+// (-1 where global_init or setup_test_framework failed), after which a run whose setup failed exits.
+private void serveRun(const std::String& run, int commands, int answers)
+{
+  std::Vector<OpenSSLTestProgram> runs = openSSLTestPrograms();
+  const OpenSSLTestProgram* program = findRun(runs, run);
+  if (program == nullptr)
+    setupFailed(run + " is no run of Programs.kpp's");
+  test_get_options_of_program = program->options;
+  enterRunDirectory(*program);
+  char** argv = runArgv(*program);
+  int setup = -1;
+  int result = EXIT_FAILURE;
+  if (!program->globalInit())
+    test_printf_stderr("Global init failed - aborting\n");
+  else if (setup_test_framework(int(program->arguments.size()) + 1, argv))
+  {
+    setup = program->setup();
+    if (setup == 0)
+      opt_help(program->options());
+    if (setup <= 0)
+      result = pulldown_test_framework(result);
+  }
+  else
+    result = pulldown_test_framework(result);
+  test_flush_stdout();
+  test_flush_stderr();
+  fflush(nullptr);
+  writeText(answers, "setup " + std::toString(setup) + "\n");
+  if (setup <= 0)
+  {
+    test_close_streams();
+    exit(result);
+  }
+  std::String line;
+  while (readLine(commands, line))
+  {
+    size_t space = line.find(' ');
+    int number = atoi(line.substr(0, space).c_str());
+    std::String name = space == std::String::npos ? std::String() : line.substr(space + 1);
+    const char* registered = test_registered_name(number);
+    if (registered == nullptr || name != registered)
+    {
+      writeText(answers, std::String("name ") + (registered != nullptr ? registered : "none") + "\n");
+      continue;
+    }
+    bool passed = run_single_test(argv[0], number) == EXIT_SUCCESS;
+    test_flush_stdout();
+    test_flush_stderr();
+    fflush(nullptr);
+    writeText(answers, passed ? "ok\n" : "not ok\n");
+  }
+  program->cleanup();
+  opt_check_usage();
+  result = pulldown_test_framework(EXIT_SUCCESS);
+  test_close_streams();
+  fflush(nullptr);
+  exit(result);
+}
+
+// ---- The tests' side
+
+// The process of the run whose tests run now, if any: the run, the process, the pipe of the tests it is sent, the
+// pipe of its answers, and the count of its program's tests.
+struct OpenSSLRunProcess
+{
+  std::String run;
+  int process = 0;
+  int commands = -1;
+  int answers = -1;
+  int tests = 0;
+};
+private OpenSSLRunProcess current;
+// Where the runs' processes print, unless the output is shown: a file of this process's, each test's output read from
+// where it began.
+private FILE* captureFile = nullptr;
+
+private i64 captureOffset() { return captureFile == nullptr ? 0 : lseek(fileno(captureFile), 0, SEEK_CUR); }
+
+private std::String capturedSince(i64 offset)
+{
+  std::String text;
+  if (captureFile == nullptr)
+    return text;
+  int file = fileno(captureFile);
+  i64 end = lseek(file, 0, SEEK_CUR);
+  char buffer[4096];
+  for (i64 at = offset; at < end;)
+  {
+    i64 n = pread(file, buffer, end - at < i64(sizeof(buffer)) ? size_t(end - at) : sizeof(buffer), at);
+    if (n <= 0)
+      break;
+    text.append(buffer, size_t(n));
+    at += n;
+  }
+  if (!text.empty())
+    text.insert(0, "\n");
+  return text;
+}
+
+// This test program's own file, which each run's process is started from (FreeBSD's sysctl, as its sys/sysctl.h
+// declares it).
+extern "C" int sysctl(const int* name, u32 count, void* value, size_t* size, const void* newValue, size_t newSize);
+private std::String ownExecutable()
+{
+  char path[4096] = {};
+  if constexpr (config::platform == Platform::FreeBSD)
+  {
+    int name[4] = {1, 14, 12, -1}; // CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, this process
+    size_t size = sizeof(path);
+    return sysctl(name, 4, path, &size, nullptr, 0) == 0 ? std::String(path) : std::String();
+  }
+  else
+  {
+    i64 length = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    return length > 0 ? std::String(path, size_t(length)) : std::String();
+  }
+}
+
+// A wait status in words.
+private std::String statusText(int status)
+{
+  if ((status & 0x7f) == 0)
+    return "exit code " + std::toString((status >> 8) & 0xff);
+  return "signal " + std::toString(status & 0x7f);
+}
+
+// Ends the run's process: the tests' pipe closed, it ends the run as main.c does and exits. Its wait status.
+private int endRunProcess()
+{
+  if (current.process <= 0)
+    return 0;
+  close(current.commands);
+  int status = 0;
+  waitpid(current.process, &status, 0);
+  close(current.answers);
+  current = OpenSSLRunProcess();
+  return status;
+}
+
+// Starts a run's process, which does the run's setup: setup_tests' result, -1 where the process could not start or
+// global_init or setup_test_framework failed; what the process printed goes to output.
+private int startRunProcess(const OpenSSLTestProgram& program, std::String& output)
+{
+  std::String executable = ownExecutable();
+  int commands[2] = {-1, -1};
+  int answers[2] = {-1, -1};
+  if (executable.empty() || pipe(commands) != 0 || pipe(answers) != 0)
+  {
+    output = "\nno process for the run: its executable or its pipes could not be had";
+    return -1;
+  }
+  std::Vector<std::String> words;
+  words.push_back(executable);
+  words.push_back(std::String("--openssl-serve"));
+  words.push_back(std::String(program.run));
+  words.push_back(scratchRoot);
+  words.push_back(std::toString(commands[0]));
+  words.push_back(std::toString(answers[1]));
+  std::Vector<char*> argv;
+  for (std::String& word : words)
+    argv.push_back(word.data());
+  argv.push_back(nullptr);
+  signal(13, (SignalHandler)1); // SIGPIPE, SIG_IGN: a run's process that ended says so by its pipe's end
+  if (captureFile != nullptr)
+  {
+    // (no run's process is left that writes there)
+    ftruncate(fileno(captureFile), 0);
+    lseek(fileno(captureFile), 0, SEEK_SET);
+  }
+  fflush(nullptr);
+  int process = fork();
+  if (process == 0)
+  {
+    if (captureFile != nullptr)
+    {
+      dup2(fileno(captureFile), 1);
+      dup2(fileno(captureFile), 2);
+    }
+    // (every other descriptor: the runner's own pipes, and this process's ends of the run's)
+    for (int file = 3; file < 1024; ++file)
+      if (file != commands[0] && file != answers[1])
+        close(file);
+    execv(executable.c_str(), argv.data());
+    _exit(127);
+  }
+  close(commands[0]);
+  close(answers[1]);
+  if (process < 0)
+  {
+    close(commands[1]);
+    close(answers[0]);
+    output = "\nno process for the run: fork failed";
+    return -1;
+  }
+  current.run = program.run;
+  current.process = process;
+  current.commands = commands[1];
+  current.answers = answers[0];
+  current.tests = program.tests;
+  std::String line;
+  bool answered = readLine(current.answers, line);
+  int setup = answered && line.starts_with("setup ") ? atoi(line.c_str() + 6) : -1;
+  if (setup <= 0)
+  {
+    int status = endRunProcess();
+    output = capturedSince(0) + "\n(the run's process: " + statusText(status) + ")";
+    return setup;
+  }
+  output = capturedSince(0);
+  return setup;
+}
+
+// Runs the test that `run`'s program registers as its test `number` (from 1), `name`, in the run's process, as `PROGRAM
+// -test NUMBER` runs it in C.
+test void runOpenSSLTest(const char* run, int number, const char* name)
+{
+  if (current.process <= 0 || current.run != run)
+  {
+    endRunProcess(); // (another run's, whose last test did not run here: its end is no test's)
+    std::Vector<OpenSSLTestProgram> runs = openSSLTestPrograms();
+    const OpenSSLTestProgram* program = findRun(runs, run);
+    require(program != nullptr, run, " is no run of Programs.kpp's");
+    std::String output;
+    int setup = startRunProcess(*program, output);
+    require(setup > 0, run, ": its setup failed (setup_tests gave ", setup, ")", output);
+  }
+  i64 offset = captureOffset();
+  std::String line;
+  bool answered = writeText(current.commands, std::toString(number) + " " + name + "\n") && readLine(current.answers, line);
+  if (!answered)
+  {
+    int status = endRunProcess();
+    fail(run, "'s process ended in its test ", number, " (", statusText(status), ")", capturedSince(offset));
+  }
+  if (line.starts_with("name "))
+    fail(run, "'s test ", number, " is ", line.substr(5), ", where the C build's is ", name);
+  bool passed = line == "ok";
+  if (number == current.tests)
+  {
+    int status = endRunProcess();
+    std::String output = capturedSince(offset);
+    check(passed, output);
+    check(status == 0, run, "'s end (cleanup_tests, opt_check_usage, pulldown_test_framework) gave ", statusText(status), output);
+    return;
+  }
+  check(passed, capturedSince(offset));
+}
+
+// A run as its C program runs it, main.c's main: all its tests; its exit code.
+private int runAsC(const OpenSSLTestProgram& program)
+{
+  int result = EXIT_FAILURE;
+  test_get_options_of_program = program.options;
+  enterRunDirectory(program);
+  if (!program.globalInit())
+  {
+    test_printf_stderr("Global init failed - aborting\n");
+    return result;
+  }
+  char** argv = runArgv(program);
+  if (setup_test_framework(int(program.arguments.size()) + 1, argv))
+  {
+    int setup = program.setup();
+    if (setup > 0)
+    {
+      result = run_tests(argv[0]);
+      program.cleanup();
+      opt_check_usage();
+    }
+    else if (setup == 0)
+      opt_help(program.options());
+  }
+  return pulldown_test_framework(result);
+}
+
+void testsSetup(const std::Vector<std::String>& arguments)
+{
+  if (arguments.size() == 5 && arguments[0] == "--openssl-serve")
+  {
+    // (a run's own process: the tests' process made the scratch tree and the environment, which this one inherits)
+    test_open_streams();
+    scratchRoot = arguments[2];
+    serveRun(arguments[1], atoi(arguments[3].c_str()), atoi(arguments[4].c_str()));
+  }
+  makeScratchTree();
+  if (arguments.size() == 2 && arguments[0] == "--openssl-program")
+  {
+    std::Vector<OpenSSLTestProgram> runs = openSSLTestPrograms();
+    const OpenSSLTestProgram* program = findRun(runs, arguments[1]);
+    int result = EXIT_FAILURE;
+    test_open_streams();
+    if (program == nullptr)
+      fprintf(stderr, "%s is no run of Programs.kpp's\n", arguments[1].c_str());
+    else
+      result = runAsC(*program);
+    test_close_streams();
+    std::filesystem::current_path(scratchRoot);
+    removeScratchTree();
+    exit(result);
+  }
+  for (const std::String& argument : arguments)
+  {
+    if (argument == "--openssl-output")
+      outputShown = true;
+    else
+    {
+      fprintf(stderr, "unknown argument %s: OpenSSL's tests take --openssl-output, or --openssl-program RUN\n", argument.c_str());
+      removeScratchTree();
+      exit(2);
+    }
+  }
+  if (!outputShown)
+    captureFile = tmpfile();
+}
+
+void testsHelp()
+{
+  std::println("OpenSSL's tests (tests/OpenSSLTests.kpp):");
+  std::println("  --openssl-output         what OpenSSL's tests print, as they print it (else a failed test's alone)");
+  std::println("  --openssl-program RUN    one run of Programs.kpp as its C program runs: all its tests, its exit code");
+}
+
+void testsTeardown()
+{
+  int status = endRunProcess();
+  if (status != 0)
+    fprintf(stderr, "OpenSSL's tests: the last run's end gave %s\n", statusText(status).c_str());
+  if (captureFile != nullptr)
+    fclose(captureFile);
+  removeScratchTree();
+}

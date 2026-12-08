@@ -1,0 +1,120 @@
+/*
+ * Copyright 2018-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private typedef struct {
+    int proto;
+    int min_version;
+    int max_version;
+    int min_ok;
+    int max_ok;
+    int expected_min;
+    int expected_max;
+} version_test;
+
+private const auto PROTO_TLS = 0;
+private const auto PROTO_DTLS = 1;
+private const auto PROTO_QUIC = 2;
+
+/*
+ * If a version is valid for *any* protocol then setting the min/max protocol is
+ * expected to return success, even if that version is not valid for *this*
+ * protocol. However it only has an effect if it is valid for *this* protocol -
+ * otherwise it is ignored.
+ */
+private const version_test version_testdata[] = {
+    /* proto     min                     max                     ok    expected min        expected max */
+    { PROTO_TLS, 0, 0, 1, 1, 0, 0 },
+    { PROTO_TLS, 0x0300, 0x0304, 1, 1, 0x0300, 0x0304 },
+    { PROTO_TLS, 0x0301, 0x0304, 1, 1, 0x0301, 0x0304 },
+    { PROTO_TLS, 0x0301, 0x0303, 1, 1, 0x0301, 0x0303 },
+    { PROTO_TLS, 0x0303, 0x0303, 1, 1, 0x0303, 0x0303 },
+    { PROTO_TLS, 0x0303, 0x0302, 1, 1, 0x0303, 0x0302 },
+    { PROTO_TLS, 0x0300 - 1, 0x0304, 0, 1, 0, 0x0304 },
+    { PROTO_TLS, 0x0300, 0x0304 + 1, 1, 0, 0x0300, 0 },
+    { PROTO_TLS, 0xFEFF, 0xFEFD, 1, 1, 0, 0 },
+    { PROTO_TLS, 0x0000001, 0x0000001, 0, 0, 0, 0 },
+    { PROTO_TLS, 7, 42, 0, 0, 0, 0 },
+    { PROTO_DTLS, 0, 0, 1, 1, 0, 0 },
+    { PROTO_DTLS, 0xFEFF, 0xFEFD, 1, 1, 0xFEFF, 0xFEFD },
+    { PROTO_DTLS, 0xFEFD, 0xFEFD, 1, 1, 0xFEFD, 0xFEFD },
+    { PROTO_DTLS, 0xFEFF, 0xFEFF, 1, 1, 0xFEFF, 0xFEFF },
+    { PROTO_DTLS, 0xFEFD, 0xFEFF, 1, 1, 0xFEFD, 0xFEFF },
+    { PROTO_DTLS, 0xFEFF + 1, 0xFEFD, 0, 1, 0, 0xFEFD },
+    { PROTO_DTLS, 0xFEFF, 0xFEFD - 1, 1, 0, 0xFEFF, 0 },
+    { PROTO_DTLS, 0x0301, 0x0304, 1, 1, 0, 0 },
+    { PROTO_DTLS, 0x0000001, 0x0000001, 0, 0, 0, 0 },
+    /* These functions never have an effect when called on a QUIC object */
+    { PROTO_QUIC, 0, 0, 1, 1, 0, 0 },
+    { PROTO_QUIC, 0x0000001, 0x0000001, 0, 0, 0, 0 },
+    { PROTO_QUIC, 0x0000001, 0x0000001 + 1, 0, 0, 0, 0 },
+    { PROTO_QUIC, 0x0301, 0x0304, 1, 1, 0, 0 },
+    { PROTO_QUIC, 0xFEFF, 0xFEFD, 1, 1, 0, 0 },
+};
+
+private int test_set_min_max_version(int idx_tst)
+{
+    SSL_CTX *ctx = nullptr;
+    SSL *ssl = nullptr;
+    int testresult = 0;
+    version_test t = version_testdata[idx_tst];
+    const SSL_METHOD *meth = nullptr;
+
+    switch (t.proto) {
+    case PROTO_TLS:
+        meth = TLS_client_method();
+
+    case PROTO_DTLS:
+        meth = DTLS_client_method();
+
+    case PROTO_QUIC:
+        meth = OSSL_QUIC_client_method();
+    }
+
+    if (meth == nullptr)
+        return test_skip("ssl_ctx_test.c", 100, "Protocol not supported");
+
+    ctx = SSL_CTX_new(meth);
+    if (ctx == nullptr)
+        goto end;
+
+    ssl = SSL_new(ctx);
+    if (ssl == nullptr)
+        goto end;
+
+    if (!test_int_eq("ssl_ctx_test.c", 110, "SSL_CTX_set_min_proto_version(ctx, t.min_version)", "t.min_ok", SSL_CTX_ctrl(ctx, 123, t.min_version, nullptr), t.min_ok))
+        goto end;
+    if (!test_int_eq("ssl_ctx_test.c", 112, "SSL_CTX_set_max_proto_version(ctx, t.max_version)", "t.max_ok", SSL_CTX_ctrl(ctx, 124, t.max_version, nullptr), t.max_ok))
+        goto end;
+    if (!test_int_eq("ssl_ctx_test.c", 114, "SSL_CTX_get_min_proto_version(ctx)", "t.expected_min", SSL_CTX_ctrl(ctx, 130, 0, nullptr), t.expected_min))
+        goto end;
+    if (!test_int_eq("ssl_ctx_test.c", 116, "SSL_CTX_get_max_proto_version(ctx)", "t.expected_max", SSL_CTX_ctrl(ctx, 131, 0, nullptr), t.expected_max))
+        goto end;
+
+    if (!test_int_eq("ssl_ctx_test.c", 119, "SSL_set_min_proto_version(ssl, t.min_version)", "t.min_ok", SSL_ctrl(ssl, 123, t.min_version, nullptr), t.min_ok))
+        goto end;
+    if (!test_int_eq("ssl_ctx_test.c", 121, "SSL_set_max_proto_version(ssl, t.max_version)", "t.max_ok", SSL_ctrl(ssl, 124, t.max_version, nullptr), t.max_ok))
+        goto end;
+    if (!test_int_eq("ssl_ctx_test.c", 123, "SSL_get_min_proto_version(ssl)", "t.expected_min", SSL_ctrl(ssl, 130, 0, nullptr), t.expected_min))
+        goto end;
+    if (!test_int_eq("ssl_ctx_test.c", 125, "SSL_get_max_proto_version(ssl)", "t.expected_max", SSL_ctrl(ssl, 131, 0, nullptr), t.expected_max))
+        goto end;
+
+    testresult = 1;
+
+end:
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    return testresult;
+}
+
+int ssl_ctx_test_setup_tests(void)
+{
+    add_all_tests("test_set_min_max_version", test_set_min_max_version, sizeof(version_testdata) / sizeof(version_test), 1);
+    return 1;
+}

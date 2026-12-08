@@ -1,0 +1,199 @@
+/*
+ * Copyright 1995-2020 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private UI_METHOD *ui_method = nullptr;
+private const UI_METHOD *ui_base_method = nullptr;
+
+private int ui_open(UI *ui)
+{
+    int (*opener)(UI *ui) = UI_method_get_opener(ui_base_method);
+
+    if (opener != nullptr)
+        return opener(ui);
+    return 1;
+}
+
+private int ui_read(UI *ui, UI_STRING *uis)
+{
+    int (*reader)(UI *ui, UI_STRING *uis) = nullptr;
+
+    if (UI_get_input_flags(uis) & 0x02
+        && UI_get0_user_data(ui)) {
+        switch (UI_get_string_type(uis)) {
+        case UIT_PROMPT, UIT_VERIFY: {
+            const char *password = (const char*)((PW_CB_DATA *)UI_get0_user_data(ui))->password;
+
+            if (password != nullptr) {
+                UI_set_result(ui, uis, password);
+                return 1;
+            }
+        }
+        case UIT_NONE, UIT_BOOLEAN, UIT_INFO, UIT_ERROR:
+        }
+    }
+
+    reader = UI_method_get_reader(ui_base_method);
+    if (reader != nullptr)
+        return reader(ui, uis);
+    /* Default to the empty password if we've got nothing better */
+    UI_set_result(ui, uis, "");
+    return 1;
+}
+
+private int ui_write(UI *ui, UI_STRING *uis)
+{
+    int (*writer)(UI *ui, UI_STRING *uis) = nullptr;
+
+    if (UI_get_input_flags(uis) & 0x02
+        && UI_get0_user_data(ui)) {
+        switch (UI_get_string_type(uis)) {
+        case UIT_PROMPT, UIT_VERIFY: {
+            const char *password = (const char*)((PW_CB_DATA *)UI_get0_user_data(ui))->password;
+
+            if (password != nullptr)
+                return 1;
+        }
+        case UIT_NONE, UIT_BOOLEAN, UIT_INFO, UIT_ERROR:
+        }
+    }
+
+    writer = UI_method_get_writer(ui_base_method);
+    if (writer != nullptr)
+        return writer(ui, uis);
+    return 1;
+}
+
+private int ui_close(UI *ui)
+{
+    int (*closer)(UI *ui) = UI_method_get_closer(ui_base_method);
+
+    if (closer != nullptr)
+        return closer(ui);
+    return 1;
+}
+
+/* object_name defaults to prompt_info from ui user data if present */
+private char *ui_prompt_construct(UI *ui, const char *phrase_desc,
+    const char *object_name)
+{
+    PW_CB_DATA *cb_data = (PW_CB_DATA *)UI_get0_user_data(ui);
+
+    if (phrase_desc == nullptr)
+        phrase_desc = "pass phrase";
+    if (object_name == nullptr && cb_data != nullptr)
+        object_name = cb_data->prompt_info;
+    return UI_construct_prompt(nullptr, phrase_desc, object_name);
+}
+
+extern "C" int set_base_ui_method(const UI_METHOD *ui_meth)
+{
+    if (ui_meth == nullptr)
+        ui_meth = UI_null();
+    ui_base_method = ui_meth;
+    return 1;
+}
+
+extern "C" int setup_ui_method(void)
+{
+    ui_base_method = UI_null();
+    ui_base_method = UI_OpenSSL();
+    ui_method = UI_create_method("OpenSSL application user interface");
+    return ui_method != nullptr
+        && 0 == UI_method_set_opener(ui_method, ui_open)
+        && 0 == UI_method_set_reader(ui_method, ui_read)
+        && 0 == UI_method_set_writer(ui_method, ui_write)
+        && 0 == UI_method_set_closer(ui_method, ui_close)
+        && 0 == UI_method_set_prompt_constructor(ui_method, ui_prompt_construct);
+}
+
+extern "C" void destroy_ui_method(void)
+{
+    if (ui_method != nullptr) {
+        UI_destroy_method(ui_method);
+        ui_method = nullptr;
+    }
+}
+
+extern "C" const UI_METHOD *get_ui_method(void)
+{
+    return ui_method;
+}
+
+private void *ui_malloc(int sz, const char *what)
+{
+    void *vp = CRYPTO_malloc(sz, "apps_ui.c", 147);
+
+    if (vp == nullptr) {
+        BIO_printf(bio_err, "Could not allocate %d bytes for %s\n", sz, what);
+        ERR_print_errors(bio_err);
+        exit(1);
+    }
+    return vp;
+}
+
+extern "C" int password_callback(char *buf, int bufsiz, int verify, PW_CB_DATA *cb_data)
+{
+    int res = 0;
+    UI *ui;
+    int ok = 0;
+    char *buff = nullptr;
+    int ui_flags = 0;
+    const char *prompt_info = nullptr;
+    char *prompt;
+
+    if ((ui = UI_new_method(ui_method)) == nullptr)
+        return 0;
+
+    if (cb_data != nullptr && cb_data->prompt_info != nullptr)
+        prompt_info = cb_data->prompt_info;
+    prompt = UI_construct_prompt(ui, "pass phrase", prompt_info);
+    if (prompt == nullptr) {
+        BIO_printf(bio_err, "Out of memory\n");
+        UI_free(ui);
+        return 0;
+    }
+
+    ui_flags |= 0x02;
+    UI_ctrl(ui, 1, 1, nullptr, nullptr);
+
+    /* We know that there is no previous user data to return to us */
+    (void)UI_add_user_data(ui, cb_data);
+
+    ok = UI_add_input_string(ui, prompt, ui_flags, buf,
+        4, bufsiz - 1);
+
+    if (ok >= 0 && verify) {
+        buff = (char*)ui_malloc(bufsiz, "password buffer");
+        ok = UI_add_verify_string(ui, prompt, ui_flags, buff,
+            4, bufsiz - 1, buf);
+    }
+    if (ok >= 0)
+        do {
+            ok = UI_process(ui);
+        } while (ok < 0 && UI_ctrl(ui, 2, 0, nullptr, nullptr));
+
+    CRYPTO_clear_free(buff, (unsigned int)bufsiz, "apps_ui.c", 198);
+
+    if (ok >= 0)
+        res = strlen(buf);
+    if (ok == -1) {
+        BIO_printf(bio_err, "User interface error\n");
+        ERR_print_errors(bio_err);
+        OPENSSL_cleanse(buf, (unsigned int)bufsiz);
+        res = 0;
+    }
+    if (ok == -2) {
+        BIO_printf(bio_err, "aborted!\n");
+        OPENSSL_cleanse(buf, (unsigned int)bufsiz);
+        res = 0;
+    }
+    UI_free(ui);
+    CRYPTO_free(prompt, "apps_ui.c", 214);
+    return res;
+}

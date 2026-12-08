@@ -1,0 +1,147 @@
+/*
+ * Copyright 2017-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+extern "C" int test_start_file(STANZA *s, const char *testfile)
+{
+    test_info("stanza.c", 21, "Reading %s", testfile);
+    set_test_title(testfile);
+    memset(s, 0, sizeof(*s));
+    if (!test_ptr("stanza.c", 24, "s->fp = BIO_new_file(testfile, \"r\")", s->fp = BIO_new_file(testfile, "r")))
+        return 0;
+    s->test_file = testfile;
+    return 1;
+}
+
+extern "C" int test_end_file(STANZA *s)
+{
+    test_info("stanza.c", 32, "Completed %d tests with %d errors and %d skipped", s->numtests, s->errors, s->numskip);
+    BIO_free(s->fp);
+    return 1;
+}
+
+/*
+ * Read a PEM block.  Return 1 if okay, 0 on error.
+ */
+private int read_key(STANZA *s)
+{
+    char tmpbuf[128];
+
+    if (s->key == nullptr) {
+        if (!test_ptr("stanza.c", 46, "s->key = BIO_new(BIO_s_mem())", s->key = BIO_new(BIO_s_mem())))
+            return 0;
+    } else if (!test_int_gt("stanza.c", 48, "BIO_reset(s->key)", "0", (int)BIO_ctrl(s->key, 1, 0, nullptr), 0)) {
+        return 0;
+    }
+
+    /* Read to PEM end line and place content in memory BIO */
+    while (BIO_gets(s->fp, tmpbuf, sizeof(tmpbuf))) {
+        s->curr++;
+        if (!test_int_gt("stanza.c", 55, "BIO_puts(s->key, tmpbuf)", "0", BIO_puts(s->key, tmpbuf), 0))
+            return 0;
+        if ((strncmp(tmpbuf, "-----END" "", sizeof("-----END") - 1) == 0))
+            return 1;
+    }
+    test_error("stanza.c", 60, "Can't find key end");
+    return 0;
+}
+
+/*
+ * Delete leading and trailing spaces from a string
+ */
+private char *strip_spaces(char *p)
+{
+    char *q;
+
+    /* Skip over leading spaces */
+    while (*p && isspace((unsigned char)*p))
+        p++;
+    if (*p == '\0')
+        return nullptr;
+
+    for (q = p + strlen(p) - 1; q != p && isspace((unsigned char)*q);)
+        *q-- = '\0';
+    return *p ? p : nullptr;
+}
+
+/*
+ * Read next test stanza; return 1 if found, 0 on EOF or error.
+ */
+extern "C" int test_readstanza(STANZA *s)
+{
+    PAIR *pp = s->pairs;
+    char *p, *equals, *key;
+    const char *value;
+    static char buff[131072];
+
+    for (s->numpairs = 0; BIO_gets(s->fp, buff, sizeof(buff));) {
+        s->curr++;
+        if (!test_ptr("stanza.c", 94, "p = strchr(buff, '\\n')", p = strchr(buff, '\n'))) {
+            test_info("stanza.c", 95, "Line %d too long", s->curr);
+            return 0;
+        }
+        *p = '\0';
+
+        /* Blank line marks end of tests. */
+        if (buff[0] == '\0')
+            break;
+
+        /* Lines starting with a pound sign are ignored. */
+        if (buff[0] == '#')
+            continue;
+
+        /* Parse into key=value */
+        if (!test_ptr("stanza.c", 109, "equals = strchr(buff, '=')", equals = strchr(buff, '='))) {
+            test_info("stanza.c", 110, "Missing = at line %d\n", s->curr);
+            return 0;
+        }
+        *equals++ = '\0';
+        if (!test_ptr("stanza.c", 114, "key = strip_spaces(buff)", key = strip_spaces(buff))) {
+            test_info("stanza.c", 115, "Empty field at line %d\n", s->curr);
+            return 0;
+        }
+        if ((value = strip_spaces(equals)) == nullptr)
+            value = "";
+
+        if (strcmp(key, "Title") == 0) {
+            test_info("stanza.c", 122, "Starting \"%s\" tests at line %d", value, s->curr);
+            continue;
+        }
+
+        if (s->numpairs == 0)
+            s->start = s->curr;
+
+        if (strcmp(key, "PrivateKey") == 0
+            || strcmp(key, "PublicKey") == 0
+            || strcmp(key, "ParamKey") == 0) {
+            if (!read_key(s))
+                return 0;
+        }
+
+        if (!test_int_lt("stanza.c", 136, "s->numpairs++", "TESTMAXPAIRS", s->numpairs++, 150)
+            || !test_ptr("stanza.c", 137, "pp->key = OPENSSL_strdup(key)", pp->key = CRYPTO_strdup(key, "stanza.c", 137))
+            || !test_ptr("stanza.c", 138, "pp->value = OPENSSL_strdup(value)", pp->value = CRYPTO_strdup(value, "stanza.c", 138)))
+            return 0;
+        pp++;
+    }
+
+    /* If we read anything, return ok. */
+    return 1;
+}
+
+extern "C" void test_clearstanza(STANZA *s)
+{
+    PAIR *pp = s->pairs;
+    int i = s->numpairs;
+
+    for (; --i >= 0; pp++) {
+        CRYPTO_free(pp->key, "stanza.c", 153);
+        CRYPTO_free(pp->value, "stanza.c", 154);
+    }
+    s->numpairs = 0;
+}

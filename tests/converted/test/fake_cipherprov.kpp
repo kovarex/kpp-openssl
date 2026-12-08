@@ -1,0 +1,298 @@
+/*
+ * Copyright 2024-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Fake cipher provider implementation */
+
+// TODO(kpp) macro: #define FAKE_CIPHER_FETCH_PROPS "provider=fake-cipher"
+
+/*
+ * Copyright 2024-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * https://www.openssl.org/source/license.html
+ * or in the file LICENSE in the source distribution.
+ */
+
+private const auto MAX_KEYNAME = 32;
+private const auto FAKE_KEY_LEN = 16;
+
+private typedef struct prov_cipher_fake_ctx_st {
+    char key_name[MAX_KEYNAME];
+    unsigned char key[FAKE_KEY_LEN];
+} PROV_CIPHER_FAKE_CTX;
+
+private int ctx_from_key_params(PROV_CIPHER_FAKE_CTX *pctx, const OSSL_PARAM *params)
+{
+    const OSSL_PARAM *p;
+    char key_name[MAX_KEYNAME];
+    char *pval = key_name;
+
+    memset(key_name, 0, MAX_KEYNAME);
+
+    p = OSSL_PARAM_locate_const(params, "key_name");
+    if (p != nullptr) {
+        if (!OSSL_PARAM_get_utf8_string(p, &pval, sizeof(key_name))) {
+            (ERR_new(),                                                           ERR_set_debug("fake_cipherprov.c", 40, "ctx_from_key_params"),          ERR_set_error)((57), (104), nullptr);
+            return 0;
+        }
+
+        memcpy(pctx->key_name, key_name, sizeof(key_name));
+    }
+
+    p = OSSL_PARAM_locate_const(params, "raw-bytes");
+    if (p != nullptr) {
+        size_t data_size = p->data_size;
+
+        if (data_size > FAKE_KEY_LEN)
+            data_size = FAKE_KEY_LEN;
+        memcpy(pctx->key, p->data, data_size);
+    }
+
+    return 1;
+}
+
+private void fake_skeymgmt_free(void *keydata) { CRYPTO_free(keydata, "fake_cipherprov.c", 61); }
+
+private void *fake_skeymgmt_import([[maybe_unused]] void *provctx, [[maybe_unused]] int selection, const OSSL_PARAM *p)
+{
+    PROV_CIPHER_FAKE_CTX *ctx = nullptr;
+
+    if (!test_ptr("fake_cipherprov.c", 68, "ctx = OPENSSL_zalloc(sizeof(PROV_CIPHER_FAKE_CTX))", ctx = (PROV_CIPHER_FAKE_CTX*)CRYPTO_zalloc(sizeof(PROV_CIPHER_FAKE_CTX), "fake_cipherprov.c", 68)))
+        return nullptr;
+
+    if (ctx_from_key_params(ctx, p) != 1) {
+        CRYPTO_free(ctx, "fake_cipherprov.c", 72);
+        return nullptr;
+    }
+
+    return ctx;
+}
+
+private int fake_skeymgmt_export(void *keydata, int selection,
+    OSSL_CALLBACK *param_callback, void *cbarg)
+{
+    OSSL_PARAM params[3];
+    PROV_CIPHER_FAKE_CTX *ctx = (PROV_CIPHER_FAKE_CTX *)keydata;
+    OSSL_PARAM *p = params;
+
+    if (selection & 0x01) {
+        *p = OSSL_PARAM_construct_utf8_string("key_name",
+            ctx->key_name,
+            strlen(ctx->key_name));
+        p++;
+    }
+
+    if (selection & 0x02) {
+        *p = OSSL_PARAM_construct_octet_string("raw-bytes",
+            ctx->key,
+            sizeof(ctx->key));
+        p++;
+    }
+    *p = OSSL_PARAM_construct_end();
+
+    return param_callback(params, cbarg);
+}
+
+private const OSSL_DISPATCH fake_skeymgmt_funcs[] = {
+    { 1, (void (*)(void))fake_skeymgmt_free },
+    { 2, (void (*)(void))fake_skeymgmt_import },
+    { 3, (void (*)(void))fake_skeymgmt_export },
+    { 0, nullptr }
+};
+
+private const OSSL_ALGORITHM fake_skeymgmt_algs[] = {
+    { "fake_cipher", "provider=fake-cipher", fake_skeymgmt_funcs, "Fake Cipher Key Management" },
+    { nullptr, nullptr, nullptr, nullptr }
+};
+
+private void *fake_newctx([[maybe_unused]] void *provctx) { return CRYPTO_zalloc(sizeof(PROV_CIPHER_FAKE_CTX), "fake_cipherprov.c", 119); }
+private void fake_freectx(void *vctx) { CRYPTO_free(vctx, "fake_cipherprov.c", 125); }
+
+private int fake_skey_init(PROV_CIPHER_FAKE_CTX *ctx, void *pkeyparam,
+    [[maybe_unused]] const unsigned char *iv, [[maybe_unused]] size_t ivlen,
+    [[maybe_unused]] const OSSL_PARAM *params)
+{
+    if (pkeyparam != nullptr)
+        memcpy(ctx, pkeyparam, sizeof(PROV_CIPHER_FAKE_CTX));
+
+    return 1;
+}
+
+private int fake_skey_einit(void *vctx, void *pkeyparam,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params)
+{
+    PROV_CIPHER_FAKE_CTX *ctx = (PROV_CIPHER_FAKE_CTX *)vctx;
+
+    if (fake_skey_init(ctx, pkeyparam, iv, ivlen, params) != 1)
+        return 0;
+
+    return 1;
+}
+
+private int fake_skey_dinit(void *vctx, void *pkeyparam,
+    const unsigned char *iv, size_t ivlen,
+    const OSSL_PARAM *params)
+{
+    PROV_CIPHER_FAKE_CTX *ctx = (PROV_CIPHER_FAKE_CTX *)vctx;
+
+    if (fake_skey_init(ctx, pkeyparam, iv, ivlen, params) != 1)
+        return 0;
+
+    return 1;
+}
+
+private int fake_cipher(void *vctx, unsigned char *out, size_t *outl,
+    size_t outsize, const unsigned char *in, size_t inl)
+{
+    PROV_CIPHER_FAKE_CTX *ctx = (PROV_CIPHER_FAKE_CTX *)vctx;
+    size_t i;
+
+    if (out == nullptr || outsize < inl)
+        return 0;
+    if (in != out)
+        memcpy(out, in, inl);
+    for (i = 0; i < inl; i++)
+        out[i] ^= ctx->key[i % FAKE_KEY_LEN];
+    *outl = inl;
+    return 1;
+}
+
+private int fake_final([[maybe_unused]] void *vctx, [[maybe_unused]] unsigned char *out, size_t *outl,
+    [[maybe_unused]] size_t outsize)
+{
+    *outl = 0;
+    return 1;
+}
+
+private int fake_get_params(OSSL_PARAM *params)
+{
+    /* FIXME copy of ossl_cipher_generic_get_params */
+    OSSL_PARAM *p;
+
+    p = OSSL_PARAM_locate(params, "keylen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, 1)) {
+        (ERR_new(),                                                           ERR_set_debug("fake_cipherprov.c", 197, "fake_get_params"),          ERR_set_error)((57), (104), nullptr);
+        return 0;
+    }
+    p = OSSL_PARAM_locate(params, "blocksize");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, 1)) {
+        (ERR_new(),                                                           ERR_set_debug("fake_cipherprov.c", 202, "fake_get_params"),          ERR_set_error)((57), (104), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+private const OSSL_PARAM fake_known_gettable_ctx_params[] = {
+    { (("keylen")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { (("blocksize")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *fake_gettable_ctx_params( [[maybe_unused]] void *cctx,
+     [[maybe_unused]] void *provctx) { return fake_known_gettable_ctx_params; }
+
+private int fake_get_ctx_params(void *vctx, OSSL_PARAM *params)
+{
+    OSSL_PARAM *p;
+
+    p = OSSL_PARAM_locate(params, "ivlen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, 0)) {
+        (ERR_new(),                                                           ERR_set_debug("fake_cipherprov.c", 228, "fake_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+        return 0;
+    }
+    p = OSSL_PARAM_locate(params, "keylen");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, sizeof((PROV_CIPHER_FAKE_CTX *)vctx)->key)) {
+        (ERR_new(),                                                           ERR_set_debug("fake_cipherprov.c", 233, "fake_get_ctx_params"),          ERR_set_error)((57), (104), nullptr);
+        return 0;
+    }
+    return 1;
+}
+
+private const OSSL_PARAM fake_known_settable_ctx_params[] = {
+    { (("key_name")), (4), ((nullptr)), (0), ((size_t)-1) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private const OSSL_PARAM *fake_settable_ctx_params( [[maybe_unused]] void *cctx,
+     [[maybe_unused]] void *provctx) { return fake_known_settable_ctx_params; }
+
+private const OSSL_DISPATCH ossl_fake_functions[] = {
+    { 1,
+        (void (*)(void))fake_newctx },
+    { 7, (void (*)(void))fake_freectx },
+    { 8, (void (*)(void))fake_newctx },
+    { 4, (void (*)(void))fake_cipher },
+    { 5, (void (*)(void))fake_final },
+    { 6, (void (*)(void))fake_cipher },
+    { 9, (void (*)(void))fake_get_params },
+    { 10, (void (*)(void))fake_get_ctx_params },
+    { 13,
+        (void (*)(void))fake_gettable_ctx_params },
+    { 14,
+        (void (*)(void))fake_settable_ctx_params },
+    { 19, (void (*)(void))fake_skey_einit },
+    { 20, (void (*)(void))fake_skey_dinit },
+    { 0, nullptr }
+};
+
+private const OSSL_ALGORITHM fake_cipher_algs[] = {
+    { "fake_cipher", "provider=fake-cipher", ossl_fake_functions },
+    { nullptr, nullptr, nullptr }
+};
+
+private const OSSL_ALGORITHM *fake_cipher_query([[maybe_unused]] void *provctx,
+    int operation_id,
+    int *no_cache)
+{
+    *no_cache = 0;
+    switch (operation_id) {
+    case 2:
+        return fake_cipher_algs;
+    case 15:
+        return fake_skeymgmt_algs;
+    }
+    return nullptr;
+}
+
+/* Functions we provide to the core */
+private const OSSL_DISPATCH fake_cipher_method[] = {
+    { 1024, (void (*)(void))OSSL_LIB_CTX_free },
+    { 1027, (void (*)(void))fake_cipher_query },
+    { 0, nullptr }
+};
+
+private int fake_cipher_provider_init([[maybe_unused]] const OSSL_CORE_HANDLE *handle,
+    [[maybe_unused]] const OSSL_DISPATCH *in,
+    const OSSL_DISPATCH **out, void **provctx)
+{
+    if (!test_ptr("fake_cipherprov.c", 300, "*provctx = OSSL_LIB_CTX_new()", *provctx = OSSL_LIB_CTX_new()))
+        return 0;
+    *out = fake_cipher_method;
+    return 1;
+}
+
+extern "C" OSSL_PROVIDER *fake_cipher_start(OSSL_LIB_CTX *libctx)
+{
+    OSSL_PROVIDER *p;
+
+    if (!test_true("fake_cipherprov.c", 310, "OSSL_PROVIDER_add_builtin(libctx, FAKE_PROV_NAME, fake_cipher_provider_init)", (OSSL_PROVIDER_add_builtin(libctx, "fake-cipher", fake_cipher_provider_init)) != 0)
+
+        || !test_ptr("fake_cipherprov.c", 312, "p = OSSL_PROVIDER_try_load(libctx, FAKE_PROV_NAME, 1)", p = OSSL_PROVIDER_try_load(libctx, "fake-cipher", 1)))
+        return nullptr;
+
+    return p;
+}
+
+extern "C" void fake_cipher_finish(OSSL_PROVIDER *p)
+{
+    OSSL_PROVIDER_unload(p);
+}

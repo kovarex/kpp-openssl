@@ -29,18 +29,19 @@ A release (`kpp publish`) holds build.kpp, `src/` (the converted kpp), `include/
 headers as `make install` installs them: upstream's 114 and the 28 its build generates, unchanged), this README,
 LICENSE and LICENSE-kpp. The repository also keeps:
 
-- `upstream/`: the files of upstream's release that the conversion reads (1,588 of them, and its LICENSE.txt and
-  README.md), unchanged, and `upstream.json`: the release's URL, its archive's SHA-256
+- `upstream/`: the files of upstream's release that the conversion reads (the library's 1,588 and the tests' 189, and
+  its LICENSE.txt and README.md), unchanged, and `upstream.json`: the release's URL, its archive's SHA-256
   (`809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03`, as `upstream()` in build.kpp gives it) and
   each file's SHA-256.
-- `convert/`: the recipe of the conversion (kpp's converter reads it: its `--overrides`), and `convert/generated/`,
-  the files OpenSSL's build generates before it compiles, which the conversion reads beside upstream's.
-- `tests/`: the library's tests (`kpp --test` here).
+- `convert/`: the recipe of the conversion (kpp's converter reads it: its `--overrides`), `convert/generated/`, the
+  files OpenSSL's build generates before it compiles, which the conversion reads beside upstream's, and
+  `convert/tests/`, the recipe of the tests' conversion.
+- `tests/`: the port's tests (`kpp --test` here, below), OpenSSL's own converted into `tests/converted/`.
 
 ## How src/ was made
 
 kpp's [tools/ports/convert.py](https://github.com/kovarex/kpp/blob/master/tools/ports/README.md) made it from
-`upstream/` and `convert/`, with kpp 0.2.2328 (the version build.kpp's `converter` names), run in kpp's repository:
+`upstream/` and `convert/`, with kpp 0.2.2346 (the version build.kpp's `converter` names), run in kpp's repository:
 
 ```
 python tools/ports/convert.py PORT --target linux
@@ -50,8 +51,9 @@ Its converter (its C rules: `kpp --convert --c-sources`) converted OpenSSL's lib
 build compiles them for Linux (x86-64), the 1,627 files `convert/sources.txt` lists (1,109 C files and their headers),
 into `src/`'s 1,665 files; then two passes, from builds for Linux: each literal `0` that is a pointer written
 `nullptr` (1,082 of them, in 159 files), and every name the unused checks report kept with `[[maybe_unused]]`
-(2,330). Last, the result builds for Linux, debug and release, with the unused checks on. `--check` with the same
-target makes it again and compares: this `src/` is what it gives.
+(2,328). Last, the result builds for Linux, debug and release, with the unused checks on. Then it converts OpenSSL's
+tests the same way into `tests/converted/` ([Tests](#tests)). `--check` with the same target makes both again and
+compares: this `src/` and `tests/converted/` are what it gives.
 
 ### The C build it mirrors
 
@@ -92,7 +94,7 @@ with `-DPEDANTIC -D__STDC_NO_ATOMICS__` added:
 - `system-macros-linux.txt`: OpenSSL's system headers on Linux as its C build finds them (kpp's
   programs/factorio/system-macros.py), and `import-differences-linux.txt`, the calls of functions kpp's C import
   declares otherwise than the build (it reads glibc with `_GNU_SOURCE`), each with what the converted code does.
-- `source-edits.txt`: 33 hand edits of upstream's C before the converter reads it, each with its reason. In short:
+- `source-edits.txt`: 34 hand edits of upstream's C before the converter reads it, each with its reason. In short:
   - where the C build's result depends on what a compile included before a header, which the converter, converting
     each header once, cannot follow (internal/constant_time.h's `BN_ULONG` functions, e_os2.h's `OSSL_SSIZE_MAX`,
     bio.h's `BIO_ADDRINFO`, thread_posix.c's late `_GNU_SOURCE`);
@@ -100,17 +102,62 @@ with `-DPEDANTIC -D__STDC_NO_ATOMICS__` added:
   - x86's 1-byte-aligned block type in aes_ige.c (the `memcpy` of every other architecture), glibc's GNU statement
     expression in `IN6_IS_ADDR_V4MAPPED` (its strict C definition), and the 128-bit integers that poly1305.c,
     curve25519.c, bn_div.c, bn_local.h and curve448 test for (taken as missing: their 64-bit code);
-  - `NON_EMPTY_TRANSLATION_UNIT`'s dummy pointer, internal/list.h's debug member, which kpp's always-compiled assert
-    would read, two names the program declares too (LPdir_unix.c's struct, cipher_sm4_xts.h's stream type), a cast of
-    a postfix expression written as C reads it (seed_local.h), and two asserts of `NULL` as `0`.
+  - `NON_EMPTY_TRANSLATION_UNIT`'s dummy pointer; internal/list.h's debug member and the red-black tree's links that
+    quic_strm_reas.c asserts, which a C build with `NDEBUG` (this one) neither keeps nor checks, and which kpp's
+    always-compiled assert would read; two names the program declares too (LPdir_unix.c's struct, cipher_sm4_xts.h's
+    stream type), a cast of a postfix expression written as C reads it (seed_local.h), and two asserts of `NULL` as
+    `0`.
 
 ## Tests
 
-- `kpp --test` here: tests/KnownAnswers.kpp, the interface as a program calls it, each result against a published check
-  value: SHA-1, SHA-256 and SHA-512 of "abc" (FIPS 180-2), HMAC-SHA-256 (RFC 4231's test case 2) and AES-128 (FIPS-197's
-  appendix C.1). They pass on Linux, debug and release.
-- OpenSSL's own tests, its test/*.c programs as kpp tests run by `kpp --test`, and a harness that checks the C build
-  and the port give the same results: in progress.
+`kpp --test` here runs:
+
+- `tests/KnownAnswers.kpp`: the interface as a program calls it, each result against a published check value: SHA-1,
+  SHA-256 and SHA-512 of "abc" (FIPS 180-2), HMAC-SHA-256 (RFC 4231's test case 2) and AES-128 (FIPS-197's appendix
+  C.1).
+- OpenSSL's own tests: its test programs (upstream's `test/*.c`) converted to kpp with testutil, its test framework,
+  each test that a program's `setup_tests` registers a kpp test (`ADD_TEST`'s, and `ADD_ALL_TESTS`', whose kpp test
+  runs all its cases), in a suite for each run of a program. So far the runs that C's `make test` makes without
+  arguments and without an environment of their recipe's: 141 runs of 140 programs, 774 tests.
+
+They pass on Linux, debug and release: 779 tests.
+
+### OpenSSL's tests
+
+- `convert/tests/`: the recipe of their conversion, which convert.py runs after the library's, with the library's
+  sources: `sources.txt`, its 183 files (the programs, testutil, `test/helpers/` and the headers they include, with
+  apps/lib's opt.c and apps_ui.c, which testutil uses); `private-names.txt`, the functions each program defines
+  (`setup_tests`, `cleanup_tests`, `global_init`, `test_get_options`), renamed with its file's name, so that the 140
+  programs are one kpp program; `written-out-macros.txt`, testutil's `TEST_` macros, which stringize their arguments;
+  `source-edits.txt`, 11 edits, each with its reason (testutil's driver.c gains the functions the kpp tests run one
+  program's tests with, GCC's format checks go, and a few lines that C never reads or reads otherwise); and
+  `undefined.txt`, `in-place-includes.txt` and `includes.txt`. The same passes follow: 494 literal `0`s written
+  `nullptr`, 222 names kept with `[[maybe_unused]]`; the tests build with `src/`, debug and release.
+- `tests/Programs.kpp`: the runs as C's `make test` makes them (from its log, `make test V=1`): each run's program, its
+  directory below the build tree and its arguments; then a suite for each run, a kpp test for each test of its
+  program, as the C build lists them (`PROGRAM -list`).
+- `tests/OpenSSLTests.kpp` runs them as C's harness does. Each run has a process of its own, as each C program does:
+  OpenSSL keeps its default library context, its random generator and its providers for a process. A run's first test
+  starts the test program again for the run, which sets up as testutil's main.c does, then runs each test it is sent
+  as `PROGRAM -test N` runs it, and ends the run as main.c does after the run's last test, whose result that end is
+  part of. A crash or a failed assertion fails the test it happens in, and the run's next test starts the run again.
+  The runs read upstream's files as C's tests read their source tree: from a scratch tree in the temporary directory,
+  made as C's build tree is (`openssl-3.5.10`, a link to `upstream/openssl-3.5.10`, beside `build/`), with the
+  environment C's harness gives them (test/run_tests.pl's `OPENSSL_CONF`, `CTLOG_FILE` and the rest).
+- What OpenSSL's tests print, their TAP lines and diagnostics, shows for a test that fails;
+  `kpp --test -- --openssl-output` prints all of it as it is printed. `kpp --test -- --openssl-program RUN` makes one
+  of Programs.kpp's runs as its C program does: all its tests, its output, its exit code.
+
+Where the runs differ from C's: `safe_math_test_no_builtin` is safe_math_test.c, which C builds a second time without
+the compiler's overflow builtins (`OPENSSL_NO_BUILTIN_OVERFLOW_CHECKING`, internal/safe_math.h's code without them);
+the conversion converts a file once, as the library uses it, so this run runs safe_math_test's code, with the builtins.
+
+Not yet here: the runs with arguments (most name upstream's data files in `test/`), those whose recipe sets the
+environment (`TEST_CERTS_DIR`, its own `OPENSSL_CONF`), the 9 whose C program fails (8 failures their recipes expect,
+and afalgtest, which needs Linux's AF_ALG sockets, which the C baseline's machine lacked), the 7 runs of programs with
+their own main (aborttest, asynctest, confdump, evp_pkey_ctx_new_from_name, versions), bioprinttest (which replaces
+testutil's output functions), the 95 recipes that run the `openssl` command; a harness that compares C's results and
+the port's; and plant.py's counts of planted bugs.
 
 ## Known gaps
 

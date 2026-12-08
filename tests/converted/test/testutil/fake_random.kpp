@@ -1,0 +1,207 @@
+/*
+ * Copyright 2021-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * https://www.openssl.org/source/license.html
+ * or in the file LICENSE in the source distribution.
+ */
+
+private typedef struct {
+    fake_random_generate_cb *cb;
+    int state;
+    const char *name;
+    EVP_RAND_CTX *ctx;
+} FAKE_RAND;
+
+private void *fake_rand_newctx([[maybe_unused]] void *provctx, [[maybe_unused]] void *parent,
+    [[maybe_unused]] const OSSL_DISPATCH *parent_dispatch)
+{
+    FAKE_RAND *r = (FAKE_RAND*)CRYPTO_zalloc(sizeof(*r), "fake_random.c", 38);
+
+    if (r != nullptr)
+        r->state = 0;
+    return r;
+}
+
+private void fake_rand_freectx(void *vrng) { CRYPTO_free(vrng, "fake_random.c", 47); }
+
+private int fake_rand_instantiate(void *vrng,  [[maybe_unused]] unsigned int strength,
+     [[maybe_unused]] int prediction_resistance,
+     [[maybe_unused]] const unsigned char *pstr,
+    [[maybe_unused]] size_t pstr_len,
+     [[maybe_unused]] const OSSL_PARAM *params)
+{
+    FAKE_RAND *frng = (FAKE_RAND *)vrng;
+
+    frng->state = 1;
+    return 1;
+}
+
+private int fake_rand_uninstantiate(void *vrng)
+{
+    FAKE_RAND *frng = (FAKE_RAND *)vrng;
+
+    frng->state = 0;
+    return 1;
+}
+
+private int fake_rand_generate(void *vrng, unsigned char *out, size_t outlen,
+    [[maybe_unused]] unsigned int strength, [[maybe_unused]] int prediction_resistance,
+    [[maybe_unused]] const unsigned char *adin, [[maybe_unused]] size_t adinlen)
+{
+    FAKE_RAND *frng = (FAKE_RAND *)vrng;
+    size_t l;
+    uint32_t r;
+
+    if (frng->cb != nullptr)
+        return (*frng->cb)(out, outlen, frng->name, frng->ctx);
+    while (outlen > 0) {
+        r = test_random();
+        l = outlen < sizeof(r) ? outlen : sizeof(r);
+
+        memcpy(out, &r, l);
+        out += l;
+        outlen -= l;
+    }
+    return 1;
+}
+
+private int fake_rand_enable_locking([[maybe_unused]] void *vrng) { return 1; }
+
+private int fake_rand_get_ctx_params( void *vrng, OSSL_PARAM *params)
+{
+    FAKE_RAND *frng = (FAKE_RAND *)vrng;
+    OSSL_PARAM *p;
+
+    p = OSSL_PARAM_locate(params, "state");
+    if (p != nullptr && !OSSL_PARAM_set_int(p, frng->state))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "strength");
+    if (p != nullptr && !OSSL_PARAM_set_int(p, 256))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "max_request");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, INT_MAX))
+        return 0;
+    return 1;
+}
+
+private const OSSL_PARAM *fake_rand_gettable_ctx_params( [[maybe_unused]] void *vrng,
+     [[maybe_unused]] void *provctx)
+{
+    static const OSSL_PARAM known_gettable_ctx_params[] = {
+        { (("state")), (1), ((nullptr)), (sizeof(int)), ((size_t)-1) },
+        { (("strength")), (2), ((nullptr)), (sizeof(unsigned int)), ((size_t)-1) },
+        { (("max_request")), (2), ((nullptr)), (sizeof(size_t)), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+    return known_gettable_ctx_params;
+}
+
+private const OSSL_DISPATCH fake_rand_functions[] = {
+    { 1, (void (*)(void))fake_rand_newctx },
+    { 2, (void (*)(void))fake_rand_freectx },
+    { 3, (void (*)(void))fake_rand_instantiate },
+    { 4, (void (*)(void))fake_rand_uninstantiate },
+    { 5, (void (*)(void))fake_rand_generate },
+    { 8, (void (*)(void))fake_rand_enable_locking },
+    { 12,
+        (void (*)(void))fake_rand_gettable_ctx_params },
+    { 15, (void (*)(void))fake_rand_get_ctx_params },
+    { 0, nullptr }
+};
+
+private const OSSL_ALGORITHM fake_rand_rand[] = {
+    { "FAKE", "provider=fake", fake_rand_functions },
+    { nullptr, nullptr, nullptr }
+};
+
+private const OSSL_ALGORITHM *fake_rand_query([[maybe_unused]] void *provctx,
+    int operation_id,
+    int *no_cache)
+{
+    *no_cache = 0;
+    switch (operation_id) {
+    case 5:
+        return fake_rand_rand;
+    }
+    return nullptr;
+}
+
+/* Functions we provide to the core */
+private const OSSL_DISPATCH fake_rand_method[] = {
+    { 1024, (void (*)(void))OSSL_LIB_CTX_free },
+    { 1027, (void (*)(void))fake_rand_query },
+    { 0, nullptr }
+};
+
+private int fake_rand_provider_init([[maybe_unused]] const OSSL_CORE_HANDLE *handle,
+    [[maybe_unused]] const OSSL_DISPATCH *in,
+    const OSSL_DISPATCH **out, void **provctx)
+{
+    if (!test_ptr("fake_random.c", 168, "*provctx = OSSL_LIB_CTX_new()", *provctx = OSSL_LIB_CTX_new()))
+        return 0;
+    *out = fake_rand_method;
+    return 1;
+}
+
+private int check_rng(EVP_RAND_CTX *rng, const char *name)
+{
+    FAKE_RAND *f;
+
+    if (!test_ptr("fake_random.c", 178, "rng", rng)) {
+        test_info("fake_random.c", 179, "random: %s", name);
+        return 0;
+    }
+    f = (FAKE_RAND*)rng->algctx;
+    f->name = name;
+    f->ctx = rng;
+    return 1;
+}
+
+extern "C" OSSL_PROVIDER *fake_rand_start(OSSL_LIB_CTX *libctx)
+{
+    OSSL_PROVIDER *p;
+
+    if (!test_true("fake_random.c", 192, "OSSL_PROVIDER_add_builtin(libctx, \"fake-rand\", fake_rand_provider_init)", (OSSL_PROVIDER_add_builtin(libctx, "fake-rand", fake_rand_provider_init)) != 0)
+
+        || !test_true("fake_random.c", 194, "RAND_set_DRBG_type(libctx, \"fake\", NULL, NULL, NULL)", (RAND_set_DRBG_type(libctx, "fake", nullptr, nullptr, nullptr)) != 0)
+        || !test_ptr("fake_random.c", 195, "p = OSSL_PROVIDER_try_load(libctx, \"fake-rand\", 1)", p = OSSL_PROVIDER_try_load(libctx, "fake-rand", 1)))
+        return nullptr;
+
+    /* Ensure that the fake rand is initialized. */
+    if (!test_true("fake_random.c", 199, "check_rng(RAND_get0_primary(libctx), \"primary\")", (check_rng(RAND_get0_primary(libctx), "primary")) != 0)
+        || !test_true("fake_random.c", 200, "check_rng(RAND_get0_private(libctx), \"private\")", (check_rng(RAND_get0_private(libctx), "private")) != 0)
+        || !test_true("fake_random.c", 201, "check_rng(RAND_get0_public(libctx), \"public\")", (check_rng(RAND_get0_public(libctx), "public")) != 0)) {
+        OSSL_PROVIDER_unload(p);
+        return nullptr;
+    }
+
+    return p;
+}
+
+extern "C" void fake_rand_finish(OSSL_PROVIDER *p)
+{
+    OSSL_PROVIDER_unload(p);
+}
+
+extern "C" void fake_rand_set_callback(EVP_RAND_CTX *rng,
+    int (*cb)(unsigned char *out, size_t outlen,
+        const char *name, EVP_RAND_CTX *ctx))
+{
+    if (rng != nullptr)
+        ((FAKE_RAND *)rng->algctx)->cb = cb;
+}
+
+extern "C" void fake_rand_set_public_private_callbacks(OSSL_LIB_CTX *libctx,
+    int (*cb)(unsigned char *out,
+        size_t outlen,
+        const char *name,
+        EVP_RAND_CTX *ctx))
+{
+    fake_rand_set_callback(RAND_get0_private(libctx), cb);
+    fake_rand_set_callback(RAND_get0_public(libctx), cb);
+}

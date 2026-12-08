@@ -1,0 +1,223 @@
+/*
+ * Copyright 2016-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* for SSL_READ_ETM() */
+
+private int debug = 0;
+
+private unsigned int clnt_psk_callback([[maybe_unused]] SSL *ssl, [[maybe_unused]] const char *hint,
+    char *ident, unsigned int max_ident_len,
+    unsigned char *psk,
+    unsigned int max_psk_len)
+{
+    BIO_snprintf(ident, max_ident_len, "psk");
+
+    if (max_psk_len > 20)
+        max_psk_len = 20;
+    memset(psk, 0x5a, max_psk_len);
+
+    return max_psk_len;
+}
+
+private unsigned int srvr_psk_callback([[maybe_unused]] SSL *ssl, [[maybe_unused]] const char *identity,
+    unsigned char *psk,
+    unsigned int max_psk_len)
+{
+    if (max_psk_len > 20)
+        max_psk_len = 20;
+    memset(psk, 0x5a, max_psk_len);
+    return max_psk_len;
+}
+
+private int mtu_test(SSL_CTX *ctx, const char *cs, int no_etm)
+{
+    SSL *srvr_ssl = nullptr, *clnt_ssl = nullptr;
+    BIO *sc_bio = nullptr;
+    int i;
+    size_t s;
+    size_t mtus[30];
+    unsigned char buf[600];
+    int rv = 0;
+    SSL_CONNECTION *clnt_sc;
+
+    memset(buf, 0x5a, sizeof(buf));
+
+    if (!test_true("dtls_mtu_test.c", 63, "create_ssl_objects(ctx, ctx, &srvr_ssl, &clnt_ssl, NULL, NULL)", (create_ssl_objects(ctx, ctx, &srvr_ssl, &clnt_ssl, nullptr, nullptr)) != 0)
+)
+        goto end;
+
+    if (no_etm)
+        SSL_set_options(srvr_ssl, ((uint64_t)1 << (uint64_t)19));
+
+    if (!test_true("dtls_mtu_test.c", 70, "SSL_set_cipher_list(srvr_ssl, cs)", (SSL_set_cipher_list(srvr_ssl, cs)) != 0)
+        || !test_true("dtls_mtu_test.c", 71, "SSL_set_cipher_list(clnt_ssl, cs)", (SSL_set_cipher_list(clnt_ssl, cs)) != 0)
+        || !test_ptr("dtls_mtu_test.c", 72, "sc_bio = SSL_get_rbio(srvr_ssl)", sc_bio = SSL_get_rbio(srvr_ssl))
+        || !test_true("dtls_mtu_test.c", 73, "create_ssl_connection(clnt_ssl, srvr_ssl, SSL_ERROR_NONE)", (create_ssl_connection(clnt_ssl, srvr_ssl, 0)) != 0)
+)
+        goto end;
+
+    if (debug)
+        test_info("dtls_mtu_test.c", 78, "Channel established");
+
+    /* For record MTU values between 500 and 539, call DTLS_get_data_mtu()
+     * to query the payload MTU which will fit. */
+    for (i = 0; i < 30; i++) {
+        SSL_ctrl((clnt_ssl), 17, (500 + i), nullptr);
+        mtus[i] = DTLS_get_data_mtu(clnt_ssl);
+        if (debug)
+            test_info("dtls_mtu_test.c", 86, "%s%s MTU for record mtu %d = %lu", cs, no_etm ? "-noEtM" : "", 500 + i, (unsigned long)mtus[i]);
+        if (!test_size_t_ne("dtls_mtu_test.c", 89, "mtus[i]", "0", mtus[i], 0)) {
+            test_info("dtls_mtu_test.c", 90, "Cipher %s MTU %d", cs, 500 + i);
+            goto end;
+        }
+    }
+
+    /* Now get out of the way */
+    SSL_ctrl((clnt_ssl), 17, (1000), nullptr);
+
+    /*
+     * Now for all values in the range of payload MTUs, send a payload of
+     * that size and see what actual record size we end up with.
+     */
+    for (s = mtus[0]; s <= mtus[29]; s++) {
+        size_t reclen;
+
+        if (!test_int_eq("dtls_mtu_test.c", 105, "SSL_write(clnt_ssl, buf, s)", "(int)s", SSL_write(clnt_ssl, buf, s), (int)s))
+            goto end;
+        reclen = BIO_read(sc_bio, buf, sizeof(buf));
+        if (debug)
+            test_info("dtls_mtu_test.c", 109, "record %zu for payload %zu", reclen, s);
+
+        for (i = 0; i < 30; i++) {
+            /* DTLS_get_data_mtu() with record MTU 500+i returned mtus[i] ... */
+
+            if (!test_false("dtls_mtu_test.c", 114, "s <= mtus[i] && reclen > (size_t)(500 + i)", (s <= mtus[i] && reclen > (size_t)(500 + i)) != 0)) {
+                /*
+                 * We sent a packet smaller than or equal to mtus[j] and
+                 * that made a record *larger* than the record MTU 500+j!
+                 */
+                test_error("dtls_mtu_test.c", 119, "%s: s=%lu, mtus[i]=%lu, reclen=%lu, i=%d", cs, (unsigned long)s, (unsigned long)mtus[i], (unsigned long)reclen, 500 + i);
+                goto end;
+            }
+            if (!test_false("dtls_mtu_test.c", 124, "s > mtus[i] && reclen <= (size_t)(500 + i)", (s > mtus[i] && reclen <= (size_t)(500 + i)) != 0)) {
+                /*
+                 * We sent a *larger* packet than mtus[i] and that *still*
+                 * fits within the record MTU 500+i, so DTLS_get_data_mtu()
+                 * was overly pessimistic.
+                 */
+                test_error("dtls_mtu_test.c", 130, "%s: s=%lu, mtus[i]=%lu, reclen=%lu, i=%d", cs, (unsigned long)s, (unsigned long)mtus[i], (unsigned long)reclen, 500 + i);
+                goto end;
+            }
+        }
+    }
+    if (!test_ptr("dtls_mtu_test.c", 137, "clnt_sc = SSL_CONNECTION_FROM_SSL_ONLY(clnt_ssl)", clnt_sc = ((clnt_ssl) == nullptr ? nullptr : ((clnt_ssl)->type == 0 ? ( SSL_CONNECTION *)(clnt_ssl) : nullptr))))
+        goto end;
+    rv = 1;
+    if ((clnt_sc->s3.flags & 0x0100))
+        rv = 2;
+end:
+    SSL_free(clnt_ssl);
+    SSL_free(srvr_ssl);
+    return rv;
+}
+
+private int run_mtu_tests(void)
+{
+    SSL_CTX *ctx = nullptr;
+    struct stack_st_SSL_CIPHER *ciphers;
+    int i, ret = 0;
+
+    if (!test_ptr("dtls_mtu_test.c", 154, "ctx = SSL_CTX_new(DTLS_method())", ctx = SSL_CTX_new(DTLS_method())))
+        goto end;
+
+    SSL_CTX_set_psk_server_callback(ctx, srvr_psk_callback);
+    SSL_CTX_set_psk_client_callback(ctx, clnt_psk_callback);
+    SSL_CTX_set_security_level(ctx, 0);
+
+    /*
+     * We only care about iterating over each enc/mac; we don't want to
+     * repeat the test for each auth/kx variant. So keep life simple and
+     * only do (non-DH) PSK.
+     */
+    if (!test_true("dtls_mtu_test.c", 166, "SSL_CTX_set_cipher_list(ctx, \"PSK\")", (SSL_CTX_set_cipher_list(ctx, "PSK")) != 0))
+        goto end;
+
+    ciphers = SSL_CTX_get_ciphers(ctx);
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_SSL_CIPHER_sk_type(ciphers)); i++) {
+        const SSL_CIPHER *cipher = ((const SSL_CIPHER *)OPENSSL_sk_value(ossl_check_const_SSL_CIPHER_sk_type(ciphers), (i)));
+        const char *cipher_name = SSL_CIPHER_get_name(cipher);
+
+        /* As noted above, only one test for each enc/mac variant. */
+        if (!(strncmp(cipher_name, "PSK-" "", sizeof("PSK-") - 1) == 0))
+            continue;
+
+        if (!test_int_gt("dtls_mtu_test.c", 178, "ret = mtu_test(ctx, cipher_name, 0)", "0", ret = mtu_test(ctx, cipher_name, 0), 0))
+            break;
+        test_info("dtls_mtu_test.c", 180, "%s OK", cipher_name);
+        if (ret == 1)
+            continue;
+
+        /* mtu_test() returns 2 if it used Encrypt-then-MAC */
+        if (!test_int_gt("dtls_mtu_test.c", 185, "ret = mtu_test(ctx, cipher_name, 1)", "0", ret = mtu_test(ctx, cipher_name, 1), 0))
+            break;
+        test_info("dtls_mtu_test.c", 187, "%s without EtM OK", cipher_name);
+    }
+
+end:
+    SSL_CTX_free(ctx);
+    return ret;
+}
+
+private int test_server_mtu_larger_than_max_fragment_length(void)
+{
+    SSL_CTX *ctx = nullptr;
+    SSL *srvr_ssl = nullptr, *clnt_ssl = nullptr;
+    int rv = 0;
+
+    if (!test_ptr("dtls_mtu_test.c", 201, "ctx = SSL_CTX_new(DTLS_method())", ctx = SSL_CTX_new(DTLS_method())))
+        goto end;
+
+    SSL_CTX_set_psk_server_callback(ctx, srvr_psk_callback);
+    SSL_CTX_set_psk_client_callback(ctx, clnt_psk_callback);
+
+    if (!test_true("dtls_mtu_test.c", 208, "SSL_CTX_set_dh_auto(ctx, 1)", (SSL_CTX_ctrl(ctx, 118, 1, nullptr)) != 0))
+        goto end;
+
+    if (!test_true("dtls_mtu_test.c", 212, "create_ssl_objects(ctx, ctx, &srvr_ssl, &clnt_ssl, NULL, NULL)", (create_ssl_objects(ctx, ctx, &srvr_ssl, &clnt_ssl, nullptr, nullptr)) != 0)
+)
+        goto end;
+
+    SSL_set_options(srvr_ssl, ((uint64_t)1 << (uint64_t)12));
+    if (!test_true("dtls_mtu_test.c", 217, "DTLS_set_link_mtu(srvr_ssl, 1500)", (SSL_ctrl((srvr_ssl), 120, (1500), nullptr)) != 0))
+        goto end;
+
+    SSL_set_tlsext_max_fragment_length(clnt_ssl,
+        1);
+
+    if (!test_true("dtls_mtu_test.c", 223, "create_ssl_connection(srvr_ssl, clnt_ssl, SSL_ERROR_NONE)", (create_ssl_connection(srvr_ssl, clnt_ssl, 0)) != 0)
+)
+        goto end;
+
+    rv = 1;
+
+end:
+    SSL_free(clnt_ssl);
+    SSL_free(srvr_ssl);
+    SSL_CTX_free(ctx);
+    return rv;
+}
+
+int dtls_mtu_test_setup_tests(void)
+{
+    add_test("run_mtu_tests", run_mtu_tests);
+    add_test("test_server_mtu_larger_than_max_fragment_length", test_server_mtu_larger_than_max_fragment_length);
+    return 1;
+}
+
+void dtls_mtu_test_cleanup_tests(void) { bio_s_mempacket_test_free(); }

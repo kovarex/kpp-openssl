@@ -1,0 +1,347 @@
+/*
+ * Copyright 2022-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private OSSL_TIME cur_time;
+
+private OSSL_TIME fake_now([[maybe_unused]] void *arg) { return cur_time; }
+
+private void step_time(uint64_t ms)
+{
+    cur_time = ossl_time_add(cur_time, ossl_ticks2time((ms) * (((uint64_t)1000000000) / 1000)));
+}
+
+private QUIC_SSTREAM *(*get_sstream_by_id_p)(uint64_t stream_id, uint32_t pn_space,
+    void *arg);
+
+private QUIC_SSTREAM *get_sstream_by_id(uint64_t stream_id, uint32_t pn_space,
+    void *arg) { return get_sstream_by_id_p(stream_id, pn_space, arg); }
+
+private void (*regen_frame_p)(uint64_t frame_type, uint64_t stream_id,
+    QUIC_TXPIM_PKT *pkt, void *arg);
+
+private void regen_frame(uint64_t frame_type, uint64_t stream_id,
+    QUIC_TXPIM_PKT *pkt, void *arg) { regen_frame_p(frame_type, stream_id, pkt, arg); }
+
+private void confirm_frame(uint64_t frame_type, uint64_t stream_id,
+    QUIC_TXPIM_PKT *pkt, void *arg)
+{
+}
+
+private void sstream_updated(uint64_t stream_id, void *arg)
+{
+}
+
+private typedef struct info_st {
+    QUIC_FIFD fifd;
+    OSSL_ACKM *ackm;
+    QUIC_CFQ *cfq;
+    QUIC_TXPIM *txpim;
+    OSSL_STATM statm;
+    OSSL_CC_DATA *ccdata;
+    QUIC_SSTREAM *sstream[4];
+} INFOOfquic_fifd_test;
+
+private INFOOfquic_fifd_test *cur_info;
+private int cb_fail;
+private int cfq_freed;
+
+/* ----------------------------------------------------------------------
+ * 1. Test that a submitted packet, on ack, acks all streams inside of it
+ *    Test that a submitted packet, on ack, calls the get by ID function
+ *      correctly
+ *    Test that a submitted packet, on ack, acks all fins inside it
+ *    Test that a submitted packet, on ack, releases the TXPIM packet
+ */
+private QUIC_SSTREAM *sstream_expect(uint64_t stream_id, [[maybe_unused]] uint32_t pn_space,
+    [[maybe_unused]] void *arg)
+{
+    if (stream_id == 42 || stream_id == 43)
+        return cur_info->sstream[stream_id - 42];
+
+    cb_fail = 1;
+    return nullptr;
+}
+
+private uint64_t regen_frame_type[16];
+private uint64_t regen_stream_id[16];
+private size_t regen_count;
+
+private void regen_expect(uint64_t frame_type, uint64_t stream_id,
+    [[maybe_unused]] QUIC_TXPIM_PKT *pkt, [[maybe_unused]] void *arg)
+{
+    regen_frame_type[regen_count] = frame_type;
+    regen_stream_id[regen_count] = stream_id;
+    ++regen_count;
+}
+
+private const unsigned char placeholder_data[] = "placeholder";
+
+private void cfq_free_cb_(unsigned char *buf, size_t buf_len, [[maybe_unused]] void *arg)
+{
+    if (buf == placeholder_data && buf_len == sizeof(placeholder_data))
+        cfq_freed = 1;
+}
+
+private const auto TEST_KIND_ACK = 0;
+private const auto TEST_KIND_LOSS = 1;
+private const auto TEST_KIND_DISCARD = 2;
+private const auto TEST_KIND_NUM = 3;
+
+private int test_generic(INFOOfquic_fifd_test *info, int kind)
+{
+    int testresult = 0;
+    size_t i, consumed = 0;
+    QUIC_TXPIM_PKT *pkt = nullptr, *pkt2 = nullptr;
+    OSSL_QUIC_FRAME_STREAM hdr = { 0 };
+    OSSL_QTX_IOVEC iov[2];
+    size_t num_iov;
+    QUIC_TXPIM_CHUNK chunk = { 42, 0, 11, 0 };
+    OSSL_QUIC_FRAME_ACK ack = { nullptr };
+    OSSL_QUIC_ACK_RANGE ack_ranges[1] = { 0 };
+    QUIC_CFQ_ITEM *cfq_item = nullptr;
+    uint32_t pn_space = (kind == TEST_KIND_DISCARD)
+        ? QUIC_PN_SPACE_HANDSHAKE
+        : QUIC_PN_SPACE_APP;
+
+    cur_time = ossl_ticks2time((1000) * ((uint64_t)1000000000));
+    regen_count = 0;
+
+    get_sstream_by_id_p = sstream_expect;
+    regen_frame_p = regen_expect;
+
+    if (!test_ptr("quic_fifd_test.c", 132, "pkt = ossl_quic_txpim_pkt_alloc(info->txpim)", pkt = ossl_quic_txpim_pkt_alloc(info->txpim)))
+        goto err;
+
+    for (i = 0; i < 2; ++i) {
+        num_iov = (sizeof(iov) / sizeof((iov)[0]));
+        if (!test_true("quic_fifd_test.c", 137, "ossl_quic_sstream_append(info->sstream[i], (unsigned char *)\"Test message\", 12, &consumed)", (ossl_quic_sstream_append(info->sstream[i], (unsigned char *)"Test message", 12, &consumed)) != 0)
+
+            || !test_size_t_eq("quic_fifd_test.c", 140, "consumed", "12", consumed, 12))
+            goto err;
+
+        if (i == 1)
+            ossl_quic_sstream_fin(info->sstream[i]);
+
+        if (!test_true("quic_fifd_test.c", 146, "ossl_quic_sstream_get_stream_frame(info->sstream[i], 0, &hdr, iov, &num_iov)", (ossl_quic_sstream_get_stream_frame(info->sstream[i], 0, &hdr, iov, &num_iov)) != 0)
+
+            || !test_int_eq("quic_fifd_test.c", 148, "hdr.is_fin", "i == 1", hdr.is_fin, i == 1)
+            || !test_uint64_t_eq("quic_fifd_test.c", 149, "hdr.offset", "0", hdr.offset, 0)
+            || !test_uint64_t_eq("quic_fifd_test.c", 150, "hdr.len", "12", hdr.len, 12)
+            || !test_size_t_eq("quic_fifd_test.c", 151, "ossl_quic_sstream_get_buffer_used(info->sstream[i])", "12", ossl_quic_sstream_get_buffer_used(info->sstream[i]), 12)
+            || !test_true("quic_fifd_test.c", 152, "ossl_quic_sstream_mark_transmitted(info->sstream[i], hdr.offset, hdr.offset + hdr.len - 1)", (ossl_quic_sstream_mark_transmitted(info->sstream[i], hdr.offset, hdr.offset + hdr.len - 1)) != 0)
+
+)
+            goto err;
+
+        if (i == 1 && !test_true("quic_fifd_test.c", 157, "ossl_quic_sstream_mark_transmitted_fin(info->sstream[i], hdr.offset + hdr.len)", (ossl_quic_sstream_mark_transmitted_fin(info->sstream[i], hdr.offset + hdr.len)) != 0))
+            goto err;
+
+        chunk.has_fin = hdr.is_fin;
+        chunk.stream_id = 42 + i;
+        if (!test_true("quic_fifd_test.c", 162, "ossl_quic_txpim_pkt_append_chunk(pkt, &chunk)", (ossl_quic_txpim_pkt_append_chunk(pkt, &chunk)) != 0))
+            goto err;
+    }
+
+    cfq_freed = 0;
+    if (!test_ptr("quic_fifd_test.c", 167, "cfq_item = ossl_quic_cfq_add_frame(info->cfq, 10, pn_space, OSSL_QUIC_FRAME_TYPE_NEW_CONN_ID, 0, placeholder_data, sizeof(placeholder_data), cfq_free_cb_, NULL)", cfq_item = ossl_quic_cfq_add_frame(info->cfq, 10, pn_space, 0x18, 0, placeholder_data, sizeof(placeholder_data), cfq_free_cb_, nullptr))
+
+        || !test_ptr_eq("quic_fifd_test.c", 173, "cfq_item", "ossl_quic_cfq_get_priority_head(info->cfq, pn_space)", cfq_item, ossl_quic_cfq_get_priority_head(info->cfq, pn_space)))
+        goto err;
+
+    ossl_quic_txpim_pkt_add_cfq_item(pkt, cfq_item);
+
+    pkt->ackm_pkt.pkt_num = 0;
+    pkt->ackm_pkt.pkt_space = pn_space;
+    pkt->ackm_pkt.largest_acked = UINT64_MAX;
+    pkt->ackm_pkt.num_bytes = 50;
+    pkt->ackm_pkt.time = cur_time;
+    pkt->ackm_pkt.is_inflight = 1;
+    pkt->ackm_pkt.is_ack_eliciting = 1;
+    if (kind == TEST_KIND_LOSS) {
+        pkt->had_handshake_done_frame = 1;
+        pkt->had_max_data_frame = 1;
+        pkt->had_max_streams_bidi_frame = 1;
+        pkt->had_max_streams_uni_frame = 1;
+        pkt->had_ack_frame = 1;
+    }
+
+    ack_ranges[0].start = 0;
+    ack_ranges[0].end = 0;
+    ack.ack_ranges = ack_ranges;
+    ack.num_ack_ranges = 1;
+
+    if (!test_true("quic_fifd_test.c", 198, "ossl_quic_fifd_pkt_commit(&info->fifd, pkt)", (ossl_quic_fifd_pkt_commit(&info->fifd, pkt)) != 0))
+        goto err;
+
+    /* CFQ item should have been marked as transmitted */
+    if (!test_ptr_null("quic_fifd_test.c", 202, "ossl_quic_cfq_get_priority_head(info->cfq, pn_space)", ossl_quic_cfq_get_priority_head(info->cfq, pn_space)))
+        goto err;
+
+    switch (kind) {
+    case TEST_KIND_ACK:
+        if (!test_true("quic_fifd_test.c", 207, "ossl_ackm_on_rx_ack_frame(info->ackm, &ack, pn_space, cur_time)", (ossl_ackm_on_rx_ack_frame(info->ackm, &ack, pn_space, cur_time)) != 0)
+
+)
+            goto err;
+
+        for (i = 0; i < 2; ++i)
+            if (!test_size_t_eq("quic_fifd_test.c", 213, "ossl_quic_sstream_get_buffer_used(info->sstream[i])", "0", ossl_quic_sstream_get_buffer_used(info->sstream[i]), 0))
+                goto err;
+
+        /* This should fail, which proves the FIN was acked */
+        if (!test_false("quic_fifd_test.c", 217, "ossl_quic_sstream_mark_lost_fin(info->sstream[1])", (ossl_quic_sstream_mark_lost_fin(info->sstream[1])) != 0))
+            goto err;
+
+        /* CFQ item must have been released */
+        if (!test_true("quic_fifd_test.c", 221, "cfq_freed", (cfq_freed) != 0))
+            goto err;
+
+        /* No regen calls should have been made */
+        if (!test_size_t_eq("quic_fifd_test.c", 225, "regen_count", "0", regen_count, 0))
+            goto err;
+
+    case TEST_KIND_LOSS:
+        /* Trigger loss detection via packet threshold. */
+        if (!test_ptr("quic_fifd_test.c", 232, "pkt2 = ossl_quic_txpim_pkt_alloc(info->txpim)", pkt2 = ossl_quic_txpim_pkt_alloc(info->txpim)))
+            goto err;
+
+        step_time(10000);
+        pkt2->ackm_pkt.pkt_num = 50;
+        pkt2->ackm_pkt.pkt_space = pn_space;
+        pkt2->ackm_pkt.largest_acked = UINT64_MAX;
+        pkt2->ackm_pkt.num_bytes = 50;
+        pkt2->ackm_pkt.time = cur_time;
+        pkt2->ackm_pkt.is_inflight = 1;
+        pkt2->ackm_pkt.is_ack_eliciting = 1;
+
+        ack_ranges[0].start = 50;
+        ack_ranges[0].end = 50;
+        ack.ack_ranges = ack_ranges;
+        ack.num_ack_ranges = 1;
+
+        if (!test_true("quic_fifd_test.c", 249, "ossl_quic_fifd_pkt_commit(&info->fifd, pkt2)", (ossl_quic_fifd_pkt_commit(&info->fifd, pkt2)) != 0)
+            || !test_true("quic_fifd_test.c", 250, "ossl_ackm_on_rx_ack_frame(info->ackm, &ack, pn_space, cur_time)", (ossl_ackm_on_rx_ack_frame(info->ackm, &ack, pn_space, cur_time)) != 0)
+)
+            goto err;
+
+        for (i = 0; i < 2; ++i) {
+            num_iov = (sizeof(iov) / sizeof((iov)[0]));
+            /*
+             * Stream data we sent must have been marked as lost; check by
+             * ensuring it is returned again
+             */
+            if (!test_true("quic_fifd_test.c", 260, "ossl_quic_sstream_get_stream_frame(info->sstream[i], 0, &hdr, iov, &num_iov)", (ossl_quic_sstream_get_stream_frame(info->sstream[i], 0, &hdr, iov, &num_iov)) != 0)
+
+                || !test_uint64_t_eq("quic_fifd_test.c", 262, "hdr.offset", "0", hdr.offset, 0)
+                || !test_uint64_t_eq("quic_fifd_test.c", 263, "hdr.len", "12", hdr.len, 12))
+                goto err;
+        }
+
+        /* FC frame should have regenerated for each stream */
+        if (!test_size_t_eq("quic_fifd_test.c", 268, "regen_count", "7", regen_count, 7)
+            || !test_uint64_t_eq("quic_fifd_test.c", 269, "regen_stream_id[0]", "42", regen_stream_id[0], 42)
+            || !test_uint64_t_eq("quic_fifd_test.c", 270, "regen_frame_type[0]", "OSSL_QUIC_FRAME_TYPE_MAX_STREAM_DATA", regen_frame_type[0], 0x11)
+            || !test_uint64_t_eq("quic_fifd_test.c", 271, "regen_stream_id[1]", "43", regen_stream_id[1], 43)
+            || !test_uint64_t_eq("quic_fifd_test.c", 272, "regen_frame_type[1]", "OSSL_QUIC_FRAME_TYPE_MAX_STREAM_DATA", regen_frame_type[1], 0x11)
+            || !test_uint64_t_eq("quic_fifd_test.c", 273, "regen_frame_type[2]", "OSSL_QUIC_FRAME_TYPE_HANDSHAKE_DONE", regen_frame_type[2], 0x1E)
+            || !test_uint64_t_eq("quic_fifd_test.c", 274, "regen_stream_id[2]", "UINT64_MAX", regen_stream_id[2], UINT64_MAX)
+            || !test_uint64_t_eq("quic_fifd_test.c", 275, "regen_frame_type[3]", "OSSL_QUIC_FRAME_TYPE_MAX_DATA", regen_frame_type[3], 0x10)
+            || !test_uint64_t_eq("quic_fifd_test.c", 276, "regen_stream_id[3]", "UINT64_MAX", regen_stream_id[3], UINT64_MAX)
+            || !test_uint64_t_eq("quic_fifd_test.c", 277, "regen_frame_type[4]", "OSSL_QUIC_FRAME_TYPE_MAX_STREAMS_BIDI", regen_frame_type[4], 0x12)
+            || !test_uint64_t_eq("quic_fifd_test.c", 278, "regen_stream_id[4]", "UINT64_MAX", regen_stream_id[4], UINT64_MAX)
+            || !test_uint64_t_eq("quic_fifd_test.c", 279, "regen_frame_type[5]", "OSSL_QUIC_FRAME_TYPE_MAX_STREAMS_UNI", regen_frame_type[5], 0x13)
+            || !test_uint64_t_eq("quic_fifd_test.c", 280, "regen_stream_id[5]", "UINT64_MAX", regen_stream_id[5], UINT64_MAX)
+            || !test_uint64_t_eq("quic_fifd_test.c", 281, "regen_frame_type[6]", "OSSL_QUIC_FRAME_TYPE_ACK_WITH_ECN", regen_frame_type[6], 0x03)
+            || !test_uint64_t_eq("quic_fifd_test.c", 282, "regen_stream_id[6]", "UINT64_MAX", regen_stream_id[6], UINT64_MAX))
+            goto err;
+
+        /* CFQ item should have been marked as lost */
+        if (!test_ptr_eq("quic_fifd_test.c", 286, "cfq_item", "ossl_quic_cfq_get_priority_head(info->cfq, pn_space)", cfq_item, ossl_quic_cfq_get_priority_head(info->cfq, pn_space)))
+            goto err;
+
+        /* FIN should have been marked as lost */
+        num_iov = (sizeof(iov) / sizeof((iov)[0]));
+        if (!test_true("quic_fifd_test.c", 291, "ossl_quic_sstream_get_stream_frame(info->sstream[1], 1, &hdr, iov, &num_iov)", (ossl_quic_sstream_get_stream_frame(info->sstream[1], 1, &hdr, iov, &num_iov)) != 0)
+
+            || !test_true("quic_fifd_test.c", 293, "hdr.is_fin", (hdr.is_fin) != 0)
+            || !test_uint64_t_eq("quic_fifd_test.c", 294, "hdr.len", "0", hdr.len, 0))
+            goto err;
+
+    case TEST_KIND_DISCARD:
+        if (!test_true("quic_fifd_test.c", 300, "ossl_ackm_on_pkt_space_discarded(info->ackm, pn_space)", (ossl_ackm_on_pkt_space_discarded(info->ackm, pn_space)) != 0))
+            goto err;
+
+        /* CFQ item must have been released */
+        if (!test_true("quic_fifd_test.c", 304, "cfq_freed", (cfq_freed) != 0))
+            goto err;
+
+    default:
+        goto err;
+    }
+
+    /* TXPIM must have been released */
+    if (!test_size_t_eq("quic_fifd_test.c", 314, "ossl_quic_txpim_get_in_use(info->txpim)", "0", ossl_quic_txpim_get_in_use(info->txpim), 0))
+        goto err;
+
+    testresult = 1;
+err:
+    return testresult;
+}
+
+private int test_fifd(int idx)
+{
+    int testresult = 0;
+    INFOOfquic_fifd_test info = { nullptr };
+    size_t i;
+
+    cur_info = &info;
+    cb_fail = 0;
+
+    if (!test_true("quic_fifd_test.c", 331, "ossl_statm_init(&info.statm)", (ossl_statm_init(&info.statm)) != 0)
+        || !test_ptr("quic_fifd_test.c", 332, "info.ccdata = ossl_cc_dummy_method.new(fake_now, NULL)", info.ccdata = ossl_cc_dummy_method.new_(fake_now, nullptr))
+        || !test_ptr("quic_fifd_test.c", 333, "info.ackm = ossl_ackm_new(fake_now, NULL, &info.statm, &ossl_cc_dummy_method, info.ccdata, 0)", info.ackm = ossl_ackm_new(fake_now, nullptr, &info.statm, &ossl_cc_dummy_method, info.ccdata, 0))
+
+        || !test_true("quic_fifd_test.c", 338, "ossl_ackm_on_handshake_confirmed(info.ackm)", (ossl_ackm_on_handshake_confirmed(info.ackm)) != 0)
+        || !test_ptr("quic_fifd_test.c", 339, "info.cfq = ossl_quic_cfq_new()", info.cfq = ossl_quic_cfq_new())
+        || !test_ptr("quic_fifd_test.c", 340, "info.txpim = ossl_quic_txpim_new()", info.txpim = ossl_quic_txpim_new())
+        || !test_true("quic_fifd_test.c", 341, "ossl_quic_fifd_init(&info.fifd, info.cfq, info.ackm, info.txpim, get_sstream_by_id, NULL, regen_frame, NULL, confirm_frame, NULL, sstream_updated, NULL, NULL, NULL)", (ossl_quic_fifd_init(&info.fifd, info.cfq, info.ackm, info.txpim, get_sstream_by_id, nullptr, regen_frame, nullptr, confirm_frame, nullptr, sstream_updated, nullptr, nullptr, nullptr)) != 0)
+
+)
+        goto err;
+
+    for (i = 0; i < (sizeof(info.sstream) / sizeof((info.sstream)[0])); ++i)
+        if (!test_ptr("quic_fifd_test.c", 351, "info.sstream[i] = ossl_quic_sstream_new(1024)", info.sstream[i] = ossl_quic_sstream_new(1024)))
+            goto err;
+
+    ossl_statm_update_rtt(&info.statm, ossl_time_zero(), ossl_ticks2time((1) * (((uint64_t)1000000000) / 1000)));
+
+    if (!test_true("quic_fifd_test.c", 356, "test_generic(&info, idx)", (test_generic(&info, idx)) != 0)
+        || !test_false("quic_fifd_test.c", 357, "cb_fail", (cb_fail) != 0))
+        goto err;
+
+    testresult = 1;
+err:
+    ossl_quic_fifd_cleanup(&info.fifd);
+    ossl_quic_cfq_free(info.cfq);
+    ossl_quic_txpim_free(info.txpim);
+    ossl_ackm_free(info.ackm);
+    ossl_statm_destroy(&info.statm);
+    if (info.ccdata != nullptr)
+        ossl_cc_dummy_method.free(info.ccdata);
+    for (i = 0; i < (sizeof(info.sstream) / sizeof((info.sstream)[0])); ++i)
+        ossl_quic_sstream_free(info.sstream[i]);
+    cur_info = nullptr;
+    return testresult;
+}
+
+int quic_fifd_test_setup_tests(void)
+{
+    add_all_tests("test_fifd", test_fifd, TEST_KIND_NUM, 1);
+    return 1;
+}

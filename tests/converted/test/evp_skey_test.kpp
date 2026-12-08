@@ -1,0 +1,253 @@
+/*
+ * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private OSSL_LIB_CTX *libctx = nullptr;
+private OSSL_PROVIDER *deflprov = nullptr;
+
+private const auto KEY_SIZE = 16;
+
+private int ossl_pkey_todata_cb(const OSSL_PARAM *params, void *arg)
+{
+    OSSL_PARAM **ret = (OSSL_PARAM**)arg;
+
+    *ret = OSSL_PARAM_dup(params);
+    return 1;
+}
+
+private int test_skey_cipher(void)
+{
+    int ret = 0;
+    OSSL_PROVIDER *fake_prov = nullptr;
+    EVP_SKEY *key = nullptr;
+    EVP_CIPHER *fake_cipher = nullptr;
+    EVP_CIPHER_CTX *ctx = nullptr;
+    const unsigned char import_key[KEY_SIZE] = {
+        0x53, 0x4B, 0x45, 0x59, 0x53, 0x4B, 0x45, 0x59, 0x53, 0x4B,
+        0x45, 0x59, 0x53, 0x4B, 0x45, 0x59
+    };
+    OSSL_PARAM params[3];
+    OSSL_PARAM *export_params = nullptr;
+    const unsigned char *export_;
+    size_t export_len;
+
+    if (!test_ptr("evp_skey_test.c", 49, "fake_prov = fake_cipher_start(libctx)", fake_prov = fake_cipher_start(libctx)))
+        return 0;
+
+    /* Do a direct fetch to see it works */
+    fake_cipher = EVP_CIPHER_fetch(libctx, "fake_cipher", "provider=fake-cipher");
+    if (!test_ptr("evp_skey_test.c", 54, "fake_cipher", fake_cipher))
+        goto end;
+
+    /* Create EVP_SKEY */
+    params[0] = OSSL_PARAM_construct_utf8_string("key_name",
+        (char*)"fake key name", 0);
+    params[1] = OSSL_PARAM_construct_octet_string("raw-bytes",
+        (void *)import_key, KEY_SIZE);
+    params[2] = OSSL_PARAM_construct_end();
+    key = EVP_SKEY_import(libctx, "fake_cipher", "provider=fake-cipher",
+        (0x01 | 0x02), params);
+    if (!test_ptr("evp_skey_test.c", 65, "key", key))
+        goto end;
+
+    /* Init cipher */
+    if (!test_ptr("evp_skey_test.c", 69, "ctx = EVP_CIPHER_CTX_new()", ctx = EVP_CIPHER_CTX_new())
+        || !test_int_gt("evp_skey_test.c", 70, "EVP_CipherInit_SKEY(ctx, fake_cipher, key, NULL, 0, 1, NULL)", "0", EVP_CipherInit_SKEY(ctx, fake_cipher, key, nullptr, 0, 1, nullptr), 0))
+        goto end;
+
+    /* Export params */
+    if (!test_int_gt("evp_skey_test.c", 74, "EVP_SKEY_export(key, OSSL_SKEYMGMT_SELECT_SECRET_KEY, ossl_pkey_todata_cb, &export_params)", "0", EVP_SKEY_export(key, 0x02, ossl_pkey_todata_cb, &export_params), 0)
+
+)
+        goto end;
+
+    /* Export raw key */
+    if (!test_int_gt("evp_skey_test.c", 80, "EVP_SKEY_get0_raw_key(key, &export, &export_len)", "0", EVP_SKEY_get0_raw_key(key, &export_, &export_len), 0)
+        || !test_mem_eq("evp_skey_test.c", 81, "export", "import_key", export_, export_len, import_key, sizeof(import_key)))
+        goto end;
+
+    ret = 1;
+
+end:
+    OSSL_PARAM_free(export_params);
+    EVP_SKEY_free(key);
+    EVP_CIPHER_free(fake_cipher);
+    EVP_CIPHER_CTX_free(ctx);
+    fake_cipher_finish(fake_prov);
+
+    return ret;
+}
+
+private const auto IV_SIZE = 16;
+private const auto DATA_SIZE = 32;
+
+private int test_aes_raw_skey(void)
+{
+    const unsigned char data[DATA_SIZE] = {
+        0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2,
+        0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2,
+        0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2,
+        0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2
+    };
+    unsigned char aes_key[KEY_SIZE], aes_iv[IV_SIZE];
+    unsigned char encrypted_skey[DATA_SIZE + IV_SIZE];
+    unsigned char encrypted_raw[DATA_SIZE + IV_SIZE];
+    int enc_len, fin_len;
+    const unsigned char *export_key = nullptr;
+    size_t export_length;
+    EVP_CIPHER *aes_cbc = nullptr;
+    EVP_CIPHER_CTX *ctx = nullptr;
+    EVP_SKEY *skey = nullptr;
+    OSSL_PARAM_BLD *tmpl = nullptr;
+    OSSL_PARAM *params = nullptr;
+    int ret = 0;
+
+    deflprov = OSSL_PROVIDER_load(libctx, "default");
+    if (!test_ptr("evp_skey_test.c", 120, "deflprov", deflprov))
+        return 0;
+
+    memset(encrypted_skey, 0, sizeof(encrypted_skey));
+    memset(encrypted_raw, 0, sizeof(encrypted_raw));
+    memset(aes_key, 1, KEY_SIZE);
+    memset(aes_iv, 2, IV_SIZE);
+
+    /* Do a direct fetch to see it works */
+    aes_cbc = EVP_CIPHER_fetch(libctx, "AES-128-CBC", "provider=default");
+    if (!test_ptr("evp_skey_test.c", 130, "aes_cbc", aes_cbc))
+        goto end;
+
+    /* Create EVP_SKEY */
+    skey = EVP_SKEY_import_raw_key(libctx, "AES-128", aes_key, KEY_SIZE, nullptr);
+    if (!test_ptr("evp_skey_test.c", 135, "skey", skey))
+        goto end;
+
+    if (!test_int_gt("evp_skey_test.c", 138, "EVP_SKEY_get0_raw_key(skey, &export_key, &export_length)", "0", EVP_SKEY_get0_raw_key(skey, &export_key, &export_length), 0)
+        || !test_mem_eq("evp_skey_test.c", 139, "aes_key", "export_key", aes_key, KEY_SIZE, export_key, export_length))
+        goto end;
+
+    enc_len = sizeof(encrypted_skey);
+    fin_len = 0;
+    if (!test_ptr("evp_skey_test.c", 144, "ctx = EVP_CIPHER_CTX_new()", ctx = EVP_CIPHER_CTX_new())
+        || !test_int_gt("evp_skey_test.c", 145, "EVP_CipherInit_SKEY(ctx, aes_cbc, skey, aes_iv, IV_SIZE, 1, NULL)", "0", EVP_CipherInit_SKEY(ctx, aes_cbc, skey, aes_iv, IV_SIZE, 1, nullptr), 0)
+        || !test_int_gt("evp_skey_test.c", 146, "EVP_CipherUpdate(ctx, encrypted_skey, &enc_len, data, DATA_SIZE)", "0", EVP_CipherUpdate(ctx, encrypted_skey, &enc_len, data, DATA_SIZE), 0)
+        || !test_int_gt("evp_skey_test.c", 147, "EVP_CipherFinal(ctx, encrypted_skey + enc_len, &fin_len)", "0", EVP_CipherFinal(ctx, encrypted_skey + enc_len, &fin_len), 0))
+        goto end;
+
+    EVP_CIPHER_CTX_free(ctx);
+    ctx = EVP_CIPHER_CTX_new();
+
+    enc_len = sizeof(encrypted_raw);
+    fin_len = 0;
+    if (!test_int_gt("evp_skey_test.c", 155, "EVP_CipherInit_ex2(ctx, aes_cbc, aes_key, aes_iv, 1, NULL)", "0", EVP_CipherInit_ex2(ctx, aes_cbc, aes_key, aes_iv, 1, nullptr), 0)
+        || !test_int_gt("evp_skey_test.c", 156, "EVP_CipherUpdate(ctx, encrypted_raw, &enc_len, data, DATA_SIZE)", "0", EVP_CipherUpdate(ctx, encrypted_raw, &enc_len, data, DATA_SIZE), 0)
+        || !test_int_gt("evp_skey_test.c", 157, "EVP_CipherFinal(ctx, encrypted_raw + enc_len, &fin_len)", "0", EVP_CipherFinal(ctx, encrypted_raw + enc_len, &fin_len), 0)
+        || !test_mem_eq("evp_skey_test.c", 158, "encrypted_skey", "encrypted_raw", encrypted_skey, DATA_SIZE + IV_SIZE, encrypted_raw, DATA_SIZE + IV_SIZE))
+        goto end;
+
+    ret = 1;
+end:
+    OSSL_PARAM_free(params);
+    OSSL_PARAM_BLD_free(tmpl);
+    EVP_SKEY_free(skey);
+    EVP_CIPHER_free(aes_cbc);
+    EVP_CIPHER_CTX_free(ctx);
+    OSSL_PROVIDER_unload(deflprov);
+    return ret;
+}
+
+/* DES is used to test a "skey-unware" cipher provider */
+private const auto DES_KEY_SIZE = 24;
+private const auto DES_IV_SIZE = 8;
+
+private int test_des_raw_skey(void)
+{
+    const unsigned char data[DATA_SIZE] = {
+        0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2,
+        0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2,
+        0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2,
+        0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2, 0x2
+    };
+    unsigned char des_key[DES_KEY_SIZE], des_iv[DES_IV_SIZE];
+    unsigned char encrypted_skey[DATA_SIZE + DES_IV_SIZE];
+    unsigned char encrypted_raw[DATA_SIZE + DES_IV_SIZE];
+    int enc_len, fin_len;
+    const unsigned char *export_key = nullptr;
+    size_t export_length;
+    EVP_CIPHER *des_cbc = nullptr;
+    EVP_CIPHER_CTX *ctx = nullptr;
+    EVP_SKEY *skey = nullptr;
+    int ret = 0;
+
+    deflprov = OSSL_PROVIDER_load(libctx, "default");
+    if (!test_ptr("evp_skey_test.c", 196, "deflprov", deflprov))
+        return 0;
+
+    memset(encrypted_skey, 0, sizeof(encrypted_skey));
+    memset(encrypted_raw, 0, sizeof(encrypted_raw));
+    memset(des_key, 1, DES_KEY_SIZE);
+    memset(des_iv, 2, DES_IV_SIZE);
+
+    /* Do a direct fetch to see it works */
+    des_cbc = EVP_CIPHER_fetch(libctx, "DES-EDE3-CBC", "provider=default");
+    if (!test_ptr("evp_skey_test.c", 206, "des_cbc", des_cbc))
+        goto end;
+
+    /* Create EVP_SKEY */
+    skey = EVP_SKEY_import_raw_key(libctx, "DES", des_key, sizeof(des_key),
+        nullptr);
+    if (!test_ptr("evp_skey_test.c", 212, "skey", skey))
+        goto end;
+
+    if (!test_int_gt("evp_skey_test.c", 215, "EVP_SKEY_get0_raw_key(skey, &export_key, &export_length)", "0", EVP_SKEY_get0_raw_key(skey, &export_key, &export_length), 0)
+        || !test_mem_eq("evp_skey_test.c", 216, "des_key", "export_key", des_key, DES_KEY_SIZE, export_key, export_length))
+        goto end;
+
+    enc_len = sizeof(encrypted_skey);
+    fin_len = 0;
+    if (!test_ptr("evp_skey_test.c", 221, "ctx = EVP_CIPHER_CTX_new()", ctx = EVP_CIPHER_CTX_new())
+        || !test_int_gt("evp_skey_test.c", 222, "EVP_CipherInit_SKEY(ctx, des_cbc, skey, des_iv, DES_IV_SIZE, 1, NULL)", "0", EVP_CipherInit_SKEY(ctx, des_cbc, skey, des_iv, DES_IV_SIZE, 1, nullptr), 0)
+        || !test_int_gt("evp_skey_test.c", 223, "EVP_CipherUpdate(ctx, encrypted_skey, &enc_len, data, DATA_SIZE)", "0", EVP_CipherUpdate(ctx, encrypted_skey, &enc_len, data, DATA_SIZE), 0)
+        || !test_int_gt("evp_skey_test.c", 224, "EVP_CipherFinal(ctx, encrypted_skey + enc_len, &fin_len)", "0", EVP_CipherFinal(ctx, encrypted_skey + enc_len, &fin_len), 0))
+        goto end;
+
+    EVP_CIPHER_CTX_free(ctx);
+    ctx = EVP_CIPHER_CTX_new();
+
+    enc_len = sizeof(encrypted_raw);
+    fin_len = 0;
+    if (!test_int_gt("evp_skey_test.c", 232, "EVP_CipherInit_ex2(ctx, des_cbc, des_key, des_iv, 1, NULL)", "0", EVP_CipherInit_ex2(ctx, des_cbc, des_key, des_iv, 1, nullptr), 0)
+        || !test_int_gt("evp_skey_test.c", 233, "EVP_CipherUpdate(ctx, encrypted_raw, &enc_len, data, DATA_SIZE)", "0", EVP_CipherUpdate(ctx, encrypted_raw, &enc_len, data, DATA_SIZE), 0)
+        || !test_int_gt("evp_skey_test.c", 234, "EVP_CipherFinal(ctx, encrypted_raw + enc_len, &fin_len)", "0", EVP_CipherFinal(ctx, encrypted_raw + enc_len, &fin_len), 0)
+        || !test_mem_eq("evp_skey_test.c", 235, "encrypted_skey", "encrypted_raw", encrypted_skey, DATA_SIZE + DES_IV_SIZE, encrypted_raw, DATA_SIZE + DES_IV_SIZE)
+)
+        goto end;
+
+    ret = 1;
+end:
+    EVP_SKEY_free(skey);
+    EVP_CIPHER_free(des_cbc);
+    EVP_CIPHER_CTX_free(ctx);
+    OSSL_PROVIDER_unload(deflprov);
+    return ret;
+}
+
+int evp_skey_test_setup_tests(void)
+{
+    libctx = OSSL_LIB_CTX_new();
+    if (libctx == nullptr)
+        return 0;
+
+    add_test("test_skey_cipher", test_skey_cipher);
+
+    add_test("test_aes_raw_skey", test_aes_raw_skey);
+    add_test("test_des_raw_skey", test_des_raw_skey);
+
+    return 1;
+}
+
+void evp_skey_test_cleanup_tests(void) { OSSL_LIB_CTX_free(libctx); }

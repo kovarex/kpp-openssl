@@ -1,0 +1,262 @@
+/*
+ * Copyright 2016-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * https://www.openssl.org/source/license.html
+ * or in the file LICENSE in the source distribution.
+ */
+
+private typedef struct cipherlist_test_fixture {
+    const char *test_case_name;
+    SSL_CTX *server;
+    SSL_CTX *client;
+} CIPHERLIST_TEST_FIXTURE;
+
+private void tear_down(CIPHERLIST_TEST_FIXTURE *fixture)
+{
+    if (fixture != nullptr) {
+        SSL_CTX_free(fixture->server);
+        SSL_CTX_free(fixture->client);
+        fixture->server = fixture->client = nullptr;
+        CRYPTO_free(fixture, "cipherlist_test.c", 36);
+    }
+}
+
+private CIPHERLIST_TEST_FIXTURE *set_up(const char *const test_case_name)
+{
+    CIPHERLIST_TEST_FIXTURE *fixture;
+
+    if (!test_ptr("cipherlist_test.c", 44, "fixture = OPENSSL_zalloc(sizeof(*fixture))", fixture = (CIPHERLIST_TEST_FIXTURE*)CRYPTO_zalloc(sizeof(*fixture), "cipherlist_test.c", 44)))
+        return nullptr;
+    fixture->test_case_name = test_case_name;
+    if (!test_ptr("cipherlist_test.c", 47, "fixture->server = SSL_CTX_new(TLS_server_method())", fixture->server = SSL_CTX_new(TLS_server_method()))
+        || !test_ptr("cipherlist_test.c", 48, "fixture->client = SSL_CTX_new(TLS_client_method())", fixture->client = SSL_CTX_new(TLS_client_method()))) {
+        tear_down(fixture);
+        return nullptr;
+    }
+    return fixture;
+}
+
+/*
+ * All ciphers in the DEFAULT cipherlist meet the default security level.
+ * However, default supported ciphers exclude SRP and PSK ciphersuites
+ * for which no callbacks have been set up.
+ *
+ * Supported ciphers also exclude TLSv1.2 ciphers if TLSv1.2 is disabled,
+ * and individual disabled algorithms. However, NO_RSA, NO_AES and NO_SHA
+ * are currently broken and should be considered mission impossible in libssl.
+ */
+private const uint32_t default_ciphers_in_order[] = {
+    0x03001302,
+    0x03001303,
+    0x03001301,
+    0x0300C02C,
+    0x0300C030,
+    0x0300009F,
+
+    0x0300CCA9,
+    0x0300CCA8,
+    0x0300CCAA,
+
+    0x0300C02B,
+    0x0300C02F,
+    0x0300009E,
+    0x0300C024,
+    0x0300C028,
+    0x0300006B,
+    0x0300C023,
+    0x0300C027,
+    0x03000067,
+
+/* These won't be usable if TLSv1.3 is available but TLSv1.2 isn't */
+    0x0300C00A,
+    0x0300C014,
+    0x03000039,
+    0x0300C009,
+    0x0300C013,
+    0x03000033,
+
+    0x0300009D,
+    0x0300009C,
+    0x0300003D,
+    0x0300003C,
+    /* These won't be usable if TLSv1.3 is available but TLSv1.2 isn't */
+    0x03000035,
+    0x0300002F,
+};
+
+private int test_default_cipherlist(SSL_CTX *ctx)
+{
+    struct stack_st_SSL_CIPHER *ciphers = nullptr;
+    SSL *ssl = nullptr;
+    int i, ret = 0, num_expected_ciphers, num_ciphers;
+    uint32_t expected_cipher_id, cipher_id;
+
+    if (ctx == nullptr)
+        return 0;
+
+    if (!test_ptr("cipherlist_test.c", 157, "ssl = SSL_new(ctx)", ssl = SSL_new(ctx))
+        || !test_ptr("cipherlist_test.c", 158, "ciphers = SSL_get1_supported_ciphers(ssl)", ciphers = SSL_get1_supported_ciphers(ssl)))
+        goto err;
+
+    num_expected_ciphers = (sizeof(default_ciphers_in_order) / sizeof((default_ciphers_in_order)[0]));
+    num_ciphers = OPENSSL_sk_num(ossl_check_const_SSL_CIPHER_sk_type(ciphers));
+    if (!test_int_eq("cipherlist_test.c", 163, "num_ciphers", "num_expected_ciphers", num_ciphers, num_expected_ciphers))
+        goto err;
+
+    for (i = 0; i < num_ciphers; i++) {
+        expected_cipher_id = default_ciphers_in_order[i];
+        cipher_id = SSL_CIPHER_get_id(((const SSL_CIPHER *)OPENSSL_sk_value(ossl_check_const_SSL_CIPHER_sk_type(ciphers), (i))));
+        if (!test_int_eq("cipherlist_test.c", 169, "cipher_id", "expected_cipher_id", cipher_id, expected_cipher_id)) {
+            test_info("cipherlist_test.c", 170, "Wrong cipher at position %d", i);
+            goto err;
+        }
+    }
+
+    ret = 1;
+
+err:
+    OPENSSL_sk_free(ossl_check_SSL_CIPHER_sk_type(ciphers));
+    SSL_free(ssl);
+    return ret;
+}
+
+private int execute_test(CIPHERLIST_TEST_FIXTURE *fixture)
+{
+    return fixture != nullptr
+        && test_default_cipherlist(fixture->server)
+        && test_default_cipherlist(fixture->client);
+}
+
+private int test_default_cipherlist_implicit(void)
+{
+  CIPHERLIST_TEST_FIXTURE *fixture = set_up("test_default_cipherlist_implicit");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+    if (fixture != nullptr) { result = execute_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_default_cipherlist_explicit(void)
+{
+  CIPHERLIST_TEST_FIXTURE *fixture = set_up("test_default_cipherlist_explicit");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+    if (!test_true("cipherlist_test.c", 206, "SSL_CTX_set_cipher_list(fixture->server, \"DEFAULT\")", (SSL_CTX_set_cipher_list(fixture->server, "DEFAULT")) != 0)
+        || !test_true("cipherlist_test.c", 207, "SSL_CTX_set_cipher_list(fixture->client, \"DEFAULT\")", (SSL_CTX_set_cipher_list(fixture->client, "DEFAULT")) != 0)) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+/* SSL_CTX_set_cipher_list() should fail if it clears all TLSv1.2 ciphers. */
+private int test_default_cipherlist_clear(void)
+{
+    SSL *s = nullptr;
+    CIPHERLIST_TEST_FIXTURE *fixture = set_up("test_default_cipherlist_clear"); int result = 0; if (fixture == nullptr) return 0;
+
+    if (!test_int_eq("cipherlist_test.c", 221, "SSL_CTX_set_cipher_list(fixture->server, \"no-such\")", "0", SSL_CTX_set_cipher_list(fixture->server, "no-such"), 0))
+        goto end;
+
+    if (!test_int_eq("cipherlist_test.c", 224, "ERR_GET_REASON(ERR_get_error())", "SSL_R_NO_CIPHER_MATCH", ERR_GET_REASON(ERR_get_error()), 185))
+        goto end;
+
+    s = SSL_new(fixture->client);
+
+    if (!test_ptr("cipherlist_test.c", 229, "s", s))
+        goto end;
+
+    if (!test_int_eq("cipherlist_test.c", 232, "SSL_set_cipher_list(s, \"no-such\")", "0", SSL_set_cipher_list(s, "no-such"), 0))
+        goto end;
+
+    if (!test_int_eq("cipherlist_test.c", 235, "ERR_GET_REASON(ERR_get_error())", "SSL_R_NO_CIPHER_MATCH", ERR_GET_REASON(ERR_get_error()), 185)
+)
+        goto end;
+
+    result = 1;
+end:
+    SSL_free(s);
+    tear_down(fixture);
+    return result;
+}
+
+/* SSL_CTX_set_cipher_list matching with cipher standard name */
+private int test_stdname_cipherlist(void)
+{
+    CIPHERLIST_TEST_FIXTURE *fixture = set_up("test_stdname_cipherlist"); int result = 0; if (fixture == nullptr) return 0;
+    if (!test_true("cipherlist_test.c", 250, "SSL_CTX_set_cipher_list(fixture->server, TLS1_RFC_RSA_WITH_AES_128_SHA)", (SSL_CTX_set_cipher_list(fixture->server, "TLS_RSA_WITH_AES_128_CBC_SHA")) != 0)
+        || !test_true("cipherlist_test.c", 251, "SSL_CTX_set_cipher_list(fixture->client, TLS1_RFC_RSA_WITH_AES_128_SHA)", (SSL_CTX_set_cipher_list(fixture->client, "TLS_RSA_WITH_AES_128_CBC_SHA")) != 0)) {
+        goto end;
+    }
+    result = 1;
+end:
+    tear_down(fixture);
+    fixture = nullptr;
+    return result;
+}
+
+/*
+ * SSL_CTX_set_ciphersuites() must not crash on empty list elements.
+ * CONF_parse_list() signals them with elem=NULL; ciphersuite_cb() must skip
+ * such entries rather than passing NULL to memcpy().
+ */
+private int cipher_in_ctx(const SSL_CTX *ctx, uint32_t id)
+{
+    const struct stack_st_SSL_CIPHER *sk = SSL_CTX_get_ciphers(ctx);
+    int i;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_SSL_CIPHER_sk_type(sk)); i++)
+        if (SSL_CIPHER_get_id(((const SSL_CIPHER *)OPENSSL_sk_value(ossl_check_const_SSL_CIPHER_sk_type(sk), (i)))) == id)
+            return 1;
+    return 0;
+}
+
+private int test_set_ciphersuites_empty_elem(void)
+{
+    SSL_CTX *ctx = nullptr;
+    int result = 0;
+
+    if (!test_ptr("cipherlist_test.c", 283, "ctx = SSL_CTX_new(TLS_method())", ctx = SSL_CTX_new(TLS_method())))
+        goto end;
+
+    /* Double colon: both surrounding valid suites must be applied */
+    if (!test_true("cipherlist_test.c", 287, "SSL_CTX_set_ciphersuites(ctx, \"TLS_AES_128_GCM_SHA256::TLS_AES_256_GCM_SHA384\")", (SSL_CTX_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256::TLS_AES_256_GCM_SHA384")) != 0)
+)
+        goto end;
+    if (!test_true("cipherlist_test.c", 290, "cipher_in_ctx(ctx, TLS1_3_CK_AES_128_GCM_SHA256)", (cipher_in_ctx(ctx, 0x03001301)) != 0)
+        || !test_true("cipherlist_test.c", 291, "cipher_in_ctx(ctx, TLS1_3_CK_AES_256_GCM_SHA384)", (cipher_in_ctx(ctx, 0x03001302)) != 0))
+        goto end;
+
+    /* Leading separator: empty first element, one valid suite must apply */
+    if (!test_true("cipherlist_test.c", 295, "SSL_CTX_set_ciphersuites(ctx, \":TLS_AES_128_GCM_SHA256\")", (SSL_CTX_set_ciphersuites(ctx, ":TLS_AES_128_GCM_SHA256")) != 0))
+        goto end;
+    if (!test_true("cipherlist_test.c", 297, "cipher_in_ctx(ctx, TLS1_3_CK_AES_128_GCM_SHA256)", (cipher_in_ctx(ctx, 0x03001301)) != 0))
+        goto end;
+
+    /* Trailing separator: empty last element, one valid suite must apply */
+    if (!test_true("cipherlist_test.c", 301, "SSL_CTX_set_ciphersuites(ctx, \"TLS_AES_128_GCM_SHA256:\")", (SSL_CTX_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256:")) != 0))
+        goto end;
+    if (!test_true("cipherlist_test.c", 303, "cipher_in_ctx(ctx, TLS1_3_CK_AES_128_GCM_SHA256)", (cipher_in_ctx(ctx, 0x03001301)) != 0))
+        goto end;
+
+    result = 1;
+end:
+    SSL_CTX_free(ctx);
+    return result;
+}
+
+int cipherlist_test_setup_tests(void)
+{
+    add_test("test_default_cipherlist_implicit", test_default_cipherlist_implicit);
+    add_test("test_default_cipherlist_explicit", test_default_cipherlist_explicit);
+    add_test("test_default_cipherlist_clear", test_default_cipherlist_clear);
+    add_test("test_set_ciphersuites_empty_elem", test_set_ciphersuites_empty_elem);
+    add_test("test_stdname_cipherlist", test_stdname_cipherlist);
+    return 1;
+}

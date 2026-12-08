@@ -1,0 +1,599 @@
+/*
+ * Copyright 2022-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* For generating debug statistics during congestion controller development. */
+/*#define GENERATE_LOG*/
+
+/*
+ * Time Simulation
+ * ===============
+ */
+private OSSL_TIME fake_time = { 0 };
+
+// macro written out at its uses: TIME_BASE
+
+private OSSL_TIME fake_now([[maybe_unused]] void *arg) { return fake_time; }
+
+private void step_time(uint32_t ms)
+{
+    fake_time = ossl_time_add(fake_time, ossl_ticks2time((ms) * (((uint64_t)1000000000) / 1000)));
+}
+
+/*
+ * Network Simulation
+ * ==================
+ *
+ * This is a simple 'network simulator' which emulates a network with a certain
+ * bandwidth and latency. Sending a packet into the network causes it to consume
+ * some capacity of the network until the packet exits the network. Note that
+ * the capacity is not known to the congestion controller as the entire point of
+ * a congestion controller is to correctly estimate this capacity and this is
+ * what we are testing. The network simulator does take care of informing the
+ * congestion controller of ack/loss events automatically but the caller is
+ * responsible for querying the congestion controller and choosing the size of
+ * simulated transmitted packets.
+ */
+private typedef struct net_pkt_st {
+    /*
+     * The time at which the packet was sent.
+     */
+    OSSL_TIME tx_time;
+
+    /*
+     * The time at which the simulated packet arrives at the RX side (success)
+     * or is dropped (!success).
+     */
+    OSSL_TIME arrive_time;
+
+    /*
+     * The time at which the transmitting side makes a determination of
+     * acknowledgement (if success) or loss (if !success).
+     */
+    OSSL_TIME determination_time;
+
+    /*
+     * Current earliest time there is something to be done for this packet.
+     * min(arrive_time, determination_time).
+     */
+    OSSL_TIME next_time;
+
+    /* 1 if the packet will be successfully delivered, 0 if it is to be lost. */
+    int success;
+
+    /* 1 if we have already processed packet arrival. */
+    int arrived;
+
+    /* Size of simulated packet in bytes. */
+    size_t size;
+
+    /* pqueue internal index. */
+    size_t idx;
+} NET_PKT;
+
+typedef struct ossl_priority_queue_st_NET_PKT OSSL_PRIORITY_QUEUE_NET_PKT;
+
+private __attribute__((unused)) inline OSSL_PRIORITY_QUEUE_NET_PKT *ossl_pqueue_NET_PKT_new(int (*compare)(const NET_PKT *, const NET_PKT *))
+{
+  return (OSSL_PRIORITY_QUEUE_NET_PKT *)ossl_pqueue_new((int (*)(const void *, const void *))compare);
+}
+
+private __attribute__((unused)) inline void ossl_pqueue_NET_PKT_free(OSSL_PRIORITY_QUEUE_NET_PKT *pq)
+{
+  ossl_pqueue_free((OSSL_PQUEUE *)pq);
+}
+
+private __attribute__((unused)) inline void ossl_pqueue_NET_PKT_pop_free(OSSL_PRIORITY_QUEUE_NET_PKT *pq, void (*freefunc)(NET_PKT *))
+{
+  ossl_pqueue_pop_free((OSSL_PQUEUE *)pq, (void (*)(void *))freefunc);
+}
+
+private __attribute__((unused)) inline int ossl_pqueue_NET_PKT_reserve(OSSL_PRIORITY_QUEUE_NET_PKT *pq, size_t n)
+{
+  return ossl_pqueue_reserve((OSSL_PQUEUE *)pq, n);
+}
+
+private __attribute__((unused)) inline size_t ossl_pqueue_NET_PKT_num(const OSSL_PRIORITY_QUEUE_NET_PKT *pq)
+{
+  return ossl_pqueue_num((OSSL_PQUEUE *)pq);
+}
+
+private __attribute__((unused)) inline int ossl_pqueue_NET_PKT_push(OSSL_PRIORITY_QUEUE_NET_PKT *pq, NET_PKT *data, size_t *elem)
+{
+  return ossl_pqueue_push((OSSL_PQUEUE *)pq, (void *)data, elem);
+}
+
+private __attribute__((unused)) inline NET_PKT * ossl_pqueue_NET_PKT_peek(const OSSL_PRIORITY_QUEUE_NET_PKT *pq)
+{
+  return (NET_PKT *)ossl_pqueue_peek((OSSL_PQUEUE *)pq);
+}
+
+private __attribute__((unused)) inline NET_PKT * ossl_pqueue_NET_PKT_pop(OSSL_PRIORITY_QUEUE_NET_PKT *pq)
+{
+  return (NET_PKT *)ossl_pqueue_pop((OSSL_PQUEUE *)pq);
+}
+
+private __attribute__((unused)) inline NET_PKT * ossl_pqueue_NET_PKT_remove(OSSL_PRIORITY_QUEUE_NET_PKT *pq, size_t elem)
+{
+  return (NET_PKT *)ossl_pqueue_remove((OSSL_PQUEUE *)pq, elem);
+}
+
+struct ossl_priority_queue_st_NET_PKT;
+
+private int net_pkt_cmp(const NET_PKT *a, const NET_PKT *b) { return ossl_time_compare(a->next_time, b->next_time); }
+
+private struct net_sim {
+    const OSSL_CC_METHOD *ccm;
+    OSSL_CC_DATA *cc;
+
+    uint64_t capacity; /* bytes/s */
+    uint64_t latency; /* ms */
+
+    uint64_t spare_capacity;
+    OSSL_PRIORITY_QUEUE_NET_PKT *pkts;
+
+    uint64_t total_acked, total_lost; /* bytes */
+};
+
+private int net_sim_init(struct net_sim *s,
+    const OSSL_CC_METHOD *ccm, OSSL_CC_DATA *cc,
+    uint64_t capacity, uint64_t latency)
+{
+    s->ccm = ccm;
+    s->cc = cc;
+
+    s->capacity = capacity;
+    s->latency = latency;
+
+    s->spare_capacity = capacity;
+
+    s->total_acked = 0;
+    s->total_lost = 0;
+
+    if (!test_ptr("quic_cc_test.c", 122, "s->pkts = ossl_pqueue_NET_PKT_new(net_pkt_cmp)", s->pkts = ossl_pqueue_NET_PKT_new(net_pkt_cmp)))
+        return 0;
+
+    return 1;
+}
+
+private void do_free(NET_PKT *pkt) { CRYPTO_free(pkt, "quic_cc_test.c", 130); }
+private void net_sim_cleanup(struct net_sim *s) { ossl_pqueue_NET_PKT_pop_free(s->pkts, do_free); }
+
+private int net_sim_send(struct net_sim *s, size_t sz)
+{
+    NET_PKT *pkt = (NET_PKT*)CRYPTO_zalloc(sizeof(*pkt), "quic_cc_test.c", 142);
+    int success;
+
+    if (!test_ptr("quic_cc_test.c", 145, "pkt", pkt))
+        return 0;
+
+    /*
+     * Ensure we have processed any events which have come due as these might
+     * increase our spare capacity.
+     */
+    if (!test_true("quic_cc_test.c", 152, "net_sim_process(s, 0)", (net_sim_process(s, 0)) != 0))
+        goto err;
+
+    /* Do we have room for the packet in the network? */
+    success = (sz <= s->spare_capacity);
+
+    pkt->tx_time = fake_time;
+    pkt->success = success;
+    if (success) {
+        /* This packet will arrive successfully after |latency| time. */
+        pkt->arrive_time = ossl_time_add(pkt->tx_time,
+            ossl_ticks2time((s->latency) * (((uint64_t)1000000000) / 1000)));
+        /* Assume all received packets are acknowledged immediately. */
+        pkt->determination_time = ossl_time_add(pkt->arrive_time,
+            ossl_ticks2time((s->latency) * (((uint64_t)1000000000) / 1000)));
+        pkt->next_time = pkt->arrive_time;
+        s->spare_capacity -= sz;
+    } else {
+        /*
+         * In our network model, assume all packets are dropped due to a
+         * bottleneck at the peer's NIC RX queue; thus dropping occurs after
+         * |latency|.
+         */
+        pkt->arrive_time = ossl_time_add(pkt->tx_time,
+            ossl_ticks2time((s->latency) * (((uint64_t)1000000000) / 1000)));
+        /*
+         * It will take longer to detect loss than to detect acknowledgement.
+         */
+        pkt->determination_time = ossl_time_add(pkt->tx_time,
+            ossl_ticks2time((3 * s->latency) * (((uint64_t)1000000000) / 1000)));
+        pkt->next_time = pkt->determination_time;
+    }
+
+    pkt->size = sz;
+
+    if (!test_true("quic_cc_test.c", 187, "s->ccm->on_data_sent(s->cc, sz)", (s->ccm->on_data_sent(s->cc, sz)) != 0))
+        goto err;
+
+    if (!test_true("quic_cc_test.c", 190, "ossl_pqueue_NET_PKT_push(s->pkts, pkt, &pkt->idx)", (ossl_pqueue_NET_PKT_push(s->pkts, pkt, &pkt->idx)) != 0))
+        goto err;
+
+    return 1;
+
+err:
+    CRYPTO_free(pkt, "quic_cc_test.c", 196);
+    return 0;
+}
+
+private int net_sim_process_one(struct net_sim *s, int skip_forward)
+{
+    NET_PKT *pkt = ossl_pqueue_NET_PKT_peek(s->pkts);
+
+    if (pkt == nullptr)
+        return 3;
+
+    /* Jump forward to the next significant point in time. */
+    if (skip_forward && ossl_time_compare(pkt->next_time, fake_time) > 0)
+        fake_time = pkt->next_time;
+
+    if (pkt->success && !pkt->arrived
+        && ossl_time_compare(fake_time, pkt->arrive_time) >= 0) {
+        /* Packet arrives */
+        s->spare_capacity += pkt->size;
+        pkt->arrived = 1;
+
+        ossl_pqueue_NET_PKT_pop(s->pkts);
+        pkt->next_time = pkt->determination_time;
+        if (!ossl_pqueue_NET_PKT_push(s->pkts, pkt, &pkt->idx))
+            return 0;
+
+        return 1;
+    }
+
+    if (ossl_time_compare(fake_time, pkt->determination_time) < 0)
+        return 2;
+
+    if (!test_true("quic_cc_test.c", 228, "!pkt->success || pkt->arrived", (!pkt->success || pkt->arrived) != 0))
+        return 0;
+
+    if (!pkt->success) {
+        OSSL_CC_LOSS_INFO loss_info = { 0 };
+
+        loss_info.tx_time = pkt->tx_time;
+        loss_info.tx_size = pkt->size;
+
+        if (!test_true("quic_cc_test.c", 237, "s->ccm->on_data_lost(s->cc, &loss_info)", (s->ccm->on_data_lost(s->cc, &loss_info)) != 0))
+            return 0;
+
+        if (!test_true("quic_cc_test.c", 240, "s->ccm->on_data_lost_finished(s->cc, 0)", (s->ccm->on_data_lost_finished(s->cc, 0)) != 0))
+            return 0;
+
+        s->total_lost += pkt->size;
+        ossl_pqueue_NET_PKT_pop(s->pkts);
+        CRYPTO_free(pkt, "quic_cc_test.c", 245);
+    } else {
+        OSSL_CC_ACK_INFO ack_info = { 0 };
+
+        ack_info.tx_time = pkt->tx_time;
+        ack_info.tx_size = pkt->size;
+
+        if (!test_true("quic_cc_test.c", 252, "s->ccm->on_data_acked(s->cc, &ack_info)", (s->ccm->on_data_acked(s->cc, &ack_info)) != 0))
+            return 0;
+
+        s->total_acked += pkt->size;
+        ossl_pqueue_NET_PKT_pop(s->pkts);
+        CRYPTO_free(pkt, "quic_cc_test.c", 257);
+    }
+
+    return 1;
+}
+
+private int net_sim_process(struct net_sim *s, size_t skip_forward)
+{
+    int rc;
+
+    while ((rc = net_sim_process_one(s, skip_forward > 0 ? 1 : 0)) == 1)
+        if (skip_forward > 0)
+            --skip_forward;
+
+    return rc;
+}
+
+/*
+ * State Dumping Utilities
+ * =======================
+ *
+ * Utilities for outputting CC state information.
+ */
+
+private int dump_state([[maybe_unused]] const OSSL_CC_METHOD *ccm, [[maybe_unused]] OSSL_CC_DATA *cc,
+    [[maybe_unused]] struct net_sim *s) { return 1; }
+
+/*
+ * Simulation Test
+ * ===============
+ *
+ * Simulator-based unit test in which we simulate a network with a certain
+ * capacity. The average estimated channel capacity should not be too far from
+ * the actual channel capacity.
+ */
+private int test_simulate(void)
+{
+    int testresult = 0;
+    int rc;
+    int have_sim = 0;
+    const OSSL_CC_METHOD *ccm = &ossl_cc_newreno_method;
+    OSSL_CC_DATA *cc = nullptr;
+    size_t mdpl = 1472;
+    uint64_t total_sent = 0, total_to_send, allowance;
+    uint64_t actual_capacity = 16000; /* B/s - 128kb/s */
+    uint64_t cwnd_sample_sum = 0, cwnd_sample_count = 0;
+    uint64_t diag_cur_bytes_in_flight = UINT64_MAX;
+    uint64_t diag_cur_cwnd_size = UINT64_MAX;
+    struct net_sim sim;
+    OSSL_PARAM params[3], *p = params;
+
+    fake_time = (ossl_ticks2time(5 * ((uint64_t)1000000000)));
+
+    if (!test_ptr("quic_cc_test.c", 346, "cc = ccm->new(fake_now, NULL)", cc = ccm->new_(fake_now, nullptr)))
+        goto err;
+
+    if (!test_true("quic_cc_test.c", 349, "net_sim_init(&sim, ccm, cc, actual_capacity, 100)", (net_sim_init(&sim, ccm, cc, actual_capacity, 100)) != 0))
+        goto err;
+
+    have_sim = 1;
+
+    *p++ = OSSL_PARAM_construct_size_t("max_dgram_payload_len",
+        &mdpl);
+    *p++ = OSSL_PARAM_construct_end();
+
+    if (!test_true("quic_cc_test.c", 358, "ccm->set_input_params(cc, params)", (ccm->set_input_params(cc, params)) != 0))
+        goto err;
+
+    p = params;
+    *p++ = OSSL_PARAM_construct_uint64("bytes_in_flight",
+        &diag_cur_bytes_in_flight);
+    *p++ = OSSL_PARAM_construct_uint64("cur_cwnd_size",
+        &diag_cur_cwnd_size);
+    *p++ = OSSL_PARAM_construct_end();
+
+    if (!test_true("quic_cc_test.c", 368, "ccm->bind_diagnostics(cc, params)", (ccm->bind_diagnostics(cc, params)) != 0))
+        goto err;
+
+    ccm->reset(cc);
+
+    if (!test_uint64_t_ge("quic_cc_test.c", 373, "allowance = ccm->get_tx_allowance(cc)", "mdpl", allowance = ccm->get_tx_allowance(cc), mdpl))
+        goto err;
+
+    /*
+     * Start generating traffic. Stop when we've sent 30 MiB.
+     */
+    total_to_send = 30 * 1024 * 1024;
+
+    while (total_sent < total_to_send) {
+        /*
+         * Assume we are bottlenecked by the network (which is the interesting
+         * case for testing a congestion controller) and always fill our entire
+         * TX allowance as and when it becomes available.
+         */
+        for (;;) {
+            uint64_t sz;
+
+            dump_state(ccm, cc, &sim);
+
+            allowance = ccm->get_tx_allowance(cc);
+            sz = allowance > mdpl ? mdpl : allowance;
+            if (sz > SIZE_MAX)
+                sz = SIZE_MAX;
+
+            /*
+             * QUIC minimum packet sizes, etc. mean that in practice we will not
+             * consume the allowance exactly, so only send above a certain size.
+             */
+            if (sz < 30)
+                break;
+
+            step_time(7);
+
+            if (!test_true("quic_cc_test.c", 406, "net_sim_send(&sim, (size_t)sz)", (net_sim_send(&sim, (size_t)sz)) != 0))
+                goto err;
+
+            total_sent += sz;
+        }
+
+        /* Skip to next event. */
+        rc = net_sim_process(&sim, 1);
+        if (!test_int_gt("quic_cc_test.c", 414, "rc", "0", rc, 0))
+            goto err;
+
+        /*
+         * If we are out of any events to handle at all we definitely should
+         * have at least one MDPL's worth of allowance as nothing is in flight.
+         */
+        if (rc == 3) {
+            if (!test_uint64_t_eq("quic_cc_test.c", 422, "diag_cur_bytes_in_flight", "0", diag_cur_bytes_in_flight, 0))
+                goto err;
+
+            if (!test_uint64_t_ge("quic_cc_test.c", 425, "ccm->get_tx_allowance(cc)", "mdpl", ccm->get_tx_allowance(cc), mdpl))
+                goto err;
+        }
+
+        /* Update our average of the estimated channel capacity. */
+        {
+            uint64_t v = 1;
+
+            if (!test_uint64_t_ne("quic_cc_test.c", 433, "diag_cur_bytes_in_flight", "UINT64_MAX", diag_cur_bytes_in_flight, UINT64_MAX)
+                || !test_uint64_t_ne("quic_cc_test.c", 434, "diag_cur_cwnd_size", "UINT64_MAX", diag_cur_cwnd_size, UINT64_MAX))
+                goto err;
+
+            cwnd_sample_sum += v;
+            ++cwnd_sample_count;
+        }
+    }
+
+    /*
+     * Ensure estimated channel capacity is not too far off from actual channel
+     * capacity.
+     */
+    {
+        uint64_t estimated_capacity = cwnd_sample_sum / cwnd_sample_count;
+
+        double error = ((double)estimated_capacity / (double)actual_capacity) - 1.0;
+
+        test_info("quic_cc_test.c", 451, "est = %6llu kB/s, act=%6llu kB/s (error=%.02f%%)\n", (unsigned long long)estimated_capacity, (unsigned long long)actual_capacity, error * 100.0);
+
+        /* Max 5% error */
+        if (!test_double_le("quic_cc_test.c", 457, "error", "0.05", error, 0.05))
+            goto err;
+    }
+
+    testresult = 1;
+err:
+    if (have_sim)
+        net_sim_cleanup(&sim);
+
+    if (cc != nullptr)
+        ccm->free(cc);
+
+    return testresult;
+}
+
+/*
+ * Sanity Test
+ * ===========
+ *
+ * Basic test of the congestion control APIs.
+ */
+private int test_sanity(void)
+{
+    int testresult = 0;
+    OSSL_CC_DATA *cc = nullptr;
+    const OSSL_CC_METHOD *ccm = &ossl_cc_newreno_method;
+    OSSL_CC_LOSS_INFO loss_info = { 0 };
+    OSSL_CC_ACK_INFO ack_info = { 0 };
+    uint64_t allowance, allowance2;
+    OSSL_PARAM params[3], *p = params;
+    size_t mdpl = 1472, diag_mdpl = SIZE_MAX;
+    uint64_t diag_cur_bytes_in_flight = UINT64_MAX;
+
+    fake_time = (ossl_ticks2time(5 * ((uint64_t)1000000000)));
+
+    if (!test_ptr("quic_cc_test.c", 497, "cc = ccm->new(fake_now, NULL)", cc = ccm->new_(fake_now, nullptr)))
+        goto err;
+
+    /* Test configuration of options. */
+    *p++ = OSSL_PARAM_construct_size_t("max_dgram_payload_len",
+        &mdpl);
+    *p++ = OSSL_PARAM_construct_end();
+
+    if (!test_true("quic_cc_test.c", 505, "ccm->set_input_params(cc, params)", (ccm->set_input_params(cc, params)) != 0))
+        goto err;
+
+    ccm->reset(cc);
+
+    p = params;
+    *p++ = OSSL_PARAM_construct_size_t("max_dgram_payload_len",
+        &diag_mdpl);
+    *p++ = OSSL_PARAM_construct_uint64("bytes_in_flight",
+        &diag_cur_bytes_in_flight);
+    *p++ = OSSL_PARAM_construct_end();
+
+    if (!test_true("quic_cc_test.c", 517, "ccm->bind_diagnostics(cc, params)", (ccm->bind_diagnostics(cc, params)) != 0)
+        || !test_size_t_eq("quic_cc_test.c", 518, "diag_mdpl", "1472", diag_mdpl, 1472))
+        goto err;
+
+    if (!test_uint64_t_ge("quic_cc_test.c", 521, "allowance = ccm->get_tx_allowance(cc)", "1472", allowance = ccm->get_tx_allowance(cc), 1472))
+        goto err;
+
+    /* There is TX allowance so wakeup should be immediate */
+    if (!test_true("quic_cc_test.c", 525, "ossl_time_is_zero(ccm->get_wakeup_deadline(cc))", (ossl_time_is_zero(ccm->get_wakeup_deadline(cc))) != 0))
+        goto err;
+
+    /* No bytes should currently be in flight. */
+    if (!test_uint64_t_eq("quic_cc_test.c", 529, "diag_cur_bytes_in_flight", "0", diag_cur_bytes_in_flight, 0))
+        goto err;
+
+    /* Tell the CC we have sent some data. */
+    if (!test_true("quic_cc_test.c", 533, "ccm->on_data_sent(cc, 1200)", (ccm->on_data_sent(cc, 1200)) != 0))
+        goto err;
+
+    /* Allowance should have decreased. */
+    if (!test_uint64_t_eq("quic_cc_test.c", 537, "ccm->get_tx_allowance(cc)", "allowance - 1200", ccm->get_tx_allowance(cc), allowance - 1200))
+        goto err;
+
+    /* Acknowledge the data. */
+    ack_info.tx_time = fake_time;
+    ack_info.tx_size = 1200;
+    step_time(100);
+    if (!test_true("quic_cc_test.c", 544, "ccm->on_data_acked(cc, &ack_info)", (ccm->on_data_acked(cc, &ack_info)) != 0))
+        goto err;
+
+    /* Allowance should have returned. */
+    if (!test_uint64_t_ge("quic_cc_test.c", 548, "allowance2 = ccm->get_tx_allowance(cc)", "allowance", allowance2 = ccm->get_tx_allowance(cc), allowance))
+        goto err;
+
+    /* Test invalidation. */
+    if (!test_true("quic_cc_test.c", 552, "ccm->on_data_sent(cc, 1200)", (ccm->on_data_sent(cc, 1200)) != 0))
+        goto err;
+
+    /* Allowance should have decreased. */
+    if (!test_uint64_t_eq("quic_cc_test.c", 556, "ccm->get_tx_allowance(cc)", "allowance - 1200", ccm->get_tx_allowance(cc), allowance - 1200))
+        goto err;
+
+    if (!test_true("quic_cc_test.c", 559, "ccm->on_data_invalidated(cc, 1200)", (ccm->on_data_invalidated(cc, 1200)) != 0))
+        goto err;
+
+    /* Allowance should have returned. */
+    if (!test_uint64_t_eq("quic_cc_test.c", 563, "ccm->get_tx_allowance(cc)", "allowance2", ccm->get_tx_allowance(cc), allowance2))
+        goto err;
+
+    /* Test loss. */
+    if (!test_uint64_t_ge("quic_cc_test.c", 567, "allowance = ccm->get_tx_allowance(cc)", "1200 + 1300", allowance = ccm->get_tx_allowance(cc), 1200 + 1300))
+        goto err;
+
+    if (!test_true("quic_cc_test.c", 570, "ccm->on_data_sent(cc, 1200)", (ccm->on_data_sent(cc, 1200)) != 0))
+        goto err;
+
+    if (!test_true("quic_cc_test.c", 573, "ccm->on_data_sent(cc, 1300)", (ccm->on_data_sent(cc, 1300)) != 0))
+        goto err;
+
+    if (!test_uint64_t_eq("quic_cc_test.c", 576, "allowance2 = ccm->get_tx_allowance(cc)", "allowance - 1200 - 1300", allowance2 = ccm->get_tx_allowance(cc), allowance - 1200 - 1300)
+)
+        goto err;
+
+    loss_info.tx_time = fake_time;
+    loss_info.tx_size = 1200;
+    step_time(100);
+
+    if (!test_true("quic_cc_test.c", 584, "ccm->on_data_lost(cc, &loss_info)", (ccm->on_data_lost(cc, &loss_info)) != 0))
+        goto err;
+
+    loss_info.tx_size = 1300;
+    if (!test_true("quic_cc_test.c", 588, "ccm->on_data_lost(cc, &loss_info)", (ccm->on_data_lost(cc, &loss_info)) != 0))
+        goto err;
+
+    if (!test_true("quic_cc_test.c", 591, "ccm->on_data_lost_finished(cc, 0)", (ccm->on_data_lost_finished(cc, 0)) != 0))
+        goto err;
+
+    /* Allowance should have changed due to the lost calls */
+    if (!test_uint64_t_ne("quic_cc_test.c", 595, "ccm->get_tx_allowance(cc)", "allowance2", ccm->get_tx_allowance(cc), allowance2))
+        goto err;
+
+    /* But it should not be as high as the original value */
+    if (!test_uint64_t_lt("quic_cc_test.c", 599, "ccm->get_tx_allowance(cc)", "allowance", ccm->get_tx_allowance(cc), allowance))
+        goto err;
+
+    testresult = 1;
+
+err:
+    if (cc != nullptr)
+        ccm->free(cc);
+
+    return testresult;
+}
+
+int quic_cc_test_setup_tests(void)
+{
+    add_test("test_simulate", test_simulate);
+    add_test("test_sanity", test_sanity);
+    return 1;
+}

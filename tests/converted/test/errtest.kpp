@@ -1,0 +1,388 @@
+/*
+ * Copyright 2018-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private int test_print_error_format(void)
+{
+    /* Variables used to construct an error line */
+    char *lib;
+    const char *func = "test_print_error_format";
+    char *reason;
+    const char *file = "errtest.c";
+    const int line = 37;
+    /* The format for OpenSSL error lines */
+    const char *expected_format = ":error:%08lX:%s:%s:%s:%s:%d";
+    /*-
+     *                                          ^^ ^^ ^^ ^^ ^^
+     * "library" name --------------------------++ || || || ||
+     * function name ------------------------------++ || || ||
+     * reason string (system error string) -----------++ || ||
+     * file name ----------------------------------------++ ||
+     * line number -----------------------------------------++
+     */
+    char expected[512];
+
+    char *out = nullptr, *p = nullptr;
+    int ret = 0, len;
+    BIO *bio = nullptr;
+    const int syserr = EPERM;
+    unsigned long errorcode;
+    unsigned long reasoncode;
+
+    /*
+     * We set a mark here so we can clear the system error that we generate
+     * with ERR_PUT_error().  That is, after all, just a simulation to verify
+     * ERR_print_errors() output, not a real error.
+     */
+    ERR_set_mark();
+
+    (ERR_new(), ERR_set_debug((file), (line), "test_print_error_format"), ERR_set_error((2), (syserr), nullptr));
+    errorcode = ERR_peek_error();
+    reasoncode = ERR_GET_REASON(errorcode);
+
+    if (!test_int_eq("errtest.c", 72, "reasoncode", "syserr", reasoncode, syserr)) {
+        ERR_pop_to_mark();
+        goto err;
+    }
+
+    lib = (char*)"system library";
+    reason = strerror(syserr);
+
+    BIO_snprintf(expected, sizeof(expected), expected_format,
+        errorcode, lib, func, reason, file, line);
+
+    if (!test_ptr("errtest.c", 93, "bio = BIO_new(BIO_s_mem())", bio = BIO_new(BIO_s_mem())))
+        goto err;
+
+    ERR_print_errors(bio);
+
+    if (!test_int_gt("errtest.c", 98, "len = BIO_get_mem_data(bio, &out)", "0", len = BIO_ctrl(bio, 3, 0, (char *)(&out)), 0))
+        goto err;
+    /* Skip over the variable thread id at the start of the string */
+    for (p = out; *p != ':' && *p != 0; ++p) {
+        if (!test_true("errtest.c", 102, "IS_HEX(*p)", (((*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'F'))) != 0))
+            goto err;
+    }
+    if (!test_true("errtest.c", 105, "*p != 0", (*p != 0) != 0)
+        || !test_strn_eq("errtest.c", 106, "expected", "p", expected, strlen(expected), p, strlen(expected)))
+        goto err;
+
+    ret = 1;
+err:
+    BIO_free(bio);
+    return ret;
+}
+
+/* Test that querying the error queue preserves the OS error. */
+private int preserves_system_error(void)
+{
+    (*std::platform::errnoLocation()) = EINVAL;
+    ERR_get_error();
+    return test_int_eq("errtest.c", 126, "errno", "EINVAL", (*std::platform::errnoLocation()), EINVAL);
+}
+
+/* Test that calls to ERR_add_error_[v]data append */
+private int vdata_appends(void)
+{
+    const char *data;
+
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 135, "vdata_appends"),          ERR_set_error)((15), ((256 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+    ERR_add_error_data(1, "hello ");
+    ERR_add_error_data(1, "world");
+    ERR_peek_error_data(&data, nullptr);
+    return test_str_eq("errtest.c", 139, "data", "\"hello world\"", data, "hello world");
+}
+
+private int raised_error(void)
+{
+    int l, start_line = -1, end_line = -1;
+    const char *f, *data, *file = nullptr;
+    unsigned long e;
+
+    file = "errtest.c";
+
+    start_line = 150 + 1;
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 151, "raised_error"),          ERR_set_error)(1, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+        "calling exit()");
+    end_line = 153 - 1;
+    if (!test_ulong_ne("errtest.c", 154, "e = ERR_get_error_all(&f, &l, NULL, &data, NULL)", "0", e = ERR_get_error_all(&f, &l, nullptr, &data, nullptr), 0)
+        || !test_int_eq("errtest.c", 155, "ERR_GET_REASON(e)", "ERR_R_INTERNAL_ERROR", ERR_GET_REASON(e), (259 | ((0x1 << 18L) | (0x2 << 18L))))
+        || (l > 0 && !(test_int_eq("errtest.c", 156, "l", "start_line", l, start_line) || test_int_eq("errtest.c", 156, "l", "end_line", l, end_line)))
+        || (strlen(f) != 0 && !test_str_eq("errtest.c", 157, "f", "file", f, file))
+        || !test_str_eq("errtest.c", 158, "data", "\"calling exit()\"", data, "calling exit()"))
+        return 0;
+    return 1;
+}
+
+private int test_marks(void)
+{
+    unsigned long mallocfail, shouldnot;
+
+    /* Set an initial error */
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 168, "test_marks"),          ERR_set_error)((15), ((256 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+    mallocfail = ERR_peek_last_error();
+    if (!test_ulong_gt("errtest.c", 170, "mallocfail", "0", mallocfail, 0))
+        return 0;
+
+    /* Setting and clearing a mark should not affect the error */
+    if (!test_true("errtest.c", 174, "ERR_set_mark()", (ERR_set_mark()) != 0)
+        || !test_true("errtest.c", 175, "ERR_pop_to_mark()", (ERR_pop_to_mark()) != 0)
+        || !test_ulong_eq("errtest.c", 176, "mallocfail", "ERR_peek_last_error()", mallocfail, ERR_peek_last_error())
+        || !test_true("errtest.c", 177, "ERR_set_mark()", (ERR_set_mark()) != 0)
+        || !test_true("errtest.c", 178, "ERR_clear_last_mark()", (ERR_clear_last_mark()) != 0)
+        || !test_ulong_eq("errtest.c", 179, "mallocfail", "ERR_peek_last_error()", mallocfail, ERR_peek_last_error()))
+        return 0;
+
+    /* Test popping errors */
+    if (!test_true("errtest.c", 183, "ERR_set_mark()", (ERR_set_mark()) != 0))
+        return 0;
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 185, "test_marks"),          ERR_set_error)((15), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+    if (!test_ulong_ne("errtest.c", 186, "mallocfail", "ERR_peek_last_error()", mallocfail, ERR_peek_last_error())
+        || !test_true("errtest.c", 187, "ERR_pop_to_mark()", (ERR_pop_to_mark()) != 0)
+        || !test_ulong_eq("errtest.c", 188, "mallocfail", "ERR_peek_last_error()", mallocfail, ERR_peek_last_error()))
+        return 0;
+
+    /* Nested marks should also work */
+    if (!test_true("errtest.c", 192, "ERR_set_mark()", (ERR_set_mark()) != 0)
+        || !test_true("errtest.c", 193, "ERR_set_mark()", (ERR_set_mark()) != 0))
+        return 0;
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 195, "test_marks"),          ERR_set_error)((15), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+    if (!test_ulong_ne("errtest.c", 196, "mallocfail", "ERR_peek_last_error()", mallocfail, ERR_peek_last_error())
+        || !test_true("errtest.c", 197, "ERR_pop_to_mark()", (ERR_pop_to_mark()) != 0)
+        || !test_true("errtest.c", 198, "ERR_pop_to_mark()", (ERR_pop_to_mark()) != 0)
+        || !test_ulong_eq("errtest.c", 199, "mallocfail", "ERR_peek_last_error()", mallocfail, ERR_peek_last_error()))
+        return 0;
+
+    if (!test_true("errtest.c", 202, "ERR_set_mark()", (ERR_set_mark()) != 0))
+        return 0;
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 204, "test_marks"),          ERR_set_error)((15), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+    shouldnot = ERR_peek_last_error();
+    if (!test_ulong_ne("errtest.c", 206, "mallocfail", "shouldnot", mallocfail, shouldnot)
+        || !test_true("errtest.c", 207, "ERR_set_mark()", (ERR_set_mark()) != 0))
+        return 0;
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 209, "test_marks"),          ERR_set_error)((15), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+    if (!test_ulong_ne("errtest.c", 210, "shouldnot", "ERR_peek_last_error()", shouldnot, ERR_peek_last_error())
+        || !test_true("errtest.c", 211, "ERR_pop_to_mark()", (ERR_pop_to_mark()) != 0)
+        || !test_ulong_eq("errtest.c", 212, "shouldnot", "ERR_peek_last_error()", shouldnot, ERR_peek_last_error())
+        || !test_true("errtest.c", 213, "ERR_pop_to_mark()", (ERR_pop_to_mark()) != 0)
+        || !test_ulong_eq("errtest.c", 214, "mallocfail", "ERR_peek_last_error()", mallocfail, ERR_peek_last_error()))
+        return 0;
+
+    /* Setting and clearing a mark should not affect the errors on the stack */
+    if (!test_true("errtest.c", 218, "ERR_set_mark()", (ERR_set_mark()) != 0))
+        return 0;
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 220, "test_marks"),          ERR_set_error)((15), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+    if (!test_true("errtest.c", 221, "ERR_clear_last_mark()", (ERR_clear_last_mark()) != 0)
+        || !test_ulong_eq("errtest.c", 222, "shouldnot", "ERR_peek_last_error()", shouldnot, ERR_peek_last_error()))
+        return 0;
+
+    /*
+     * Popping where no mark has been set should pop everything - but return
+     * a failure result
+     */
+    if (!test_false("errtest.c", 229, "ERR_pop_to_mark()", (ERR_pop_to_mark()) != 0)
+        || !test_ulong_eq("errtest.c", 230, "0", "ERR_peek_last_error()", 0, ERR_peek_last_error()))
+        return 0;
+
+    /* Clearing where there is no mark should fail */
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 234, "test_marks"),          ERR_set_error)((15), ((256 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+    if (!test_false("errtest.c", 235, "ERR_clear_last_mark()", (ERR_clear_last_mark()) != 0)
+        /* "get" the last error to remove it */
+        || !test_ulong_eq("errtest.c", 237, "mallocfail", "ERR_get_error()", mallocfail, ERR_get_error())
+        || !test_ulong_eq("errtest.c", 238, "0", "ERR_peek_last_error()", 0, ERR_peek_last_error()))
+        return 0;
+
+    /*
+     * Setting a mark where there are no errors in the stack should fail.
+     * NOTE: This is somewhat surprising behaviour but is historically how this
+     * function behaves. In practice we typically set marks without first
+     * checking whether there is anything on the stack - but we also don't
+     * tend to check the success of this function. It turns out to work anyway
+     * because although setting a mark with no errors fails, a subsequent call
+     * to ERR_pop_to_mark() or ERR_clear_last_mark() will do the right thing
+     * anyway (even though they will report a failure result).
+     */
+    if (!test_false("errtest.c", 251, "ERR_set_mark()", (ERR_set_mark()) != 0))
+        return 0;
+
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 254, "test_marks"),          ERR_set_error)((15), ((256 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+    if (!test_true("errtest.c", 255, "ERR_set_mark()", (ERR_set_mark()) != 0))
+        return 0;
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 257, "test_marks"),          ERR_set_error)((15), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 258, "test_marks"),          ERR_set_error)((15), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+
+    /* Should be able to "pop" past 2 errors */
+    if (!test_true("errtest.c", 261, "ERR_pop_to_mark()", (ERR_pop_to_mark()) != 0)
+        || !test_ulong_eq("errtest.c", 262, "mallocfail", "ERR_peek_last_error()", mallocfail, ERR_peek_last_error()))
+        return 0;
+
+    if (!test_true("errtest.c", 265, "ERR_set_mark()", (ERR_set_mark()) != 0))
+        return 0;
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 267, "test_marks"),          ERR_set_error)((15), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 268, "test_marks"),          ERR_set_error)((15), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+
+    /* Should be able to "clear" past 2 errors */
+    if (!test_true("errtest.c", 271, "ERR_clear_last_mark()", (ERR_clear_last_mark()) != 0)
+        || !test_ulong_eq("errtest.c", 272, "shouldnot", "ERR_peek_last_error()", shouldnot, ERR_peek_last_error()))
+        return 0;
+
+    /* Clear remaining errors from last test */
+    ERR_clear_error();
+
+    return 1;
+}
+
+private int test_clear_error(void)
+{
+    int flags = -1;
+    const char *data = nullptr;
+    int res = 0;
+
+    /* Raise an error with data and clear it */
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 288, "test_clear_error"),          ERR_set_error)(0, 0, "hello %s", "world");
+    ERR_peek_error_data(&data, &flags);
+    if (!test_str_eq("errtest.c", 290, "data", "\"hello world\"", data, "hello world")
+        || !test_int_eq("errtest.c", 291, "flags", "ERR_TXT_STRING | ERR_TXT_MALLOCED", flags, 0x02 | 0x01))
+        goto err;
+    ERR_clear_error();
+
+    /* Raise a new error without data */
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 296, "test_clear_error"),          ERR_set_error)((0), (0), nullptr);
+    ERR_peek_error_data(&data, &flags);
+    if (!test_str_eq("errtest.c", 298, "data", "\"\"", data, "")
+        || !test_int_eq("errtest.c", 299, "flags", "ERR_TXT_MALLOCED", flags, 0x01))
+        goto err;
+    ERR_clear_error();
+
+    /* Raise a new error with data */
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 304, "test_clear_error"),          ERR_set_error)(0, 0, "goodbye %s world", "cruel");
+    ERR_peek_error_data(&data, &flags);
+    if (!test_str_eq("errtest.c", 306, "data", "\"goodbye cruel world\"", data, "goodbye cruel world")
+        || !test_int_eq("errtest.c", 307, "flags", "ERR_TXT_STRING | ERR_TXT_MALLOCED", flags, 0x02 | 0x01))
+        goto err;
+    ERR_clear_error();
+
+    /*
+     * Raise a new error without data to check that the malloced storage
+     * is freed properly
+     */
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 315, "test_clear_error"),          ERR_set_error)((0), (0), nullptr);
+    ERR_peek_error_data(&data, &flags);
+    if (!test_str_eq("errtest.c", 317, "data", "\"\"", data, "")
+        || !test_int_eq("errtest.c", 318, "flags", "ERR_TXT_MALLOCED", flags, 0x01))
+        goto err;
+    ERR_clear_error();
+
+    res = 1;
+err:
+    ERR_clear_error();
+    return res;
+}
+
+/*
+ * Test saving and restoring error state.
+ * Test 0: Save using OSSL_ERR_STATE_save()
+ * Test 1: Save using OSSL_ERR_STATE_save_to_mark()
+ */
+private int test_save_restore(int idx)
+{
+    ERR_STATE *es;
+    int res = 0, i, flags = -1;
+    unsigned long mallocfail, interr;
+    static const char testdata[] = "test data";
+    const char *data = nullptr;
+
+    if (!test_ptr("errtest.c", 341, "es = OSSL_ERR_STATE_new()", es = OSSL_ERR_STATE_new()))
+        goto err;
+
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 344, "test_save_restore"),          ERR_set_error)((15), ((256 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+    mallocfail = ERR_peek_last_error();
+    if (!test_ulong_gt("errtest.c", 346, "mallocfail", "0", mallocfail, 0))
+        goto err;
+
+    if (idx == 1 && !test_int_eq("errtest.c", 349, "ERR_set_mark()", "1", ERR_set_mark(), 1))
+        goto err;
+
+    (ERR_new(),                                                           ERR_set_debug("errtest.c", 352, "test_save_restore"),          ERR_set_error)(15, (259 | ((0x1 << 18L) | (0x2 << 18L))), testdata);
+    interr = ERR_peek_last_error();
+    if (!test_ulong_ne("errtest.c", 354, "mallocfail", "ERR_peek_last_error()", mallocfail, ERR_peek_last_error()))
+        goto err;
+
+    if (idx == 0) {
+        OSSL_ERR_STATE_save(es);
+
+        if (!test_ulong_eq("errtest.c", 360, "ERR_peek_last_error()", "0", ERR_peek_last_error(), 0))
+            goto err;
+    } else {
+        OSSL_ERR_STATE_save_to_mark(es);
+
+        if (!test_ulong_ne("errtest.c", 365, "ERR_peek_last_error()", "0", ERR_peek_last_error(), 0))
+            goto err;
+    }
+
+    for (i = 0; i < 2; i++) {
+        OSSL_ERR_STATE_restore(es);
+
+        if (!test_ulong_eq("errtest.c", 372, "ERR_peek_last_error()", "interr", ERR_peek_last_error(), interr))
+            goto err;
+        ERR_peek_last_error_data(&data, &flags);
+        if (!test_str_eq("errtest.c", 375, "data", "testdata", data, testdata)
+            || !test_int_eq("errtest.c", 376, "flags", "ERR_TXT_STRING | ERR_TXT_MALLOCED", flags, 0x02 | 0x01))
+            goto err;
+
+        /* restore again to duplicate the entries */
+        OSSL_ERR_STATE_restore(es);
+
+        /* verify them all */
+        if (idx == 0 || i == 0) {
+            if (!test_ulong_eq("errtest.c", 384, "ERR_get_error_all(NULL, NULL, NULL, &data, &flags)", "mallocfail", ERR_get_error_all(nullptr, nullptr, nullptr, &data, &flags), mallocfail)
+
+                || !test_int_ne("errtest.c", 387, "flags", "ERR_TXT_STRING | ERR_TXT_MALLOCED", flags, 0x02 | 0x01))
+                goto err;
+        }
+
+        if (!test_ulong_eq("errtest.c", 391, "ERR_get_error_all(NULL, NULL, NULL, &data, &flags)", "interr", ERR_get_error_all(nullptr, nullptr, nullptr, &data, &flags), interr)
+
+            || !test_str_eq("errtest.c", 394, "data", "testdata", data, testdata)
+            || !test_int_eq("errtest.c", 395, "flags", "ERR_TXT_STRING | ERR_TXT_MALLOCED", flags, 0x02 | 0x01))
+            goto err;
+
+        if (idx == 0) {
+            if (!test_ulong_eq("errtest.c", 399, "ERR_get_error_all(NULL, NULL, NULL, &data, &flags)", "mallocfail", ERR_get_error_all(nullptr, nullptr, nullptr, &data, &flags), mallocfail)
+
+                || !test_int_ne("errtest.c", 402, "flags", "ERR_TXT_STRING | ERR_TXT_MALLOCED", flags, 0x02 | 0x01))
+                goto err;
+        }
+
+        if (!test_ulong_eq("errtest.c", 406, "ERR_get_error_all(NULL, NULL, NULL, &data, &flags)", "interr", ERR_get_error_all(nullptr, nullptr, nullptr, &data, &flags), interr)
+
+            || !test_str_eq("errtest.c", 409, "data", "testdata", data, testdata)
+            || !test_int_eq("errtest.c", 410, "flags", "ERR_TXT_STRING | ERR_TXT_MALLOCED", flags, 0x02 | 0x01))
+            goto err;
+
+        if (!test_ulong_eq("errtest.c", 413, "ERR_get_error()", "0", ERR_get_error(), 0))
+            goto err;
+    }
+
+    res = 1;
+err:
+    OSSL_ERR_STATE_free(es);
+    return res;
+}
+
+int errtest_setup_tests(void)
+{
+    add_test("preserves_system_error", preserves_system_error);
+    add_test("vdata_appends", vdata_appends);
+    add_test("raised_error", raised_error);
+    add_test("test_print_error_format", test_print_error_format);
+    add_test("test_marks", test_marks);
+    add_all_tests("test_save_restore", test_save_restore, 2, 1);
+    add_test("test_clear_error", test_clear_error);
+    return 1;
+}

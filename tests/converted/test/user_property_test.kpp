@@ -1,0 +1,117 @@
+/*
+ * Copyright 2021-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+// TODO(kpp) macro: #define MYPROPERTIES "foo.bar=yes"
+
+private int tmpmd_get_params(OSSL_PARAM *params)
+{
+    OSSL_PARAM *p = nullptr;
+
+    p = OSSL_PARAM_locate(params, "blocksize");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, 1))
+        return 0;
+
+    p = OSSL_PARAM_locate(params, "size");
+    if (p != nullptr && !OSSL_PARAM_set_size_t(p, 1))
+        return 0;
+
+    return 1;
+}
+
+private int tmpmd_digest([[maybe_unused]] void *provctx, [[maybe_unused]] const unsigned char *in, [[maybe_unused]] size_t inl,
+    [[maybe_unused]] unsigned char *out, [[maybe_unused]] size_t *outl, [[maybe_unused]] size_t outsz) { return 0; }
+
+private const OSSL_DISPATCH testprovmd_functions[] = {
+    { 8, (void (*)(void))tmpmd_get_params },
+    { 5, (void (*)(void))tmpmd_digest },
+    { 0, nullptr }
+};
+
+private const OSSL_ALGORITHM testprov_digests[] = {
+    { "testprovmd", "foo.bar=yes", testprovmd_functions },
+    { nullptr, nullptr, nullptr }
+};
+
+private const OSSL_ALGORITHM *testprov_query([[maybe_unused]] void *provctx,
+    int operation_id,
+    int *no_cache)
+{
+    *no_cache = 0;
+    return operation_id == 1 ? testprov_digests : nullptr;
+}
+
+private const OSSL_DISPATCH testprov_dispatch_table[] = {
+    { 1027, (void (*)(void))testprov_query },
+    { 0, nullptr }
+};
+
+private int testprov_provider_init(const OSSL_CORE_HANDLE *handle,
+    [[maybe_unused]] const OSSL_DISPATCH *in,
+    const OSSL_DISPATCH **out,
+    void **provctx)
+{
+    *provctx = (void *)handle;
+    *out = testprov_dispatch_table;
+    return 1;
+}
+
+private enum {
+    DEFAULT_PROPS_FIRST = 0,
+    DEFAULT_PROPS_AFTER_LOAD,
+    DEFAULT_PROPS_AFTER_FETCH,
+    DEFAULT_PROPS_FINAL
+};
+
+private int test_default_props_and_providers(int propsorder)
+{
+    OSSL_LIB_CTX *libctx;
+    OSSL_PROVIDER *testprov = nullptr;
+    EVP_MD *testprovmd = nullptr;
+    int res = 0;
+
+    if (!test_ptr("user_property_test.c", 93, "libctx = OSSL_LIB_CTX_new()", libctx = OSSL_LIB_CTX_new())
+        || !test_true("user_property_test.c", 94, "OSSL_PROVIDER_add_builtin(libctx, \"testprov\", testprov_provider_init)", (OSSL_PROVIDER_add_builtin(libctx, "testprov", testprov_provider_init)) != 0)
+)
+        goto err;
+
+    if (propsorder == DEFAULT_PROPS_FIRST
+        && !test_true("user_property_test.c", 99, "EVP_set_default_properties(libctx, MYPROPERTIES)", (EVP_set_default_properties(libctx, "foo.bar=yes")) != 0))
+        goto err;
+
+    if (!test_ptr("user_property_test.c", 102, "testprov = OSSL_PROVIDER_load(libctx, \"testprov\")", testprov = OSSL_PROVIDER_load(libctx, "testprov")))
+        goto err;
+
+    if (propsorder == DEFAULT_PROPS_AFTER_LOAD
+        && !test_true("user_property_test.c", 106, "EVP_set_default_properties(libctx, MYPROPERTIES)", (EVP_set_default_properties(libctx, "foo.bar=yes")) != 0))
+        goto err;
+
+    if (!test_ptr("user_property_test.c", 109, "testprovmd = EVP_MD_fetch(libctx, \"testprovmd\", NULL)", testprovmd = EVP_MD_fetch(libctx, "testprovmd", nullptr)))
+        goto err;
+
+    if (propsorder == DEFAULT_PROPS_AFTER_FETCH) {
+        if (!test_true("user_property_test.c", 113, "EVP_set_default_properties(libctx, MYPROPERTIES)", (EVP_set_default_properties(libctx, "foo.bar=yes")) != 0))
+            goto err;
+        EVP_MD_free(testprovmd);
+        if (!test_ptr("user_property_test.c", 116, "testprovmd = EVP_MD_fetch(libctx, \"testprovmd\", NULL)", testprovmd = EVP_MD_fetch(libctx, "testprovmd", nullptr)))
+            goto err;
+    }
+
+    res = 1;
+err:
+    EVP_MD_free(testprovmd);
+    OSSL_PROVIDER_unload(testprov);
+    OSSL_LIB_CTX_free(libctx);
+    return res;
+}
+
+int user_property_test_setup_tests(void)
+{
+    add_all_tests("test_default_props_and_providers", test_default_props_and_providers, DEFAULT_PROPS_FINAL, 1);
+    return 1;
+}

@@ -1,0 +1,156 @@
+/*
+ * Copyright 2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private int families[] = {
+    AF_INET,
+    AF_INET6,
+    AF_UNIX
+};
+
+private BIO_ADDR *make_dummy_addr(int family)
+{
+    BIO_ADDR *addr;
+    union {
+        struct sockaddr_in sin;
+        struct sockaddr_in6 sin6;
+        struct sockaddr_un sunaddr;
+    } sa;
+    void *where;
+    size_t wherelen;
+
+    /* Fill with a dummy address */
+    switch (family) {
+    case AF_INET:
+        where = &(sa.sin.sin_addr);
+        wherelen = sizeof(sa.sin.sin_addr);
+    case AF_INET6:
+        where = &(sa.sin6.sin6_addr);
+        wherelen = sizeof(sa.sin6.sin6_addr);
+    case AF_UNIX:
+        where = &(sa.sunaddr.sun_path);
+        /* BIO_ADDR_rawmake needs an extra byte for a NUL-terminator*/
+        wherelen = sizeof(sa.sunaddr.sun_path) - 1;
+    default:
+        test_error("bio_addr_test.c", 60, "Unsupported address family");
+        return nullptr;
+    }
+    /*
+     * Could be any data, but we make it printable because BIO_ADDR_rawmake
+     * expects the AF_UNIX address to be a string.
+     */
+    memset(where, 'a', wherelen);
+
+    addr = BIO_ADDR_new();
+    if (!test_ptr("bio_addr_test.c", 70, "addr", addr))
+        return nullptr;
+
+    if (!test_true("bio_addr_test.c", 73, "BIO_ADDR_rawmake(addr, family, where, wherelen, 1000)", (BIO_ADDR_rawmake(addr, family, where, wherelen, 1000)) != 0)) {
+        BIO_ADDR_free(addr);
+        return nullptr;
+    }
+
+    return addr;
+}
+
+private int bio_addr_is_eq(const BIO_ADDR *a, const BIO_ADDR *b)
+{
+    unsigned char *adata = nullptr, *bdata = nullptr;
+    size_t alen, blen;
+    int ret = 0;
+
+    /* True even if a and b are NULL */
+    if (a == b)
+        return 1;
+
+    /* If one is NULL the other cannot be due to the test above */
+    if (a == nullptr || b == nullptr)
+        return 0;
+
+    if (BIO_ADDR_family(a) != BIO_ADDR_family(b))
+        return 0;
+
+    /* Works even with AF_UNIX/AF_UNSPEC which just returns 0 */
+    if (BIO_ADDR_rawport(a) != BIO_ADDR_rawport(b))
+        return 0;
+
+    if (!BIO_ADDR_rawaddress(a, nullptr, &alen))
+        return 0;
+
+    if (!BIO_ADDR_rawaddress(b, nullptr, &blen))
+        goto err;
+
+    if (alen != blen)
+        return 0;
+
+    if (alen == 0)
+        return 1;
+
+    adata = (unsigned char*)CRYPTO_malloc(alen, "bio_addr_test.c", 114);
+    if (!test_ptr("bio_addr_test.c", 115, "adata", adata)
+        || !BIO_ADDR_rawaddress(a, adata, &alen))
+        goto err;
+
+    bdata = (unsigned char*)CRYPTO_malloc(blen, "bio_addr_test.c", 119);
+    if (!test_ptr("bio_addr_test.c", 120, "bdata", bdata)
+        || !BIO_ADDR_rawaddress(b, bdata, &blen))
+        goto err;
+
+    ret = (memcmp(adata, bdata, alen) == 0);
+
+err:
+    CRYPTO_free(adata, "bio_addr_test.c", 127);
+    CRYPTO_free(bdata, "bio_addr_test.c", 128);
+    return ret;
+}
+
+private int test_bio_addr_copy_dup(int idx)
+{
+    BIO_ADDR *src = nullptr, *dst = nullptr;
+    int ret = 0;
+    int docopy = idx & 1;
+
+    idx >>= 1;
+
+    src = make_dummy_addr(families[idx]);
+    if (!test_ptr("bio_addr_test.c", 141, "src", src))
+        return 0;
+
+    if (docopy) {
+        dst = BIO_ADDR_new();
+        if (!test_ptr("bio_addr_test.c", 146, "dst", dst))
+            goto err;
+
+        if (!test_true("bio_addr_test.c", 149, "BIO_ADDR_copy(dst, src)", (BIO_ADDR_copy(dst, src)) != 0))
+            goto err;
+    } else {
+        dst = BIO_ADDR_dup(src);
+        if (!test_ptr("bio_addr_test.c", 153, "dst", dst))
+            goto err;
+    }
+
+    if (!test_true("bio_addr_test.c", 157, "bio_addr_is_eq(src, dst)", (bio_addr_is_eq(src, dst)) != 0))
+        goto err;
+
+    ret = 1;
+err:
+    BIO_ADDR_free(src);
+    BIO_ADDR_free(dst);
+    return ret;
+}
+
+int bio_addr_test_setup_tests(void)
+{
+    if (!test_skip_common_options()) {
+        test_error("bio_addr_test.c", 170, "Error parsing test options\n");
+        return 0;
+    }
+
+    add_all_tests("test_bio_addr_copy_dup", test_bio_addr_copy_dup, (sizeof(families) / sizeof((families)[0])) * 2, 1);
+    return 1;
+}

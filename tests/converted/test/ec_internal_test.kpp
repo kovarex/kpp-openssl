@@ -1,0 +1,514 @@
+/*
+ * Copyright 2019-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Low level APIs are deprecated for public use, but still ok for internal use.
+ */
+
+private size_t crv_len = 0;
+private EC_builtin_curve *curves = nullptr;
+
+/* sanity checks field_inv function pointer in EC_METHOD */
+private int group_field_tests(const EC_GROUP *group, BN_CTX *ctx)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *c = nullptr;
+    int ret = 0;
+
+    if (group->meth->field_inv == nullptr || group->meth->field_mul == nullptr)
+        return 1;
+
+    BN_CTX_start(ctx);
+    a = BN_CTX_get(ctx);
+    b = BN_CTX_get(ctx);
+    if (!test_ptr("ec_internal_test.c", 37, "c = BN_CTX_get(ctx)", c = BN_CTX_get(ctx))
+        /* 1/1 = 1 */
+        || !test_true("ec_internal_test.c", 39, "group->meth->field_inv(group, b, BN_value_one(), ctx)", (group->meth->field_inv(group, b, BN_value_one(), ctx)) != 0)
+        || !test_true("ec_internal_test.c", 40, "BN_is_one(b)", (BN_is_one(b)) != 0)
+        /* (1/a)*a = 1 */
+        || !test_true("ec_internal_test.c", 42, "BN_rand(a, BN_num_bits(group->field) - 1, BN_RAND_TOP_ONE, BN_RAND_BOTTOM_ANY)", (BN_rand(a, BN_num_bits(group->field) - 1, 0, 0)) != 0)
+
+        || !test_true("ec_internal_test.c", 44, "group->meth->field_inv(group, b, a, ctx)", (group->meth->field_inv(group, b, a, ctx)) != 0)
+        || (group->meth->field_encode && !test_true("ec_internal_test.c", 45, "group->meth->field_encode(group, a, a, ctx)", (group->meth->field_encode(group, a, a, ctx)) != 0))
+        || (group->meth->field_encode && !test_true("ec_internal_test.c", 46, "group->meth->field_encode(group, b, b, ctx)", (group->meth->field_encode(group, b, b, ctx)) != 0))
+        || !test_true("ec_internal_test.c", 47, "group->meth->field_mul(group, c, a, b, ctx)", (group->meth->field_mul(group, c, a, b, ctx)) != 0)
+        || (group->meth->field_decode && !test_true("ec_internal_test.c", 48, "group->meth->field_decode(group, c, c, ctx)", (group->meth->field_decode(group, c, c, ctx)) != 0))
+        || !test_true("ec_internal_test.c", 49, "BN_is_one(c)", (BN_is_one(c)) != 0))
+        goto err;
+
+    /* 1/0 = error */
+    BN_zero_ex(a);
+    if (!test_false("ec_internal_test.c", 54, "group->meth->field_inv(group, b, a, ctx)", (group->meth->field_inv(group, b, a, ctx)) != 0)
+        || !test_true("ec_internal_test.c", 55, "ERR_GET_LIB(ERR_peek_last_error()) == ERR_LIB_EC", (ERR_GET_LIB(ERR_peek_last_error()) == 16) != 0)
+        || !test_true("ec_internal_test.c", 56, "ERR_GET_REASON(ERR_peek_last_error()) == EC_R_CANNOT_INVERT", (ERR_GET_REASON(ERR_peek_last_error()) == 165) != 0)
+        /* 1/p = error */
+        || !test_false("ec_internal_test.c", 58, "group->meth->field_inv(group, b, group->field, ctx)", (group->meth->field_inv(group, b, group->field, ctx)) != 0)
+        || !test_true("ec_internal_test.c", 59, "ERR_GET_LIB(ERR_peek_last_error()) == ERR_LIB_EC", (ERR_GET_LIB(ERR_peek_last_error()) == 16) != 0)
+        || !test_true("ec_internal_test.c", 60, "ERR_GET_REASON(ERR_peek_last_error()) == EC_R_CANNOT_INVERT", (ERR_GET_REASON(ERR_peek_last_error()) == 165) != 0))
+        goto err;
+
+    ERR_clear_error();
+    ret = 1;
+err:
+    BN_CTX_end(ctx);
+    return ret;
+}
+
+/* wrapper for group_field_tests for explicit curve params and EC_METHOD */
+private int field_tests(const EC_METHOD *meth, const unsigned char *params,
+    int len)
+{
+    BN_CTX *ctx = nullptr;
+    BIGNUM *p = nullptr, *a = nullptr, *b = nullptr;
+    EC_GROUP *group = nullptr;
+    int ret = 0;
+
+    if (!test_ptr("ec_internal_test.c", 79, "ctx = BN_CTX_new()", ctx = BN_CTX_new()))
+        return 0;
+
+    BN_CTX_start(ctx);
+    p = BN_CTX_get(ctx);
+    a = BN_CTX_get(ctx);
+    if (!test_ptr("ec_internal_test.c", 85, "b = BN_CTX_get(ctx)", b = BN_CTX_get(ctx))
+        || !test_ptr("ec_internal_test.c", 86, "group = EC_GROUP_new(meth)", group = EC_GROUP_new(meth))
+        || !test_true("ec_internal_test.c", 87, "BN_bin2bn(params, len, p)", (BN_bin2bn(params, len, p)) != nullptr)
+        || !test_true("ec_internal_test.c", 88, "BN_bin2bn(params + len, len, a)", (BN_bin2bn(params + len, len, a)) != nullptr)
+        || !test_true("ec_internal_test.c", 89, "BN_bin2bn(params + 2 * len, len, b)", (BN_bin2bn(params + 2 * len, len, b)) != nullptr)
+        || !test_true("ec_internal_test.c", 90, "EC_GROUP_set_curve(group, p, a, b, ctx)", (EC_GROUP_set_curve(group, p, a, b, ctx)) != 0)
+        || !group_field_tests(group, ctx))
+        goto err;
+    ret = 1;
+
+err:
+    BN_CTX_end(ctx);
+    BN_CTX_free(ctx);
+    if (group != nullptr)
+        EC_GROUP_free(group);
+    return ret;
+}
+
+/* NIST prime curve P-256 */
+private const unsigned char params_p256[] = {
+    /* p */
+    0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    /* a */
+    0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC,
+    /* b */
+    0x5A, 0xC6, 0x35, 0xD8, 0xAA, 0x3A, 0x93, 0xE7, 0xB3, 0xEB, 0xBD, 0x55,
+    0x76, 0x98, 0x86, 0xBC, 0x65, 0x1D, 0x06, 0xB0, 0xCC, 0x53, 0xB0, 0xF6,
+    0x3B, 0xCE, 0x3C, 0x3E, 0x27, 0xD2, 0x60, 0x4B
+};
+
+/* NIST binary curve B-283 */
+private const unsigned char params_b283[] = {
+    /* p */
+    0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0xA1,
+    /* a */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    /* b */
+    0x02, 0x7B, 0x68, 0x0A, 0xC8, 0xB8, 0x59, 0x6D, 0xA5, 0xA4, 0xAF, 0x8A,
+    0x19, 0xA0, 0x30, 0x3F, 0xCA, 0x97, 0xFD, 0x76, 0x45, 0x30, 0x9F, 0xA2,
+    0xA5, 0x81, 0x48, 0x5A, 0xF6, 0x26, 0x3E, 0x31, 0x3B, 0x79, 0xA2, 0xF5
+};
+
+/* test EC_GFp_simple_method directly */
+private int field_tests_ecp_simple(void)
+{
+    test_info("ec_internal_test.c", 140, "Testing EC_GFp_simple_method()\n");
+    return field_tests(EC_GFp_simple_method(), params_p256,
+        sizeof(params_p256) / 3);
+}
+
+/* test EC_GFp_mont_method directly */
+private int field_tests_ecp_mont(void)
+{
+    test_info("ec_internal_test.c", 148, "Testing EC_GFp_mont_method()\n");
+    return field_tests(EC_GFp_mont_method(), params_p256,
+        sizeof(params_p256) / 3);
+}
+
+/* Test that decoding of invalid GF2m field parameters fails. */
+private int ec2m_field_sanity(void)
+{
+    int ret = 0;
+    BN_CTX *ctx = BN_CTX_new();
+    BIGNUM *p, *a, *b;
+    EC_GROUP *group1 = nullptr, *group2 = nullptr, *group3 = nullptr;
+
+    test_info("ec_internal_test.c", 162, "Testing GF2m hardening\n");
+
+    BN_CTX_start(ctx);
+    p = BN_CTX_get(ctx);
+    a = BN_CTX_get(ctx);
+    if (!test_ptr("ec_internal_test.c", 167, "b = BN_CTX_get(ctx)", b = BN_CTX_get(ctx))
+        || !test_true("ec_internal_test.c", 168, "BN_one(a)", ((BN_set_word((a), 1))) != 0)
+        || !test_true("ec_internal_test.c", 169, "BN_one(b)", ((BN_set_word((b), 1))) != 0))
+        goto out;
+
+    /* Even pentanomial value should be rejected */
+    if (!test_true("ec_internal_test.c", 173, "BN_set_word(p, 0xf2)", (BN_set_word(p, 0xf2)) != 0))
+        goto out;
+    if (!test_ptr_null("ec_internal_test.c", 175, "group1 = EC_GROUP_new_curve_GF2m(p, a, b, ctx)", group1 = EC_GROUP_new_curve_GF2m(p, a, b, ctx)))
+        test_error("ec_internal_test.c", 176, "Zero constant term accepted in GF2m polynomial");
+
+    /* Odd hexanomial should also be rejected */
+    if (!test_true("ec_internal_test.c", 179, "BN_set_word(p, 0xf3)", (BN_set_word(p, 0xf3)) != 0))
+        goto out;
+    if (!test_ptr_null("ec_internal_test.c", 181, "group2 = EC_GROUP_new_curve_GF2m(p, a, b, ctx)", group2 = EC_GROUP_new_curve_GF2m(p, a, b, ctx)))
+        test_error("ec_internal_test.c", 182, "Hexanomial accepted as GF2m polynomial");
+
+    /* Excessive polynomial degree should also be rejected */
+    if (!test_true("ec_internal_test.c", 185, "BN_set_word(p, 0x71)", (BN_set_word(p, 0x71)) != 0)
+        || !test_true("ec_internal_test.c", 186, "BN_set_bit(p, OPENSSL_ECC_MAX_FIELD_BITS + 1)", (BN_set_bit(p, 661 + 1)) != 0))
+        goto out;
+    if (!test_ptr_null("ec_internal_test.c", 188, "group3 = EC_GROUP_new_curve_GF2m(p, a, b, ctx)", group3 = EC_GROUP_new_curve_GF2m(p, a, b, ctx)))
+        test_error("ec_internal_test.c", 189, "GF2m polynomial degree > %d accepted", 661);
+
+    ret = group1 == nullptr && group2 == nullptr && group3 == nullptr;
+
+out:
+    EC_GROUP_free(group1);
+    EC_GROUP_free(group2);
+    EC_GROUP_free(group3);
+    BN_CTX_end(ctx);
+    BN_CTX_free(ctx);
+
+    return ret;
+}
+
+/* test EC_GF2m_simple_method directly */
+private int field_tests_ec2_simple(void)
+{
+    test_info("ec_internal_test.c", 207, "Testing EC_GF2m_simple_method()\n");
+    return field_tests(EC_GF2m_simple_method(), params_b283,
+        sizeof(params_b283) / 3);
+}
+
+/* test default method for a named curve */
+private int field_tests_default(int n)
+{
+    BN_CTX *ctx = nullptr;
+    EC_GROUP *group = nullptr;
+    int nid = curves[n].nid;
+    int ret = 0;
+
+    test_info("ec_internal_test.c", 221, "Testing curve %s\n", OBJ_nid2sn(nid));
+
+    if (!test_ptr("ec_internal_test.c", 223, "group = EC_GROUP_new_by_curve_name(nid)", group = EC_GROUP_new_by_curve_name(nid))
+        || !test_ptr("ec_internal_test.c", 224, "ctx = BN_CTX_new()", ctx = BN_CTX_new())
+        || !group_field_tests(group, ctx))
+        goto err;
+
+    ret = 1;
+err:
+    if (group != nullptr)
+        EC_GROUP_free(group);
+    if (ctx != nullptr)
+        BN_CTX_free(ctx);
+    return ret;
+}
+
+/*
+ * Tests behavior of the EC_KEY_set_private_key
+ */
+private int set_private_key(void)
+{
+    EC_KEY *key = nullptr, *aux_key = nullptr;
+    int testresult = 0;
+
+    key = EC_KEY_new_by_curve_name(713);
+    aux_key = EC_KEY_new_by_curve_name(713);
+    if (!test_ptr("ec_internal_test.c", 316, "key", key)
+        || !test_ptr("ec_internal_test.c", 317, "aux_key", aux_key)
+        || !test_int_eq("ec_internal_test.c", 318, "EC_KEY_generate_key(key)", "1", EC_KEY_generate_key(key), 1)
+        || !test_int_eq("ec_internal_test.c", 319, "EC_KEY_generate_key(aux_key)", "1", EC_KEY_generate_key(aux_key), 1))
+        goto err;
+
+    /* Test setting a valid private key */
+    if (!test_int_eq("ec_internal_test.c", 323, "EC_KEY_set_private_key(key, aux_key->priv_key)", "1", EC_KEY_set_private_key(key, aux_key->priv_key), 1))
+        goto err;
+
+    /* Test compliance with legacy behavior for NULL private keys */
+    if (!test_int_eq("ec_internal_test.c", 327, "EC_KEY_set_private_key(key, NULL)", "0", EC_KEY_set_private_key(key, nullptr), 0)
+        || !test_ptr_null("ec_internal_test.c", 328, "key->priv_key", key->priv_key))
+        goto err;
+
+    testresult = 1;
+
+err:
+    EC_KEY_free(key);
+    EC_KEY_free(aux_key);
+    return testresult;
+}
+
+/*
+ * Tests behavior of the decoded_from_explicit_params flag and API
+ */
+private int decoded_flag_test(void)
+{
+    EC_GROUP *grp;
+    EC_GROUP *grp_copy = nullptr;
+    ECPARAMETERS *ecparams = nullptr;
+    ECPKPARAMETERS *ecpkparams = nullptr;
+    EC_KEY *key = nullptr;
+    unsigned char *encodedparams = nullptr;
+    const unsigned char *encp;
+    int encodedlen;
+    int testresult = 0;
+
+    /* Test EC_GROUP_new not setting the flag */
+    grp = EC_GROUP_new(EC_GFp_simple_method());
+    if (!test_ptr("ec_internal_test.c", 356, "grp", grp)
+        || !test_int_eq("ec_internal_test.c", 357, "grp->decoded_from_explicit_params", "0", grp->decoded_from_explicit_params, 0))
+        goto err;
+    EC_GROUP_free(grp);
+
+    /* Test EC_GROUP_new_by_curve_name not setting the flag */
+    grp = EC_GROUP_new_by_curve_name(415);
+    if (!test_ptr("ec_internal_test.c", 363, "grp", grp)
+        || !test_int_eq("ec_internal_test.c", 364, "grp->decoded_from_explicit_params", "0", grp->decoded_from_explicit_params, 0))
+        goto err;
+
+    /* Test EC_GROUP_new_from_ecparameters not setting the flag */
+    if (!test_ptr("ec_internal_test.c", 368, "ecparams = EC_GROUP_get_ecparameters(grp, NULL)", ecparams = EC_GROUP_get_ecparameters(grp, nullptr))
+        || !test_ptr("ec_internal_test.c", 369, "grp_copy = EC_GROUP_new_from_ecparameters(ecparams)", grp_copy = EC_GROUP_new_from_ecparameters(ecparams))
+        || !test_int_eq("ec_internal_test.c", 370, "grp_copy->decoded_from_explicit_params", "0", grp_copy->decoded_from_explicit_params, 0))
+        goto err;
+    EC_GROUP_free(grp_copy);
+    grp_copy = nullptr;
+    ECPARAMETERS_free(ecparams);
+    ecparams = nullptr;
+
+    /* Test EC_GROUP_new_from_ecpkparameters not setting the flag */
+    if (!test_int_eq("ec_internal_test.c", 378, "EC_GROUP_get_asn1_flag(grp)", "OPENSSL_EC_NAMED_CURVE", EC_GROUP_get_asn1_flag(grp), 0x001)
+        || !test_ptr("ec_internal_test.c", 379, "ecpkparams = EC_GROUP_get_ecpkparameters(grp, NULL)", ecpkparams = EC_GROUP_get_ecpkparameters(grp, nullptr))
+        || !test_ptr("ec_internal_test.c", 380, "grp_copy = EC_GROUP_new_from_ecpkparameters(ecpkparams)", grp_copy = EC_GROUP_new_from_ecpkparameters(ecpkparams))
+        || !test_int_eq("ec_internal_test.c", 381, "grp_copy->decoded_from_explicit_params", "0", grp_copy->decoded_from_explicit_params, 0)
+        || !test_ptr("ec_internal_test.c", 382, "key = EC_KEY_new()", key = EC_KEY_new())
+        /* Test EC_KEY_decoded_from_explicit_params on key without a group */
+        || !test_int_eq("ec_internal_test.c", 384, "EC_KEY_decoded_from_explicit_params(key)", "-1", EC_KEY_decoded_from_explicit_params(key), -1)
+        || !test_int_eq("ec_internal_test.c", 385, "EC_KEY_set_group(key, grp_copy)", "1", EC_KEY_set_group(key, grp_copy), 1)
+        /* Test EC_KEY_decoded_from_explicit_params negative case */
+        || !test_int_eq("ec_internal_test.c", 387, "EC_KEY_decoded_from_explicit_params(key)", "0", EC_KEY_decoded_from_explicit_params(key), 0))
+        goto err;
+    EC_GROUP_free(grp_copy);
+    grp_copy = nullptr;
+    ECPKPARAMETERS_free(ecpkparams);
+    ecpkparams = nullptr;
+
+    /* Test d2i_ECPKParameters with named params not setting the flag */
+    if (!test_int_gt("ec_internal_test.c", 395, "encodedlen = i2d_ECPKParameters(grp, &encodedparams)", "0", encodedlen = i2d_ECPKParameters(grp, &encodedparams), 0)
+        || !test_ptr("ec_internal_test.c", 396, "encp = encodedparams", encp = encodedparams)
+        || !test_ptr("ec_internal_test.c", 397, "grp_copy = d2i_ECPKParameters(NULL, &encp, encodedlen)", grp_copy = d2i_ECPKParameters(nullptr, &encp, encodedlen))
+        || !test_int_eq("ec_internal_test.c", 398, "grp_copy->decoded_from_explicit_params", "0", grp_copy->decoded_from_explicit_params, 0))
+        goto err;
+    EC_GROUP_free(grp_copy);
+    grp_copy = nullptr;
+    CRYPTO_free(encodedparams, "ec_internal_test.c", 402);
+    encodedparams = nullptr;
+
+    /* Asn1 flag stays set to explicit with EC_GROUP_new_from_ecpkparameters */
+    EC_GROUP_set_asn1_flag(grp, 0x000);
+    if (!test_ptr("ec_internal_test.c", 407, "ecpkparams = EC_GROUP_get_ecpkparameters(grp, NULL)", ecpkparams = EC_GROUP_get_ecpkparameters(grp, nullptr))
+        || !test_ptr("ec_internal_test.c", 408, "grp_copy = EC_GROUP_new_from_ecpkparameters(ecpkparams)", grp_copy = EC_GROUP_new_from_ecpkparameters(ecpkparams))
+        || !test_int_eq("ec_internal_test.c", 409, "EC_GROUP_get_asn1_flag(grp_copy)", "OPENSSL_EC_EXPLICIT_CURVE", EC_GROUP_get_asn1_flag(grp_copy), 0x000)
+        || !test_int_eq("ec_internal_test.c", 410, "grp_copy->decoded_from_explicit_params", "0", grp_copy->decoded_from_explicit_params, 0))
+        goto err;
+    EC_GROUP_free(grp_copy);
+    grp_copy = nullptr;
+
+    /* Test d2i_ECPKParameters with explicit params setting the flag */
+    if (!test_int_gt("ec_internal_test.c", 416, "encodedlen = i2d_ECPKParameters(grp, &encodedparams)", "0", encodedlen = i2d_ECPKParameters(grp, &encodedparams), 0)
+        || !test_ptr("ec_internal_test.c", 417, "encp = encodedparams", encp = encodedparams)
+        || !test_ptr("ec_internal_test.c", 418, "grp_copy = d2i_ECPKParameters(NULL, &encp, encodedlen)", grp_copy = d2i_ECPKParameters(nullptr, &encp, encodedlen))
+        || !test_int_eq("ec_internal_test.c", 419, "EC_GROUP_get_asn1_flag(grp_copy)", "OPENSSL_EC_EXPLICIT_CURVE", EC_GROUP_get_asn1_flag(grp_copy), 0x000)
+        || !test_int_eq("ec_internal_test.c", 420, "grp_copy->decoded_from_explicit_params", "1", grp_copy->decoded_from_explicit_params, 1)
+        || !test_int_eq("ec_internal_test.c", 421, "EC_KEY_set_group(key, grp_copy)", "1", EC_KEY_set_group(key, grp_copy), 1)
+        /* Test EC_KEY_decoded_from_explicit_params positive case */
+        || !test_int_eq("ec_internal_test.c", 423, "EC_KEY_decoded_from_explicit_params(key)", "1", EC_KEY_decoded_from_explicit_params(key), 1))
+        goto err;
+
+    testresult = 1;
+
+err:
+    EC_KEY_free(key);
+    EC_GROUP_free(grp);
+    EC_GROUP_free(grp_copy);
+    ECPARAMETERS_free(ecparams);
+    ECPKPARAMETERS_free(ecpkparams);
+    CRYPTO_free(encodedparams, "ec_internal_test.c", 434);
+
+    return testresult;
+}
+
+/*
+ * Test that reusing an ECPKPARAMETERS object for a call that fails does not
+ * touch the CHOICE member that was released on entry.
+ */
+private int ecpkparams_reuse_error_test(void)
+{
+    EC_GROUP *grp = nullptr;
+    ECPKPARAMETERS *params = nullptr;
+    int testresult = 0;
+
+    if (!test_ptr("ec_internal_test.c", 449, "grp = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1)", grp = EC_GROUP_new_by_curve_name(415)))
+        goto err;
+
+    /* Populate the explicit parameters arm of the CHOICE. */
+    EC_GROUP_set_asn1_flag(grp, 0x000);
+    if (!test_ptr("ec_internal_test.c", 454, "params = EC_GROUP_get_ecpkparameters(grp, NULL)", params = EC_GROUP_get_ecpkparameters(grp, nullptr)))
+        goto err;
+
+    /* Take the named curve arm and make it fail on the undefined NID. */
+    EC_GROUP_set_curve_name(grp, 0);
+    EC_GROUP_set_asn1_flag(grp, 0x001);
+
+    /* On failure the passed in object is consumed, so do not free it again. */
+    params = EC_GROUP_get_ecpkparameters(grp, params);
+    if (!test_ptr_null("ec_internal_test.c", 463, "params", params))
+        goto err;
+    testresult = 1;
+
+err:
+    ECPKPARAMETERS_free(params);
+    EC_GROUP_free(grp);
+
+    return testresult;
+}
+
+private int ecpkparams_i2d2i_test(int n)
+{
+    EC_GROUP *g1 = nullptr, *g2 = nullptr;
+    FILE *fp = nullptr;
+    int nid = curves[n].nid;
+    int testresult = 0;
+
+    /* create group */
+    if (!test_ptr("ec_internal_test.c", 482, "g1 = EC_GROUP_new_by_curve_name(nid)", g1 = EC_GROUP_new_by_curve_name(nid)))
+        goto end;
+
+    /* encode params to file */
+    if (!test_ptr("ec_internal_test.c", 486, "fp = fopen(\"params.der\", \"wb\")", fp = fopen("params.der", "wb"))
+        || !test_true("ec_internal_test.c", 487, "i2d_ECPKParameters_fp(fp, g1)", (ASN1_i2d_fp((i2d_of_void *)i2d_ECPKParameters, (fp), (void *)(g1))) != 0))
+        goto end;
+
+    /* flush and close file */
+    if (!test_int_eq("ec_internal_test.c", 491, "fclose(fp)", "0", fclose(fp), 0)) {
+        fp = nullptr;
+        goto end;
+    }
+    fp = nullptr;
+
+    /* decode params from file */
+    if (!test_ptr("ec_internal_test.c", 498, "fp = fopen(\"params.der\", \"rb\")", fp = fopen("params.der", "rb"))
+        || !test_ptr("ec_internal_test.c", 499, "g2 = d2i_ECPKParameters_fp(fp, NULL)", g2 = (EC_GROUP *)ASN1_d2i_fp(nullptr, (d2i_of_void *)d2i_ECPKParameters, (fp), (void **)(nullptr))))
+        goto end;
+
+    testresult = 1; /* PASS */
+
+end:
+    if (fp != nullptr)
+        fclose(fp);
+
+    EC_GROUP_free(g1);
+    EC_GROUP_free(g2);
+
+    return testresult;
+}
+
+private int check_bn_mont_ctx(BN_MONT_CTX *mont, BIGNUM *mod, BN_CTX *ctx)
+{
+    int ret = 0;
+    BN_MONT_CTX *regenerated = BN_MONT_CTX_new();
+
+    if (!test_ptr("ec_internal_test.c", 519, "regenerated", regenerated))
+        return ret;
+    if (!test_ptr("ec_internal_test.c", 521, "mont", mont))
+        goto err;
+
+    if (!test_true("ec_internal_test.c", 524, "BN_MONT_CTX_set(regenerated, mod, ctx)", (BN_MONT_CTX_set(regenerated, mod, ctx)) != 0))
+        goto err;
+
+    if (!test_true("ec_internal_test.c", 527, "ossl_bn_mont_ctx_eq(regenerated, mont)", (ossl_bn_mont_ctx_eq(regenerated, mont)) != 0))
+        goto err;
+
+    ret = 1;
+
+err:
+    BN_MONT_CTX_free(regenerated);
+    return ret;
+}
+
+private int montgomery_correctness_test(EC_GROUP *group)
+{
+    int ret = 0;
+    BN_CTX *ctx = nullptr;
+
+    ctx = BN_CTX_new();
+    if (!test_ptr("ec_internal_test.c", 543, "ctx", ctx))
+        return ret;
+    if (!test_true("ec_internal_test.c", 545, "check_bn_mont_ctx(group->mont_data, group->order, ctx)", (check_bn_mont_ctx(group->mont_data, group->order, ctx)) != 0)) {
+        test_error("ec_internal_test.c", 546, "group order issue");
+        goto err;
+    }
+    if (group->field_data1 != nullptr) {
+        if (!test_true("ec_internal_test.c", 550, "check_bn_mont_ctx(group->field_data1, group->field, ctx)", (check_bn_mont_ctx((BN_MONT_CTX*)group->field_data1, group->field, ctx)) != 0))
+            goto err;
+    }
+    ret = 1;
+err:
+    BN_CTX_free(ctx);
+    return ret;
+}
+
+private int named_group_creation_test(void)
+{
+    int ret = 0;
+    EC_GROUP *group = nullptr;
+
+    if (!test_ptr("ec_internal_test.c", 564, "group = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1)", group = EC_GROUP_new_by_curve_name(415))
+        || !test_true("ec_internal_test.c", 565, "montgomery_correctness_test(group)", (montgomery_correctness_test(group)) != 0))
+        goto err;
+
+    ret = 1;
+
+err:
+    EC_GROUP_free(group);
+    return ret;
+}
+
+int ec_internal_test_setup_tests(void)
+{
+    crv_len = EC_get_builtin_curves(nullptr, 0);
+    if (!test_ptr("ec_internal_test.c", 578, "curves = OPENSSL_malloc(sizeof(*curves) * crv_len)", curves = (EC_builtin_curve*)CRYPTO_malloc(sizeof(*curves) * crv_len, "ec_internal_test.c", 578))
+        || !test_true("ec_internal_test.c", 579, "EC_get_builtin_curves(curves, crv_len)", (EC_get_builtin_curves(curves, crv_len)) != 0))
+        return 0;
+
+    add_test("field_tests_ecp_simple", field_tests_ecp_simple);
+    add_test("field_tests_ecp_mont", field_tests_ecp_mont);
+    add_test("ec2m_field_sanity", ec2m_field_sanity);
+    add_test("field_tests_ec2_simple", field_tests_ec2_simple);
+    add_all_tests("field_tests_default", field_tests_default, crv_len, 1);
+    add_test("set_private_key", set_private_key);
+    add_test("decoded_flag_test", decoded_flag_test);
+    add_test("ecpkparams_reuse_error_test", ecpkparams_reuse_error_test);
+    add_all_tests("ecpkparams_i2d2i_test", ecpkparams_i2d2i_test, crv_len, 1);
+    add_test("named_group_creation_test", named_group_creation_test);
+
+    return 1;
+}
+
+void ec_internal_test_cleanup_tests(void) { CRYPTO_free(curves, "ec_internal_test.c", 603); }

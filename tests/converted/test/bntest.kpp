@@ -1,0 +1,3354 @@
+/*
+ * Copyright 1995-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * Things in boring, not in openssl.
+ */
+private const auto HAVE_BN_SQRT = 0;
+
+private typedef struct filetest_st {
+    const char *name;
+    int (*func)(STANZA *s);
+} FILETEST;
+
+private typedef struct mpitest_st {
+    const char *base10;
+    const char *mpi;
+    size_t mpi_len;
+} MPITEST;
+
+private const int NUM0 = 100; /* number of tests */
+private const int NUM1 = 50; /* additional tests for some functions */
+private const int NUM_PRIME_TESTS = 20;
+private BN_CTX *ctx;
+
+/*
+ * Polynomial coefficients used in GFM tests.
+ */
+private int p0[] = { 163, 7, 6, 3, 0, -1 };
+private int p1[] = { 193, 15, 0, -1 };
+
+/*
+ * Look for |key| in the stanza and return it or NULL if not found.
+ */
+private const char *findattr(STANZA *s, const char *key)
+{
+    int i = s->numpairs;
+    PAIR *pp = s->pairs;
+
+    for (; --i >= 0; pp++)
+        if (OPENSSL_strcasecmp(pp->key, key) == 0)
+            return pp->value;
+    return nullptr;
+}
+
+/*
+ * Parse BIGNUM from sparse hex-strings, return |BN_hex2bn| result.
+ */
+private int parse_bigBN(BIGNUM **out, const char **bn_strings)
+{
+    char *bigstring = glue_strings(bn_strings, nullptr);
+    int ret = BN_hex2bn(out, bigstring);
+
+    CRYPTO_free(bigstring, "bntest.c", 77);
+    return ret;
+}
+
+/*
+ * Parse BIGNUM, return number of bytes parsed.
+ */
+private int parseBN(BIGNUM **out, const char *in)
+{
+    *out = nullptr;
+    return BN_hex2bn(out, in);
+}
+
+private int parsedecBN(BIGNUM **out, const char *in)
+{
+    *out = nullptr;
+    return BN_dec2bn(out, in);
+}
+
+private BIGNUM *getBN(STANZA *s, const char *attribute)
+{
+    const char *hex;
+    BIGNUM *ret = nullptr;
+
+    if ((hex = findattr(s, attribute)) == nullptr) {
+        test_error("bntest.c", 102, "%s:%d: Can't find %s", s->test_file, s->start, attribute);
+        return nullptr;
+    }
+
+    if (parseBN(&ret, hex) != (int)strlen(hex)) {
+        test_error("bntest.c", 107, "Could not decode '%s'", hex);
+        return nullptr;
+    }
+    return ret;
+}
+
+private int getint(STANZA *s, int *out, const char *attribute)
+{
+    BIGNUM *ret;
+    unsigned long word;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 119, "ret = getBN(s, attribute)", ret = getBN(s, attribute))
+        || !test_ulong_le("bntest.c", 120, "word = BN_get_word(ret)", "INT_MAX", word = BN_get_word(ret), INT_MAX))
+        goto err;
+
+    *out = (int)word;
+    st = 1;
+err:
+    BN_free(ret);
+    return st;
+}
+
+private int equalBN(const char *op, const BIGNUM *expected, const BIGNUM *actual)
+{
+    if (BN_cmp(expected, actual) == 0)
+        return 1;
+
+    test_error("bntest.c", 135, "unexpected %s value", op);
+    test_BN_eq("bntest.c", 136, "expected", "actual", expected, actual);
+    return 0;
+}
+
+/*
+ * Return a "random" flag for if a BN should be negated.
+ */
+private int rand_neg(void)
+{
+    static unsigned int neg = 0;
+    static int sign[8] = { 0, 0, 0, 1, 1, 0, 1, 1 };
+
+    return sign[(neg++) % 8];
+}
+
+private int test_swap(void)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *c = nullptr, *d = nullptr;
+    int top, cond, st = 0;
+
+    if (!test_ptr("bntest.c", 156, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 157, "b = BN_new()", b = BN_new())
+        || !test_ptr("bntest.c", 158, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 159, "d = BN_new()", d = BN_new()))
+        goto err;
+
+    if (!(test_true("bntest.c", 162, "BN_bntest_rand(a, 1024, 1, 0)", (BN_bntest_rand(a, 1024, 1, 0)) != 0)
+            && test_true("bntest.c", 163, "BN_bntest_rand(b, 1024, 1, 0)", (BN_bntest_rand(b, 1024, 1, 0)) != 0)
+            && test_ptr("bntest.c", 164, "BN_copy(c, a)", BN_copy(c, a))
+            && test_ptr("bntest.c", 165, "BN_copy(d, b)", BN_copy(d, b))))
+        goto err;
+    top = BN_num_bits(a) / (8 * 8);
+
+    /* regular swap */
+    BN_swap(a, b);
+    if (!equalBN("swap", a, d)
+        || !equalBN("swap", b, c))
+        goto err;
+
+    /* regular swap: same pointer */
+    BN_swap(a, a);
+    if (!equalBN("swap with same pointer", a, d))
+        goto err;
+
+    /* conditional swap: true */
+    cond = 1;
+    BN_consttime_swap(cond, a, b, top);
+    if (!equalBN("cswap true", a, c)
+        || !equalBN("cswap true", b, d))
+        goto err;
+
+    /* conditional swap: true, same pointer */
+    BN_consttime_swap(cond, a, a, top);
+    if (!equalBN("cswap true", a, c))
+        goto err;
+
+    /* conditional swap: false */
+    cond = 0;
+    BN_consttime_swap(cond, a, b, top);
+    if (!equalBN("cswap false", a, c)
+        || !equalBN("cswap false", b, d))
+        goto err;
+
+    /* conditional swap: false, same pointer */
+    BN_consttime_swap(cond, a, a, top);
+    if (!equalBN("cswap false", a, c))
+        goto err;
+
+    /* same tests but checking flag swap */
+    BN_set_flags(a, 0x04);
+
+    BN_swap(a, b);
+    if (!equalBN("swap, flags", a, d)
+        || !equalBN("swap, flags", b, c)
+        || !test_true("bntest.c", 210, "BN_get_flags(b, BN_FLG_CONSTTIME)", (BN_get_flags(b, 0x04)) != 0)
+        || !test_false("bntest.c", 211, "BN_get_flags(a, BN_FLG_CONSTTIME)", (BN_get_flags(a, 0x04)) != 0))
+        goto err;
+
+    cond = 1;
+    BN_consttime_swap(cond, a, b, top);
+    if (!equalBN("cswap true, flags", a, c)
+        || !equalBN("cswap true, flags", b, d)
+        || !test_true("bntest.c", 218, "BN_get_flags(a, BN_FLG_CONSTTIME)", (BN_get_flags(a, 0x04)) != 0)
+        || !test_false("bntest.c", 219, "BN_get_flags(b, BN_FLG_CONSTTIME)", (BN_get_flags(b, 0x04)) != 0))
+        goto err;
+
+    cond = 0;
+    BN_consttime_swap(cond, a, b, top);
+    if (!equalBN("cswap false, flags", a, c)
+        || !equalBN("cswap false, flags", b, d)
+        || !test_true("bntest.c", 226, "BN_get_flags(a, BN_FLG_CONSTTIME)", (BN_get_flags(a, 0x04)) != 0)
+        || !test_false("bntest.c", 227, "BN_get_flags(b, BN_FLG_CONSTTIME)", (BN_get_flags(b, 0x04)) != 0))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(c);
+    BN_free(d);
+    return st;
+}
+
+private int test_sub(void)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *c = nullptr;
+    int i, st = 0;
+
+    if (!test_ptr("bntest.c", 244, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 245, "b = BN_new()", b = BN_new())
+        || !test_ptr("bntest.c", 246, "c = BN_new()", c = BN_new()))
+        goto err;
+
+    for (i = 0; i < NUM0 + NUM1; i++) {
+        if (i < NUM1) {
+            if (!(test_true("bntest.c", 251, "BN_bntest_rand(a, 512, 0, 0)", (BN_bntest_rand(a, 512, 0, 0)) != 0))
+                && test_ptr("bntest.c", 252, "BN_copy(b, a)", BN_copy(b, a))
+                && test_int_ne("bntest.c", 253, "BN_set_bit(a, i)", "0", BN_set_bit(a, i), 0)
+                && test_true("bntest.c", 254, "BN_add_word(b, i)", (BN_add_word(b, i)) != 0))
+                goto err;
+        } else {
+            if (!test_true("bntest.c", 257, "BN_bntest_rand(b, 400 + i - NUM1, 0, 0)", (BN_bntest_rand(b, 400 + i - NUM1, 0, 0)) != 0))
+                goto err;
+            BN_set_negative(a, rand_neg());
+            BN_set_negative(b, rand_neg());
+        }
+        if (!(test_true("bntest.c", 262, "BN_sub(c, a, b)", (BN_sub(c, a, b)) != 0)
+                && test_true("bntest.c", 263, "BN_add(c, c, b)", (BN_add(c, c, b)) != 0)
+                && test_true("bntest.c", 264, "BN_sub(c, c, a)", (BN_sub(c, c, a)) != 0)
+                && test_BN_eq_zero("bntest.c", 265, "c", c)))
+            goto err;
+    }
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(c);
+    return st;
+}
+
+private int test_div_recip(void)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *c = nullptr, *d = nullptr, *e = nullptr;
+    BN_RECP_CTX *recp = nullptr;
+    int st = 0, i;
+
+    if (!test_ptr("bntest.c", 282, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 283, "b = BN_new()", b = BN_new())
+        || !test_ptr("bntest.c", 284, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 285, "d = BN_new()", d = BN_new())
+        || !test_ptr("bntest.c", 286, "e = BN_new()", e = BN_new())
+        || !test_ptr("bntest.c", 287, "recp = BN_RECP_CTX_new()", recp = BN_RECP_CTX_new()))
+        goto err;
+
+    for (i = 0; i < NUM0 + NUM1; i++) {
+        if (i < NUM1) {
+            if (!(test_true("bntest.c", 292, "BN_bntest_rand(a, 400, 0, 0)", (BN_bntest_rand(a, 400, 0, 0)) != 0)
+                    && test_ptr("bntest.c", 293, "BN_copy(b, a)", BN_copy(b, a))
+                    && test_true("bntest.c", 294, "BN_lshift(a, a, i)", (BN_lshift(a, a, i)) != 0)
+                    && test_true("bntest.c", 295, "BN_add_word(a, i)", (BN_add_word(a, i)) != 0)))
+                goto err;
+        } else {
+            if (!(test_true("bntest.c", 298, "BN_bntest_rand(b, 50 + 3 * (i - NUM1), 0, 0)", (BN_bntest_rand(b, 50 + 3 * (i - NUM1), 0, 0)) != 0)))
+                goto err;
+        }
+        BN_set_negative(a, rand_neg());
+        BN_set_negative(b, rand_neg());
+        if (!(test_true("bntest.c", 303, "BN_RECP_CTX_set(recp, b, ctx)", (BN_RECP_CTX_set(recp, b, ctx)) != 0)
+                && test_true("bntest.c", 304, "BN_div_recp(d, c, a, recp, ctx)", (BN_div_recp(d, c, a, recp, ctx)) != 0)
+                && test_true("bntest.c", 305, "BN_mul(e, d, b, ctx)", (BN_mul(e, d, b, ctx)) != 0)
+                && test_true("bntest.c", 306, "BN_add(d, e, c)", (BN_add(d, e, c)) != 0)
+                && test_true("bntest.c", 307, "BN_sub(d, d, a)", (BN_sub(d, d, a)) != 0)
+                && test_BN_eq_zero("bntest.c", 308, "d", d)))
+            goto err;
+    }
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(c);
+    BN_free(d);
+    BN_free(e);
+    BN_RECP_CTX_free(recp);
+    return st;
+}
+
+private struct {
+    int n, divisor, result, remainder;
+} signed_mod_tests[] = {
+    { 10, 3, 3, 1 },
+    { -10, 3, -3, -1 },
+    { 10, -3, -3, 1 },
+    { -10, -3, 3, -1 },
+};
+
+private BIGNUM *set_signed_bn(int value)
+{
+    BIGNUM *bn = BN_new();
+
+    if (bn == nullptr)
+        return nullptr;
+    if (!BN_set_word(bn, value < 0 ? -value : value)) {
+        BN_free(bn);
+        return nullptr;
+    }
+    BN_set_negative(bn, value < 0);
+    return bn;
+}
+
+private int test_signed_mod_replace_ab(int n)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *c = nullptr, *d = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 350, "a = set_signed_bn(signed_mod_tests[n].n)", a = set_signed_bn(signed_mod_tests[n].n))
+        || !test_ptr("bntest.c", 351, "b = set_signed_bn(signed_mod_tests[n].divisor)", b = set_signed_bn(signed_mod_tests[n].divisor))
+        || !test_ptr("bntest.c", 352, "c = set_signed_bn(signed_mod_tests[n].result)", c = set_signed_bn(signed_mod_tests[n].result))
+        || !test_ptr("bntest.c", 353, "d = set_signed_bn(signed_mod_tests[n].remainder)", d = set_signed_bn(signed_mod_tests[n].remainder)))
+        goto err;
+
+    if (test_true("bntest.c", 356, "BN_div(a, b, a, b, ctx)", (BN_div(a, b, a, b, ctx)) != 0)
+        && test_BN_eq("bntest.c", 357, "a", "c", a, c)
+        && test_BN_eq("bntest.c", 358, "b", "d", b, d))
+        st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(c);
+    BN_free(d);
+    return st;
+}
+
+private int test_signed_mod_replace_ba(int n)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *c = nullptr, *d = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 373, "a = set_signed_bn(signed_mod_tests[n].n)", a = set_signed_bn(signed_mod_tests[n].n))
+        || !test_ptr("bntest.c", 374, "b = set_signed_bn(signed_mod_tests[n].divisor)", b = set_signed_bn(signed_mod_tests[n].divisor))
+        || !test_ptr("bntest.c", 375, "c = set_signed_bn(signed_mod_tests[n].result)", c = set_signed_bn(signed_mod_tests[n].result))
+        || !test_ptr("bntest.c", 376, "d = set_signed_bn(signed_mod_tests[n].remainder)", d = set_signed_bn(signed_mod_tests[n].remainder)))
+        goto err;
+
+    if (test_true("bntest.c", 379, "BN_div(b, a, a, b, ctx)", (BN_div(b, a, a, b, ctx)) != 0)
+        && test_BN_eq("bntest.c", 380, "b", "c", b, c)
+        && test_BN_eq("bntest.c", 381, "a", "d", a, d))
+        st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(c);
+    BN_free(d);
+    return st;
+}
+
+private int test_mod(void)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *c = nullptr, *d = nullptr, *e = nullptr;
+    int st = 0, i;
+
+    if (!test_ptr("bntest.c", 396, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 397, "b = BN_new()", b = BN_new())
+        || !test_ptr("bntest.c", 398, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 399, "d = BN_new()", d = BN_new())
+        || !test_ptr("bntest.c", 400, "e = BN_new()", e = BN_new()))
+        goto err;
+
+    if (!(test_true("bntest.c", 403, "BN_bntest_rand(a, 1024, 0, 0)", (BN_bntest_rand(a, 1024, 0, 0)) != 0)))
+        goto err;
+    for (i = 0; i < NUM0; i++) {
+        if (!(test_true("bntest.c", 406, "BN_bntest_rand(b, 450 + i * 10, 0, 0)", (BN_bntest_rand(b, 450 + i * 10, 0, 0)) != 0)))
+            goto err;
+        BN_set_negative(a, rand_neg());
+        BN_set_negative(b, rand_neg());
+        if (!(test_true("bntest.c", 410, "BN_mod(c, a, b, ctx)", (BN_div(nullptr, (c), (a), (b), (ctx))) != 0)
+                && test_true("bntest.c", 411, "BN_div(d, e, a, b, ctx)", (BN_div(d, e, a, b, ctx)) != 0)
+                && test_BN_eq("bntest.c", 412, "e", "c", e, c)
+                && test_true("bntest.c", 413, "BN_mul(c, d, b, ctx)", (BN_mul(c, d, b, ctx)) != 0)
+                && test_true("bntest.c", 414, "BN_add(d, c, e)", (BN_add(d, c, e)) != 0)
+                && test_BN_eq("bntest.c", 415, "d", "a", d, a)))
+            goto err;
+    }
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(c);
+    BN_free(d);
+    BN_free(e);
+    return st;
+}
+
+private const char *bn1strings[] = {
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000000000FFFFFFFF00",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "00000000000000000000000000000000000000000000000000FFFFFFFFFFFFFF",
+    nullptr
+};
+
+private const char *bn2strings[] = {
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+    "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00000000000000FFFFFFFF0000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "0000000000000000000000000000000000000000000000000000000000000000",
+    "000000000000000000000000000000000000000000FFFFFFFFFFFFFF00000000",
+    nullptr
+};
+
+/*
+ * Test constant-time modular exponentiation with 1024-bit inputs, which on
+ * x86_64 cause a different code branch to be taken.
+ */
+private int test_modexp_mont5(void)
+{
+    BIGNUM *a = nullptr, *p = nullptr, *m = nullptr, *d = nullptr, *e = nullptr;
+    BIGNUM *b = nullptr, *n = nullptr, *c = nullptr;
+    BN_MONT_CTX *mont = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 479, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 480, "p = BN_new()", p = BN_new())
+        || !test_ptr("bntest.c", 481, "m = BN_new()", m = BN_new())
+        || !test_ptr("bntest.c", 482, "d = BN_new()", d = BN_new())
+        || !test_ptr("bntest.c", 483, "e = BN_new()", e = BN_new())
+        || !test_ptr("bntest.c", 484, "b = BN_new()", b = BN_new())
+        || !test_ptr("bntest.c", 485, "n = BN_new()", n = BN_new())
+        || !test_ptr("bntest.c", 486, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 487, "mont = BN_MONT_CTX_new()", mont = BN_MONT_CTX_new()))
+        goto err;
+
+    /* must be odd for montgomery */
+    if (!(test_true("bntest.c", 491, "BN_bntest_rand(m, 1024, 0, 1)", (BN_bntest_rand(m, 1024, 0, 1)) != 0)
+            /* Zero exponent */
+            && test_true("bntest.c", 493, "BN_bntest_rand(a, 1024, 0, 0)", (BN_bntest_rand(a, 1024, 0, 0)) != 0)))
+        goto err;
+    BN_zero_ex(p);
+
+    if (!test_true("bntest.c", 497, "BN_mod_exp_mont_consttime(d, a, p, m, ctx, NULL)", (BN_mod_exp_mont_consttime(d, a, p, m, ctx, nullptr)) != 0))
+        goto err;
+    if (!test_BN_eq_one("bntest.c", 499, "d", d))
+        goto err;
+
+    /* Regression test for carry bug in mulx4x_mont */
+    if (!(test_true("bntest.c", 503, "BN_hex2bn(&a, \"7878787878787878787878787878787878787878787878787878787878787878\" \"7878787878787878787878787878787878787878787878787878787878787878\" \"7878787878787878787878787878787878787878787878787878787878787878\" \"7878787878787878787878787878787878787878787878787878787878787878\")", (BN_hex2bn(&a, "7878787878787878787878787878787878787878787878787878787878787878" "7878787878787878787878787878787878787878787878787878787878787878" "7878787878787878787878787878787878787878787878787878787878787878" "7878787878787878787878787878787878787878787878787878787878787878")) != 0)
+
+            && test_true("bntest.c", 508, "BN_hex2bn(&b, \"095D72C08C097BA488C5E439C655A192EAFB6380073D8C2664668EDDB4060744\" \"E16E57FB4EDB9AE10A0CEFCDC28A894F689A128379DB279D48A2E20849D68593\" \"9B7803BCF46CEBF5C533FB0DD35B080593DE5472E3FE5DB951B8BFF9B4CB8F03\" \"9CC638A5EE8CDD703719F8000E6A9F63BEED5F2FCD52FF293EA05A251BB4AB81\")", (BN_hex2bn(&b, "095D72C08C097BA488C5E439C655A192EAFB6380073D8C2664668EDDB4060744" "E16E57FB4EDB9AE10A0CEFCDC28A894F689A128379DB279D48A2E20849D68593" "9B7803BCF46CEBF5C533FB0DD35B080593DE5472E3FE5DB951B8BFF9B4CB8F03" "9CC638A5EE8CDD703719F8000E6A9F63BEED5F2FCD52FF293EA05A251BB4AB81")) != 0)
+
+            && test_true("bntest.c", 513, "BN_hex2bn(&n, \"D78AF684E71DB0C39CFF4E64FB9DB567132CB9C50CC98009FEB820B26F2DED9B\" \"91B9B5E2B83AE0AE4EB4E0523CA726BFBE969B89FD754F674CE99118C3F2D1C5\" \"D81FDC7C54E02B60262B241D53C040E99E45826ECA37A804668E690E1AFC1CA4\" \"2C9A15D84D4954425F0B7642FC0BD9D7B24E2618D2DCC9B729D944BADACFDDAF\")", (BN_hex2bn(&n, "D78AF684E71DB0C39CFF4E64FB9DB567132CB9C50CC98009FEB820B26F2DED9B" "91B9B5E2B83AE0AE4EB4E0523CA726BFBE969B89FD754F674CE99118C3F2D1C5" "D81FDC7C54E02B60262B241D53C040E99E45826ECA37A804668E690E1AFC1CA4" "2C9A15D84D4954425F0B7642FC0BD9D7B24E2618D2DCC9B729D944BADACFDDAF")) != 0)
+
+))
+        goto err;
+
+    if (!(test_true("bntest.c", 520, "BN_MONT_CTX_set(mont, n, ctx)", (BN_MONT_CTX_set(mont, n, ctx)) != 0)
+            && test_true("bntest.c", 521, "BN_mod_mul_montgomery(c, a, b, mont, ctx)", (BN_mod_mul_montgomery(c, a, b, mont, ctx)) != 0)
+            && test_true("bntest.c", 522, "BN_mod_mul_montgomery(d, b, a, mont, ctx)", (BN_mod_mul_montgomery(d, b, a, mont, ctx)) != 0)
+            && test_BN_eq("bntest.c", 523, "c", "d", c, d)))
+        goto err;
+
+    /* Regression test for carry bug in sqr[x]8x_mont */
+    if (!(test_true("bntest.c", 527, "parse_bigBN(&n, bn1strings)", (parse_bigBN(&n, bn1strings)) != 0)
+            && test_true("bntest.c", 528, "parse_bigBN(&a, bn2strings)", (parse_bigBN(&a, bn2strings)) != 0)))
+        goto err;
+    BN_free(b);
+    if (!(test_ptr("bntest.c", 531, "b = BN_dup(a)", b = BN_dup(a))
+            && test_true("bntest.c", 532, "BN_MONT_CTX_set(mont, n, ctx)", (BN_MONT_CTX_set(mont, n, ctx)) != 0)
+            && test_true("bntest.c", 533, "BN_mod_mul_montgomery(c, a, a, mont, ctx)", (BN_mod_mul_montgomery(c, a, a, mont, ctx)) != 0)
+            && test_true("bntest.c", 534, "BN_mod_mul_montgomery(d, a, b, mont, ctx)", (BN_mod_mul_montgomery(d, a, b, mont, ctx)) != 0)
+            && test_BN_eq("bntest.c", 535, "c", "d", c, d)))
+        goto err;
+
+    /* Regression test for carry bug in bn_sqrx8x_internal */
+    {
+        static const char *ahex[] = {
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF8FFEADBCFC4DAE7FFF908E92820306B",
+            "9544D954000000006C0000000000000000000000000000000000000000000000",
+            "00000000000000000000FF030202FFFFF8FFEBDBCFC4DAE7FFF908E92820306B",
+            "9544D954000000006C000000FF0302030000000000FFFFFFFFFFFFFFFFFFFFFF",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF01FC00FF02FFFFFFFF",
+            "00FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF00FCFD",
+            "FCFFFFFFFFFF000000000000000000FF0302030000000000FFFFFFFFFFFFFFFF",
+            "FF00FCFDFDFF030202FF00000000FFFFFFFFFFFFFFFFFF00FCFDFCFFFFFFFFFF",
+            nullptr
+        };
+        static const char *nhex[] = {
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF8F8F8F8000000",
+            "00000010000000006C0000000000000000000000000000000000000000000000",
+            "00000000000000000000000000000000000000FFFFFFFFFFFFF8F8F8F8000000",
+            "00000010000000006C000000000000000000000000FFFFFFFFFFFFFFFFFFFFFF",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "00FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "FFFFFFFFFFFF000000000000000000000000000000000000FFFFFFFFFFFFFFFF",
+            "FFFFFFFFFFFFFFFFFFFF00000000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            nullptr
+        };
+
+        if (!(test_true("bntest.c", 571, "parse_bigBN(&a, ahex)", (parse_bigBN(&a, ahex)) != 0)
+                && test_true("bntest.c", 572, "parse_bigBN(&n, nhex)", (parse_bigBN(&n, nhex)) != 0)))
+            goto err;
+    }
+    BN_free(b);
+    if (!(test_ptr("bntest.c", 576, "b = BN_dup(a)", b = BN_dup(a))
+            && test_true("bntest.c", 577, "BN_MONT_CTX_set(mont, n, ctx)", (BN_MONT_CTX_set(mont, n, ctx)) != 0)))
+        goto err;
+
+    if (!test_true("bntest.c", 580, "BN_mod_mul_montgomery(c, a, a, mont, ctx)", (BN_mod_mul_montgomery(c, a, a, mont, ctx)) != 0)
+        || !test_true("bntest.c", 581, "BN_mod_mul_montgomery(d, a, b, mont, ctx)", (BN_mod_mul_montgomery(d, a, b, mont, ctx)) != 0)
+        || !test_BN_eq("bntest.c", 582, "c", "d", c, d))
+        goto err;
+
+    /* Regression test for bug in BN_from_montgomery_word */
+    if (!(test_true("bntest.c", 586, "BN_hex2bn(&a, \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\")", (BN_hex2bn(&a, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF")) != 0)
+
+            && test_true("bntest.c", 590, "BN_hex2bn(&n, \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\")", (BN_hex2bn(&n, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF")) != 0)
+
+            && test_true("bntest.c", 593, "BN_MONT_CTX_set(mont, n, ctx)", (BN_MONT_CTX_set(mont, n, ctx)) != 0)
+            && test_false("bntest.c", 594, "BN_mod_mul_montgomery(d, a, a, mont, ctx)", (BN_mod_mul_montgomery(d, a, a, mont, ctx)) != 0)))
+        goto err;
+
+    /* Regression test for bug in rsaz_1024_mul_avx2 */
+    if (!(test_true("bntest.c", 598, "BN_hex2bn(&a, \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF2020202020DF\")", (BN_hex2bn(&a, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF2020202020DF")) != 0)
+
+            && test_true("bntest.c", 603, "BN_hex2bn(&b, \"2020202020202020202020202020202020202020202020202020202020202020\" \"2020202020202020202020202020202020202020202020202020202020202020\" \"20202020202020FF202020202020202020202020202020202020202020202020\" \"2020202020202020202020202020202020202020202020202020202020202020\")", (BN_hex2bn(&b, "2020202020202020202020202020202020202020202020202020202020202020" "2020202020202020202020202020202020202020202020202020202020202020" "20202020202020FF202020202020202020202020202020202020202020202020" "2020202020202020202020202020202020202020202020202020202020202020")) != 0)
+
+            && test_true("bntest.c", 608, "BN_hex2bn(&n, \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF2020202020FF\")", (BN_hex2bn(&n, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF2020202020FF")) != 0)
+
+            && test_true("bntest.c", 613, "BN_MONT_CTX_set(mont, n, ctx)", (BN_MONT_CTX_set(mont, n, ctx)) != 0)
+            && test_true("bntest.c", 614, "BN_mod_exp_mont_consttime(c, a, b, n, ctx, mont)", (BN_mod_exp_mont_consttime(c, a, b, n, ctx, mont)) != 0)
+            && test_true("bntest.c", 615, "BN_mod_exp_mont(d, a, b, n, ctx, mont)", (BN_mod_exp_mont(d, a, b, n, ctx, mont)) != 0)
+            && test_BN_eq("bntest.c", 616, "c", "d", c, d)))
+        goto err;
+
+    /*
+     * rsaz_1024_mul_avx2 expects fully-reduced inputs.
+     * BN_mod_exp_mont_consttime should reduce the input first.
+     */
+    if (!(test_true("bntest.c", 623, "BN_hex2bn(&a, \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF2020202020DF\")", (BN_hex2bn(&a, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF2020202020DF")) != 0)
+
+            && test_true("bntest.c", 628, "BN_hex2bn(&b, \"1FA53F26F8811C58BE0357897AA5E165693230BC9DF5F01DFA6A2D59229EC69D\" \"9DE6A89C36E3B6957B22D6FAAD5A3C73AE587B710DBE92E83D3A9A3339A085CB\" \"B58F508CA4F837924BB52CC1698B7FDC2FD74362456A595A5B58E38E38E38E38\" \"E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E\")", (BN_hex2bn(&b, "1FA53F26F8811C58BE0357897AA5E165693230BC9DF5F01DFA6A2D59229EC69D" "9DE6A89C36E3B6957B22D6FAAD5A3C73AE587B710DBE92E83D3A9A3339A085CB" "B58F508CA4F837924BB52CC1698B7FDC2FD74362456A595A5B58E38E38E38E38" "E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E38E")) != 0)
+
+            && test_true("bntest.c", 633, "BN_hex2bn(&n, \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF2020202020DF\")", (BN_hex2bn(&n, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF2020202020DF")) != 0)
+
+            && test_true("bntest.c", 638, "BN_MONT_CTX_set(mont, n, ctx)", (BN_MONT_CTX_set(mont, n, ctx)) != 0)
+            && test_true("bntest.c", 639, "BN_mod_exp_mont_consttime(c, a, b, n, ctx, mont)", (BN_mod_exp_mont_consttime(c, a, b, n, ctx, mont)) != 0)))
+        goto err;
+    BN_zero_ex(d);
+    if (!test_BN_eq("bntest.c", 642, "c", "d", c, d))
+        goto err;
+
+    /*
+     * Regression test for overflow bug in bn_sqr_comba4/8 for
+     * mips-linux-gnu and mipsel-linux-gnu 32bit targets.
+     */
+    {
+        static const char *ehex[] = {
+            "95564994a96c45954227b845a1e99cb939d5a1da99ee91acc962396ae999a9ee",
+            "38603790448f2f7694c242a875f0cad0aae658eba085f312d2febbbd128dd2b5",
+            "8f7d1149f03724215d704344d0d62c587ae3c5939cba4b9b5f3dc5e8e911ef9a",
+            "5ce1a5a749a4989d0d8368f6e1f8cdf3a362a6c97fb02047ff152b480a4ad985",
+            "2d45efdf0770542992afca6a0590d52930434bba96017afbc9f99e112950a8b1",
+            "a359473ec376f329bdae6a19f503be6d4be7393c4e43468831234e27e3838680",
+            "b949390d2e416a3f9759e5349ab4c253f6f29f819a6fe4cbfd27ada34903300e",
+            "da021f62839f5878a36f1bc3085375b00fd5fa3e68d316c0fdace87a97558465",
+            nullptr
+        };
+        static const char *phex[] = {
+            "f95dc0f980fbd22e90caa5a387cc4a369f3f830d50dd321c40db8c09a7e1a241",
+            "a536e096622d3280c0c1ba849c1f4a79bf490f60006d081e8cf69960189f0d31",
+            "2cd9e17073a3fba7881b21474a13b334116cb2f5dbf3189a6de3515d0840f053",
+            "c776d3982d391b6d04d642dda5cc6d1640174c09875addb70595658f89efb439",
+            "dc6fbd55f903aadd307982d3f659207f265e1ec6271b274521b7a5e28e8fd7a5",
+            "5df089292820477802a43cf5b6b94e999e8c9944ddebb0d0e95a60f88cb7e813",
+            "ba110d20e1024774107dd02949031864923b3cb8c3f7250d6d1287b0a40db6a4",
+            "7bd5a469518eb65aa207ddc47d8c6e5fc8e0c105be8fc1d4b57b2e27540471d5",
+            nullptr
+        };
+        static const char *mhex[] = {
+            "fef15d5ce4625f1bccfbba49fc8439c72bf8202af039a2259678941b60bb4a8f",
+            "2987e965d58fd8cf86a856674d519763d0e1211cc9f8596971050d56d9b35db3",
+            "785866cfbca17cfdbed6060be3629d894f924a89fdc1efc624f80d41a22f1900",
+            "9503fcc3824ef62ccb9208430c26f2d8ceb2c63488ec4c07437aa4c96c43dd8b",
+            "9289ed00a712ff66ee195dc71f5e4ead02172b63c543d69baf495f5fd63ba7bc",
+            "c633bd309c016e37736da92129d0b053d4ab28d21ad7d8b6fab2a8bbdc8ee647",
+            "d2fbcf2cf426cf892e6f5639e0252993965dfb73ccd277407014ea784aaa280c",
+            "b7b03972bc8b0baa72360bdb44b82415b86b2f260f877791cd33ba8f2d65229b",
+            nullptr
+        };
+
+        if (!test_true("bntest.c", 684, "parse_bigBN(&e, ehex)", (parse_bigBN(&e, ehex)) != 0)
+            || !test_true("bntest.c", 685, "parse_bigBN(&p, phex)", (parse_bigBN(&p, phex)) != 0)
+            || !test_true("bntest.c", 686, "parse_bigBN(&m, mhex)", (parse_bigBN(&m, mhex)) != 0)
+            || !test_true("bntest.c", 687, "BN_mod_exp_mont_consttime(d, e, p, m, ctx, NULL)", (BN_mod_exp_mont_consttime(d, e, p, m, ctx, nullptr)) != 0)
+            || !test_true("bntest.c", 688, "BN_mod_exp_simple(a, e, p, m, ctx)", (BN_mod_exp_simple(a, e, p, m, ctx)) != 0)
+            || !test_BN_eq("bntest.c", 689, "a", "d", a, d))
+            goto err;
+    }
+
+    /* Zero input */
+    if (!test_true("bntest.c", 694, "BN_bntest_rand(p, 1024, 0, 0)", (BN_bntest_rand(p, 1024, 0, 0)) != 0))
+        goto err;
+    BN_zero_ex(a);
+    if (!test_true("bntest.c", 697, "BN_mod_exp_mont_consttime(d, a, p, m, ctx, NULL)", (BN_mod_exp_mont_consttime(d, a, p, m, ctx, nullptr)) != 0)
+        || !test_BN_eq_zero("bntest.c", 698, "d", d))
+        goto err;
+
+    /*
+     * Craft an input whose Montgomery representation is 1, i.e., shorter
+     * than the modulus m, in order to test the const time precomputation
+     * scattering/gathering.
+     */
+    if (!(test_true("bntest.c", 706, "BN_one(a)", ((BN_set_word((a), 1))) != 0)
+            && test_true("bntest.c", 707, "BN_MONT_CTX_set(mont, m, ctx)", (BN_MONT_CTX_set(mont, m, ctx)) != 0)))
+        goto err;
+    if (!test_true("bntest.c", 709, "BN_from_montgomery(e, a, mont, ctx)", (BN_from_montgomery(e, a, mont, ctx)) != 0)
+        || !test_true("bntest.c", 710, "BN_mod_exp_mont_consttime(d, e, p, m, ctx, NULL)", (BN_mod_exp_mont_consttime(d, e, p, m, ctx, nullptr)) != 0)
+        || !test_true("bntest.c", 711, "BN_mod_exp_simple(a, e, p, m, ctx)", (BN_mod_exp_simple(a, e, p, m, ctx)) != 0)
+        || !test_BN_eq("bntest.c", 712, "a", "d", a, d))
+        goto err;
+
+    /* Finally, some regular test vectors. */
+    if (!(test_true("bntest.c", 716, "BN_bntest_rand(e, 1024, 0, 0)", (BN_bntest_rand(e, 1024, 0, 0)) != 0)
+            && test_true("bntest.c", 717, "BN_mod_exp_mont_consttime(d, e, p, m, ctx, NULL)", (BN_mod_exp_mont_consttime(d, e, p, m, ctx, nullptr)) != 0)
+            && test_true("bntest.c", 718, "BN_mod_exp_simple(a, e, p, m, ctx)", (BN_mod_exp_simple(a, e, p, m, ctx)) != 0)
+            && test_BN_eq("bntest.c", 719, "a", "d", a, d)))
+        goto err;
+
+    st = 1;
+
+err:
+    BN_MONT_CTX_free(mont);
+    BN_free(a);
+    BN_free(p);
+    BN_free(m);
+    BN_free(d);
+    BN_free(e);
+    BN_free(b);
+    BN_free(n);
+    BN_free(c);
+    return st;
+}
+
+private int test_gf2m_add(void)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *c = nullptr;
+    int i, st = 0;
+
+    if (!test_ptr("bntest.c", 743, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 744, "b = BN_new()", b = BN_new())
+        || !test_ptr("bntest.c", 745, "c = BN_new()", c = BN_new()))
+        goto err;
+
+    for (i = 0; i < NUM0; i++) {
+        if (!(test_true("bntest.c", 749, "BN_rand(a, 512, 0, 0)", (BN_rand(a, 512, 0, 0)) != 0)
+                && test_ptr("bntest.c", 750, "BN_copy(b, BN_value_one())", BN_copy(b, BN_value_one()))))
+            goto err;
+        BN_set_negative(a, rand_neg());
+        BN_set_negative(b, rand_neg());
+        if (!(test_true("bntest.c", 754, "BN_GF2m_add(c, a, b)", (BN_GF2m_add(c, a, b)) != 0)
+                /* Test that two added values have the correct parity. */
+                && test_false("bntest.c", 756, "(BN_is_odd(a) && BN_is_odd(c)) || (!BN_is_odd(a) && !BN_is_odd(c))", ((BN_is_odd(a) && BN_is_odd(c)) || (!BN_is_odd(a) && !BN_is_odd(c))) != 0)
+))
+            goto err;
+        if (!(test_true("bntest.c", 759, "BN_GF2m_add(c, c, c)", (BN_GF2m_add(c, c, c)) != 0)
+                /* Test that c + c = 0. */
+                && test_BN_eq_zero("bntest.c", 761, "c", c)))
+            goto err;
+    }
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(c);
+    return st;
+}
+
+private int test_gf2m_mod(void)
+{
+    BIGNUM *a = nullptr, *b[2] = { nullptr, nullptr }, *c = nullptr, *d = nullptr, *e = nullptr;
+    int i, j, st = 0;
+
+    if (!test_ptr("bntest.c", 777, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 778, "b[0] = BN_new()", b[0] = BN_new())
+        || !test_ptr("bntest.c", 779, "b[1] = BN_new()", b[1] = BN_new())
+        || !test_ptr("bntest.c", 780, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 781, "d = BN_new()", d = BN_new())
+        || !test_ptr("bntest.c", 782, "e = BN_new()", e = BN_new()))
+        goto err;
+
+    if (!(test_true("bntest.c", 785, "BN_GF2m_arr2poly(p0, b[0])", (BN_GF2m_arr2poly(p0, b[0])) != 0)
+            && test_true("bntest.c", 786, "BN_GF2m_arr2poly(p1, b[1])", (BN_GF2m_arr2poly(p1, b[1])) != 0)))
+        goto err;
+
+    for (i = 0; i < NUM0; i++) {
+        if (!test_true("bntest.c", 790, "BN_bntest_rand(a, 1024, 0, 0)", (BN_bntest_rand(a, 1024, 0, 0)) != 0))
+            goto err;
+        for (j = 0; j < 2; j++) {
+            if (!(test_true("bntest.c", 793, "BN_GF2m_mod(c, a, b[j])", (BN_GF2m_mod(c, a, b[j])) != 0)
+                    && test_true("bntest.c", 794, "BN_GF2m_add(d, a, c)", (BN_GF2m_add(d, a, c)) != 0)
+                    && test_true("bntest.c", 795, "BN_GF2m_mod(e, d, b[j])", (BN_GF2m_mod(e, d, b[j])) != 0)
+                    /* Test that a + (a mod p) mod p == 0. */
+                    && test_BN_eq_zero("bntest.c", 797, "e", e)))
+                goto err;
+        }
+    }
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b[0]);
+    BN_free(b[1]);
+    BN_free(c);
+    BN_free(d);
+    BN_free(e);
+    return st;
+}
+
+private int test_gf2m_mul(void)
+{
+    BIGNUM *a, *b[2] = { nullptr, nullptr }, *c = nullptr, *d = nullptr;
+    BIGNUM *e = nullptr, *f = nullptr, *g = nullptr, *h = nullptr;
+    int i, j, st = 0;
+
+    if (!test_ptr("bntest.c", 818, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 819, "b[0] = BN_new()", b[0] = BN_new())
+        || !test_ptr("bntest.c", 820, "b[1] = BN_new()", b[1] = BN_new())
+        || !test_ptr("bntest.c", 821, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 822, "d = BN_new()", d = BN_new())
+        || !test_ptr("bntest.c", 823, "e = BN_new()", e = BN_new())
+        || !test_ptr("bntest.c", 824, "f = BN_new()", f = BN_new())
+        || !test_ptr("bntest.c", 825, "g = BN_new()", g = BN_new())
+        || !test_ptr("bntest.c", 826, "h = BN_new()", h = BN_new()))
+        goto err;
+
+    if (!(test_true("bntest.c", 829, "BN_GF2m_arr2poly(p0, b[0])", (BN_GF2m_arr2poly(p0, b[0])) != 0)
+            && test_true("bntest.c", 830, "BN_GF2m_arr2poly(p1, b[1])", (BN_GF2m_arr2poly(p1, b[1])) != 0)))
+        goto err;
+
+    for (i = 0; i < NUM0; i++) {
+        if (!(test_true("bntest.c", 834, "BN_bntest_rand(a, 1024, 0, 0)", (BN_bntest_rand(a, 1024, 0, 0)) != 0)
+                && test_true("bntest.c", 835, "BN_bntest_rand(c, 1024, 0, 0)", (BN_bntest_rand(c, 1024, 0, 0)) != 0)
+                && test_true("bntest.c", 836, "BN_bntest_rand(d, 1024, 0, 0)", (BN_bntest_rand(d, 1024, 0, 0)) != 0)))
+            goto err;
+        for (j = 0; j < 2; j++) {
+            if (!(test_true("bntest.c", 839, "BN_GF2m_mod_mul(e, a, c, b[j], ctx)", (BN_GF2m_mod_mul(e, a, c, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 840, "BN_GF2m_add(f, a, d)", (BN_GF2m_add(f, a, d)) != 0)
+                    && test_true("bntest.c", 841, "BN_GF2m_mod_mul(g, f, c, b[j], ctx)", (BN_GF2m_mod_mul(g, f, c, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 842, "BN_GF2m_mod_mul(h, d, c, b[j], ctx)", (BN_GF2m_mod_mul(h, d, c, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 843, "BN_GF2m_add(f, e, g)", (BN_GF2m_add(f, e, g)) != 0)
+                    && test_true("bntest.c", 844, "BN_GF2m_add(f, f, h)", (BN_GF2m_add(f, f, h)) != 0)
+                    /* Test that (a+d)*c = a*c + d*c. */
+                    && test_BN_eq_zero("bntest.c", 846, "f", f)))
+                goto err;
+        }
+    }
+    st = 1;
+
+err:
+    BN_free(a);
+    BN_free(b[0]);
+    BN_free(b[1]);
+    BN_free(c);
+    BN_free(d);
+    BN_free(e);
+    BN_free(f);
+    BN_free(g);
+    BN_free(h);
+    return st;
+}
+
+private int test_gf2m_sqr(void)
+{
+    BIGNUM *a = nullptr, *b[2] = { nullptr, nullptr }, *c = nullptr, *d = nullptr;
+    int i, j, st = 0;
+
+    if (!test_ptr("bntest.c", 870, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 871, "b[0] = BN_new()", b[0] = BN_new())
+        || !test_ptr("bntest.c", 872, "b[1] = BN_new()", b[1] = BN_new())
+        || !test_ptr("bntest.c", 873, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 874, "d = BN_new()", d = BN_new()))
+        goto err;
+
+    if (!(test_true("bntest.c", 877, "BN_GF2m_arr2poly(p0, b[0])", (BN_GF2m_arr2poly(p0, b[0])) != 0)
+            && test_true("bntest.c", 878, "BN_GF2m_arr2poly(p1, b[1])", (BN_GF2m_arr2poly(p1, b[1])) != 0)))
+        goto err;
+
+    for (i = 0; i < NUM0; i++) {
+        if (!test_true("bntest.c", 882, "BN_bntest_rand(a, 1024, 0, 0)", (BN_bntest_rand(a, 1024, 0, 0)) != 0))
+            goto err;
+        for (j = 0; j < 2; j++) {
+            if (!(test_true("bntest.c", 885, "BN_GF2m_mod_sqr(c, a, b[j], ctx)", (BN_GF2m_mod_sqr(c, a, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 886, "BN_copy(d, a)", (BN_copy(d, a)) != nullptr)
+                    && test_true("bntest.c", 887, "BN_GF2m_mod_mul(d, a, d, b[j], ctx)", (BN_GF2m_mod_mul(d, a, d, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 888, "BN_GF2m_add(d, c, d)", (BN_GF2m_add(d, c, d)) != 0)
+                    /* Test that a*a = a^2. */
+                    && test_BN_eq_zero("bntest.c", 890, "d", d)))
+                goto err;
+        }
+    }
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b[0]);
+    BN_free(b[1]);
+    BN_free(c);
+    BN_free(d);
+    return st;
+}
+
+private int test_gf2m_modinv(void)
+{
+    BIGNUM *a = nullptr, *b[2] = { nullptr, nullptr }, *c = nullptr, *d = nullptr;
+    int i, j, st = 0;
+
+    if (!test_ptr("bntest.c", 909, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 910, "b[0] = BN_new()", b[0] = BN_new())
+        || !test_ptr("bntest.c", 911, "b[1] = BN_new()", b[1] = BN_new())
+        || !test_ptr("bntest.c", 912, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 913, "d = BN_new()", d = BN_new()))
+        goto err;
+
+    /* Test that a non-sensical, too small value causes a failure */
+    if (!test_true("bntest.c", 917, "BN_one(b[0])", ((BN_set_word((b[0]), 1))) != 0))
+        goto err;
+    if (!test_true("bntest.c", 919, "BN_bntest_rand(a, 512, 0, 0)", (BN_bntest_rand(a, 512, 0, 0)) != 0))
+        goto err;
+    if (!test_false("bntest.c", 921, "BN_GF2m_mod_inv(c, a, b[0], ctx)", (BN_GF2m_mod_inv(c, a, b[0], ctx)) != 0))
+        goto err;
+
+    if (!(test_true("bntest.c", 924, "BN_GF2m_arr2poly(p0, b[0])", (BN_GF2m_arr2poly(p0, b[0])) != 0)
+            && test_true("bntest.c", 925, "BN_GF2m_arr2poly(p1, b[1])", (BN_GF2m_arr2poly(p1, b[1])) != 0)))
+        goto err;
+
+    for (i = 0; i < NUM0; i++) {
+        if (!test_true("bntest.c", 929, "BN_bntest_rand(a, 512, 0, 0)", (BN_bntest_rand(a, 512, 0, 0)) != 0))
+            goto err;
+        for (j = 0; j < 2; j++) {
+            if (!(test_true("bntest.c", 932, "BN_GF2m_mod_inv(c, a, b[j], ctx)", (BN_GF2m_mod_inv(c, a, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 933, "BN_GF2m_mod_mul(d, a, c, b[j], ctx)", (BN_GF2m_mod_mul(d, a, c, b[j], ctx)) != 0)
+                    /* Test that ((1/a)*a) = 1. */
+                    && test_BN_eq_one("bntest.c", 935, "d", d)))
+                goto err;
+        }
+    }
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b[0]);
+    BN_free(b[1]);
+    BN_free(c);
+    BN_free(d);
+    return st;
+}
+
+private int test_gf2m_moddiv(void)
+{
+    BIGNUM *a = nullptr, *b[2] = { nullptr, nullptr }, *c = nullptr, *d = nullptr;
+    BIGNUM *e = nullptr, *f = nullptr;
+    int i, j, st = 0;
+
+    if (!test_ptr("bntest.c", 955, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 956, "b[0] = BN_new()", b[0] = BN_new())
+        || !test_ptr("bntest.c", 957, "b[1] = BN_new()", b[1] = BN_new())
+        || !test_ptr("bntest.c", 958, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 959, "d = BN_new()", d = BN_new())
+        || !test_ptr("bntest.c", 960, "e = BN_new()", e = BN_new())
+        || !test_ptr("bntest.c", 961, "f = BN_new()", f = BN_new()))
+        goto err;
+
+    if (!(test_true("bntest.c", 964, "BN_GF2m_arr2poly(p0, b[0])", (BN_GF2m_arr2poly(p0, b[0])) != 0)
+            && test_true("bntest.c", 965, "BN_GF2m_arr2poly(p1, b[1])", (BN_GF2m_arr2poly(p1, b[1])) != 0)))
+        goto err;
+
+    for (i = 0; i < NUM0; i++) {
+        if (!(test_true("bntest.c", 969, "BN_bntest_rand(a, 512, 0, 0)", (BN_bntest_rand(a, 512, 0, 0)) != 0)
+                && test_true("bntest.c", 970, "BN_bntest_rand(c, 512, 0, 0)", (BN_bntest_rand(c, 512, 0, 0)) != 0)))
+            goto err;
+        for (j = 0; j < 2; j++) {
+            if (!(test_true("bntest.c", 973, "BN_GF2m_mod_div(d, a, c, b[j], ctx)", (BN_GF2m_mod_div(d, a, c, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 974, "BN_GF2m_mod_mul(e, d, c, b[j], ctx)", (BN_GF2m_mod_mul(e, d, c, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 975, "BN_GF2m_mod_div(f, a, e, b[j], ctx)", (BN_GF2m_mod_div(f, a, e, b[j], ctx)) != 0)
+                    /* Test that ((a/c)*c)/a = 1. */
+                    && test_BN_eq_one("bntest.c", 977, "f", f)))
+                goto err;
+        }
+    }
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b[0]);
+    BN_free(b[1]);
+    BN_free(c);
+    BN_free(d);
+    BN_free(e);
+    BN_free(f);
+    return st;
+}
+
+private int test_gf2m_modexp(void)
+{
+    BIGNUM *a = nullptr, *b[2] = { nullptr, nullptr }, *c = nullptr, *d = nullptr;
+    BIGNUM *e = nullptr, *f = nullptr;
+    int i, j, st = 0;
+
+    if (!test_ptr("bntest.c", 999, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 1000, "b[0] = BN_new()", b[0] = BN_new())
+        || !test_ptr("bntest.c", 1001, "b[1] = BN_new()", b[1] = BN_new())
+        || !test_ptr("bntest.c", 1002, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 1003, "d = BN_new()", d = BN_new())
+        || !test_ptr("bntest.c", 1004, "e = BN_new()", e = BN_new())
+        || !test_ptr("bntest.c", 1005, "f = BN_new()", f = BN_new()))
+        goto err;
+
+    if (!(test_true("bntest.c", 1008, "BN_GF2m_arr2poly(p0, b[0])", (BN_GF2m_arr2poly(p0, b[0])) != 0)
+            && test_true("bntest.c", 1009, "BN_GF2m_arr2poly(p1, b[1])", (BN_GF2m_arr2poly(p1, b[1])) != 0)))
+        goto err;
+
+    for (i = 0; i < NUM0; i++) {
+        if (!(test_true("bntest.c", 1013, "BN_bntest_rand(a, 512, 0, 0)", (BN_bntest_rand(a, 512, 0, 0)) != 0)
+                && test_true("bntest.c", 1014, "BN_bntest_rand(c, 512, 0, 0)", (BN_bntest_rand(c, 512, 0, 0)) != 0)
+                && test_true("bntest.c", 1015, "BN_bntest_rand(d, 512, 0, 0)", (BN_bntest_rand(d, 512, 0, 0)) != 0)))
+            goto err;
+        for (j = 0; j < 2; j++) {
+            if (!(test_true("bntest.c", 1018, "BN_GF2m_mod_exp(e, a, c, b[j], ctx)", (BN_GF2m_mod_exp(e, a, c, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 1019, "BN_GF2m_mod_exp(f, a, d, b[j], ctx)", (BN_GF2m_mod_exp(f, a, d, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 1020, "BN_GF2m_mod_mul(e, e, f, b[j], ctx)", (BN_GF2m_mod_mul(e, e, f, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 1021, "BN_add(f, c, d)", (BN_add(f, c, d)) != 0)
+                    && test_true("bntest.c", 1022, "BN_GF2m_mod_exp(f, a, f, b[j], ctx)", (BN_GF2m_mod_exp(f, a, f, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 1023, "BN_GF2m_add(f, e, f)", (BN_GF2m_add(f, e, f)) != 0)
+                    /* Test that a^(c+d)=a^c*a^d. */
+                    && test_BN_eq_zero("bntest.c", 1025, "f", f)))
+                goto err;
+        }
+    }
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b[0]);
+    BN_free(b[1]);
+    BN_free(c);
+    BN_free(d);
+    BN_free(e);
+    BN_free(f);
+    return st;
+}
+
+private int test_gf2m_modsqrt(void)
+{
+    BIGNUM *a = nullptr, *b[2] = { nullptr, nullptr }, *c = nullptr, *d = nullptr;
+    BIGNUM *e = nullptr, *f = nullptr;
+    int i, j, st = 0;
+
+    if (!test_ptr("bntest.c", 1047, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 1048, "b[0] = BN_new()", b[0] = BN_new())
+        || !test_ptr("bntest.c", 1049, "b[1] = BN_new()", b[1] = BN_new())
+        || !test_ptr("bntest.c", 1050, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 1051, "d = BN_new()", d = BN_new())
+        || !test_ptr("bntest.c", 1052, "e = BN_new()", e = BN_new())
+        || !test_ptr("bntest.c", 1053, "f = BN_new()", f = BN_new()))
+        goto err;
+
+    if (!(test_true("bntest.c", 1056, "BN_GF2m_arr2poly(p0, b[0])", (BN_GF2m_arr2poly(p0, b[0])) != 0)
+            && test_true("bntest.c", 1057, "BN_GF2m_arr2poly(p1, b[1])", (BN_GF2m_arr2poly(p1, b[1])) != 0)))
+        goto err;
+
+    for (i = 0; i < NUM0; i++) {
+        if (!test_true("bntest.c", 1061, "BN_bntest_rand(a, 512, 0, 0)", (BN_bntest_rand(a, 512, 0, 0)) != 0))
+            goto err;
+
+        for (j = 0; j < 2; j++) {
+            if (!(test_true("bntest.c", 1065, "BN_GF2m_mod(c, a, b[j])", (BN_GF2m_mod(c, a, b[j])) != 0)
+                    && test_true("bntest.c", 1066, "BN_GF2m_mod_sqrt(d, a, b[j], ctx)", (BN_GF2m_mod_sqrt(d, a, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 1067, "BN_GF2m_mod_sqr(e, d, b[j], ctx)", (BN_GF2m_mod_sqr(e, d, b[j], ctx)) != 0)
+                    && test_true("bntest.c", 1068, "BN_GF2m_add(f, c, e)", (BN_GF2m_add(f, c, e)) != 0)
+                    /* Test that d^2 = a, where d = sqrt(a). */
+                    && test_BN_eq_zero("bntest.c", 1070, "f", f)))
+                goto err;
+        }
+    }
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b[0]);
+    BN_free(b[1]);
+    BN_free(c);
+    BN_free(d);
+    BN_free(e);
+    BN_free(f);
+    return st;
+}
+
+private int test_gf2m_modsolvequad(void)
+{
+    BIGNUM *a = nullptr, *b[2] = { nullptr, nullptr }, *c = nullptr, *d = nullptr;
+    BIGNUM *e = nullptr;
+    int i, j, s = 0, t, st = 0;
+
+    if (!test_ptr("bntest.c", 1092, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 1093, "b[0] = BN_new()", b[0] = BN_new())
+        || !test_ptr("bntest.c", 1094, "b[1] = BN_new()", b[1] = BN_new())
+        || !test_ptr("bntest.c", 1095, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 1096, "d = BN_new()", d = BN_new())
+        || !test_ptr("bntest.c", 1097, "e = BN_new()", e = BN_new()))
+        goto err;
+
+    if (!(test_true("bntest.c", 1100, "BN_GF2m_arr2poly(p0, b[0])", (BN_GF2m_arr2poly(p0, b[0])) != 0)
+            && test_true("bntest.c", 1101, "BN_GF2m_arr2poly(p1, b[1])", (BN_GF2m_arr2poly(p1, b[1])) != 0)))
+        goto err;
+
+    for (i = 0; i < NUM0; i++) {
+        if (!test_true("bntest.c", 1105, "BN_bntest_rand(a, 512, 0, 0)", (BN_bntest_rand(a, 512, 0, 0)) != 0))
+            goto err;
+        for (j = 0; j < 2; j++) {
+            t = BN_GF2m_mod_solve_quad(c, a, b[j], ctx);
+            if (t) {
+                s++;
+                if (!(test_true("bntest.c", 1111, "BN_GF2m_mod_sqr(d, c, b[j], ctx)", (BN_GF2m_mod_sqr(d, c, b[j], ctx)) != 0)
+                        && test_true("bntest.c", 1112, "BN_GF2m_add(d, c, d)", (BN_GF2m_add(d, c, d)) != 0)
+                        && test_true("bntest.c", 1113, "BN_GF2m_mod(e, a, b[j])", (BN_GF2m_mod(e, a, b[j])) != 0)
+                        && test_true("bntest.c", 1114, "BN_GF2m_add(e, e, d)", (BN_GF2m_add(e, e, d)) != 0)
+                        /*
+                         * Test that solution of quadratic c
+                         * satisfies c^2 + c = a.
+                         */
+                        && test_BN_eq_zero("bntest.c", 1119, "e", e)))
+                    goto err;
+            }
+        }
+    }
+    if (!test_int_ge("bntest.c", 1124, "s", "0", s, 0)) {
+        test_info("bntest.c", 1125, "%d tests found no roots; probably an error", NUM0);
+        goto err;
+    }
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b[0]);
+    BN_free(b[1]);
+    BN_free(c);
+    BN_free(d);
+    BN_free(e);
+    return st;
+}
+
+private int test_kronecker(void)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *r = nullptr, *t = nullptr;
+    int i, legendre, kronecker, st = 0;
+
+    if (!test_ptr("bntest.c", 1145, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 1146, "b = BN_new()", b = BN_new())
+        || !test_ptr("bntest.c", 1147, "r = BN_new()", r = BN_new())
+        || !test_ptr("bntest.c", 1148, "t = BN_new()", t = BN_new()))
+        goto err;
+
+    /*
+     * We test BN_kronecker(a, b, ctx) just for b odd (Jacobi symbol). In
+     * this case we know that if b is prime, then BN_kronecker(a, b, ctx) is
+     * congruent to $a^{(b-1)/2}$, modulo $b$ (Legendre symbol). So we
+     * generate a random prime b and compare these values for a number of
+     * random a's.  (That is, we run the Solovay-Strassen primality test to
+     * confirm that b is prime, except that we don't want to test whether b
+     * is prime but whether BN_kronecker works.)
+     */
+
+    if (!test_true("bntest.c", 1161, "BN_generate_prime_ex(b, 512, 0, NULL, NULL, NULL)", (BN_generate_prime_ex(b, 512, 0, nullptr, nullptr, nullptr)) != 0))
+        goto err;
+    BN_set_negative(b, rand_neg());
+
+    for (i = 0; i < NUM0; i++) {
+        if (!test_true("bntest.c", 1166, "BN_bntest_rand(a, 512, 0, 0)", (BN_bntest_rand(a, 512, 0, 0)) != 0))
+            goto err;
+        BN_set_negative(a, rand_neg());
+
+        /* t := (|b|-1)/2  (note that b is odd) */
+        if (!test_true("bntest.c", 1171, "BN_copy(t, b)", (BN_copy(t, b)) != nullptr))
+            goto err;
+        BN_set_negative(t, 0);
+        if (!test_true("bntest.c", 1174, "BN_sub_word(t, 1)", (BN_sub_word(t, 1)) != 0))
+            goto err;
+        if (!test_true("bntest.c", 1176, "BN_rshift1(t, t)", (BN_rshift1(t, t)) != 0))
+            goto err;
+        /* r := a^t mod b */
+        BN_set_negative(b, 0);
+
+        if (!test_true("bntest.c", 1181, "BN_mod_exp_recp(r, a, t, b, ctx)", (BN_mod_exp_recp(r, a, t, b, ctx)) != 0))
+            goto err;
+        BN_set_negative(b, 1);
+
+        if (BN_is_word(r, 1))
+            legendre = 1;
+        else if (BN_is_zero(r))
+            legendre = 0;
+        else {
+            if (!test_true("bntest.c", 1190, "BN_add_word(r, 1)", (BN_add_word(r, 1)) != 0))
+                goto err;
+            if (!test_int_eq("bntest.c", 1192, "BN_ucmp(r, b)", "0", BN_ucmp(r, b), 0)) {
+                test_info("bntest.c", 1193, "Legendre symbol computation failed");
+                goto err;
+            }
+            legendre = -1;
+        }
+
+        if (!test_int_ge("bntest.c", 1199, "kronecker = BN_kronecker(a, b, ctx)", "-1", kronecker = BN_kronecker(a, b, ctx), -1))
+            goto err;
+        /* we actually need BN_kronecker(a, |b|) */
+        if (BN_is_negative(a) && BN_is_negative(b))
+            kronecker = -kronecker;
+
+        if (!test_int_eq("bntest.c", 1205, "legendre", "kronecker", legendre, kronecker))
+            goto err;
+    }
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(r);
+    BN_free(t);
+    return st;
+}
+
+private int file_sum(STANZA *s)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *sum = nullptr, *ret = nullptr;
+    unsigned long b_word;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 1224, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1225, "b = getBN(s, \"B\")", b = getBN(s, "B"))
+        || !test_ptr("bntest.c", 1226, "sum = getBN(s, \"Sum\")", sum = getBN(s, "Sum"))
+        || !test_ptr("bntest.c", 1227, "ret = BN_new()", ret = BN_new()))
+        goto err;
+
+    if (!test_true("bntest.c", 1230, "BN_add(ret, a, b)", (BN_add(ret, a, b)) != 0)
+        || !equalBN("A + B", sum, ret)
+        || !test_true("bntest.c", 1232, "BN_sub(ret, sum, a)", (BN_sub(ret, sum, a)) != 0)
+        || !equalBN("Sum - A", b, ret)
+        || !test_true("bntest.c", 1234, "BN_sub(ret, sum, b)", (BN_sub(ret, sum, b)) != 0)
+        || !equalBN("Sum - B", a, ret))
+        goto err;
+
+    /*
+     * Test that the functions work when |r| and |a| point to the same BIGNUM,
+     * or when |r| and |b| point to the same BIGNUM.
+     * There is no test for all of |r|, |a|, and |b| pointint to the same BIGNUM.
+     */
+    if (!test_true("bntest.c", 1243, "BN_copy(ret, a)", (BN_copy(ret, a)) != nullptr)
+        || !test_true("bntest.c", 1244, "BN_add(ret, ret, b)", (BN_add(ret, ret, b)) != 0)
+        || !equalBN("A + B (r is a)", sum, ret)
+        || !test_true("bntest.c", 1246, "BN_copy(ret, b)", (BN_copy(ret, b)) != nullptr)
+        || !test_true("bntest.c", 1247, "BN_add(ret, a, ret)", (BN_add(ret, a, ret)) != 0)
+        || !equalBN("A + B (r is b)", sum, ret)
+        || !test_true("bntest.c", 1249, "BN_copy(ret, sum)", (BN_copy(ret, sum)) != nullptr)
+        || !test_true("bntest.c", 1250, "BN_sub(ret, ret, a)", (BN_sub(ret, ret, a)) != 0)
+        || !equalBN("Sum - A (r is a)", b, ret)
+        || !test_true("bntest.c", 1252, "BN_copy(ret, a)", (BN_copy(ret, a)) != nullptr)
+        || !test_true("bntest.c", 1253, "BN_sub(ret, sum, ret)", (BN_sub(ret, sum, ret)) != 0)
+        || !equalBN("Sum - A (r is b)", b, ret)
+        || !test_true("bntest.c", 1255, "BN_copy(ret, sum)", (BN_copy(ret, sum)) != nullptr)
+        || !test_true("bntest.c", 1256, "BN_sub(ret, ret, b)", (BN_sub(ret, ret, b)) != 0)
+        || !equalBN("Sum - B (r is a)", a, ret)
+        || !test_true("bntest.c", 1258, "BN_copy(ret, b)", (BN_copy(ret, b)) != nullptr)
+        || !test_true("bntest.c", 1259, "BN_sub(ret, sum, ret)", (BN_sub(ret, sum, ret)) != 0)
+        || !equalBN("Sum - B (r is b)", a, ret))
+        goto err;
+
+    /*
+     * Test BN_uadd() and BN_usub() with the prerequisites they are
+     * documented as having. Note that these functions are frequently used
+     * when the prerequisites don't hold. In those cases, they are supposed
+     * to work as if the prerequisite hold, but we don't test that yet.
+     */
+    if (!BN_is_negative(a) && !BN_is_negative(b) && BN_cmp(a, b) >= 0) {
+        if (!test_true("bntest.c", 1270, "BN_uadd(ret, a, b)", (BN_uadd(ret, a, b)) != 0)
+            || !equalBN("A +u B", sum, ret)
+            || !test_true("bntest.c", 1272, "BN_usub(ret, sum, a)", (BN_usub(ret, sum, a)) != 0)
+            || !equalBN("Sum -u A", b, ret)
+            || !test_true("bntest.c", 1274, "BN_usub(ret, sum, b)", (BN_usub(ret, sum, b)) != 0)
+            || !equalBN("Sum -u B", a, ret))
+            goto err;
+        /*
+         * Test that the functions work when |r| and |a| point to the same
+         * BIGNUM, or when |r| and |b| point to the same BIGNUM.
+         * There is no test for all of |r|, |a|, and |b| pointint to the same
+         * BIGNUM.
+         */
+        if (!test_true("bntest.c", 1283, "BN_copy(ret, a)", (BN_copy(ret, a)) != nullptr)
+            || !test_true("bntest.c", 1284, "BN_uadd(ret, ret, b)", (BN_uadd(ret, ret, b)) != 0)
+            || !equalBN("A +u B (r is a)", sum, ret)
+            || !test_true("bntest.c", 1286, "BN_copy(ret, b)", (BN_copy(ret, b)) != nullptr)
+            || !test_true("bntest.c", 1287, "BN_uadd(ret, a, ret)", (BN_uadd(ret, a, ret)) != 0)
+            || !equalBN("A +u B (r is b)", sum, ret)
+            || !test_true("bntest.c", 1289, "BN_copy(ret, sum)", (BN_copy(ret, sum)) != nullptr)
+            || !test_true("bntest.c", 1290, "BN_usub(ret, ret, a)", (BN_usub(ret, ret, a)) != 0)
+            || !equalBN("Sum -u A (r is a)", b, ret)
+            || !test_true("bntest.c", 1292, "BN_copy(ret, a)", (BN_copy(ret, a)) != nullptr)
+            || !test_true("bntest.c", 1293, "BN_usub(ret, sum, ret)", (BN_usub(ret, sum, ret)) != 0)
+            || !equalBN("Sum -u A (r is b)", b, ret)
+            || !test_true("bntest.c", 1295, "BN_copy(ret, sum)", (BN_copy(ret, sum)) != nullptr)
+            || !test_true("bntest.c", 1296, "BN_usub(ret, ret, b)", (BN_usub(ret, ret, b)) != 0)
+            || !equalBN("Sum -u B (r is a)", a, ret)
+            || !test_true("bntest.c", 1298, "BN_copy(ret, b)", (BN_copy(ret, b)) != nullptr)
+            || !test_true("bntest.c", 1299, "BN_usub(ret, sum, ret)", (BN_usub(ret, sum, ret)) != 0)
+            || !equalBN("Sum -u B (r is b)", a, ret))
+            goto err;
+    }
+
+    /*
+     * Test with BN_add_word() and BN_sub_word() if |b| is small enough.
+     */
+    b_word = BN_get_word(b);
+    if (!BN_is_negative(b) && b_word != (unsigned long)(-1)) {
+        if (!test_true("bntest.c", 1309, "BN_copy(ret, a)", (BN_copy(ret, a)) != nullptr)
+            || !test_true("bntest.c", 1310, "BN_add_word(ret, b_word)", (BN_add_word(ret, b_word)) != 0)
+            || !equalBN("A + B (word)", sum, ret)
+            || !test_true("bntest.c", 1312, "BN_copy(ret, sum)", (BN_copy(ret, sum)) != nullptr)
+            || !test_true("bntest.c", 1313, "BN_sub_word(ret, b_word)", (BN_sub_word(ret, b_word)) != 0)
+            || !equalBN("Sum - B (word)", a, ret))
+            goto err;
+    }
+    st = 1;
+
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(sum);
+    BN_free(ret);
+    return st;
+}
+
+private int file_lshift1(STANZA *s)
+{
+    BIGNUM *a = nullptr, *lshift1 = nullptr, *zero = nullptr, *ret = nullptr;
+    BIGNUM *two = nullptr, *remainder = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 1333, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1334, "lshift1 = getBN(s, \"LShift1\")", lshift1 = getBN(s, "LShift1"))
+        || !test_ptr("bntest.c", 1335, "zero = BN_new()", zero = BN_new())
+        || !test_ptr("bntest.c", 1336, "ret = BN_new()", ret = BN_new())
+        || !test_ptr("bntest.c", 1337, "two = BN_new()", two = BN_new())
+        || !test_ptr("bntest.c", 1338, "remainder = BN_new()", remainder = BN_new()))
+        goto err;
+
+    BN_zero_ex(zero);
+
+    if (!test_true("bntest.c", 1343, "BN_set_word(two, 2)", (BN_set_word(two, 2)) != 0)
+        || !test_true("bntest.c", 1344, "BN_add(ret, a, a)", (BN_add(ret, a, a)) != 0)
+        || !equalBN("A + A", lshift1, ret)
+        || !test_true("bntest.c", 1346, "BN_mul(ret, a, two, ctx)", (BN_mul(ret, a, two, ctx)) != 0)
+        || !equalBN("A * 2", lshift1, ret)
+        || !test_true("bntest.c", 1348, "BN_div(ret, remainder, lshift1, two, ctx)", (BN_div(ret, remainder, lshift1, two, ctx)) != 0)
+        || !equalBN("LShift1 / 2", a, ret)
+        || !equalBN("LShift1 % 2", zero, remainder)
+        || !test_true("bntest.c", 1351, "BN_lshift1(ret, a)", (BN_lshift1(ret, a)) != 0)
+        || !equalBN("A << 1", lshift1, ret)
+        || !test_true("bntest.c", 1353, "BN_rshift1(ret, lshift1)", (BN_rshift1(ret, lshift1)) != 0)
+        || !equalBN("LShift >> 1", a, ret)
+        || !test_true("bntest.c", 1355, "BN_rshift1(ret, lshift1)", (BN_rshift1(ret, lshift1)) != 0)
+        || !equalBN("LShift >> 1", a, ret))
+        goto err;
+
+    /* Set the LSB to 1 and test rshift1 again. */
+    if (!test_true("bntest.c", 1360, "BN_set_bit(lshift1, 0)", (BN_set_bit(lshift1, 0)) != 0)
+        || !test_true("bntest.c", 1361, "BN_div(ret, NULL , lshift1, two, ctx)", (BN_div(ret, nullptr , lshift1, two, ctx)) != 0)
+        || !equalBN("(LShift1 | 1) / 2", a, ret)
+        || !test_true("bntest.c", 1363, "BN_rshift1(ret, lshift1)", (BN_rshift1(ret, lshift1)) != 0)
+        || !equalBN("(LShift | 1) >> 1", a, ret))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(lshift1);
+    BN_free(zero);
+    BN_free(ret);
+    BN_free(two);
+    BN_free(remainder);
+
+    return st;
+}
+
+private int file_lshift(STANZA *s)
+{
+    BIGNUM *a = nullptr, *lshift = nullptr, *ret = nullptr;
+    int n = 0, st = 0;
+
+    if (!test_ptr("bntest.c", 1384, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1385, "lshift = getBN(s, \"LShift\")", lshift = getBN(s, "LShift"))
+        || !test_ptr("bntest.c", 1386, "ret = BN_new()", ret = BN_new())
+        || !getint(s, &n, "N"))
+        goto err;
+
+    if (!test_true("bntest.c", 1390, "BN_lshift(ret, a, n)", (BN_lshift(ret, a, n)) != 0)
+        || !equalBN("A << N", lshift, ret)
+        || !test_true("bntest.c", 1392, "BN_rshift(ret, lshift, n)", (BN_rshift(ret, lshift, n)) != 0)
+        || !equalBN("A >> N", a, ret))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(lshift);
+    BN_free(ret);
+    return st;
+}
+
+private int file_rshift(STANZA *s)
+{
+    BIGNUM *a = nullptr, *rshift = nullptr, *ret = nullptr;
+    int n = 0, st = 0;
+
+    if (!test_ptr("bntest.c", 1409, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1410, "rshift = getBN(s, \"RShift\")", rshift = getBN(s, "RShift"))
+        || !test_ptr("bntest.c", 1411, "ret = BN_new()", ret = BN_new())
+        || !getint(s, &n, "N"))
+        goto err;
+
+    if (!test_true("bntest.c", 1415, "BN_rshift(ret, a, n)", (BN_rshift(ret, a, n)) != 0)
+        || !equalBN("A >> N", rshift, ret))
+        goto err;
+
+    /* If N == 1, try with rshift1 as well */
+    if (n == 1) {
+        if (!test_true("bntest.c", 1421, "BN_rshift1(ret, a)", (BN_rshift1(ret, a)) != 0)
+            || !equalBN("A >> 1 (rshift1)", rshift, ret))
+            goto err;
+    }
+    st = 1;
+
+err:
+    BN_free(a);
+    BN_free(rshift);
+    BN_free(ret);
+    return st;
+}
+
+private int file_square(STANZA *s)
+{
+    BIGNUM *a = nullptr, *square = nullptr, *zero = nullptr, *ret = nullptr;
+    BIGNUM *remainder = nullptr, *tmp = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 1440, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1441, "square = getBN(s, \"Square\")", square = getBN(s, "Square"))
+        || !test_ptr("bntest.c", 1442, "zero = BN_new()", zero = BN_new())
+        || !test_ptr("bntest.c", 1443, "ret = BN_new()", ret = BN_new())
+        || !test_ptr("bntest.c", 1444, "remainder = BN_new()", remainder = BN_new()))
+        goto err;
+
+    BN_zero_ex(zero);
+    if (!test_true("bntest.c", 1448, "BN_sqr(ret, a, ctx)", (BN_sqr(ret, a, ctx)) != 0)
+        || !equalBN("A^2", square, ret)
+        || !test_true("bntest.c", 1450, "BN_mul(ret, a, a, ctx)", (BN_mul(ret, a, a, ctx)) != 0)
+        || !equalBN("A * A", square, ret)
+        || !test_true("bntest.c", 1452, "BN_div(ret, remainder, square, a, ctx)", (BN_div(ret, remainder, square, a, ctx)) != 0)
+        || !equalBN("Square / A", a, ret)
+        || !equalBN("Square % A", zero, remainder))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(square);
+    BN_free(zero);
+    BN_free(ret);
+    BN_free(remainder);
+    BN_free(tmp);
+    return st;
+}
+
+private int file_product(STANZA *s)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *product = nullptr, *ret = nullptr;
+    BIGNUM *remainder = nullptr, *zero = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 1500, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1501, "b = getBN(s, \"B\")", b = getBN(s, "B"))
+        || !test_ptr("bntest.c", 1502, "product = getBN(s, \"Product\")", product = getBN(s, "Product"))
+        || !test_ptr("bntest.c", 1503, "ret = BN_new()", ret = BN_new())
+        || !test_ptr("bntest.c", 1504, "remainder = BN_new()", remainder = BN_new())
+        || !test_ptr("bntest.c", 1505, "zero = BN_new()", zero = BN_new()))
+        goto err;
+
+    BN_zero_ex(zero);
+
+    if (!test_true("bntest.c", 1510, "BN_mul(ret, a, b, ctx)", (BN_mul(ret, a, b, ctx)) != 0)
+        || !equalBN("A * B", product, ret)
+        || !test_true("bntest.c", 1512, "BN_div(ret, remainder, product, a, ctx)", (BN_div(ret, remainder, product, a, ctx)) != 0)
+        || !equalBN("Product / A", b, ret)
+        || !equalBN("Product % A", zero, remainder)
+        || !test_true("bntest.c", 1515, "BN_div(ret, remainder, product, b, ctx)", (BN_div(ret, remainder, product, b, ctx)) != 0)
+        || !equalBN("Product / B", a, ret)
+        || !equalBN("Product % B", zero, remainder))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(product);
+    BN_free(ret);
+    BN_free(remainder);
+    BN_free(zero);
+    return st;
+}
+
+private int file_quotient(STANZA *s)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *quotient = nullptr, *remainder = nullptr;
+    BIGNUM *ret = nullptr, *ret2 = nullptr, *nnmod = nullptr;
+    unsigned long b_word, ret_word;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 1538, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1539, "b = getBN(s, \"B\")", b = getBN(s, "B"))
+        || !test_ptr("bntest.c", 1540, "quotient = getBN(s, \"Quotient\")", quotient = getBN(s, "Quotient"))
+        || !test_ptr("bntest.c", 1541, "remainder = getBN(s, \"Remainder\")", remainder = getBN(s, "Remainder"))
+        || !test_ptr("bntest.c", 1542, "ret = BN_new()", ret = BN_new())
+        || !test_ptr("bntest.c", 1543, "ret2 = BN_new()", ret2 = BN_new())
+        || !test_ptr("bntest.c", 1544, "nnmod = BN_new()", nnmod = BN_new()))
+        goto err;
+
+    if (!test_true("bntest.c", 1547, "BN_div(ret, ret2, a, b, ctx)", (BN_div(ret, ret2, a, b, ctx)) != 0)
+        || !equalBN("A / B", quotient, ret)
+        || !equalBN("A % B", remainder, ret2)
+        || !test_true("bntest.c", 1550, "BN_mul(ret, quotient, b, ctx)", (BN_mul(ret, quotient, b, ctx)) != 0)
+        || !test_true("bntest.c", 1551, "BN_add(ret, ret, remainder)", (BN_add(ret, ret, remainder)) != 0)
+        || !equalBN("Quotient * B + Remainder", a, ret))
+        goto err;
+
+    /*
+     * Test with BN_mod_word() and BN_div_word() if the divisor is
+     * small enough.
+     */
+    b_word = BN_get_word(b);
+    if (!BN_is_negative(b) && b_word != (unsigned long)(-1)) {
+        unsigned long remainder_word = BN_get_word(remainder);
+
+        assert(remainder_word != (unsigned long)(-1));
+        if (!test_ptr("bntest.c", 1564, "BN_copy(ret, a)", BN_copy(ret, a)))
+            goto err;
+        ret_word = BN_div_word(ret, b_word);
+        if (ret_word != remainder_word) {
+            test_error("bntest.c", 1573, "Got A %% B (word) mismatch");
+            goto err;
+        }
+        if (!equalBN("A / B (word)", quotient, ret))
+            goto err;
+
+        ret_word = BN_mod_word(a, b_word);
+        if (ret_word != remainder_word) {
+            test_error("bntest.c", 1587, "Got A %% B (word) mismatch");
+            goto err;
+        }
+    }
+
+    /* Test BN_nnmod. */
+    if (!BN_is_negative(b)) {
+        if (!test_true("bntest.c", 1595, "BN_copy(nnmod, remainder)", (BN_copy(nnmod, remainder)) != nullptr)
+            || (BN_is_negative(nnmod)
+                && !test_true("bntest.c", 1597, "BN_add(nnmod, nnmod, b)", (BN_add(nnmod, nnmod, b)) != 0))
+            || !test_true("bntest.c", 1598, "BN_nnmod(ret, a, b, ctx)", (BN_nnmod(ret, a, b, ctx)) != 0)
+            || !equalBN("A % B (non-negative)", nnmod, ret))
+            goto err;
+    }
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(quotient);
+    BN_free(remainder);
+    BN_free(ret);
+    BN_free(ret2);
+    BN_free(nnmod);
+    return st;
+}
+
+private int file_modmul(STANZA *s)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *m = nullptr, *mod_mul = nullptr, *ret = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 1620, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1621, "b = getBN(s, \"B\")", b = getBN(s, "B"))
+        || !test_ptr("bntest.c", 1622, "m = getBN(s, \"M\")", m = getBN(s, "M"))
+        || !test_ptr("bntest.c", 1623, "mod_mul = getBN(s, \"ModMul\")", mod_mul = getBN(s, "ModMul"))
+        || !test_ptr("bntest.c", 1624, "ret = BN_new()", ret = BN_new()))
+        goto err;
+
+    if (!test_true("bntest.c", 1627, "BN_mod_mul(ret, a, b, m, ctx)", (BN_mod_mul(ret, a, b, m, ctx)) != 0)
+        || !equalBN("A * B (mod M)", mod_mul, ret))
+        goto err;
+
+    if (BN_is_odd(m)) {
+        /* Reduce |a| and |b| and test the Montgomery version. */
+        BN_MONT_CTX *mont = BN_MONT_CTX_new();
+        BIGNUM *a_tmp = BN_new();
+        BIGNUM *b_tmp = BN_new();
+
+        if (mont == nullptr || a_tmp == nullptr || b_tmp == nullptr
+            || !test_true("bntest.c", 1638, "BN_MONT_CTX_set(mont, m, ctx)", (BN_MONT_CTX_set(mont, m, ctx)) != 0)
+            || !test_true("bntest.c", 1639, "BN_nnmod(a_tmp, a, m, ctx)", (BN_nnmod(a_tmp, a, m, ctx)) != 0)
+            || !test_true("bntest.c", 1640, "BN_nnmod(b_tmp, b, m, ctx)", (BN_nnmod(b_tmp, b, m, ctx)) != 0)
+            || !test_true("bntest.c", 1641, "BN_to_montgomery(a_tmp, a_tmp, mont, ctx)", (BN_to_montgomery(a_tmp, a_tmp, mont, ctx)) != 0)
+            || !test_true("bntest.c", 1642, "BN_to_montgomery(b_tmp, b_tmp, mont, ctx)", (BN_to_montgomery(b_tmp, b_tmp, mont, ctx)) != 0)
+            || !test_true("bntest.c", 1643, "BN_mod_mul_montgomery(ret, a_tmp, b_tmp, mont, ctx)", (BN_mod_mul_montgomery(ret, a_tmp, b_tmp, mont, ctx)) != 0)
+
+            || !test_true("bntest.c", 1645, "BN_from_montgomery(ret, ret, mont, ctx)", (BN_from_montgomery(ret, ret, mont, ctx)) != 0)
+            || !equalBN("A * B (mod M) (mont)", mod_mul, ret))
+            st = 0;
+        else
+            st = 1;
+        BN_MONT_CTX_free(mont);
+        BN_free(a_tmp);
+        BN_free(b_tmp);
+        if (st == 0)
+            goto err;
+    }
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(m);
+    BN_free(mod_mul);
+    BN_free(ret);
+    return st;
+}
+
+private int file_modsqr(STANZA *s)
+{
+    BIGNUM *a = nullptr, *m = nullptr, *mod_sqr = nullptr, *ret = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 1672, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1673, "m = getBN(s, \"M\")", m = getBN(s, "M"))
+        || !test_ptr("bntest.c", 1674, "mod_sqr = getBN(s, \"ModSqr\")", mod_sqr = getBN(s, "ModSqr"))
+        || !test_ptr("bntest.c", 1675, "ret = BN_new()", ret = BN_new()))
+        goto err;
+
+    if (!test_true("bntest.c", 1678, "BN_mod_sqr(ret, a, m, ctx)", (BN_mod_sqr(ret, a, m, ctx)) != 0)
+        || !equalBN("A^2 (mod M)", mod_sqr, ret))
+        goto err;
+
+    if (BN_is_odd(m)) {
+        /* Reduce |a| and test the Montgomery version. */
+        BN_MONT_CTX *mont = BN_MONT_CTX_new();
+        BIGNUM *a_tmp = BN_new();
+
+        if (mont == nullptr || a_tmp == nullptr
+            || !test_true("bntest.c", 1688, "BN_MONT_CTX_set(mont, m, ctx)", (BN_MONT_CTX_set(mont, m, ctx)) != 0)
+            || !test_true("bntest.c", 1689, "BN_nnmod(a_tmp, a, m, ctx)", (BN_nnmod(a_tmp, a, m, ctx)) != 0)
+            || !test_true("bntest.c", 1690, "BN_to_montgomery(a_tmp, a_tmp, mont, ctx)", (BN_to_montgomery(a_tmp, a_tmp, mont, ctx)) != 0)
+            || !test_true("bntest.c", 1691, "BN_mod_mul_montgomery(ret, a_tmp, a_tmp, mont, ctx)", (BN_mod_mul_montgomery(ret, a_tmp, a_tmp, mont, ctx)) != 0)
+
+            || !test_true("bntest.c", 1693, "BN_from_montgomery(ret, ret, mont, ctx)", (BN_from_montgomery(ret, ret, mont, ctx)) != 0)
+            || !equalBN("A^2 (mod M) (mont)", mod_sqr, ret))
+            st = 0;
+        else
+            st = 1;
+        BN_MONT_CTX_free(mont);
+        BN_free(a_tmp);
+        if (st == 0)
+            goto err;
+    }
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(m);
+    BN_free(mod_sqr);
+    BN_free(ret);
+    return st;
+}
+
+private int file_modexp(STANZA *s)
+{
+    BIGNUM *a = nullptr, *e = nullptr, *m = nullptr, *mod_exp = nullptr, *ret = nullptr;
+    BIGNUM *b = nullptr, *c = nullptr, *d = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 1719, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1720, "e = getBN(s, \"E\")", e = getBN(s, "E"))
+        || !test_ptr("bntest.c", 1721, "m = getBN(s, \"M\")", m = getBN(s, "M"))
+        || !test_ptr("bntest.c", 1722, "mod_exp = getBN(s, \"ModExp\")", mod_exp = getBN(s, "ModExp"))
+        || !test_ptr("bntest.c", 1723, "ret = BN_new()", ret = BN_new())
+        || !test_ptr("bntest.c", 1724, "d = BN_new()", d = BN_new()))
+        goto err;
+
+    if (!test_true("bntest.c", 1727, "BN_mod_exp(ret, a, e, m, ctx)", (BN_mod_exp(ret, a, e, m, ctx)) != 0)
+        || !equalBN("A ^ E (mod M)", mod_exp, ret))
+        goto err;
+
+    if (BN_is_odd(m)) {
+        if (!test_true("bntest.c", 1732, "BN_mod_exp_mont(ret, a, e, m, ctx, NULL)", (BN_mod_exp_mont(ret, a, e, m, ctx, nullptr)) != 0)
+            || !equalBN("A ^ E (mod M) (mont)", mod_exp, ret)
+            || !test_true("bntest.c", 1734, "BN_mod_exp_mont_consttime(ret, a, e, m, ctx, NULL)", (BN_mod_exp_mont_consttime(ret, a, e, m, ctx, nullptr)) != 0)
+
+            || !equalBN("A ^ E (mod M) (mont const", mod_exp, ret))
+            goto err;
+    }
+
+    /* Regression test for carry propagation bug in sqr8x_reduction */
+    BN_hex2bn(&a, "050505050505");
+    BN_hex2bn(&b, "02");
+    BN_hex2bn(&c,
+        "4141414141414141414141274141414141414141414141414141414141414141"
+        "4141414141414141414141414141414141414141414141414141414141414141"
+        "4141414141414141414141800000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000001");
+    if (!test_true("bntest.c", 1750, "BN_mod_exp(d, a, b, c, ctx)", (BN_mod_exp(d, a, b, c, ctx)) != 0)
+        || !test_true("bntest.c", 1751, "BN_mul(e, a, a, ctx)", (BN_mul(e, a, a, ctx)) != 0)
+        || !test_BN_eq("bntest.c", 1752, "d", "e", d, e))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(c);
+    BN_free(d);
+    BN_free(e);
+    BN_free(m);
+    BN_free(mod_exp);
+    BN_free(ret);
+    return st;
+}
+
+private int file_exp(STANZA *s)
+{
+    BIGNUM *a = nullptr, *e = nullptr, *exp = nullptr, *ret = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 1773, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1774, "e = getBN(s, \"E\")", e = getBN(s, "E"))
+        || !test_ptr("bntest.c", 1775, "exp = getBN(s, \"Exp\")", exp = getBN(s, "Exp"))
+        || !test_ptr("bntest.c", 1776, "ret = BN_new()", ret = BN_new()))
+        goto err;
+
+    if (!test_true("bntest.c", 1779, "BN_exp(ret, a, e, ctx)", (BN_exp(ret, a, e, ctx)) != 0)
+        || !equalBN("A ^ E", exp, ret))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(e);
+    BN_free(exp);
+    BN_free(ret);
+    return st;
+}
+
+private int file_modsqrt(STANZA *s)
+{
+    BIGNUM *a = nullptr, *p = nullptr, *mod_sqrt = nullptr, *ret = nullptr, *ret2 = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 1797, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1798, "p = getBN(s, \"P\")", p = getBN(s, "P"))
+        || !test_ptr("bntest.c", 1799, "mod_sqrt = getBN(s, \"ModSqrt\")", mod_sqrt = getBN(s, "ModSqrt"))
+        || !test_ptr("bntest.c", 1800, "ret = BN_new()", ret = BN_new())
+        || !test_ptr("bntest.c", 1801, "ret2 = BN_new()", ret2 = BN_new()))
+        goto err;
+
+    if (BN_is_negative(mod_sqrt)) {
+        /* A negative testcase */
+        if (!test_ptr_null("bntest.c", 1806, "BN_mod_sqrt(ret, a, p, ctx)", BN_mod_sqrt(ret, a, p, ctx)))
+            goto err;
+
+        st = 1;
+        goto err;
+    }
+
+    /* There are two possible answers. */
+    if (!test_ptr("bntest.c", 1814, "BN_mod_sqrt(ret, a, p, ctx)", BN_mod_sqrt(ret, a, p, ctx))
+        || !test_true("bntest.c", 1815, "BN_sub(ret2, p, ret)", (BN_sub(ret2, p, ret)) != 0))
+        goto err;
+
+    /* The first condition should NOT be a test. */
+    if (BN_cmp(ret2, mod_sqrt) != 0
+        && !equalBN("sqrt(A) (mod P)", mod_sqrt, ret))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(p);
+    BN_free(mod_sqrt);
+    BN_free(ret);
+    BN_free(ret2);
+    return st;
+}
+
+private int file_gcd(STANZA *s)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *gcd = nullptr, *ret = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 1838, "a = getBN(s, \"A\")", a = getBN(s, "A"))
+        || !test_ptr("bntest.c", 1839, "b = getBN(s, \"B\")", b = getBN(s, "B"))
+        || !test_ptr("bntest.c", 1840, "gcd = getBN(s, \"GCD\")", gcd = getBN(s, "GCD"))
+        || !test_ptr("bntest.c", 1841, "ret = BN_new()", ret = BN_new()))
+        goto err;
+
+    if (!test_true("bntest.c", 1844, "BN_gcd(ret, a, b, ctx)", (BN_gcd(ret, a, b, ctx)) != 0)
+        || !equalBN("gcd(A,B)", gcd, ret))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(gcd);
+    BN_free(ret);
+    return st;
+}
+
+private int test_bn2padded(void)
+{
+    uint8_t zeros[256], out[256], reference[128];
+    size_t bytes;
+    BIGNUM *n;
+    int st = 0;
+
+    /* Test edge case at 0. */
+    if (!test_ptr("bntest.c", 1865, "(n = BN_new())", (n = BN_new())))
+        goto err;
+    if (!test_int_eq("bntest.c", 1867, "BN_bn2binpad(n, NULL, 0)", "0", BN_bn2binpad(n, nullptr, 0), 0))
+        goto err;
+    memset(out, -1, sizeof(out));
+    if (!test_int_eq("bntest.c", 1870, "BN_bn2binpad(n, out, sizeof(out))", "sizeof(out)", BN_bn2binpad(n, out, sizeof(out)), sizeof(out)))
+        goto err;
+    memset(zeros, 0, sizeof(zeros));
+    if (!test_mem_eq("bntest.c", 1873, "zeros", "out", zeros, sizeof(zeros), out, sizeof(out)))
+        goto err;
+
+    /* Test a random numbers at various byte lengths. */
+    for (bytes = 128 - 7; bytes <= 128; bytes++) {
+        if (!test_true("bntest.c", 1880, "BN_rand(n, bytes * 8, TOP_BIT_ON, BOTTOM_BIT_NOTOUCH)", (BN_rand(n, bytes * 8, 0, 0)) != 0))
+            goto err;
+        if (!test_int_eq("bntest.c", 1882, "BN_num_bytes(n)", "bytes", ((BN_num_bits(n) + 7) / 8), bytes)
+            || !test_int_eq("bntest.c", 1883, "BN_bn2bin(n, reference)", "bytes", BN_bn2bin(n, reference), bytes))
+            goto err;
+        /* Empty buffer should fail. */
+        if (!test_int_eq("bntest.c", 1886, "BN_bn2binpad(n, NULL, 0)", "-1", BN_bn2binpad(n, nullptr, 0), -1))
+            goto err;
+        /* One byte short should fail. */
+        if (!test_int_eq("bntest.c", 1889, "BN_bn2binpad(n, out, bytes - 1)", "-1", BN_bn2binpad(n, out, bytes - 1), -1))
+            goto err;
+        /* Exactly right size should encode. */
+        if (!test_int_eq("bntest.c", 1892, "BN_bn2binpad(n, out, bytes)", "bytes", BN_bn2binpad(n, out, bytes), bytes)
+            || !test_mem_eq("bntest.c", 1893, "out", "reference", out, bytes, reference, bytes))
+            goto err;
+        /* Pad up one byte extra. */
+        if (!test_int_eq("bntest.c", 1896, "BN_bn2binpad(n, out, bytes + 1)", "bytes + 1", BN_bn2binpad(n, out, bytes + 1), bytes + 1)
+            || !test_mem_eq("bntest.c", 1897, "out + 1", "reference", out + 1, bytes, reference, bytes)
+            || !test_mem_eq("bntest.c", 1898, "out", "zeros", out, 1, zeros, 1))
+            goto err;
+        /* Pad up to 256. */
+        if (!test_int_eq("bntest.c", 1901, "BN_bn2binpad(n, out, sizeof(out))", "sizeof(out)", BN_bn2binpad(n, out, sizeof(out)), sizeof(out))
+            || !test_mem_eq("bntest.c", 1902, "out + sizeof(out) - bytes", "reference", out + sizeof(out) - bytes, bytes, reference, bytes)
+
+            || !test_mem_eq("bntest.c", 1904, "out", "zeros", out, sizeof(out) - bytes, zeros, sizeof(out) - bytes)
+)
+            goto err;
+    }
+
+    st = 1;
+err:
+    BN_free(n);
+    return st;
+}
+
+private const MPITEST kSignedTests_BE[] = {
+    { "-1", "\xff", 1 },
+    { "0", "", 0 },
+    { "1", "\x01", 1 },
+    /*
+     * The above cover the basics, now let's go for possible bignum
+     * chunk edges and other word edges (for a broad definition of
+     * "word", i.e. 1 byte included).
+     */
+    /* 1 byte edge */
+    { "127", "\x7f", 1 },
+    { "-127", "\x81", 1 },
+    { "128", "\x00\x80", 2 },
+    { "-128", "\x80", 1 },
+    { "129", "\x00\x81", 2 },
+    { "-129", "\xff\x7f", 2 },
+    { "255", "\x00\xff", 2 },
+    { "-255", "\xff\x01", 2 },
+    { "256", "\x01\x00", 2 },
+    { "-256", "\xff\x00", 2 },
+    /* 2 byte edge */
+    { "32767", "\x7f\xff", 2 },
+    { "-32767", "\x80\x01", 2 },
+    { "32768", "\x00\x80\x00", 3 },
+    { "-32768", "\x80\x00", 2 },
+    { "32769", "\x00\x80\x01", 3 },
+    { "-32769", "\xff\x7f\xff", 3 },
+    { "65535", "\x00\xff\xff", 3 },
+    { "-65535", "\xff\x00\x01", 3 },
+    { "65536", "\x01\x00\x00", 3 },
+    { "-65536", "\xff\x00\x00", 3 },
+    /* 4 byte edge */
+    { "2147483647", "\x7f\xff\xff\xff", 4 },
+    { "-2147483647", "\x80\x00\x00\x01", 4 },
+    { "2147483648", "\x00\x80\x00\x00\x00", 5 },
+    { "-2147483648", "\x80\x00\x00\x00", 4 },
+    { "2147483649", "\x00\x80\x00\x00\x01", 5 },
+    { "-2147483649", "\xff\x7f\xff\xff\xff", 5 },
+    { "4294967295", "\x00\xff\xff\xff\xff", 5 },
+    { "-4294967295", "\xff\x00\x00\x00\x01", 5 },
+    { "4294967296", "\x01\x00\x00\x00\x00", 5 },
+    { "-4294967296", "\xff\x00\x00\x00\x00", 5 },
+    /* 8 byte edge */
+    { "9223372036854775807", "\x7f\xff\xff\xff\xff\xff\xff\xff", 8 },
+    { "-9223372036854775807", "\x80\x00\x00\x00\x00\x00\x00\x01", 8 },
+    { "9223372036854775808", "\x00\x80\x00\x00\x00\x00\x00\x00\x00", 9 },
+    { "-9223372036854775808", "\x80\x00\x00\x00\x00\x00\x00\x00", 8 },
+    { "9223372036854775809", "\x00\x80\x00\x00\x00\x00\x00\x00\x01", 9 },
+    { "-9223372036854775809", "\xff\x7f\xff\xff\xff\xff\xff\xff\xff", 9 },
+    { "18446744073709551615", "\x00\xff\xff\xff\xff\xff\xff\xff\xff", 9 },
+    { "-18446744073709551615", "\xff\x00\x00\x00\x00\x00\x00\x00\x01", 9 },
+    { "18446744073709551616", "\x01\x00\x00\x00\x00\x00\x00\x00\x00", 9 },
+    { "-18446744073709551616", "\xff\x00\x00\x00\x00\x00\x00\x00\x00", 9 },
+};
+
+private int copy_reversed(uint8_t *dst, uint8_t *src, size_t len)
+{
+    for (dst += len - 1; len > 0; src++, dst--, len--)
+        *dst = *src;
+    return 1;
+}
+
+private int test_bn2signed(int i)
+{
+    uint8_t scratch[10], reversed[10];
+    const MPITEST *test = &kSignedTests_BE[i];
+    BIGNUM *bn = nullptr, *bn2 = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 1984, "bn = BN_new()", bn = BN_new())
+        || !test_true("bntest.c", 1985, "BN_asc2bn(&bn, test->base10)", (BN_asc2bn(&bn, test->base10)) != 0))
+        goto err;
+
+    /*
+     * Check BN_signed_bn2bin() / BN_signed_bin2bn()
+     * The interesting stuff happens in the last bytes of the buffers,
+     * the beginning is just padding (i.e. sign extension).
+     */
+    i = sizeof(scratch) - test->mpi_len;
+    if (!test_int_eq("bntest.c", 1994, "BN_signed_bn2bin(bn, scratch, sizeof(scratch))", "sizeof(scratch)", BN_signed_bn2bin(bn, scratch, sizeof(scratch)), sizeof(scratch))
+
+        || !test_true("bntest.c", 1996, "copy_reversed(reversed, scratch, sizeof(scratch))", (copy_reversed(reversed, scratch, sizeof(scratch))) != 0)
+        || !test_mem_eq("bntest.c", 1997, "test->mpi", "scratch + i", test->mpi, test->mpi_len, scratch + i, test->mpi_len))
+        goto err;
+
+    if (!test_ptr("bntest.c", 2000, "bn2 = BN_signed_bin2bn(scratch, sizeof(scratch), NULL)", bn2 = BN_signed_bin2bn(scratch, sizeof(scratch), nullptr))
+        || !test_BN_eq("bntest.c", 2001, "bn", "bn2", bn, bn2))
+        goto err;
+
+    BN_free(bn2);
+    bn2 = nullptr;
+
+    /* Check that a parse of the reversed buffer works too */
+    if (!test_ptr("bntest.c", 2008, "bn2 = BN_signed_lebin2bn(reversed, sizeof(reversed), NULL)", bn2 = BN_signed_lebin2bn(reversed, sizeof(reversed), nullptr))
+        || !test_BN_eq("bntest.c", 2009, "bn", "bn2", bn, bn2))
+        goto err;
+
+    BN_free(bn2);
+    bn2 = nullptr;
+
+    /*
+     * Check BN_signed_bn2lebin() / BN_signed_lebin2bn()
+     * The interesting stuff happens in the first bytes of the buffers,
+     * the end is just padding (i.e. sign extension).
+     */
+    i = sizeof(reversed) - test->mpi_len;
+    if (!test_int_eq("bntest.c", 2021, "BN_signed_bn2lebin(bn, scratch, sizeof(scratch))", "sizeof(scratch)", BN_signed_bn2lebin(bn, scratch, sizeof(scratch)), sizeof(scratch))
+
+        || !test_true("bntest.c", 2023, "copy_reversed(reversed, scratch, sizeof(scratch))", (copy_reversed(reversed, scratch, sizeof(scratch))) != 0)
+        || !test_mem_eq("bntest.c", 2024, "test->mpi", "reversed + i", test->mpi, test->mpi_len, reversed + i, test->mpi_len))
+        goto err;
+
+    if (!test_ptr("bntest.c", 2027, "bn2 = BN_signed_lebin2bn(scratch, sizeof(scratch), NULL)", bn2 = BN_signed_lebin2bn(scratch, sizeof(scratch), nullptr))
+        || !test_BN_eq("bntest.c", 2028, "bn", "bn2", bn, bn2))
+        goto err;
+
+    BN_free(bn2);
+    bn2 = nullptr;
+
+    /* Check that a parse of the reversed buffer works too */
+    if (!test_ptr("bntest.c", 2035, "bn2 = BN_signed_bin2bn(reversed, sizeof(reversed), NULL)", bn2 = BN_signed_bin2bn(reversed, sizeof(reversed), nullptr))
+        || !test_BN_eq("bntest.c", 2036, "bn", "bn2", bn, bn2))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(bn2);
+    BN_free(bn);
+    return st;
+}
+
+private int test_dec2bn(void)
+{
+    BIGNUM *bn = nullptr;
+    int st = 0;
+
+    if (!test_int_eq("bntest.c", 2051, "parsedecBN(&bn, \"0\")", "1", parsedecBN(&bn, "0"), 1)
+        || !test_BN_eq_word("bntest.c", 2052, "bn", "0", bn, 0)
+        || !test_BN_eq_zero("bntest.c", 2053, "bn", bn)
+        || !test_BN_le_zero("bntest.c", 2054, "bn", bn)
+        || !test_BN_ge_zero("bntest.c", 2055, "bn", bn)
+        || !test_BN_even("bntest.c", 2056, "bn", bn))
+        goto err;
+    BN_free(bn);
+    bn = nullptr;
+
+    if (!test_int_eq("bntest.c", 2061, "parsedecBN(&bn, \"256\")", "3", parsedecBN(&bn, "256"), 3)
+        || !test_BN_eq_word("bntest.c", 2062, "bn", "256", bn, 256)
+        || !test_BN_ge_zero("bntest.c", 2063, "bn", bn)
+        || !test_BN_gt_zero("bntest.c", 2064, "bn", bn)
+        || !test_BN_ne_zero("bntest.c", 2065, "bn", bn)
+        || !test_BN_even("bntest.c", 2066, "bn", bn))
+        goto err;
+    BN_free(bn);
+    bn = nullptr;
+
+    if (!test_int_eq("bntest.c", 2071, "parsedecBN(&bn, \"-42\")", "3", parsedecBN(&bn, "-42"), 3)
+        || !test_BN_abs_eq_word("bntest.c", 2072, "bn", "42", bn, 42)
+        || !test_BN_lt_zero("bntest.c", 2073, "bn", bn)
+        || !test_BN_le_zero("bntest.c", 2074, "bn", bn)
+        || !test_BN_ne_zero("bntest.c", 2075, "bn", bn)
+        || !test_BN_even("bntest.c", 2076, "bn", bn))
+        goto err;
+    BN_free(bn);
+    bn = nullptr;
+
+    if (!test_int_eq("bntest.c", 2081, "parsedecBN(&bn, \"1\")", "1", parsedecBN(&bn, "1"), 1)
+        || !test_BN_eq_word("bntest.c", 2082, "bn", "1", bn, 1)
+        || !test_BN_ne_zero("bntest.c", 2083, "bn", bn)
+        || !test_BN_gt_zero("bntest.c", 2084, "bn", bn)
+        || !test_BN_ge_zero("bntest.c", 2085, "bn", bn)
+        || !test_BN_eq_one("bntest.c", 2086, "bn", bn)
+        || !test_BN_odd("bntest.c", 2087, "bn", bn))
+        goto err;
+    BN_free(bn);
+    bn = nullptr;
+
+    if (!test_int_eq("bntest.c", 2092, "parsedecBN(&bn, \"-0\")", "2", parsedecBN(&bn, "-0"), 2)
+        || !test_BN_eq_zero("bntest.c", 2093, "bn", bn)
+        || !test_BN_ge_zero("bntest.c", 2094, "bn", bn)
+        || !test_BN_le_zero("bntest.c", 2095, "bn", bn)
+        || !test_BN_even("bntest.c", 2096, "bn", bn))
+        goto err;
+    BN_free(bn);
+    bn = nullptr;
+
+    if (!test_int_eq("bntest.c", 2101, "parsedecBN(&bn, \"42trailing garbage is ignored\")", "2", parsedecBN(&bn, "42trailing garbage is ignored"), 2)
+        || !test_BN_abs_eq_word("bntest.c", 2102, "bn", "42", bn, 42)
+        || !test_BN_ge_zero("bntest.c", 2103, "bn", bn)
+        || !test_BN_gt_zero("bntest.c", 2104, "bn", bn)
+        || !test_BN_ne_zero("bntest.c", 2105, "bn", bn)
+        || !test_BN_even("bntest.c", 2106, "bn", bn))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(bn);
+    return st;
+}
+
+private int test_hex2bn(void)
+{
+    BIGNUM *bn = nullptr;
+    int st = 0;
+
+    if (!test_int_eq("bntest.c", 2120, "parseBN(&bn, \"0\")", "1", parseBN(&bn, "0"), 1)
+        || !test_BN_eq_zero("bntest.c", 2121, "bn", bn)
+        || !test_BN_ge_zero("bntest.c", 2122, "bn", bn)
+        || !test_BN_even("bntest.c", 2123, "bn", bn))
+        goto err;
+    BN_free(bn);
+    bn = nullptr;
+
+    if (!test_int_eq("bntest.c", 2128, "parseBN(&bn, \"256\")", "3", parseBN(&bn, "256"), 3)
+        || !test_BN_eq_word("bntest.c", 2129, "bn", "0x256", bn, 0x256)
+        || !test_BN_ge_zero("bntest.c", 2130, "bn", bn)
+        || !test_BN_gt_zero("bntest.c", 2131, "bn", bn)
+        || !test_BN_ne_zero("bntest.c", 2132, "bn", bn)
+        || !test_BN_even("bntest.c", 2133, "bn", bn))
+        goto err;
+    BN_free(bn);
+    bn = nullptr;
+
+    if (!test_int_eq("bntest.c", 2138, "parseBN(&bn, \"-42\")", "3", parseBN(&bn, "-42"), 3)
+        || !test_BN_abs_eq_word("bntest.c", 2139, "bn", "0x42", bn, 0x42)
+        || !test_BN_lt_zero("bntest.c", 2140, "bn", bn)
+        || !test_BN_le_zero("bntest.c", 2141, "bn", bn)
+        || !test_BN_ne_zero("bntest.c", 2142, "bn", bn)
+        || !test_BN_even("bntest.c", 2143, "bn", bn))
+        goto err;
+    BN_free(bn);
+    bn = nullptr;
+
+    if (!test_int_eq("bntest.c", 2148, "parseBN(&bn, \"cb\")", "2", parseBN(&bn, "cb"), 2)
+        || !test_BN_eq_word("bntest.c", 2149, "bn", "0xCB", bn, 0xCB)
+        || !test_BN_ge_zero("bntest.c", 2150, "bn", bn)
+        || !test_BN_gt_zero("bntest.c", 2151, "bn", bn)
+        || !test_BN_ne_zero("bntest.c", 2152, "bn", bn)
+        || !test_BN_odd("bntest.c", 2153, "bn", bn))
+        goto err;
+    BN_free(bn);
+    bn = nullptr;
+
+    if (!test_int_eq("bntest.c", 2158, "parseBN(&bn, \"-0\")", "2", parseBN(&bn, "-0"), 2)
+        || !test_BN_eq_zero("bntest.c", 2159, "bn", bn)
+        || !test_BN_ge_zero("bntest.c", 2160, "bn", bn)
+        || !test_BN_le_zero("bntest.c", 2161, "bn", bn)
+        || !test_BN_even("bntest.c", 2162, "bn", bn))
+        goto err;
+    BN_free(bn);
+    bn = nullptr;
+
+    if (!test_int_eq("bntest.c", 2167, "parseBN(&bn, \"abctrailing garbage is ignored\")", "3", parseBN(&bn, "abctrailing garbage is ignored"), 3)
+        || !test_BN_eq_word("bntest.c", 2168, "bn", "0xabc", bn, 0xabc)
+        || !test_BN_ge_zero("bntest.c", 2169, "bn", bn)
+        || !test_BN_gt_zero("bntest.c", 2170, "bn", bn)
+        || !test_BN_ne_zero("bntest.c", 2171, "bn", bn)
+        || !test_BN_even("bntest.c", 2172, "bn", bn))
+        goto err;
+    st = 1;
+
+err:
+    BN_free(bn);
+    return st;
+}
+
+private int test_asc2bn(void)
+{
+    BIGNUM *bn = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 2186, "bn = BN_new()", bn = BN_new()))
+        goto err;
+
+    if (!test_true("bntest.c", 2189, "BN_asc2bn(&bn, \"0\")", (BN_asc2bn(&bn, "0")) != 0)
+        || !test_BN_eq_zero("bntest.c", 2190, "bn", bn)
+        || !test_BN_ge_zero("bntest.c", 2191, "bn", bn))
+        goto err;
+
+    if (!test_true("bntest.c", 2194, "BN_asc2bn(&bn, \"256\")", (BN_asc2bn(&bn, "256")) != 0)
+        || !test_BN_eq_word("bntest.c", 2195, "bn", "256", bn, 256)
+        || !test_BN_ge_zero("bntest.c", 2196, "bn", bn))
+        goto err;
+
+    if (!test_true("bntest.c", 2199, "BN_asc2bn(&bn, \"-42\")", (BN_asc2bn(&bn, "-42")) != 0)
+        || !test_BN_abs_eq_word("bntest.c", 2200, "bn", "42", bn, 42)
+        || !test_BN_lt_zero("bntest.c", 2201, "bn", bn))
+        goto err;
+
+    if (!test_true("bntest.c", 2204, "BN_asc2bn(&bn, \"0x1234\")", (BN_asc2bn(&bn, "0x1234")) != 0)
+        || !test_BN_eq_word("bntest.c", 2205, "bn", "0x1234", bn, 0x1234)
+        || !test_BN_ge_zero("bntest.c", 2206, "bn", bn))
+        goto err;
+
+    if (!test_true("bntest.c", 2209, "BN_asc2bn(&bn, \"0X1234\")", (BN_asc2bn(&bn, "0X1234")) != 0)
+        || !test_BN_eq_word("bntest.c", 2210, "bn", "0x1234", bn, 0x1234)
+        || !test_BN_ge_zero("bntest.c", 2211, "bn", bn))
+        goto err;
+
+    if (!test_true("bntest.c", 2214, "BN_asc2bn(&bn, \"-0xabcd\")", (BN_asc2bn(&bn, "-0xabcd")) != 0)
+        || !test_BN_abs_eq_word("bntest.c", 2215, "bn", "0xabcd", bn, 0xabcd)
+        || !test_BN_lt_zero("bntest.c", 2216, "bn", bn))
+        goto err;
+
+    if (!test_true("bntest.c", 2219, "BN_asc2bn(&bn, \"-0\")", (BN_asc2bn(&bn, "-0")) != 0)
+        || !test_BN_eq_zero("bntest.c", 2220, "bn", bn)
+        || !test_BN_ge_zero("bntest.c", 2221, "bn", bn))
+        goto err;
+
+    if (!test_true("bntest.c", 2224, "BN_asc2bn(&bn, \"123trailing garbage is ignored\")", (BN_asc2bn(&bn, "123trailing garbage is ignored")) != 0)
+        || !test_BN_eq_word("bntest.c", 2225, "bn", "123", bn, 123)
+        || !test_BN_ge_zero("bntest.c", 2226, "bn", bn))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(bn);
+    return st;
+}
+
+private const MPITEST kMPITests[] = {
+    { "0", "\x00\x00\x00\x00", 4 },
+    { "1", "\x00\x00\x00\x01\x01", 5 },
+    { "-1", "\x00\x00\x00\x01\x81", 5 },
+    { "128", "\x00\x00\x00\x02\x00\x80", 6 },
+    { "256", "\x00\x00\x00\x02\x01\x00", 6 },
+    { "-256", "\x00\x00\x00\x02\x81\x00", 6 },
+};
+
+private int test_mpi(int i)
+{
+    uint8_t scratch[8];
+    const MPITEST *test = &kMPITests[i];
+    size_t mpi_len, mpi_len2;
+    BIGNUM *bn = nullptr;
+    BIGNUM *bn2 = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 2253, "bn = BN_new()", bn = BN_new())
+        || !test_true("bntest.c", 2254, "BN_asc2bn(&bn, test->base10)", (BN_asc2bn(&bn, test->base10)) != 0))
+        goto err;
+    mpi_len = BN_bn2mpi(bn, nullptr);
+    if (!test_size_t_le("bntest.c", 2257, "mpi_len", "sizeof(scratch)", mpi_len, sizeof(scratch)))
+        goto err;
+
+    if (!test_size_t_eq("bntest.c", 2260, "mpi_len2 = BN_bn2mpi(bn, scratch)", "mpi_len", mpi_len2 = BN_bn2mpi(bn, scratch), mpi_len)
+        || !test_mem_eq("bntest.c", 2261, "test->mpi", "scratch", test->mpi, test->mpi_len, scratch, mpi_len))
+        goto err;
+
+    if (!test_ptr("bntest.c", 2264, "bn2 = BN_mpi2bn(scratch, mpi_len, NULL)", bn2 = BN_mpi2bn(scratch, mpi_len, nullptr)))
+        goto err;
+
+    if (!test_BN_eq("bntest.c", 2267, "bn", "bn2", bn, bn2)) {
+        BN_free(bn2);
+        goto err;
+    }
+    BN_free(bn2);
+
+    st = 1;
+err:
+    BN_free(bn);
+    return st;
+}
+
+private int test_bin2zero(void)
+{
+    unsigned char input[] = { 0 };
+    BIGNUM *zbn = nullptr;
+    int ret = 0;
+
+    if (!test_ptr("bntest.c", 2285, "zbn = BN_new()", zbn = BN_new()))
+        goto err;
+
+    if (!test_ptr("bntest.c", 2297, "BN_bin2bn(input, 1, zbn)", BN_bin2bn(input, 1, zbn)) || !test_true("bntest.c", 2297, "BN_is_zero(zbn)", (BN_is_zero(zbn)) != 0) || !test_ptr("bntest.c", 2297, "BN_bin2bn(input, 0, zbn)", BN_bin2bn(input, 0, zbn)) || !test_true("bntest.c", 2297, "BN_is_zero(zbn)", (BN_is_zero(zbn)) != 0) || !test_ptr("bntest.c", 2297, "BN_bin2bn(NULL, 0, zbn)", BN_bin2bn(nullptr, 0, zbn)) || !test_true("bntest.c", 2297, "BN_is_zero(zbn)", (BN_is_zero(zbn)) != 0)) goto err;
+    if (!test_ptr("bntest.c", 2298, "BN_signed_bin2bn(input, 1, zbn)", BN_signed_bin2bn(input, 1, zbn)) || !test_true("bntest.c", 2298, "BN_is_zero(zbn)", (BN_is_zero(zbn)) != 0) || !test_ptr("bntest.c", 2298, "BN_signed_bin2bn(input, 0, zbn)", BN_signed_bin2bn(input, 0, zbn)) || !test_true("bntest.c", 2298, "BN_is_zero(zbn)", (BN_is_zero(zbn)) != 0) || !test_ptr("bntest.c", 2298, "BN_signed_bin2bn(NULL, 0, zbn)", BN_signed_bin2bn(nullptr, 0, zbn)) || !test_true("bntest.c", 2298, "BN_is_zero(zbn)", (BN_is_zero(zbn)) != 0)) goto err;
+    if (!test_ptr("bntest.c", 2299, "BN_lebin2bn(input, 1, zbn)", BN_lebin2bn(input, 1, zbn)) || !test_true("bntest.c", 2299, "BN_is_zero(zbn)", (BN_is_zero(zbn)) != 0) || !test_ptr("bntest.c", 2299, "BN_lebin2bn(input, 0, zbn)", BN_lebin2bn(input, 0, zbn)) || !test_true("bntest.c", 2299, "BN_is_zero(zbn)", (BN_is_zero(zbn)) != 0) || !test_ptr("bntest.c", 2299, "BN_lebin2bn(NULL, 0, zbn)", BN_lebin2bn(nullptr, 0, zbn)) || !test_true("bntest.c", 2299, "BN_is_zero(zbn)", (BN_is_zero(zbn)) != 0)) goto err;
+    if (!test_ptr("bntest.c", 2300, "BN_signed_lebin2bn(input, 1, zbn)", BN_signed_lebin2bn(input, 1, zbn)) || !test_true("bntest.c", 2300, "BN_is_zero(zbn)", (BN_is_zero(zbn)) != 0) || !test_ptr("bntest.c", 2300, "BN_signed_lebin2bn(input, 0, zbn)", BN_signed_lebin2bn(input, 0, zbn)) || !test_true("bntest.c", 2300, "BN_is_zero(zbn)", (BN_is_zero(zbn)) != 0) || !test_ptr("bntest.c", 2300, "BN_signed_lebin2bn(NULL, 0, zbn)", BN_signed_lebin2bn(nullptr, 0, zbn)) || !test_true("bntest.c", 2300, "BN_is_zero(zbn)", (BN_is_zero(zbn)) != 0)) goto err;
+
+    ret = 1;
+err:
+    BN_free(zbn);
+    return ret;
+}
+
+private int test_bin2bn_lengths(void)
+{
+    unsigned char input[] = { 1, 2 };
+    BIGNUM *bn_be = nullptr, *bn_expected_be = nullptr;
+    BIGNUM *bn_le = nullptr, *bn_expected_le = nullptr;
+    int ret = 0;
+
+    if (!test_ptr("bntest.c", 2316, "bn_be = BN_new()", bn_be = BN_new())
+        || !test_ptr("bntest.c", 2317, "bn_expected_be = BN_new()", bn_expected_be = BN_new())
+        || !test_true("bntest.c", 2318, "BN_set_word(bn_expected_be, 0x102)", (BN_set_word(bn_expected_be, 0x102)) != 0)
+        || !test_ptr("bntest.c", 2319, "bn_le = BN_new()", bn_le = BN_new())
+        || !test_ptr("bntest.c", 2320, "bn_expected_le = BN_new()", bn_expected_le = BN_new())
+        || !test_true("bntest.c", 2321, "BN_set_word(bn_expected_le, 0x201)", (BN_set_word(bn_expected_le, 0x201)) != 0))
+        goto err;
+
+    if (!test_ptr_null("bntest.c", 2332, "BN_bin2bn(input, -1, bn_be)", BN_bin2bn(input, -1, bn_be)) || !test_ptr("bntest.c", 2332, "BN_bin2bn(input, 0, bn_be)", BN_bin2bn(input, 0, bn_be)) || !test_true("bntest.c", 2332, "BN_is_zero(bn_be)", (BN_is_zero(bn_be)) != 0) || !test_ptr("bntest.c", 2332, "BN_bin2bn(input, 2, bn_be)", BN_bin2bn(input, 2, bn_be)) || !test_int_eq("bntest.c", 2332, "BN_cmp(bn_be, bn_expected_be)", "0", BN_cmp(bn_be, bn_expected_be), 0)) goto err;
+    if (!test_ptr_null("bntest.c", 2333, "BN_signed_bin2bn(input, -1, bn_be)", BN_signed_bin2bn(input, -1, bn_be)) || !test_ptr("bntest.c", 2333, "BN_signed_bin2bn(input, 0, bn_be)", BN_signed_bin2bn(input, 0, bn_be)) || !test_true("bntest.c", 2333, "BN_is_zero(bn_be)", (BN_is_zero(bn_be)) != 0) || !test_ptr("bntest.c", 2333, "BN_signed_bin2bn(input, 2, bn_be)", BN_signed_bin2bn(input, 2, bn_be)) || !test_int_eq("bntest.c", 2333, "BN_cmp(bn_be, bn_expected_be)", "0", BN_cmp(bn_be, bn_expected_be), 0)) goto err;
+    if (!test_ptr_null("bntest.c", 2334, "BN_lebin2bn(input, -1, bn_le)", BN_lebin2bn(input, -1, bn_le)) || !test_ptr("bntest.c", 2334, "BN_lebin2bn(input, 0, bn_le)", BN_lebin2bn(input, 0, bn_le)) || !test_true("bntest.c", 2334, "BN_is_zero(bn_le)", (BN_is_zero(bn_le)) != 0) || !test_ptr("bntest.c", 2334, "BN_lebin2bn(input, 2, bn_le)", BN_lebin2bn(input, 2, bn_le)) || !test_int_eq("bntest.c", 2334, "BN_cmp(bn_le, bn_expected_le)", "0", BN_cmp(bn_le, bn_expected_le), 0)) goto err;
+    if (!test_ptr_null("bntest.c", 2335, "BN_signed_lebin2bn(input, -1, bn_le)", BN_signed_lebin2bn(input, -1, bn_le)) || !test_ptr("bntest.c", 2335, "BN_signed_lebin2bn(input, 0, bn_le)", BN_signed_lebin2bn(input, 0, bn_le)) || !test_true("bntest.c", 2335, "BN_is_zero(bn_le)", (BN_is_zero(bn_le)) != 0) || !test_ptr("bntest.c", 2335, "BN_signed_lebin2bn(input, 2, bn_le)", BN_signed_lebin2bn(input, 2, bn_le)) || !test_int_eq("bntest.c", 2335, "BN_cmp(bn_le, bn_expected_le)", "0", BN_cmp(bn_le, bn_expected_le), 0)) goto err;
+
+    ret = 1;
+err:
+    BN_free(bn_be);
+    BN_free(bn_expected_be);
+    BN_free(bn_le);
+    BN_free(bn_expected_le);
+    return ret;
+}
+
+private int test_rand(void)
+{
+    BIGNUM *bn = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 2352, "bn = BN_new()", bn = BN_new()))
+        return 0;
+
+    /* Test BN_rand for degenerate cases with |top| and |bottom| parameters. */
+    if (!test_false("bntest.c", 2356, "BN_rand(bn, 0, 0 , 0 )", (BN_rand(bn, 0, 0 , 0 )) != 0)
+        || !test_false("bntest.c", 2357, "BN_rand(bn, 0, 1 , 1 )", (BN_rand(bn, 0, 1 , 1 )) != 0)
+        || !test_true("bntest.c", 2358, "BN_rand(bn, 1, 0 , 0 )", (BN_rand(bn, 1, 0 , 0 )) != 0)
+        || !test_BN_eq_one("bntest.c", 2359, "bn", bn)
+        || !test_false("bntest.c", 2360, "BN_rand(bn, 1, 1 , 0 )", (BN_rand(bn, 1, 1 , 0 )) != 0)
+        || !test_true("bntest.c", 2361, "BN_rand(bn, 1, -1 , 1 )", (BN_rand(bn, 1, -1 , 1 )) != 0)
+        || !test_BN_eq_one("bntest.c", 2362, "bn", bn)
+        || !test_true("bntest.c", 2363, "BN_rand(bn, 2, 1 , 0 )", (BN_rand(bn, 2, 1 , 0 )) != 0)
+        || !test_BN_eq_word("bntest.c", 2364, "bn", "3", bn, 3))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(bn);
+    return st;
+}
+
+/*
+ * Run some statistical tests to provide a degree confidence that the
+ * BN_rand_range() function works as expected.  The test cases and
+ * critical values are generated by the bn_rand_range script.
+ *
+ * Each individual test is a Chi^2 goodness of fit for a specified number
+ * of samples and range.  The samples are assumed to be independent and
+ * that they are from a discrete uniform distribution.
+ *
+ * Some of these individual tests are expected to fail, the success/failure
+ * of each is an independent Bernoulli trial.  The number of such successes
+ * will form a binomial distribution.  The count of the successes is compared
+ * against a precomputed critical value to determine the overall outcome.
+ */
+private struct rand_range_case {
+    unsigned int range;
+    unsigned int iterations;
+    double critical;
+};
+
+private int test_rand_range_single(size_t n)
+{
+    const unsigned int range = rand_range_cases[n].range;
+    const unsigned int iterations = rand_range_cases[n].iterations;
+    const double critical = rand_range_cases[n].critical;
+    const double expected = iterations / (double)range;
+    double sum = 0;
+    BIGNUM *rng = nullptr, *val = nullptr;
+    size_t *counts;
+    unsigned int i, v;
+    int res = 0;
+
+    if (!test_ptr("bntest.c", 2407, "counts = OPENSSL_zalloc(sizeof(*counts) * range)", counts = (size_t*)CRYPTO_zalloc(sizeof(*counts) * range, "bntest.c", 2407))
+        || !test_ptr("bntest.c", 2408, "rng = BN_new()", rng = BN_new())
+        || !test_ptr("bntest.c", 2409, "val = BN_new()", val = BN_new())
+        || !test_true("bntest.c", 2410, "BN_set_word(rng, range)", (BN_set_word(rng, range)) != 0))
+        goto err;
+    for (i = 0; i < iterations; i++) {
+        if (!test_true("bntest.c", 2413, "BN_rand_range(val, rng)", (BN_rand_range(val, rng)) != 0)
+            || !test_uint_lt("bntest.c", 2414, "v = (unsigned int)BN_get_word(val)", "range", v = (unsigned int)BN_get_word(val), range))
+            goto err;
+        counts[v]++;
+    }
+
+    for (i = 0; i < range; i++) {
+        const double delta = counts[i] - expected;
+        sum += delta * delta;
+    }
+    sum /= expected;
+
+    if (sum > critical) {
+        test_info("bntest.c", 2426, "Chi^2 test negative %.4f > %4.f", sum, critical);
+        test_note("test case %zu  range %u  iterations %u", n + 1, range,
+            iterations);
+        goto err;
+    }
+
+    res = 1;
+err:
+    BN_free(rng);
+    BN_free(val);
+    CRYPTO_free(counts, "bntest.c", 2436);
+    return res;
+}
+
+private int test_rand_range(void)
+{
+    int n_success = 0;
+    size_t i;
+
+    for (i = 0; i < (sizeof(rand_range_cases) / sizeof((rand_range_cases)[0])); i++)
+        n_success += test_rand_range_single(i);
+    if (test_int_ge("bntest.c", 2447, "n_success", "binomial_critical", n_success, binomial_critical))
+        return 1;
+    test_note("This test is expected to fail by chance 0.01%% of the time.");
+    return 0;
+}
+
+private int test_negzero(void)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *c = nullptr, *d = nullptr;
+    BIGNUM *numerator = nullptr, *denominator = nullptr;
+    int consttime, st = 0;
+
+    if (!test_ptr("bntest.c", 2459, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 2460, "b = BN_new()", b = BN_new())
+        || !test_ptr("bntest.c", 2461, "c = BN_new()", c = BN_new())
+        || !test_ptr("bntest.c", 2462, "d = BN_new()", d = BN_new()))
+        goto err;
+
+    /* Test that BN_mul never gives negative zero. */
+    if (!test_true("bntest.c", 2466, "BN_set_word(a, 1)", (BN_set_word(a, 1)) != 0))
+        goto err;
+    BN_set_negative(a, 1);
+    BN_zero_ex(b);
+    if (!test_true("bntest.c", 2470, "BN_mul(c, a, b, ctx)", (BN_mul(c, a, b, ctx)) != 0))
+        goto err;
+    if (!test_BN_eq_zero("bntest.c", 2472, "c", c)
+        || !test_BN_ge_zero("bntest.c", 2473, "c", c))
+        goto err;
+
+    for (consttime = 0; consttime < 2; consttime++) {
+        if (!test_ptr("bntest.c", 2477, "numerator = BN_new()", numerator = BN_new())
+            || !test_ptr("bntest.c", 2478, "denominator = BN_new()", denominator = BN_new()))
+            goto err;
+        if (consttime) {
+            BN_set_flags(numerator, 0x04);
+            BN_set_flags(denominator, 0x04);
+        }
+        /* Test that BN_div never gives negative zero in the quotient. */
+        if (!test_true("bntest.c", 2485, "BN_set_word(numerator, 1)", (BN_set_word(numerator, 1)) != 0)
+            || !test_true("bntest.c", 2486, "BN_set_word(denominator, 2)", (BN_set_word(denominator, 2)) != 0))
+            goto err;
+        BN_set_negative(numerator, 1);
+        if (!test_true("bntest.c", 2489, "BN_div(a, b, numerator, denominator, ctx)", (BN_div(a, b, numerator, denominator, ctx)) != 0)
+            || !test_BN_eq_zero("bntest.c", 2490, "a", a)
+            || !test_BN_ge_zero("bntest.c", 2491, "a", a))
+            goto err;
+
+        /* Test that BN_div never gives negative zero in the remainder. */
+        if (!test_true("bntest.c", 2495, "BN_set_word(denominator, 1)", (BN_set_word(denominator, 1)) != 0)
+            || !test_true("bntest.c", 2496, "BN_div(a, b, numerator, denominator, ctx)", (BN_div(a, b, numerator, denominator, ctx)) != 0)
+            || !test_BN_eq_zero("bntest.c", 2497, "b", b)
+            || !test_BN_ge_zero("bntest.c", 2498, "b", b))
+            goto err;
+        BN_free(numerator);
+        BN_free(denominator);
+        numerator = denominator = nullptr;
+    }
+
+    /* Test that BN_set_negative will not produce a negative zero. */
+    BN_zero_ex(a);
+    BN_set_negative(a, 1);
+    if (BN_is_negative(a))
+        goto err;
+    st = 1;
+
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(c);
+    BN_free(d);
+    BN_free(numerator);
+    BN_free(denominator);
+    return st;
+}
+
+private int test_badmod(void)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *zero = nullptr;
+    BN_MONT_CTX *mont = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 2528, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 2529, "b = BN_new()", b = BN_new())
+        || !test_ptr("bntest.c", 2530, "zero = BN_new()", zero = BN_new())
+        || !test_ptr("bntest.c", 2531, "mont = BN_MONT_CTX_new()", mont = BN_MONT_CTX_new()))
+        goto err;
+    BN_zero_ex(zero);
+
+    if (!test_false("bntest.c", 2535, "BN_div(a, b, BN_value_one(), zero, ctx)", (BN_div(a, b, BN_value_one(), zero, ctx)) != 0))
+        goto err;
+    ERR_clear_error();
+
+    if (!test_false("bntest.c", 2539, "BN_mod_mul(a, BN_value_one(), BN_value_one(), zero, ctx)", (BN_mod_mul(a, BN_value_one(), BN_value_one(), zero, ctx)) != 0))
+        goto err;
+    ERR_clear_error();
+
+    if (!test_false("bntest.c", 2543, "BN_mod_exp(a, BN_value_one(), BN_value_one(), zero, ctx)", (BN_mod_exp(a, BN_value_one(), BN_value_one(), zero, ctx)) != 0))
+        goto err;
+    ERR_clear_error();
+
+    if (!test_false("bntest.c", 2547, "BN_mod_exp_mont(a, BN_value_one(), BN_value_one(), zero, ctx, NULL)", (BN_mod_exp_mont(a, BN_value_one(), BN_value_one(), zero, ctx, nullptr)) != 0)
+)
+        goto err;
+    ERR_clear_error();
+
+    if (!test_false("bntest.c", 2552, "BN_mod_exp_mont_consttime(a, BN_value_one(), BN_value_one(), zero, ctx, NULL)", (BN_mod_exp_mont_consttime(a, BN_value_one(), BN_value_one(), zero, ctx, nullptr)) != 0)
+)
+        goto err;
+    ERR_clear_error();
+
+    if (!test_false("bntest.c", 2557, "BN_MONT_CTX_set(mont, zero, ctx)", (BN_MONT_CTX_set(mont, zero, ctx)) != 0))
+        goto err;
+    ERR_clear_error();
+
+    /* Some operations also may not be used with an even modulus. */
+    if (!test_true("bntest.c", 2562, "BN_set_word(b, 16)", (BN_set_word(b, 16)) != 0))
+        goto err;
+
+    if (!test_false("bntest.c", 2565, "BN_MONT_CTX_set(mont, b, ctx)", (BN_MONT_CTX_set(mont, b, ctx)) != 0))
+        goto err;
+    ERR_clear_error();
+
+    if (!test_false("bntest.c", 2569, "BN_mod_exp_mont(a, BN_value_one(), BN_value_one(), b, ctx, NULL)", (BN_mod_exp_mont(a, BN_value_one(), BN_value_one(), b, ctx, nullptr)) != 0)
+)
+        goto err;
+    ERR_clear_error();
+
+    if (!test_false("bntest.c", 2574, "BN_mod_exp_mont_consttime(a, BN_value_one(), BN_value_one(), b, ctx, NULL)", (BN_mod_exp_mont_consttime(a, BN_value_one(), BN_value_one(), b, ctx, nullptr)) != 0)
+)
+        goto err;
+    ERR_clear_error();
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(zero);
+    BN_MONT_CTX_free(mont);
+    return st;
+}
+
+private int test_expmodzero(void)
+{
+    BIGNUM *a = nullptr, *r = nullptr, *zero = nullptr;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 2593, "zero = BN_new()", zero = BN_new())
+        || !test_ptr("bntest.c", 2594, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 2595, "r = BN_new()", r = BN_new()))
+        goto err;
+    BN_zero_ex(zero);
+
+    if (!test_true("bntest.c", 2599, "BN_mod_exp(r, a, zero, BN_value_one(), NULL)", (BN_mod_exp(r, a, zero, BN_value_one(), nullptr)) != 0)
+        || !test_BN_eq_zero("bntest.c", 2600, "r", r)
+        || !test_true("bntest.c", 2601, "BN_mod_exp_mont(r, a, zero, BN_value_one(), NULL, NULL)", (BN_mod_exp_mont(r, a, zero, BN_value_one(), nullptr, nullptr)) != 0)
+
+        || !test_BN_eq_zero("bntest.c", 2603, "r", r)
+        || !test_true("bntest.c", 2604, "BN_mod_exp_mont_consttime(r, a, zero, BN_value_one(), NULL, NULL)", (BN_mod_exp_mont_consttime(r, a, zero, BN_value_one(), nullptr, nullptr)) != 0)
+
+        || !test_BN_eq_zero("bntest.c", 2607, "r", r)
+        || !test_true("bntest.c", 2608, "BN_mod_exp_mont_word(r, 42, zero, BN_value_one(), NULL, NULL)", (BN_mod_exp_mont_word(r, 42, zero, BN_value_one(), nullptr, nullptr)) != 0)
+
+        || !test_BN_eq_zero("bntest.c", 2610, "r", r))
+        goto err;
+
+    st = 1;
+err:
+    BN_free(zero);
+    BN_free(a);
+    BN_free(r);
+    return st;
+}
+
+private int test_expmodone(void)
+{
+    int ret = 0, i;
+    BIGNUM *r = BN_new();
+    BIGNUM *a = BN_new();
+    BIGNUM *p = BN_new();
+    BIGNUM *m = BN_new();
+
+    if (!test_ptr("bntest.c", 2629, "r", r)
+        || !test_ptr("bntest.c", 2630, "a", a)
+        || !test_ptr("bntest.c", 2631, "p", p)
+        || !test_ptr("bntest.c", 2632, "p", p)
+        || !test_ptr("bntest.c", 2633, "m", m)
+        || !test_true("bntest.c", 2634, "BN_set_word(a, 1)", (BN_set_word(a, 1)) != 0)
+        || !test_true("bntest.c", 2635, "BN_set_word(p, 0)", (BN_set_word(p, 0)) != 0)
+        || !test_true("bntest.c", 2636, "BN_set_word(m, 1)", (BN_set_word(m, 1)) != 0))
+        goto err;
+
+    /* Calculate r = 1 ^ 0 mod 1, and check the result is always 0 */
+    for (i = 0; i < 2; i++) {
+        if (!test_true("bntest.c", 2641, "BN_mod_exp(r, a, p, m, NULL)", (BN_mod_exp(r, a, p, m, nullptr)) != 0)
+            || !test_BN_eq_zero("bntest.c", 2642, "r", r)
+            || !test_true("bntest.c", 2643, "BN_mod_exp_mont(r, a, p, m, NULL, NULL)", (BN_mod_exp_mont(r, a, p, m, nullptr, nullptr)) != 0)
+            || !test_BN_eq_zero("bntest.c", 2644, "r", r)
+            || !test_true("bntest.c", 2645, "BN_mod_exp_mont_consttime(r, a, p, m, NULL, NULL)", (BN_mod_exp_mont_consttime(r, a, p, m, nullptr, nullptr)) != 0)
+            || !test_BN_eq_zero("bntest.c", 2646, "r", r)
+            || !test_true("bntest.c", 2647, "BN_mod_exp_mont_word(r, 1, p, m, NULL, NULL)", (BN_mod_exp_mont_word(r, 1, p, m, nullptr, nullptr)) != 0)
+            || !test_BN_eq_zero("bntest.c", 2648, "r", r)
+            || !test_true("bntest.c", 2649, "BN_mod_exp_simple(r, a, p, m, NULL)", (BN_mod_exp_simple(r, a, p, m, nullptr)) != 0)
+            || !test_BN_eq_zero("bntest.c", 2650, "r", r)
+            || !test_true("bntest.c", 2651, "BN_mod_exp_recp(r, a, p, m, NULL)", (BN_mod_exp_recp(r, a, p, m, nullptr)) != 0)
+            || !test_BN_eq_zero("bntest.c", 2652, "r", r))
+            goto err;
+        /* Repeat for r = 1 ^ 0 mod -1 */
+        if (i == 0)
+            BN_set_negative(m, 1);
+    }
+
+    ret = 1;
+err:
+    BN_free(r);
+    BN_free(a);
+    BN_free(p);
+    BN_free(m);
+    return ret;
+}
+
+private int test_smallprime(int kBits)
+{
+    BIGNUM *r;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 2673, "r = BN_new()", r = BN_new()))
+        goto err;
+
+    if (kBits <= 1) {
+        if (!test_false("bntest.c", 2677, "BN_generate_prime_ex(r, kBits, 0, NULL, NULL, NULL)", (BN_generate_prime_ex(r, kBits, 0, nullptr, nullptr, nullptr)) != 0)
+)
+            goto err;
+    } else {
+        if (!test_true("bntest.c", 2681, "BN_generate_prime_ex(r, kBits, 0, NULL, NULL, NULL)", (BN_generate_prime_ex(r, kBits, 0, nullptr, nullptr, nullptr)) != 0)
+
+            || !test_int_eq("bntest.c", 2683, "BN_num_bits(r)", "kBits", BN_num_bits(r), kBits))
+            goto err;
+    }
+
+    st = 1;
+err:
+    BN_free(r);
+    return st;
+}
+
+private int test_smallsafeprime(int kBits)
+{
+    BIGNUM *r;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 2698, "r = BN_new()", r = BN_new()))
+        goto err;
+
+    if (kBits <= 5 && kBits != 3) {
+        if (!test_false("bntest.c", 2702, "BN_generate_prime_ex(r, kBits, 1, NULL, NULL, NULL)", (BN_generate_prime_ex(r, kBits, 1, nullptr, nullptr, nullptr)) != 0)
+)
+            goto err;
+    } else {
+        if (!test_true("bntest.c", 2706, "BN_generate_prime_ex(r, kBits, 1, NULL, NULL, NULL)", (BN_generate_prime_ex(r, kBits, 1, nullptr, nullptr, nullptr)) != 0)
+
+            || !test_int_eq("bntest.c", 2708, "BN_num_bits(r)", "kBits", BN_num_bits(r), kBits))
+            goto err;
+    }
+
+    st = 1;
+err:
+    BN_free(r);
+    return st;
+}
+
+private int primes[] = { 2, 3, 5, 7, 17863 };
+
+private int test_is_prime(int i)
+{
+    int ret = 0;
+    BIGNUM *r = nullptr;
+    int trial;
+
+    if (!test_ptr("bntest.c", 2726, "r = BN_new()", r = BN_new()))
+        goto err;
+
+    for (trial = 0; trial <= 1; ++trial) {
+        if (!test_true("bntest.c", 2730, "BN_set_word(r, primes[i])", (BN_set_word(r, primes[i])) != 0)
+            || !test_int_eq("bntest.c", 2731, "BN_check_prime(r, ctx, NULL)", "1", BN_check_prime(r, ctx, nullptr), 1)
+)
+            goto err;
+    }
+
+    ret = 1;
+err:
+    BN_free(r);
+    return ret;
+}
+
+private int not_primes[] = { -1, 0, 1, 4 };
+
+private int test_not_prime(int i)
+{
+    int ret = 0;
+    BIGNUM *r = nullptr;
+    int trial;
+
+    if (!test_ptr("bntest.c", 2750, "r = BN_new()", r = BN_new()))
+        goto err;
+
+    for (trial = 0; trial <= 1; ++trial) {
+        if (!test_true("bntest.c", 2754, "BN_set_word(r, not_primes[i])", (BN_set_word(r, not_primes[i])) != 0)
+            || !test_int_eq("bntest.c", 2755, "BN_check_prime(r, ctx, NULL)", "0", BN_check_prime(r, ctx, nullptr), 0))
+            goto err;
+    }
+
+    ret = 1;
+err:
+    BN_free(r);
+    return ret;
+}
+
+private int test_ctx_set_ct_flag(BN_CTX *c)
+{
+    int st = 0;
+    size_t i;
+    BIGNUM *b[15];
+
+    BN_CTX_start(c);
+    for (i = 0; i < (sizeof(b) / sizeof((b)[0])); i++) {
+        if (!test_ptr("bntest.c", 2773, "b[i] = BN_CTX_get(c)", b[i] = BN_CTX_get(c)))
+            goto err;
+        if (i % 2 == 1)
+            BN_set_flags(b[i], 0x04);
+    }
+
+    st = 1;
+err:
+    BN_CTX_end(c);
+    return st;
+}
+
+private int test_ctx_check_ct_flag(BN_CTX *c)
+{
+    int st = 0;
+    size_t i;
+    BIGNUM *b[30];
+
+    BN_CTX_start(c);
+    for (i = 0; i < (sizeof(b) / sizeof((b)[0])); i++) {
+        if (!test_ptr("bntest.c", 2793, "b[i] = BN_CTX_get(c)", b[i] = BN_CTX_get(c)))
+            goto err;
+        if (!test_false("bntest.c", 2795, "BN_get_flags(b[i], BN_FLG_CONSTTIME)", (BN_get_flags(b[i], 0x04)) != 0))
+            goto err;
+    }
+
+    st = 1;
+err:
+    BN_CTX_end(c);
+    return st;
+}
+
+private int test_ctx_consttime_flag(void)
+{
+    /*-
+     * The constant-time flag should not "leak" among BN_CTX frames:
+     *
+     * - test_ctx_set_ct_flag() starts a frame in the given BN_CTX and
+     *   sets the BN_FLG_CONSTTIME flag on some of the BIGNUMs obtained
+     *   from the frame before ending it.
+     * - test_ctx_check_ct_flag() then starts a new frame and gets a
+     *   number of BIGNUMs from it. In absence of leaks, none of the
+     *   BIGNUMs in the new frame should have BN_FLG_CONSTTIME set.
+     *
+     * In actual BN_CTX usage inside libcrypto the leak could happen at
+     * any depth level in the BN_CTX stack, with varying results
+     * depending on the patterns of sibling trees of nested function
+     * calls sharing the same BN_CTX object, and the effect of
+     * unintended BN_FLG_CONSTTIME on the called BN_* functions.
+     *
+     * This simple unit test abstracts away this complexity and verifies
+     * that the leak does not happen between two sibling functions
+     * sharing the same BN_CTX object at the same level of nesting.
+     *
+     */
+    BN_CTX *nctx = nullptr;
+    BN_CTX *sctx = nullptr;
+    size_t i = 0;
+    int st = 0;
+
+    if (!test_ptr("bntest.c", 2833, "nctx = BN_CTX_new()", nctx = BN_CTX_new())
+        || !test_ptr("bntest.c", 2834, "sctx = BN_CTX_secure_new()", sctx = BN_CTX_secure_new()))
+        goto err;
+
+    for (i = 0; i < 2; i++) {
+        BN_CTX *c = i == 0 ? nctx : sctx;
+        if (!test_true("bntest.c", 2839, "test_ctx_set_ct_flag(c)", (test_ctx_set_ct_flag(c)) != 0)
+            || !test_true("bntest.c", 2840, "test_ctx_check_ct_flag(c)", (test_ctx_check_ct_flag(c)) != 0))
+            goto err;
+    }
+
+    st = 1;
+err:
+    BN_CTX_free(nctx);
+    BN_CTX_free(sctx);
+    return st;
+}
+
+private int test_coprime(void)
+{
+    BIGNUM *a = nullptr, *b = nullptr;
+    int ret = 0;
+
+    ret = test_ptr("bntest.c", 2856, "a = BN_new()", a = BN_new())
+        && test_ptr("bntest.c", 2857, "b = BN_new()", b = BN_new())
+        && test_true("bntest.c", 2858, "BN_set_word(a, 66)", (BN_set_word(a, 66)) != 0)
+        && test_true("bntest.c", 2859, "BN_set_word(b, 99)", (BN_set_word(b, 99)) != 0)
+        && test_int_eq("bntest.c", 2860, "BN_are_coprime(a, b, ctx)", "0", BN_are_coprime(a, b, ctx), 0)
+        && test_int_eq("bntest.c", 2861, "BN_are_coprime(b, a, ctx)", "0", BN_are_coprime(b, a, ctx), 0)
+        && test_true("bntest.c", 2862, "BN_set_word(a, 67)", (BN_set_word(a, 67)) != 0)
+        && test_int_eq("bntest.c", 2863, "BN_are_coprime(a, b, ctx)", "1", BN_are_coprime(a, b, ctx), 1)
+        && test_int_eq("bntest.c", 2864, "BN_are_coprime(b, a, ctx)", "1", BN_are_coprime(b, a, ctx), 1);
+    BN_free(a);
+    BN_free(b);
+    return ret;
+}
+
+private int test_gcd_prime(void)
+{
+    BIGNUM *a = nullptr, *b = nullptr, *gcd = nullptr;
+    int i, st = 0;
+
+    if (!test_ptr("bntest.c", 2875, "a = BN_new()", a = BN_new())
+        || !test_ptr("bntest.c", 2876, "b = BN_new()", b = BN_new())
+        || !test_ptr("bntest.c", 2877, "gcd = BN_new()", gcd = BN_new()))
+        goto err;
+
+    if (!test_true("bntest.c", 2880, "BN_generate_prime_ex(a, 1024, 0, NULL, NULL, NULL)", (BN_generate_prime_ex(a, 1024, 0, nullptr, nullptr, nullptr)) != 0))
+        goto err;
+    for (i = 0; i < NUM_PRIME_TESTS; i++) {
+        if (!test_true("bntest.c", 2883, "BN_generate_prime_ex(b, 1024, 0, NULL, NULL, NULL)", (BN_generate_prime_ex(b, 1024, 0, nullptr, nullptr, nullptr)) != 0)
+
+            || !test_true("bntest.c", 2885, "BN_gcd(gcd, a, b, ctx)", (BN_gcd(gcd, a, b, ctx)) != 0)
+            || !test_true("bntest.c", 2886, "BN_is_one(gcd)", (BN_is_one(gcd)) != 0)
+            || !test_true("bntest.c", 2887, "BN_are_coprime(a, b, ctx)", (BN_are_coprime(a, b, ctx)) != 0))
+            goto err;
+    }
+
+    st = 1;
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(gcd);
+    return st;
+}
+
+private typedef struct mod_exp_test_st {
+    const char *base;
+    const char *exp;
+    const char *mod;
+    const char *res;
+} MOD_EXP_TEST;
+
+private const MOD_EXP_TEST ModExpTests[] = {
+    /* original test vectors for rsaz_512_sqr bug, by OSS-Fuzz */
+    {
+        "1166180238001879113042182292626169621106255558914000595999312084"
+        "4627946820899490684928760491249738643524880720584249698100907201"
+        "002086675047927600340800371",
+        "8000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "00000000",
+        "1340780792684523720980737645613191762604395855615117867483316354"
+        "3294276330515137663421134775482798690129946803802212663956180562"
+        "088664022929883876655300863",
+        "8243904058268085430037326628480645845409758077568738532059032482"
+        "8294114415890603594730158120426756266457928475330450251339773498"
+        "26758407619521544102068438" },
+    { "4974270041410803822078866696159586946995877618987010219312844726"
+      "0284386121835740784990869050050504348861513337232530490826340663"
+      "197278031692737429054",
+        "4974270041410803822078866696159586946995877428188754995041148539"
+        "1663243362592271353668158565195557417149981094324650322556843202"
+        "946445882670777892608",
+        "1340780716511420227215592830971452482815377482627251725537099028"
+        "4429769497230131760206012644403029349547320953206103351725462999"
+        "947509743623340557059752191",
+        "5296244594780707015616522701706118082963369547253192207884519362"
+        "1767869984947542695665420219028522815539559194793619684334900442"
+        "49304558011362360473525933" },
+    /* test vectors for rsaz_512_srq bug, with rcx/rbx=1 */
+    { /* between first and second iteration */
+        "5148719036160389201525610950887605325980251964889646556085286545"
+        "3931548809178823413169359635978762036512397113080988070677858033"
+        "36463909753993540214027190",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042158",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042159",
+        "1" },
+    { /* between second and third iteration */
+        "8908340854353752577419678771330460827942371434853054158622636544"
+        "8151360109722890949471912566649465436296659601091730745087014189"
+        "2672764191218875181826063",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042158",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042159",
+        "1" },
+    { /* between third and fourth iteration */
+        "3427446396505596330634350984901719674479522569002785244080234738"
+        "4288743635435746136297299366444548736533053717416735379073185344"
+        "26985272974404612945608761",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042158",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042159",
+        "1" },
+    { /* between fourth and fifth iteration */
+        "3472743044917564564078857826111874560045331237315597383869652985"
+        "6919870028890895988478351133601517365908445058405433832718206902"
+        "4088133164805266956353542",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042158",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042159",
+        "1" },
+    { /* between fifth and sixth iteration */
+        "3608632990153469264412378349742339216742409743898601587274768025"
+        "0110772032985643555192767717344946174122842255204082586753499651"
+        "14483434992887431333675068",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042158",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042159",
+        "1" },
+    { /* between sixth and seventh iteration */
+        "8455374370234070242910508226941981520235709767260723212165264877"
+        "8689064388017521524568434328264431772644802567028663962962025746"
+        "9283458217850119569539086",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042158",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042159",
+        "1" },
+    { /* between seventh and eighth iteration */
+        "5155371529688532178421209781159131443543419764974688878527112131"
+        "7446518205609427412336183157918981038066636807317733319323257603"
+        "04416292040754017461076359",
+        "1005585594745694782468051874865438459560952436544429503329267108"
+        "2791323022555160232601405723625177570767523893639864538140315412"
+        "108959927459825236754563832",
+        "1005585594745694782468051874865438459560952436544429503329267108"
+        "2791323022555160232601405723625177570767523893639864538140315412"
+        "108959927459825236754563833",
+        "1" },
+    /* test vectors for rsaz_512_srq bug, with rcx/rbx=2 */
+    { /* between first and second iteration */
+        "3155666506033786929967309937640790361084670559125912405342594979"
+        "4345142818528956285490897841406338022378565972533508820577760065"
+        "58494345853302083699912572",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042158",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042159",
+        "1" },
+    { /* between second and third iteration */
+        "3789819583801342198190405714582958759005991915505282362397087750"
+        "4213544724644823098843135685133927198668818185338794377239590049"
+        "41019388529192775771488319",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042158",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042159",
+        "1" },
+    { /* between third and forth iteration */
+        "4695752552040706867080542538786056470322165281761525158189220280"
+        "4025547447667484759200742764246905647644662050122968912279199065"
+        "48065034299166336940507214",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042158",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042159",
+        "1" },
+    { /* between forth and fifth iteration */
+        "2159140240970485794188159431017382878636879856244045329971239574"
+        "8919691133560661162828034323196457386059819832804593989740268964"
+        "74502911811812651475927076",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042158",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042159",
+        "1" },
+    { /* between fifth and sixth iteration */
+        "5239312332984325668414624633307915097111691815000872662334695514"
+        "5436533521392362443557163429336808208137221322444780490437871903"
+        "99972784701334569424519255",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042158",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042159",
+        "1" },
+    { /* between sixth and seventh iteration */
+        "1977953647322612860406858017869125467496941904523063466791308891"
+        "1172796739058531929470539758361774569875505293428856181093904091"
+        "33788264851714311303725089",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042158",
+        "6703903964971298549787012499102923063739682910296196688861780721"
+        "8608820150367734884009371490834517138450159290932430254268769414"
+        "05973284973216824503042159",
+        "1" },
+    { /* between seventh and eighth iteration */
+        "6456987954117763835533395796948878140715006860263624787492985786"
+        "8514630216966738305923915688821526449499763719943997120302368211"
+        "04813318117996225041943964",
+        "1340780792994259709957402499820584612747936582059239337772356144"
+        "3721764030073546976801874298166903427690031858186486050853753882"
+        "811946551499689575296532556",
+        "1340780792994259709957402499820584612747936582059239337772356144"
+        "3721764030073546976801874298166903427690031858186486050853753882"
+        "811946551499689575296532557",
+        "1" }
+};
+
+private int test_mod_exp(int i)
+{
+    const MOD_EXP_TEST *test = &ModExpTests[i];
+    int res = 0;
+    BIGNUM *result = nullptr;
+    BIGNUM *base = nullptr, *exponent = nullptr, *modulo = nullptr;
+    char *s = nullptr;
+
+    if (!test_ptr("bntest.c", 3099, "result = BN_new()", result = BN_new())
+        || !test_true("bntest.c", 3100, "BN_dec2bn(&base, test->base)", (BN_dec2bn(&base, test->base)) != 0)
+        || !test_true("bntest.c", 3101, "BN_dec2bn(&exponent, test->exp)", (BN_dec2bn(&exponent, test->exp)) != 0)
+        || !test_true("bntest.c", 3102, "BN_dec2bn(&modulo, test->mod)", (BN_dec2bn(&modulo, test->mod)) != 0))
+        goto err;
+
+    if (!test_int_eq("bntest.c", 3105, "BN_mod_exp(result, base, exponent, modulo, ctx)", "1", BN_mod_exp(result, base, exponent, modulo, ctx), 1))
+        goto err;
+
+    if (!test_ptr("bntest.c", 3108, "s = BN_bn2dec(result)", s = BN_bn2dec(result)))
+        goto err;
+
+    if (!test_mem_eq("bntest.c", 3111, "s", "test->res", s, strlen(s), test->res, strlen(test->res)))
+        goto err;
+
+    res = 1;
+
+err:
+    CRYPTO_free(s, "bntest.c", 3117);
+    BN_free(result);
+    BN_free(base);
+    BN_free(exponent);
+    BN_free(modulo);
+    return res;
+}
+
+private int test_mod_exp_consttime(int i)
+{
+    const MOD_EXP_TEST *test = &ModExpTests[i];
+    int res = 0;
+    BIGNUM *result = nullptr;
+    BIGNUM *base = nullptr, *exponent = nullptr, *modulo = nullptr;
+    char *s = nullptr;
+
+    if (!test_ptr("bntest.c", 3133, "result = BN_new()", result = BN_new())
+        || !test_true("bntest.c", 3134, "BN_dec2bn(&base, test->base)", (BN_dec2bn(&base, test->base)) != 0)
+        || !test_true("bntest.c", 3135, "BN_dec2bn(&exponent, test->exp)", (BN_dec2bn(&exponent, test->exp)) != 0)
+        || !test_true("bntest.c", 3136, "BN_dec2bn(&modulo, test->mod)", (BN_dec2bn(&modulo, test->mod)) != 0))
+        goto err;
+
+    BN_set_flags(base, 0x04);
+    BN_set_flags(exponent, 0x04);
+    BN_set_flags(modulo, 0x04);
+
+    if (!test_int_eq("bntest.c", 3143, "BN_mod_exp(result, base, exponent, modulo, ctx)", "1", BN_mod_exp(result, base, exponent, modulo, ctx), 1))
+        goto err;
+
+    if (!test_ptr("bntest.c", 3146, "s = BN_bn2dec(result)", s = BN_bn2dec(result)))
+        goto err;
+
+    if (!test_mem_eq("bntest.c", 3149, "s", "test->res", s, strlen(s), test->res, strlen(test->res)))
+        goto err;
+
+    res = 1;
+
+err:
+    CRYPTO_free(s, "bntest.c", 3155);
+    BN_free(result);
+    BN_free(base);
+    BN_free(exponent);
+    BN_free(modulo);
+    return res;
+}
+
+/*
+ * Regression test to ensure BN_mod_exp2_mont fails safely if argument m is
+ * zero.
+ */
+private int test_mod_exp2_mont(void)
+{
+    int res = 0;
+    BIGNUM *exp_result = nullptr;
+    BIGNUM *exp_a1 = nullptr, *exp_p1 = nullptr, *exp_a2 = nullptr, *exp_p2 = nullptr,
+           *exp_m = nullptr;
+
+    if (!test_ptr("bntest.c", 3174, "exp_result = BN_new()", exp_result = BN_new())
+        || !test_ptr("bntest.c", 3175, "exp_a1 = BN_new()", exp_a1 = BN_new())
+        || !test_ptr("bntest.c", 3176, "exp_p1 = BN_new()", exp_p1 = BN_new())
+        || !test_ptr("bntest.c", 3177, "exp_a2 = BN_new()", exp_a2 = BN_new())
+        || !test_ptr("bntest.c", 3178, "exp_p2 = BN_new()", exp_p2 = BN_new())
+        || !test_ptr("bntest.c", 3179, "exp_m = BN_new()", exp_m = BN_new()))
+        goto err;
+
+    if (!test_true("bntest.c", 3182, "BN_one(exp_a1)", ((BN_set_word((exp_a1), 1))) != 0)
+        || !test_true("bntest.c", 3183, "BN_one(exp_p1)", ((BN_set_word((exp_p1), 1))) != 0)
+        || !test_true("bntest.c", 3184, "BN_one(exp_a2)", ((BN_set_word((exp_a2), 1))) != 0)
+        || !test_true("bntest.c", 3185, "BN_one(exp_p2)", ((BN_set_word((exp_p2), 1))) != 0))
+        goto err;
+
+    BN_zero_ex(exp_m);
+
+    /* input of 0 is even, so must fail */
+    if (!test_int_eq("bntest.c", 3191, "BN_mod_exp2_mont(exp_result, exp_a1, exp_p1, exp_a2, exp_p2, exp_m, ctx, NULL)", "0", BN_mod_exp2_mont(exp_result, exp_a1, exp_p1, exp_a2, exp_p2, exp_m, ctx, nullptr), 0)
+
+)
+        goto err;
+
+    res = 1;
+
+err:
+    BN_free(exp_result);
+    BN_free(exp_a1);
+    BN_free(exp_p1);
+    BN_free(exp_a2);
+    BN_free(exp_p2);
+    BN_free(exp_m);
+    return res;
+}
+
+private int test_mod_inverse(void)
+{
+    int res = 0;
+    char *str = nullptr;
+    BIGNUM *a = nullptr;
+    BIGNUM *b = nullptr;
+    BIGNUM *r = nullptr;
+
+    if (!test_true("bntest.c", 3216, "BN_dec2bn(&a, \"5193817943\")", (BN_dec2bn(&a, "5193817943")) != 0))
+        goto err;
+    if (!test_true("bntest.c", 3218, "BN_dec2bn(&b, \"3259122431\")", (BN_dec2bn(&b, "3259122431")) != 0))
+        goto err;
+    if (!test_ptr("bntest.c", 3220, "r = BN_new()", r = BN_new()))
+        goto err;
+    if (!test_ptr_eq("bntest.c", 3222, "BN_mod_inverse(r, a, b, ctx)", "r", BN_mod_inverse(r, a, b, ctx), r))
+        goto err;
+    if (!test_ptr_ne("bntest.c", 3224, "str = BN_bn2dec(r)", "NULL", str = BN_bn2dec(r), nullptr))
+        goto err;
+    if (!test_int_eq("bntest.c", 3226, "strcmp(str, \"2609653924\")", "0", strcmp(str, "2609653924"), 0))
+        goto err;
+
+    /* Note that this aliases the result with the modulus. */
+    if (!test_ptr_null("bntest.c", 3230, "BN_mod_inverse(b, a, b, ctx)", BN_mod_inverse(b, a, b, ctx)))
+        goto err;
+
+    res = 1;
+
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(r);
+    CRYPTO_free(str, "bntest.c", 3239);
+    return res;
+}
+
+private int test_mod_exp_alias(int idx)
+{
+    int res = 0;
+    char *str = nullptr;
+    BIGNUM *a = nullptr;
+    BIGNUM *b = nullptr;
+    BIGNUM *c = nullptr;
+    BIGNUM *r = nullptr;
+
+    if (!test_true("bntest.c", 3252, "BN_dec2bn(&a, \"15\")", (BN_dec2bn(&a, "15")) != 0))
+        goto err;
+    if (!test_true("bntest.c", 3254, "BN_dec2bn(&b, \"10\")", (BN_dec2bn(&b, "10")) != 0))
+        goto err;
+    if (!test_true("bntest.c", 3256, "BN_dec2bn(&c, \"39\")", (BN_dec2bn(&c, "39")) != 0))
+        goto err;
+    if (!test_ptr("bntest.c", 3258, "r = BN_new()", r = BN_new()))
+        goto err;
+
+    if (!test_int_eq("bntest.c", 3261, "(idx == 0 ? BN_mod_exp_simple : BN_mod_exp_recp)(r, a, b, c, ctx)", "1", (idx == 0 ? BN_mod_exp_simple : BN_mod_exp_recp)(r, a, b, c, ctx), 1)
+
+)
+        goto err;
+    if (!test_ptr_ne("bntest.c", 3265, "str = BN_bn2dec(r)", "NULL", str = BN_bn2dec(r), nullptr))
+        goto err;
+    if (!test_str_eq("bntest.c", 3267, "str", "\"36\"", str, "36"))
+        goto err;
+
+    CRYPTO_free(str, "bntest.c", 3270);
+    str = nullptr;
+
+    BN_copy(r, b);
+
+    /* Aliasing with exponent must work. */
+    if (!test_int_eq("bntest.c", 3276, "(idx == 0 ? BN_mod_exp_simple : BN_mod_exp_recp)(r, a, r, c, ctx)", "1", (idx == 0 ? BN_mod_exp_simple : BN_mod_exp_recp)(r, a, r, c, ctx), 1)
+
+)
+        goto err;
+    if (!test_ptr_ne("bntest.c", 3280, "str = BN_bn2dec(r)", "NULL", str = BN_bn2dec(r), nullptr))
+        goto err;
+    if (!test_str_eq("bntest.c", 3282, "str", "\"36\"", str, "36"))
+        goto err;
+
+    CRYPTO_free(str, "bntest.c", 3285);
+    str = nullptr;
+
+    /* Aliasing with modulus should return failure for the simple call. */
+    if (idx == 0) {
+        if (!test_int_eq("bntest.c", 3290, "BN_mod_exp_simple(c, a, b, c, ctx)", "0", BN_mod_exp_simple(c, a, b, c, ctx), 0))
+            goto err;
+    } else {
+        if (!test_int_eq("bntest.c", 3293, "BN_mod_exp_recp(c, a, b, c, ctx)", "1", BN_mod_exp_recp(c, a, b, c, ctx), 1))
+            goto err;
+        if (!test_ptr_ne("bntest.c", 3295, "str = BN_bn2dec(c)", "NULL", str = BN_bn2dec(c), nullptr))
+            goto err;
+        if (!test_str_eq("bntest.c", 3297, "str", "\"36\"", str, "36"))
+            goto err;
+    }
+
+    res = 1;
+
+err:
+    BN_free(a);
+    BN_free(b);
+    BN_free(c);
+    BN_free(r);
+    CRYPTO_free(str, "bntest.c", 3308);
+    return res;
+}
+
+private int file_test_run(STANZA *s)
+{
+    static const FILETEST filetests[] = {
+        { "Sum", file_sum },
+        { "LShift1", file_lshift1 },
+        { "LShift", file_lshift },
+        { "RShift", file_rshift },
+        { "Square", file_square },
+        { "Product", file_product },
+        { "Quotient", file_quotient },
+        { "ModMul", file_modmul },
+        { "ModSqr", file_modsqr },
+        { "ModExp", file_modexp },
+        { "Exp", file_exp },
+        { "ModSqrt", file_modsqrt },
+        { "GCD", file_gcd },
+    };
+    int numtests = (sizeof(filetests) / sizeof((filetests)[0]));
+    const FILETEST *tp = filetests;
+
+    for (; --numtests >= 0; tp++) {
+        if (findattr(s, tp->name) != nullptr) {
+            if (!tp->func(s)) {
+                test_info("bntest.c", 3335, "%s:%d: Failed %s test", s->test_file, s->start, tp->name);
+                return 0;
+            }
+            return 1;
+        }
+    }
+    test_info("bntest.c", 3342, "%s:%d: Unknown test", s->test_file, s->start);
+    return 0;
+}
+
+private int run_file_tests(int i)
+{
+    STANZA *s = nullptr;
+    char *testfile = test_get_argument(i);
+    int c;
+
+    if (!test_ptr("bntest.c", 3352, "s = OPENSSL_zalloc(sizeof(*s))", s = (STANZA*)CRYPTO_zalloc(sizeof(*s), "bntest.c", 3352)))
+        return 0;
+    if (!test_start_file(s, testfile)) {
+        CRYPTO_free(s, "bntest.c", 3355);
+        return 0;
+    }
+
+    /* Read test file. */
+    while (!(int)BIO_ctrl(s->fp, 2, 0, nullptr) && test_readstanza(s)) {
+        if (s->numpairs == 0)
+            continue;
+        if (!file_test_run(s))
+            s->errors++;
+        s->numtests++;
+        test_clearstanza(s);
+    }
+    test_end_file(s);
+    c = s->errors;
+    CRYPTO_free(s, "bntest.c", 3370);
+
+    return c == 0;
+}
+
+private typedef enum OPTION_choice {
+    OPT_ERR = -1,
+    OPT_EOF = 0,
+    OPT_STOCHASTIC_TESTS,
+    OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED
+} OPTION_CHOICEOfbntest;
+
+const OPTIONS *bntest_test_get_options(void)
+{
+    static const OPTIONS test_options[] = {
+        { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "[file...]\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" },
+        { "stochastic", OPT_STOCHASTIC_TESTS, '-', "Run stochastic tests" },
+        { OPT_HELP_STR, 1, '-',
+            "file\tFile to run tests on. Normal tests are not run\n" },
+        { nullptr }
+    };
+    return test_options;
+}
+
+int bntest_setup_tests(void)
+{
+    OPTION_CHOICEOfbntest o;
+    int n, stochastic = 0;
+
+    while ((o = (OPTION_CHOICEOfbntest)opt_next()) != OPT_EOF) {
+        switch (o) {
+        case OPT_STOCHASTIC_TESTS:
+            stochastic = 1;
+        case OPT_TEST_HELP:                case OPT_TEST_LIST:           case OPT_TEST_SINGLE:         case OPT_TEST_ITERATION:      case OPT_TEST_INDENT:         case OPT_TEST_SEED:
+        default:
+            fallthrough;
+        case OPT_ERR:
+            return 0;
+        }
+    }
+    n = test_get_argument_count();
+
+    if (!test_ptr("bntest.c", 3413, "ctx = BN_CTX_new()", ctx = BN_CTX_new()))
+        return 0;
+
+    if (n == 0) {
+        add_test("test_sub", test_sub);
+        add_test("test_div_recip", test_div_recip);
+        add_all_tests("test_signed_mod_replace_ab", test_signed_mod_replace_ab, (sizeof(signed_mod_tests) / sizeof((signed_mod_tests)[0])), 1);
+        add_all_tests("test_signed_mod_replace_ba", test_signed_mod_replace_ba, (sizeof(signed_mod_tests) / sizeof((signed_mod_tests)[0])), 1);
+        add_test("test_mod", test_mod);
+        add_test("test_mod_inverse", test_mod_inverse);
+        add_all_tests("test_mod_exp_alias", test_mod_exp_alias, 2, 1);
+        add_test("test_modexp_mont5", test_modexp_mont5);
+        add_test("test_kronecker", test_kronecker);
+        add_test("test_rand", test_rand);
+        add_test("test_bn2padded", test_bn2padded);
+        add_test("test_dec2bn", test_dec2bn);
+        add_test("test_hex2bn", test_hex2bn);
+        add_test("test_asc2bn", test_asc2bn);
+        add_test("test_bin2zero", test_bin2zero);
+        add_test("test_bin2bn_lengths", test_bin2bn_lengths);
+        add_all_tests("test_mpi", test_mpi, (int)(sizeof(kMPITests) / sizeof((kMPITests)[0])), 1);
+        add_all_tests("test_bn2signed", test_bn2signed, (int)(sizeof(kSignedTests_BE) / sizeof((kSignedTests_BE)[0])), 1);
+        add_test("test_negzero", test_negzero);
+        add_test("test_badmod", test_badmod);
+        add_test("test_expmodzero", test_expmodzero);
+        add_test("test_expmodone", test_expmodone);
+        add_all_tests("test_smallprime", test_smallprime, 16, 1);
+        add_all_tests("test_smallsafeprime", test_smallsafeprime, 16, 1);
+        add_test("test_swap", test_swap);
+        add_test("test_ctx_consttime_flag", test_ctx_consttime_flag);
+        add_test("test_gf2m_add", test_gf2m_add);
+        add_test("test_gf2m_mod", test_gf2m_mod);
+        add_test("test_gf2m_mul", test_gf2m_mul);
+        add_test("test_gf2m_sqr", test_gf2m_sqr);
+        add_test("test_gf2m_modinv", test_gf2m_modinv);
+        add_test("test_gf2m_moddiv", test_gf2m_moddiv);
+        add_test("test_gf2m_modexp", test_gf2m_modexp);
+        add_test("test_gf2m_modsqrt", test_gf2m_modsqrt);
+        add_test("test_gf2m_modsolvequad", test_gf2m_modsolvequad);
+        add_all_tests("test_is_prime", test_is_prime, (int)(sizeof(primes) / sizeof((primes)[0])), 1);
+        add_all_tests("test_not_prime", test_not_prime, (int)(sizeof(not_primes) / sizeof((not_primes)[0])), 1);
+        add_test("test_gcd_prime", test_gcd_prime);
+        add_test("test_coprime", test_coprime);
+        add_all_tests("test_mod_exp", test_mod_exp, (int)(sizeof(ModExpTests) / sizeof((ModExpTests)[0])), 1);
+        add_all_tests("test_mod_exp_consttime", test_mod_exp_consttime, (int)(sizeof(ModExpTests) / sizeof((ModExpTests)[0])), 1);
+        add_test("test_mod_exp2_mont", test_mod_exp2_mont);
+        if (stochastic)
+            add_test("test_rand_range", test_rand_range);
+    } else {
+        add_all_tests("run_file_tests", run_file_tests, n, 1);
+    }
+    return 1;
+}
+
+void bntest_cleanup_tests(void) { BN_CTX_free(ctx); }

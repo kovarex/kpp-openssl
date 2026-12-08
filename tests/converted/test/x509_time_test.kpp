@@ -1,0 +1,723 @@
+/*
+ * Copyright 2017-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Tests for X509 time functions */
+
+private typedef struct {
+    const char *data;
+    int type;
+    time_t cmp_time;
+    /* -1 if asn1_time <= cmp_time, 1 if asn1_time > cmp_time, 0 if error. */
+    int expected;
+} TESTDATA;
+
+private typedef struct {
+    const char *data;
+    /* 0 for check-only mode, 1 for set-string mode */
+    int set_string;
+    /* 0 for error, 1 if succeed */
+    int expected;
+    /*
+     * The following 2 fields are ignored if set_string field is set to '0'
+     * (in check only mode).
+     *
+     * But they can still be ignored explicitly in set-string mode by:
+     * setting -1 to expected_type and setting NULL to expected_string.
+     *
+     * It's useful in a case of set-string mode but the expected result
+     * is a 'parsing error'.
+     */
+    int expected_type;
+    const char *expected_string;
+} TESTDATA_FORMAT;
+
+/*
+ * Actually, the "loose" mode has been tested in
+ * those time-compare-cases, so we may not test it again.
+ */
+private TESTDATA_FORMAT x509_format_tests[] = {
+    /* GeneralizedTime */
+    {
+        /* good format, check only */
+        "20170217180105Z",
+        0,
+        1,
+        -1,
+        nullptr,
+    },
+    {
+        /* not leap year, check only */
+        "20170229180105Z",
+        0,
+        0,
+        -1,
+        nullptr,
+    },
+    {
+        /* leap year, check only */
+        "20160229180105Z",
+        0,
+        1,
+        -1,
+        nullptr,
+    },
+    {
+        /* SS is missing, check only */
+        "201702171801Z",
+        0,
+        0,
+        -1,
+        nullptr,
+    },
+    {
+        /* fractional seconds, check only */
+        "20170217180105.001Z",
+        0,
+        0,
+        -1,
+        nullptr,
+    },
+    {
+        /* timezone, check only */
+        "20170217180105+0800",
+        0,
+        0,
+        -1,
+        nullptr,
+    },
+    {
+        /* SS is missing, set string */
+        "201702171801Z",
+        1,
+        0,
+        -1,
+        nullptr,
+    },
+    {
+        /* fractional seconds, set string */
+        "20170217180105.001Z",
+        1,
+        0,
+        -1,
+        nullptr,
+    },
+    {
+        /* timezone, set string */
+        "20170217180105+0800",
+        1,
+        0,
+        -1,
+        nullptr,
+    },
+    {
+        /* good format, check returned 'turned' string */
+        "20170217180154Z",
+        1,
+        1,
+        23,
+        "170217180154Z",
+    },
+    {
+        /* good format, check returned string */
+        "20510217180154Z",
+        1,
+        1,
+        24,
+        "20510217180154Z",
+    },
+    {
+        /* good format but out of UTC range, check returned string */
+        "19230419180154Z",
+        1,
+        1,
+        24,
+        "19230419180154Z",
+    },
+    /* UTC */
+    {
+        /* SS is missing, check only */
+        "1702171801Z",
+        0,
+        0,
+        -1,
+        nullptr,
+    },
+    {
+        /* not leap year, check only */
+        "050229180101Z",
+        0,
+        0,
+        -1,
+        nullptr,
+    },
+    {
+        /* leap year, check only */
+        "040229180101Z",
+        0,
+        1,
+        -1,
+        nullptr,
+    },
+    {
+        /* timezone, check only */
+        "170217180154+0800",
+        0,
+        0,
+        -1,
+        nullptr,
+    },
+    {
+        /* SS is missing, set string */
+        "1702171801Z",
+        1,
+        0,
+        -1,
+        nullptr,
+    },
+    {
+        /* timezone, set string */
+        "170217180154+0800",
+        1,
+        0,
+        -1,
+        nullptr,
+    },
+    {
+        /* 2017, good format, check returned string */
+        "170217180154Z",
+        1,
+        1,
+        23,
+        "170217180154Z",
+    },
+    {
+        /* 1998, good format, check returned string */
+        "981223180154Z",
+        1,
+        1,
+        23,
+        "981223180154Z",
+    },
+};
+
+private TESTDATA x509_cmp_tests[] = {
+    {
+        "20170217180154Z",
+        24,
+        /* The same in seconds since epoch. */
+        1487354514,
+        -1,
+    },
+    {
+        "20170217180154Z",
+        24,
+        /* One second more. */
+        1487354515,
+        -1,
+    },
+    {
+        "20170217180154Z",
+        24,
+        /* One second less. */
+        1487354513,
+        1,
+    },
+    /* Same as UTC time. */
+    {
+        "170217180154Z",
+        23,
+        /* The same in seconds since epoch. */
+        1487354514,
+        -1,
+    },
+    {
+        "170217180154Z",
+        23,
+        /* One second more. */
+        1487354515,
+        -1,
+    },
+    {
+        "170217180154Z",
+        23,
+        /* One second less. */
+        1487354513,
+        1,
+    },
+    /* UTCTime from the 20th century. */
+    {
+        "990217180154Z",
+        23,
+        /* The same in seconds since epoch. */
+        919274514,
+        -1,
+    },
+    {
+        "990217180154Z",
+        23,
+        /* One second more. */
+        919274515,
+        -1,
+    },
+    {
+        "990217180154Z",
+        23,
+        /* One second less. */
+        919274513,
+        1,
+    },
+    /* Various invalid formats. */
+    {
+        /* No trailing Z. */
+        "20170217180154",
+        24,
+        0,
+        0,
+    },
+    {
+        /* No trailing Z, UTCTime. */
+        "170217180154",
+        23,
+        0,
+        0,
+    },
+    {
+        /* No seconds. */
+        "201702171801Z",
+        24,
+        0,
+        0,
+    },
+    {
+        /* No seconds, UTCTime. */
+        "1702171801Z",
+        23,
+        0,
+        0,
+    },
+    {
+        /* Fractional seconds. */
+        "20170217180154.001Z",
+        24,
+        0,
+        0,
+    },
+    {
+        /* Fractional seconds, UTCTime. */
+        "170217180154.001Z",
+        23,
+        0,
+        0,
+    },
+    {
+        /* Timezone offset. */
+        "20170217180154+0100",
+        24,
+        0,
+        0,
+    },
+    {
+        /* Timezone offset, UTCTime. */
+        "170217180154+0100",
+        23,
+        0,
+        0,
+    },
+    {
+        /* Extra digits. */
+        "2017021718015400Z",
+        24,
+        0,
+        0,
+    },
+    {
+        /* Extra digits, UTCTime. */
+        "17021718015400Z",
+        23,
+        0,
+        0,
+    },
+    {
+        /* Non-digits. */
+        "2017021718015aZ",
+        24,
+        0,
+        0,
+    },
+    {
+        /* Non-digits, UTCTime. */
+        "17021718015aZ",
+        23,
+        0,
+        0,
+    },
+    {
+        /* Trailing garbage. */
+        "20170217180154Zlongtrailinggarbage",
+        24,
+        0,
+        0,
+    },
+    {
+        /* Trailing garbage, UTCTime. */
+        "170217180154Zlongtrailinggarbage",
+        23,
+        0,
+        0,
+    },
+    {
+        /* Swapped type. */
+        "20170217180154Z",
+        23,
+        0,
+        0,
+    },
+    {
+        /* Swapped type. */
+        "170217180154Z",
+        24,
+        0,
+        0,
+    },
+    {
+        /* Bad type. */
+        "20170217180154Z",
+        4,
+        0,
+        0,
+    },
+};
+
+private int test_x509_cmp_time(int idx)
+{
+    ASN1_TIME t;
+    int result;
+
+    memset(&t, 0, sizeof(t));
+    t.type = x509_cmp_tests[idx].type;
+    t.data = (unsigned char *)(x509_cmp_tests[idx].data);
+    t.length = strlen(x509_cmp_tests[idx].data);
+    t.flags = 0;
+
+    result = X509_cmp_time(&t, &x509_cmp_tests[idx].cmp_time);
+    if (!test_int_eq("x509_time_test.c", 417, "result", "x509_cmp_tests[idx].expected", result, x509_cmp_tests[idx].expected)) {
+        test_info("x509_time_test.c", 418, "test_x509_cmp_time(%d) failed: expected %d, got %d\n", idx, x509_cmp_tests[idx].expected, result);
+        return 0;
+    }
+    return 1;
+}
+
+private int test_x509_cmp_time_current(void)
+{
+    time_t now = time(nullptr);
+    /* Pick a day earlier and later, relative to any system clock. */
+    ASN1_TIME *asn1_before = nullptr, *asn1_after = nullptr;
+    int cmp_result, failed = 0;
+
+    asn1_before = ASN1_TIME_adj(nullptr, now, -1, 0);
+    asn1_after = ASN1_TIME_adj(nullptr, now, 1, 0);
+
+    cmp_result = X509_cmp_time(asn1_before, nullptr);
+    if (!test_int_eq("x509_time_test.c", 436, "cmp_result", "-1", cmp_result, -1))
+        failed = 1;
+
+    cmp_result = X509_cmp_time(asn1_after, nullptr);
+    if (!test_int_eq("x509_time_test.c", 440, "cmp_result", "1", cmp_result, 1))
+        failed = 1;
+
+    ASN1_TIME_free(asn1_before);
+    ASN1_TIME_free(asn1_after);
+
+    return failed == 0;
+}
+
+private int test_X509_cmp_timeframe_vpm(const X509_VERIFY_PARAM *vpm,
+    ASN1_TIME *asn1_before,
+    ASN1_TIME *asn1_mid,
+    ASN1_TIME *asn1_after)
+{
+    int always_0 = vpm != nullptr
+        && (X509_VERIFY_PARAM_get_flags(vpm) & 0x2) == 0
+        && (X509_VERIFY_PARAM_get_flags(vpm) & 0x200000) != 0;
+
+    return asn1_before != nullptr && asn1_mid != nullptr && asn1_after != nullptr
+        && test_int_eq("x509_time_test.c", 459, "X509_cmp_timeframe(vpm, asn1_before, asn1_after)", "0", X509_cmp_timeframe(vpm, asn1_before, asn1_after), 0)
+        && test_int_eq("x509_time_test.c", 460, "X509_cmp_timeframe(vpm, asn1_before, NULL)", "0", X509_cmp_timeframe(vpm, asn1_before, nullptr), 0)
+        && test_int_eq("x509_time_test.c", 461, "X509_cmp_timeframe(vpm, NULL, asn1_after)", "0", X509_cmp_timeframe(vpm, nullptr, asn1_after), 0)
+        && test_int_eq("x509_time_test.c", 462, "X509_cmp_timeframe(vpm, NULL, NULL)", "0", X509_cmp_timeframe(vpm, nullptr, nullptr), 0)
+        && test_int_eq("x509_time_test.c", 463, "X509_cmp_timeframe(vpm, asn1_after, asn1_after)", "always_0 ? 0 : -1", X509_cmp_timeframe(vpm, asn1_after, asn1_after), always_0 ? 0 : -1)
+
+        && test_int_eq("x509_time_test.c", 465, "X509_cmp_timeframe(vpm, asn1_before, asn1_before)", "always_0 ? 0 : 1", X509_cmp_timeframe(vpm, asn1_before, asn1_before), always_0 ? 0 : 1)
+
+        && test_int_eq("x509_time_test.c", 467, "X509_cmp_timeframe(vpm, asn1_after, asn1_before)", "always_0 ? 0 : 1", X509_cmp_timeframe(vpm, asn1_after, asn1_before), always_0 ? 0 : 1)
+;
+}
+
+private int test_X509_cmp_timeframe(void)
+{
+    time_t now = time(nullptr);
+    ASN1_TIME *asn1_mid = ASN1_TIME_adj(nullptr, now, 0, 0);
+    /* Pick a day earlier and later, relative to any system clock. */
+    ASN1_TIME *asn1_before = ASN1_TIME_adj(nullptr, now, -1, 0);
+    ASN1_TIME *asn1_after = ASN1_TIME_adj(nullptr, now, 1, 0);
+    X509_VERIFY_PARAM *vpm = X509_VERIFY_PARAM_new();
+    int res = 0;
+
+    if (vpm == nullptr)
+        goto finish;
+    res = test_X509_cmp_timeframe_vpm(nullptr, asn1_before, asn1_mid, asn1_after)
+        && test_X509_cmp_timeframe_vpm(vpm, asn1_before, asn1_mid, asn1_after);
+
+    X509_VERIFY_PARAM_set_time(vpm, now);
+    res = res
+        && test_X509_cmp_timeframe_vpm(vpm, asn1_before, asn1_mid, asn1_after)
+        && X509_VERIFY_PARAM_set_flags(vpm, 0x200000)
+        && test_X509_cmp_timeframe_vpm(vpm, asn1_before, asn1_mid, asn1_after);
+
+    X509_VERIFY_PARAM_free(vpm);
+finish:
+    ASN1_TIME_free(asn1_mid);
+    ASN1_TIME_free(asn1_before);
+    ASN1_TIME_free(asn1_after);
+
+    return res;
+}
+
+private int test_x509_time(int idx)
+{
+    ASN1_TIME *t = nullptr;
+    int result, rv = 0;
+
+    if (x509_format_tests[idx].set_string) {
+        /* set-string mode */
+        t = ASN1_TIME_new();
+        if (t == nullptr) {
+            test_info("x509_time_test.c", 510, "test_x509_time(%d) failed: internal error\n", idx);
+            return 0;
+        }
+    }
+
+    result = ASN1_TIME_set_string_X509(t, x509_format_tests[idx].data);
+    /* time string parsing result is always checked against what's expected */
+    if (!test_int_eq("x509_time_test.c", 517, "result", "x509_format_tests[idx].expected", result, x509_format_tests[idx].expected)) {
+        test_info("x509_time_test.c", 518, "test_x509_time(%d) failed: expected %d, got %d\n", idx, x509_format_tests[idx].expected, result);
+        goto out;
+    }
+
+    /* if t is not NULL but expected_type is ignored(-1), it is an 'OK' case */
+    if (t != nullptr && x509_format_tests[idx].expected_type != -1) {
+        if (!test_int_eq("x509_time_test.c", 525, "t->type", "x509_format_tests[idx].expected_type", t->type, x509_format_tests[idx].expected_type)) {
+            test_info("x509_time_test.c", 526, "test_x509_time(%d) failed: expected_type %d, got %d\n", idx, x509_format_tests[idx].expected_type, t->type);
+            goto out;
+        }
+    }
+
+    /* if t is not NULL but expected_string is NULL, it is an 'OK' case too */
+    if (t != nullptr && x509_format_tests[idx].expected_string) {
+        if (!test_mem_eq("x509_time_test.c", 534, "(const char *)t->data", "x509_format_tests[idx].expected_string", (const char *)t->data, t->length, x509_format_tests[idx].expected_string, strlen(x509_format_tests[idx].expected_string))
+
+) {
+            test_info("x509_time_test.c", 537, "test_x509_time(%d) failed: expected_string %s, got %.*s\n", idx, x509_format_tests[idx].expected_string, t->length, t->data);
+            goto out;
+        }
+    }
+
+    rv = 1;
+out:
+    if (t != nullptr)
+        ASN1_TIME_free(t);
+    return rv;
+}
+
+private const struct {
+    int y, m, d;
+    int yd, wd;
+} day_of_week_tests[] = {
+    /*YYYY  MM  DD  DoY  DoW */
+    { 1900, 1, 1, 0, 1 },
+    { 1900, 2, 28, 58, 3 },
+    { 1900, 3, 1, 59, 4 },
+    { 1900, 12, 31, 364, 1 },
+    { 1901, 1, 1, 0, 2 },
+    { 1970, 1, 1, 0, 4 },
+    { 1999, 1, 10, 9, 0 },
+    { 1999, 12, 31, 364, 5 },
+    { 2000, 1, 1, 0, 6 },
+    { 2000, 2, 28, 58, 1 },
+    { 2000, 2, 29, 59, 2 },
+    { 2000, 3, 1, 60, 3 },
+    { 2000, 12, 31, 365, 0 },
+    { 2001, 1, 1, 0, 1 },
+    { 2008, 1, 1, 0, 2 },
+    { 2008, 2, 28, 58, 4 },
+    { 2008, 2, 29, 59, 5 },
+    { 2008, 3, 1, 60, 6 },
+    { 2008, 12, 31, 365, 3 },
+    { 2009, 1, 1, 0, 4 },
+    { 2011, 1, 1, 0, 6 },
+    { 2011, 2, 28, 58, 1 },
+    { 2011, 3, 1, 59, 2 },
+    { 2011, 12, 31, 364, 6 },
+    { 2012, 1, 1, 0, 0 },
+    { 2019, 1, 2, 1, 3 },
+    { 2019, 2, 2, 32, 6 },
+    { 2019, 3, 2, 60, 6 },
+    { 2019, 4, 2, 91, 2 },
+    { 2019, 5, 2, 121, 4 },
+    { 2019, 6, 2, 152, 0 },
+    { 2019, 7, 2, 182, 2 },
+    { 2019, 8, 2, 213, 5 },
+    { 2019, 9, 2, 244, 1 },
+    { 2019, 10, 2, 274, 3 },
+    { 2019, 11, 2, 305, 6 },
+    { 2019, 12, 2, 335, 1 },
+    { 2020, 1, 2, 1, 4 },
+    { 2020, 2, 2, 32, 0 },
+    { 2020, 3, 2, 61, 1 },
+    { 2020, 4, 2, 92, 4 },
+    { 2020, 5, 2, 122, 6 },
+    { 2020, 6, 2, 153, 2 },
+    { 2020, 7, 2, 183, 4 },
+    { 2020, 8, 2, 214, 0 },
+    { 2020, 9, 2, 245, 3 },
+    { 2020, 10, 2, 275, 5 },
+    { 2020, 11, 2, 306, 1 },
+    { 2020, 12, 2, 336, 3 }
+};
+
+private int test_days(int n)
+{
+    char d[16];
+    ASN1_TIME *a = nullptr;
+    struct tm t;
+    int r;
+
+    BIO_snprintf(d, sizeof(d), "%04d%02d%02d050505Z",
+        day_of_week_tests[n].y, day_of_week_tests[n].m,
+        day_of_week_tests[n].d);
+
+    if (!test_ptr("x509_time_test.c", 618, "a = ASN1_TIME_new()", a = ASN1_TIME_new()))
+        return 0;
+
+    r = test_true("x509_time_test.c", 621, "ASN1_TIME_set_string(a, d)", (ASN1_TIME_set_string(a, d)) != 0)
+        && test_true("x509_time_test.c", 622, "ASN1_TIME_to_tm(a, &t)", (ASN1_TIME_to_tm(a, &t)) != 0)
+        && test_int_eq("x509_time_test.c", 623, "t.tm_yday", "day_of_week_tests[n].yd", t.tm_yday, day_of_week_tests[n].yd)
+        && test_int_eq("x509_time_test.c", 624, "t.tm_wday", "day_of_week_tests[n].wd", t.tm_wday, day_of_week_tests[n].wd);
+
+    ASN1_TIME_free(a);
+    return r;
+}
+
+private const struct {
+    ASN1_TIME asn1;
+    const char *readable;
+} x509_print_tests_rfc_822[] = {
+    /* Generalized Time */
+    { { sizeof("20170731222050Z") - 1, 24, (unsigned char *)"20170731222050Z", 0 }, "Jul 31 22:20:50 2017 GMT" },
+    /* Generalized Time, no seconds */
+    { { sizeof("201707312220Z") - 1, 24, (unsigned char *)"201707312220Z", 0 }, "Bad time value" },
+    /* Generalized Time, fractional seconds (3 digits) */
+    { { sizeof("20170731222050.123Z") - 1, 24, (unsigned char *)"20170731222050.123Z", 0 }, "Jul 31 22:20:50.123 2017 GMT" },
+    /* Generalized Time, fractional seconds (1 digit) */
+    { { sizeof("20170731222050.1Z") - 1, 24, (unsigned char *)"20170731222050.1Z", 0 }, "Jul 31 22:20:50.1 2017 GMT" },
+    /* Generalized Time, fractional seconds (0 digit) */
+    { { sizeof("20170731222050.Z") - 1, 24, (unsigned char *)"20170731222050.Z", 0 }, "Bad time value" },
+    /* UTC Time */
+    { { sizeof("170731222050Z") - 1, 23, (unsigned char *)"170731222050Z", 0 }, "Jul 31 22:20:50 2017 GMT" },
+    /* UTC Time, no seconds */
+    { { sizeof("1707312220Z") - 1, 23, (unsigned char *)"1707312220Z", 0 }, "Bad time value" },
+};
+
+private const struct {
+    ASN1_TIME asn1;
+    const char *readable;
+} x509_print_tests_iso_8601[] = {
+    /* Generalized Time */
+    { { sizeof("20170731222050Z") - 1, 24, (unsigned char *)"20170731222050Z", 0 }, "2017-07-31 22:20:50Z" },
+    /* Generalized Time, no seconds */
+    { { sizeof("201707312220Z") - 1, 24, (unsigned char *)"201707312220Z", 0 }, "Bad time value" },
+    /* Generalized Time, fractional seconds (3 digits) */
+    { { sizeof("20170731222050.123Z") - 1, 24, (unsigned char *)"20170731222050.123Z", 0 }, "2017-07-31 22:20:50.123Z" },
+    /* Generalized Time, fractional seconds (1 digit) */
+    { { sizeof("20170731222050.1Z") - 1, 24, (unsigned char *)"20170731222050.1Z", 0 }, "2017-07-31 22:20:50.1Z" },
+    /* Generalized Time, fractional seconds (0 digit) */
+    { { sizeof("20170731222050.Z") - 1, 24, (unsigned char *)"20170731222050.Z", 0 }, "Bad time value" },
+    /* UTC Time */
+    { { sizeof("170731222050Z") - 1, 23, (unsigned char *)"170731222050Z", 0 }, "2017-07-31 22:20:50Z" },
+    /* UTC Time, no seconds */
+    { { sizeof("1707312220Z") - 1, 23, (unsigned char *)"1707312220Z", 0 }, "Bad time value" },
+};
+
+private int test_x509_time_print_rfc_822(int idx)
+{
+    BIO *m;
+    int ret = 0, rv;
+    char *pp;
+    const char *readable;
+
+    if (!test_ptr("x509_time_test.c", 694, "m = BIO_new(BIO_s_mem())", m = BIO_new(BIO_s_mem())))
+        goto err;
+
+    rv = ASN1_TIME_print_ex(m, &x509_print_tests_rfc_822[idx].asn1, 0x00UL);
+    readable = x509_print_tests_rfc_822[idx].readable;
+
+    if (rv == 0 && !test_str_eq("x509_time_test.c", 700, "readable", "\"Bad time value\"", readable, "Bad time value")) {
+        /* only if the test case intends to fail... */
+        goto err;
+    }
+    if (!test_int_ne("x509_time_test.c", 704, "rv = BIO_get_mem_data(m, &pp)", "0", rv = BIO_ctrl(m, 3, 0, (char *)(&pp)), 0)
+        || !test_int_eq("x509_time_test.c", 705, "rv", "(int)strlen(readable)", rv, (int)strlen(readable))
+        || !test_strn_eq("x509_time_test.c", 706, "pp", "readable", pp, rv, readable, rv))
+        goto err;
+
+    ret = 1;
+err:
+    BIO_free(m);
+    return ret;
+}
+
+private int test_x509_time_print_iso_8601(int idx)
+{
+    BIO *m;
+    int ret = 0, rv;
+    char *pp;
+    const char *readable;
+
+    if (!test_ptr("x509_time_test.c", 722, "m = BIO_new(BIO_s_mem())", m = BIO_new(BIO_s_mem())))
+        goto err;
+
+    rv = ASN1_TIME_print_ex(m, &x509_print_tests_iso_8601[idx].asn1, 0x01UL);
+    readable = x509_print_tests_iso_8601[idx].readable;
+
+    if (rv == 0 && !test_str_eq("x509_time_test.c", 728, "readable", "\"Bad time value\"", readable, "Bad time value")) {
+        /* only if the test case intends to fail... */
+        goto err;
+    }
+    if (!test_int_ne("x509_time_test.c", 732, "rv = BIO_get_mem_data(m, &pp)", "0", rv = BIO_ctrl(m, 3, 0, (char *)(&pp)), 0)
+        || !test_int_eq("x509_time_test.c", 733, "rv", "(int)strlen(readable)", rv, (int)strlen(readable))
+        || !test_strn_eq("x509_time_test.c", 734, "pp", "readable", pp, rv, readable, rv))
+        goto err;
+
+    ret = 1;
+err:
+    BIO_free(m);
+    return ret;
+}
+
+int x509_time_test_setup_tests(void)
+{
+    add_test("test_x509_cmp_time_current", test_x509_cmp_time_current);
+    add_test("test_X509_cmp_timeframe", test_X509_cmp_timeframe);
+    add_all_tests("test_x509_cmp_time", test_x509_cmp_time, (sizeof(x509_cmp_tests) / sizeof((x509_cmp_tests)[0])), 1);
+    add_all_tests("test_x509_time", test_x509_time, (sizeof(x509_format_tests) / sizeof((x509_format_tests)[0])), 1);
+    add_all_tests("test_days", test_days, (sizeof(day_of_week_tests) / sizeof((day_of_week_tests)[0])), 1);
+    add_all_tests("test_x509_time_print_rfc_822", test_x509_time_print_rfc_822, (sizeof(x509_print_tests_rfc_822) / sizeof((x509_print_tests_rfc_822)[0])), 1);
+    add_all_tests("test_x509_time_print_iso_8601", test_x509_time_print_iso_8601, (sizeof(x509_print_tests_iso_8601) / sizeof((x509_print_tests_iso_8601)[0])), 1);
+    return 1;
+}

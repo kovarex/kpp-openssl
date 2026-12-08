@@ -1,0 +1,137 @@
+/*
+ * Copyright 2021-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const OSSL_ALGORITHM *obj_query([[maybe_unused]] void *provctx, [[maybe_unused]] int operation_id,
+    int *no_cache)
+{
+    *no_cache = 0;
+    return nullptr;
+}
+
+private const OSSL_DISPATCH obj_dispatch_table[] = {
+    { 1027, (void (*)(void))obj_query },
+    { 0, nullptr }
+};
+
+private OSSL_FUNC_core_obj_add_sigid_fn *c_obj_add_sigid = nullptr;
+private OSSL_FUNC_core_obj_create_fn *c_obj_create = nullptr;
+
+/* test signature ids requiring digest */
+
+/* test signature ids requiring no digest */
+
+private int obj_provider_init(const OSSL_CORE_HANDLE *handle,
+    const OSSL_DISPATCH *in,
+    const OSSL_DISPATCH **out,
+    void **provctx)
+{
+    *provctx = (void *)handle;
+    *out = obj_dispatch_table;
+
+    for (; in->function_id != 0; in++) {
+        switch (in->function_id) {
+        case 11:
+            c_obj_add_sigid = OSSL_FUNC_core_obj_add_sigid(in);
+        case 12:
+            c_obj_create = OSSL_FUNC_core_obj_create(in);
+        default:
+            /* Just ignore anything we don't understand */
+        }
+    }
+
+    if (!c_obj_create(handle, "1.3.6.1.4.1.16604.998877.2", "my-digest", "my-digest-long")
+        || !c_obj_create(handle, "1.3.6.1.4.1.16604.998877.1", "my-sig", "my-sig-long")
+        || !c_obj_create(handle, "1.3.6.1.4.1.16604.998877.3", "my-sigalg", "my-sigalg-long"))
+        return 0;
+
+    if (!c_obj_create(handle, "1.3.6.1.4.1.16604.998877.4", "my-nodig-sig", "my-nodig-sig-long")
+        || !c_obj_create(handle, "1.3.6.1.4.1.16604.998877.5", "my-nodig-sigalg", "my-nodig-sigalg-long"))
+        return 0;
+
+    if (!c_obj_add_sigid(handle, "1.3.6.1.4.1.16604.998877.3", "my-digest", "my-sig-long"))
+        return 0;
+
+    /* additional tests checking empty digest algs are accepted, too */
+    if (!c_obj_add_sigid(handle, "1.3.6.1.4.1.16604.998877.5", "", "my-nodig-sig-long"))
+        return 0;
+    /* checking wrong digest alg name is rejected: */
+    if (c_obj_add_sigid(handle, "1.3.6.1.4.1.16604.998877.5", "NonsenseAlg", "my-nodig-sig-long"))
+        return 0;
+
+    return 1;
+}
+
+private int obj_create_test(void)
+{
+    OSSL_LIB_CTX *libctx = OSSL_LIB_CTX_new();
+    OSSL_PROVIDER *objprov = nullptr;
+    int sigalgnid, digestnid, signid, foundsid;
+    int testresult = 0;
+
+    if (!test_ptr("upcallstest.c", 100, "libctx", libctx))
+        goto err;
+
+    if (!test_true("upcallstest.c", 103, "OSSL_PROVIDER_add_builtin(libctx, \"obj-prov\", obj_provider_init)", (OSSL_PROVIDER_add_builtin(libctx, "obj-prov", obj_provider_init)) != 0)
+
+        || !test_ptr("upcallstest.c", 105, "objprov = OSSL_PROVIDER_load(libctx, \"obj-prov\")", objprov = OSSL_PROVIDER_load(libctx, "obj-prov")))
+        goto err;
+
+    /* Check that the provider created the OIDs/NIDs we expected */
+    sigalgnid = OBJ_txt2nid("1.3.6.1.4.1.16604.998877.3");
+    if (!test_int_ne("upcallstest.c", 110, "sigalgnid", "NID_undef", sigalgnid, 0)
+        || !test_true("upcallstest.c", 111, "OBJ_find_sigid_algs(sigalgnid, &digestnid, &signid)", (OBJ_find_sigid_algs(sigalgnid, &digestnid, &signid)) != 0)
+        || !test_int_ne("upcallstest.c", 112, "digestnid", "NID_undef", digestnid, 0)
+        || !test_int_ne("upcallstest.c", 113, "signid", "NID_undef", signid, 0)
+        || !test_int_eq("upcallstest.c", 114, "digestnid", "OBJ_sn2nid(DIGEST_SN)", digestnid, OBJ_sn2nid("my-digest"))
+        || !test_int_eq("upcallstest.c", 115, "signid", "OBJ_ln2nid(SIG_LN)", signid, OBJ_ln2nid("my-sig-long")))
+        goto err;
+
+    /* Check empty digest alg storage capability */
+    sigalgnid = OBJ_txt2nid("1.3.6.1.4.1.16604.998877.5");
+    if (!test_int_ne("upcallstest.c", 120, "sigalgnid", "NID_undef", sigalgnid, 0)
+        || !test_true("upcallstest.c", 121, "OBJ_find_sigid_algs(sigalgnid, &digestnid, &signid)", (OBJ_find_sigid_algs(sigalgnid, &digestnid, &signid)) != 0)
+        || !test_int_eq("upcallstest.c", 122, "digestnid", "NID_undef", digestnid, 0)
+        || !test_int_ne("upcallstest.c", 123, "signid", "NID_undef", signid, 0))
+        goto err;
+
+    /* Testing OBJ_find_sigid_by_algs */
+    /* First check exact sig/digest recall: */
+    sigalgnid = OBJ_sn2nid("my-sigalg");
+    digestnid = OBJ_sn2nid("my-digest");
+    signid = OBJ_ln2nid("my-sig-long");
+    if ((!OBJ_find_sigid_by_algs(&foundsid, digestnid, signid)) || (foundsid != sigalgnid))
+        return 0;
+    /* Check wrong signature/digest combination is rejected */
+    if ((OBJ_find_sigid_by_algs(&foundsid, OBJ_sn2nid("SHA512"), signid)) && (foundsid == sigalgnid))
+        return 0;
+    /* Now also check signature not needing digest is found */
+    /* a) when some digest is given */
+    sigalgnid = OBJ_sn2nid("my-nodig-sigalg");
+    digestnid = OBJ_sn2nid("SHA512");
+    signid = OBJ_ln2nid("my-nodig-sig-long");
+    if ((!OBJ_find_sigid_by_algs(&foundsid, digestnid, signid)) || (foundsid != sigalgnid))
+        return 0;
+    /* b) when NID_undef is passed */
+    digestnid = 0;
+    if ((!OBJ_find_sigid_by_algs(&foundsid, digestnid, signid)) || (foundsid != sigalgnid))
+        return 0;
+
+    testresult = 1;
+err:
+    OSSL_PROVIDER_unload(objprov);
+    OSSL_LIB_CTX_free(libctx);
+    return testresult;
+}
+
+int upcallstest_setup_tests(void)
+{
+    add_test("obj_create_test", obj_create_test);
+
+    return 1;
+}

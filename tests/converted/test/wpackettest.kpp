@@ -1,0 +1,630 @@
+/*
+ * Copyright 2016-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const unsigned char simple1[] = { 0xff };
+private const unsigned char simple2[] = { 0x01, 0xff };
+private const unsigned char simple3[] = { 0x00, 0x00, 0x00, 0x01, 0xff };
+private const unsigned char nestedsub[] = { 0x03, 0xff, 0x01, 0xff };
+private const unsigned char seqsub[] = { 0x01, 0xff, 0x01, 0xff };
+private const unsigned char empty[] = { 0x00 };
+private const unsigned char alloc[] = { 0x02, 0xfe, 0xff };
+private const unsigned char submem[] = { 0x03, 0x02, 0xfe, 0xff };
+private const unsigned char fixed[] = { 0xff, 0xff, 0xff };
+private const unsigned char simpleder[] = {
+    0xfc, 0x04, 0x00, 0x01, 0x02, 0x03, 0xff, 0xfe, 0xfd
+};
+
+/* QUIC sub-packet with 4-byte length prefix, containing a 1-byte vlint */
+private const unsigned char quic1[] = { 0x80, 0x00, 0x00, 0x01, 0x09 };
+/* QUIC sub-packet with 1-byte length prefix, containing a 1-byte vlint */
+private const unsigned char quic2[] = { 0x01, 0x09 };
+/* QUIC sub-packet with 2-byte length prefix, containing a 2-byte vlint */
+private const unsigned char quic3[] = { 0x40, 0x02, 0x40, 0x41 };
+/* QUIC sub-packet with 8-byte length prefix, containing a 4-byte vlint */
+private const unsigned char quic4[] = {
+    0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+    0x80, 0x01, 0x3c, 0x6a
+};
+/* QUIC sub-packet with 8-byte length prefix, containing a 8-byte vlint */
+private const unsigned char quic5[] = {
+    0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08,
+    0xef, 0x77, 0x21, 0x3f, 0x3f, 0x50, 0x5b, 0xa5
+};
+/* QUIC sub-packet, length known up-front */
+private const unsigned char quic6[] = { 0x03, 0x55, 0x66, 0x77 };
+/* Nested and sequential sub-packets with length prefixes */
+private const unsigned char quic7[] = {
+    0x07, 0x80, 0x00, 0x00, 0x08, 0x65, 0x14, 0x40, 0x01, 0x05,
+    0x40, 0x01, 0x11, 0x40, 0x01, 0x12, 0x40, 0x01, 0x13
+};
+
+private BUF_MEM *buf;
+
+private int cleanup(WPACKET *pkt)
+{
+    WPACKET_cleanup(pkt);
+    return 0;
+}
+
+private int test_WPACKET_init(void)
+{
+    WPACKET pkt;
+    int i;
+    size_t written;
+    unsigned char sbuf[3];
+
+    if (!test_true("wpackettest.c", 72, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 73, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        /* Closing a top level WPACKET should fail */
+        || !test_false("wpackettest.c", 75, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        /* Finishing a top level WPACKET should succeed */
+        || !test_true("wpackettest.c", 77, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        /*
+         * Can't call close or finish on a WPACKET that's already
+         * finished.
+         */
+        || !test_false("wpackettest.c", 82, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_false("wpackettest.c", 83, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 84, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 85, "buf->data", "simple1", buf->data, written, simple1, sizeof(simple1)))
+        return cleanup(&pkt);
+
+    /* Now try with a one byte length prefix */
+    if (!test_true("wpackettest.c", 89, "WPACKET_init_len(&pkt, buf, 1)", (WPACKET_init_len(&pkt, buf, 1)) != 0)
+        || !test_true("wpackettest.c", 90, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 91, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 92, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 93, "buf->data", "simple2", buf->data, written, simple2, sizeof(simple2)))
+        return cleanup(&pkt);
+
+    /* And a longer length prefix */
+    if (!test_true("wpackettest.c", 97, "WPACKET_init_len(&pkt, buf, 4)", (WPACKET_init_len(&pkt, buf, 4)) != 0)
+        || !test_true("wpackettest.c", 98, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 99, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 100, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 101, "buf->data", "simple3", buf->data, written, simple3, sizeof(simple3)))
+        return cleanup(&pkt);
+
+    if (!test_true("wpackettest.c", 104, "WPACKET_init_len(&pkt, buf, 1)", (WPACKET_init_len(&pkt, buf, 1)) != 0))
+        return cleanup(&pkt);
+    for (i = 1; i < 257; i++) {
+        /*
+         * Putting more bytes in than fit for the size of the length prefix
+         * should fail
+         */
+        if (!test_int_eq("wpackettest.c", 111, "WPACKET_put_bytes_u8(&pkt, 0xff)", "i < 256", WPACKET_put_bytes__((&pkt), (0xff), 1), i < 256))
+            return cleanup(&pkt);
+    }
+    if (!test_true("wpackettest.c", 114, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0))
+        return cleanup(&pkt);
+
+    /* Test initialising from a fixed size buffer */
+    if (!test_true("wpackettest.c", 118, "WPACKET_init_static_len(&pkt, sbuf, sizeof(sbuf), 0)", (WPACKET_init_static_len(&pkt, sbuf, sizeof(sbuf), 0)) != 0)
+        /* Adding 3 bytes should succeed */
+        || !test_true("wpackettest.c", 120, "WPACKET_put_bytes_u24(&pkt, 0xffffff)", (WPACKET_put_bytes__((&pkt), (0xffffff), 3)) != 0)
+        /* Adding 1 more byte should fail */
+        || !test_false("wpackettest.c", 122, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        /* Finishing the top level WPACKET should succeed */
+        || !test_true("wpackettest.c", 124, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 125, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 126, "sbuf", "fixed", sbuf, written, fixed, sizeof(sbuf))
+        /* Initialise with 1 len byte */
+        || !test_true("wpackettest.c", 128, "WPACKET_init_static_len(&pkt, sbuf, sizeof(sbuf), 1)", (WPACKET_init_static_len(&pkt, sbuf, sizeof(sbuf), 1)) != 0)
+        /* Adding 2 bytes should succeed */
+        || !test_true("wpackettest.c", 130, "WPACKET_put_bytes_u16(&pkt, 0xfeff)", (WPACKET_put_bytes__((&pkt), (0xfeff), 2)) != 0)
+        /* Adding 1 more byte should fail */
+        || !test_false("wpackettest.c", 132, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 133, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 134, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 135, "sbuf", "alloc", sbuf, written, alloc, sizeof(alloc)))
+        return cleanup(&pkt);
+
+    return 1;
+}
+
+private int test_WPACKET_set_max_size(void)
+{
+    WPACKET pkt;
+    size_t written;
+
+    if (!test_true("wpackettest.c", 146, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        /*
+         * No previous lenbytes set so we should be ok to set the max
+         * possible max size
+         */
+        || !test_true("wpackettest.c", 151, "WPACKET_set_max_size(&pkt, SIZE_MAX)", (WPACKET_set_max_size(&pkt, SIZE_MAX)) != 0)
+        /* We should be able to set it smaller too */
+        || !test_true("wpackettest.c", 153, "WPACKET_set_max_size(&pkt, SIZE_MAX - 1)", (WPACKET_set_max_size(&pkt, SIZE_MAX - 1)) != 0)
+        /* And setting it bigger again should be ok */
+        || !test_true("wpackettest.c", 155, "WPACKET_set_max_size(&pkt, SIZE_MAX)", (WPACKET_set_max_size(&pkt, SIZE_MAX)) != 0)
+        || !test_true("wpackettest.c", 156, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0))
+        return cleanup(&pkt);
+
+    if (!test_true("wpackettest.c", 159, "WPACKET_init_len(&pkt, buf, 1)", (WPACKET_init_len(&pkt, buf, 1)) != 0)
+        /*
+         * Should fail because we already consumed 1 byte with the
+         * length
+         */
+        || !test_false("wpackettest.c", 164, "WPACKET_set_max_size(&pkt, 0)", (WPACKET_set_max_size(&pkt, 0)) != 0)
+        /*
+         * Max size can't be bigger than biggest that will fit in
+         * lenbytes
+         */
+        || !test_false("wpackettest.c", 169, "WPACKET_set_max_size(&pkt, 0x0101)", (WPACKET_set_max_size(&pkt, 0x0101)) != 0)
+        /* It can be the same as the maximum possible size */
+        || !test_true("wpackettest.c", 171, "WPACKET_set_max_size(&pkt, 0x0100)", (WPACKET_set_max_size(&pkt, 0x0100)) != 0)
+        /* Or it can be less */
+        || !test_true("wpackettest.c", 173, "WPACKET_set_max_size(&pkt, 0x01)", (WPACKET_set_max_size(&pkt, 0x01)) != 0)
+        /* Should fail because packet is already filled */
+        || !test_false("wpackettest.c", 175, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        /* You can't put in more bytes than max size */
+        || !test_true("wpackettest.c", 177, "WPACKET_set_max_size(&pkt, 0x02)", (WPACKET_set_max_size(&pkt, 0x02)) != 0)
+        || !test_true("wpackettest.c", 178, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_false("wpackettest.c", 179, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 180, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 181, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 182, "buf->data", "simple2", buf->data, written, simple2, sizeof(simple2)))
+        return cleanup(&pkt);
+
+    return 1;
+}
+
+private int test_WPACKET_start_sub_packet(void)
+{
+    WPACKET pkt;
+    size_t written;
+    size_t len;
+
+    if (!test_true("wpackettest.c", 194, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 195, "WPACKET_start_sub_packet(&pkt)", (WPACKET_start_sub_packet(&pkt)) != 0)
+        || !test_true("wpackettest.c", 196, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        /* Can't finish because we have a sub packet */
+        || !test_false("wpackettest.c", 198, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 199, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        /* Sub packet is closed so can't close again */
+        || !test_false("wpackettest.c", 201, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        /* Now a top level so finish should succeed */
+        || !test_true("wpackettest.c", 203, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 204, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 205, "buf->data", "simple1", buf->data, written, simple1, sizeof(simple1)))
+        return cleanup(&pkt);
+
+    /* Single sub-packet with length prefix */
+    if (!test_true("wpackettest.c", 209, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 210, "WPACKET_start_sub_packet_u8(&pkt)", (WPACKET_start_sub_packet_len__((&pkt), 1)) != 0)
+        || !test_true("wpackettest.c", 211, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 212, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 213, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 214, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 215, "buf->data", "simple2", buf->data, written, simple2, sizeof(simple2)))
+        return cleanup(&pkt);
+
+    /* Nested sub-packets with length prefixes */
+    if (!test_true("wpackettest.c", 219, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 220, "WPACKET_start_sub_packet_u8(&pkt)", (WPACKET_start_sub_packet_len__((&pkt), 1)) != 0)
+        || !test_true("wpackettest.c", 221, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 222, "WPACKET_start_sub_packet_u8(&pkt)", (WPACKET_start_sub_packet_len__((&pkt), 1)) != 0)
+        || !test_true("wpackettest.c", 223, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 224, "WPACKET_get_length(&pkt, &len)", (WPACKET_get_length(&pkt, &len)) != 0)
+        || !test_size_t_eq("wpackettest.c", 225, "len", "1", len, 1)
+        || !test_true("wpackettest.c", 226, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 227, "WPACKET_get_length(&pkt, &len)", (WPACKET_get_length(&pkt, &len)) != 0)
+        || !test_size_t_eq("wpackettest.c", 228, "len", "3", len, 3)
+        || !test_true("wpackettest.c", 229, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 230, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 231, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 232, "buf->data", "nestedsub", buf->data, written, nestedsub, sizeof(nestedsub)))
+        return cleanup(&pkt);
+
+    /* Sequential sub-packets with length prefixes */
+    if (!test_true("wpackettest.c", 236, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 237, "WPACKET_start_sub_packet_u8(&pkt)", (WPACKET_start_sub_packet_len__((&pkt), 1)) != 0)
+        || !test_true("wpackettest.c", 238, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 239, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 240, "WPACKET_start_sub_packet_u8(&pkt)", (WPACKET_start_sub_packet_len__((&pkt), 1)) != 0)
+        || !test_true("wpackettest.c", 241, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 242, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 243, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 244, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 245, "buf->data", "seqsub", buf->data, written, seqsub, sizeof(seqsub)))
+        return cleanup(&pkt);
+
+    /* Nested sub-packets with lengths filled before finish */
+    if (!test_true("wpackettest.c", 249, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 250, "WPACKET_start_sub_packet_u8(&pkt)", (WPACKET_start_sub_packet_len__((&pkt), 1)) != 0)
+        || !test_true("wpackettest.c", 251, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 252, "WPACKET_start_sub_packet_u8(&pkt)", (WPACKET_start_sub_packet_len__((&pkt), 1)) != 0)
+        || !test_true("wpackettest.c", 253, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 254, "WPACKET_get_length(&pkt, &len)", (WPACKET_get_length(&pkt, &len)) != 0)
+        || !test_size_t_eq("wpackettest.c", 255, "len", "1", len, 1)
+        || !test_true("wpackettest.c", 256, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 257, "WPACKET_get_length(&pkt, &len)", (WPACKET_get_length(&pkt, &len)) != 0)
+        || !test_size_t_eq("wpackettest.c", 258, "len", "3", len, 3)
+        || !test_true("wpackettest.c", 259, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 260, "WPACKET_fill_lengths(&pkt)", (WPACKET_fill_lengths(&pkt)) != 0)
+        || !test_true("wpackettest.c", 261, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 262, "buf->data", "nestedsub", buf->data, written, nestedsub, sizeof(nestedsub))
+        || !test_true("wpackettest.c", 263, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0))
+        return cleanup(&pkt);
+
+    return 1;
+}
+
+private int test_WPACKET_set_flags(void)
+{
+    WPACKET pkt;
+    size_t written;
+
+    /* Set packet to be non-zero length */
+    if (!test_true("wpackettest.c", 275, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 276, "WPACKET_set_flags(&pkt, WPACKET_FLAGS_NON_ZERO_LENGTH)", (WPACKET_set_flags(&pkt, 1)) != 0)
+        /* Should fail because of zero length */
+        || !test_false("wpackettest.c", 278, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 279, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 280, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 281, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 282, "buf->data", "simple1", buf->data, written, simple1, sizeof(simple1)))
+        return cleanup(&pkt);
+
+    /* Repeat above test in a sub-packet */
+    if (!test_true("wpackettest.c", 286, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 287, "WPACKET_start_sub_packet(&pkt)", (WPACKET_start_sub_packet(&pkt)) != 0)
+        || !test_true("wpackettest.c", 288, "WPACKET_set_flags(&pkt, WPACKET_FLAGS_NON_ZERO_LENGTH)", (WPACKET_set_flags(&pkt, 1)) != 0)
+        /* Should fail because of zero length */
+        || !test_false("wpackettest.c", 290, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 291, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 292, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 293, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 294, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 295, "buf->data", "simple1", buf->data, written, simple1, sizeof(simple1)))
+        return cleanup(&pkt);
+
+    /* Set packet to abandon non-zero length */
+    if (!test_true("wpackettest.c", 299, "WPACKET_init_len(&pkt, buf, 1)", (WPACKET_init_len(&pkt, buf, 1)) != 0)
+        || !test_true("wpackettest.c", 300, "WPACKET_set_flags(&pkt, WPACKET_FLAGS_ABANDON_ON_ZERO_LENGTH)", (WPACKET_set_flags(&pkt, 2)) != 0)
+        || !test_true("wpackettest.c", 301, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 302, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_size_t_eq("wpackettest.c", 303, "written", "0", written, 0))
+        return cleanup(&pkt);
+
+    /* Repeat above test but only abandon a sub-packet */
+    if (!test_true("wpackettest.c", 307, "WPACKET_init_len(&pkt, buf, 1)", (WPACKET_init_len(&pkt, buf, 1)) != 0)
+        || !test_true("wpackettest.c", 308, "WPACKET_start_sub_packet_u8(&pkt)", (WPACKET_start_sub_packet_len__((&pkt), 1)) != 0)
+        || !test_true("wpackettest.c", 309, "WPACKET_set_flags(&pkt, WPACKET_FLAGS_ABANDON_ON_ZERO_LENGTH)", (WPACKET_set_flags(&pkt, 2)) != 0)
+        || !test_true("wpackettest.c", 310, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 311, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 312, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 313, "buf->data", "empty", buf->data, written, empty, sizeof(empty)))
+        return cleanup(&pkt);
+
+    /* And repeat with a non empty sub-packet */
+    if (!test_true("wpackettest.c", 317, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 318, "WPACKET_start_sub_packet_u8(&pkt)", (WPACKET_start_sub_packet_len__((&pkt), 1)) != 0)
+        || !test_true("wpackettest.c", 319, "WPACKET_set_flags(&pkt, WPACKET_FLAGS_ABANDON_ON_ZERO_LENGTH)", (WPACKET_set_flags(&pkt, 2)) != 0)
+        || !test_true("wpackettest.c", 320, "WPACKET_put_bytes_u8(&pkt, 0xff)", (WPACKET_put_bytes__((&pkt), (0xff), 1)) != 0)
+        || !test_true("wpackettest.c", 321, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 322, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 323, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 324, "buf->data", "simple2", buf->data, written, simple2, sizeof(simple2)))
+        return cleanup(&pkt);
+    return 1;
+}
+
+private int test_WPACKET_allocate_bytes(void)
+{
+    WPACKET pkt;
+    size_t written;
+    unsigned char *bytes;
+
+    if (!test_true("wpackettest.c", 335, "WPACKET_init_len(&pkt, buf, 1)", (WPACKET_init_len(&pkt, buf, 1)) != 0)
+        || !test_true("wpackettest.c", 336, "WPACKET_allocate_bytes(&pkt, 2, &bytes)", (WPACKET_allocate_bytes(&pkt, 2, &bytes)) != 0))
+        return cleanup(&pkt);
+    bytes[0] = 0xfe;
+    bytes[1] = 0xff;
+    if (!test_true("wpackettest.c", 340, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 341, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 342, "buf->data", "alloc", buf->data, written, alloc, sizeof(alloc)))
+        return cleanup(&pkt);
+
+    /* Repeat with WPACKET_sub_allocate_bytes */
+    if (!test_true("wpackettest.c", 346, "WPACKET_init_len(&pkt, buf, 1)", (WPACKET_init_len(&pkt, buf, 1)) != 0)
+        || !test_true("wpackettest.c", 347, "WPACKET_sub_allocate_bytes_u8(&pkt, 2, &bytes)", (WPACKET_sub_allocate_bytes__((&pkt), (2), (&bytes), 1)) != 0))
+        return cleanup(&pkt);
+    bytes[0] = 0xfe;
+    bytes[1] = 0xff;
+    if (!test_true("wpackettest.c", 351, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 352, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 353, "buf->data", "submem", buf->data, written, submem, sizeof(submem)))
+        return cleanup(&pkt);
+
+    return 1;
+}
+
+private int test_WPACKET_memcpy(void)
+{
+    WPACKET pkt;
+    size_t written;
+    const unsigned char bytes[] = { 0xfe, 0xff };
+
+    if (!test_true("wpackettest.c", 365, "WPACKET_init_len(&pkt, buf, 1)", (WPACKET_init_len(&pkt, buf, 1)) != 0)
+        || !test_true("wpackettest.c", 366, "WPACKET_memcpy(&pkt, bytes, sizeof(bytes))", (WPACKET_memcpy(&pkt, bytes, sizeof(bytes))) != 0)
+        || !test_true("wpackettest.c", 367, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 368, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 369, "buf->data", "alloc", buf->data, written, alloc, sizeof(alloc)))
+        return cleanup(&pkt);
+
+    /* Repeat with WPACKET_sub_memcpy() */
+    if (!test_true("wpackettest.c", 373, "WPACKET_init_len(&pkt, buf, 1)", (WPACKET_init_len(&pkt, buf, 1)) != 0)
+        || !test_true("wpackettest.c", 374, "WPACKET_sub_memcpy_u8(&pkt, bytes, sizeof(bytes))", (WPACKET_sub_memcpy__((&pkt), (bytes), (sizeof(bytes)), 1)) != 0)
+        || !test_true("wpackettest.c", 375, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 376, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 377, "buf->data", "submem", buf->data, written, submem, sizeof(submem)))
+        return cleanup(&pkt);
+
+    return 1;
+}
+
+private int test_WPACKET_init_der(void)
+{
+    WPACKET pkt;
+    unsigned char sbuf[1024];
+    unsigned char testdata[] = { 0x00, 0x01, 0x02, 0x03 };
+    unsigned char testdata2[259] = { 0x82, 0x01, 0x00 };
+    size_t written[2];
+    size_t size1, size2;
+    int flags = 2;
+    int i;
+
+    /* Test initialising for writing DER */
+    if (!test_true("wpackettest.c", 395, "WPACKET_init_der(&pkt, sbuf, sizeof(sbuf))", (WPACKET_init_der(&pkt, sbuf, sizeof(sbuf))) != 0)
+        || !test_true("wpackettest.c", 396, "WPACKET_put_bytes_u24(&pkt, 0xfffefd)", (WPACKET_put_bytes__((&pkt), (0xfffefd), 3)) != 0)
+        /* Test writing data in a length prefixed sub-packet */
+        || !test_true("wpackettest.c", 398, "WPACKET_start_sub_packet(&pkt)", (WPACKET_start_sub_packet(&pkt)) != 0)
+        || !test_true("wpackettest.c", 399, "WPACKET_memcpy(&pkt, testdata, sizeof(testdata))", (WPACKET_memcpy(&pkt, testdata, sizeof(testdata))) != 0)
+        || !test_true("wpackettest.c", 400, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 401, "WPACKET_put_bytes_u8(&pkt, 0xfc)", (WPACKET_put_bytes__((&pkt), (0xfc), 1)) != 0)
+        /* this sub-packet is empty, and should render zero bytes */
+        || (!test_true("wpackettest.c", 403, "WPACKET_start_sub_packet(&pkt)", (WPACKET_start_sub_packet(&pkt)) != 0)
+            || !test_true("wpackettest.c", 404, "WPACKET_set_flags(&pkt, flags)", (WPACKET_set_flags(&pkt, flags)) != 0)
+            || !test_true("wpackettest.c", 405, "WPACKET_get_total_written(&pkt, &size1)", (WPACKET_get_total_written(&pkt, &size1)) != 0)
+            || !test_true("wpackettest.c", 406, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+            || !test_true("wpackettest.c", 407, "WPACKET_get_total_written(&pkt, &size2)", (WPACKET_get_total_written(&pkt, &size2)) != 0)
+            || !test_size_t_eq("wpackettest.c", 408, "size1", "size2", size1, size2))
+        || !test_true("wpackettest.c", 409, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 410, "WPACKET_get_total_written(&pkt, &written[0])", (WPACKET_get_total_written(&pkt, &written[0])) != 0)
+        || !test_mem_eq("wpackettest.c", 411, "WPACKET_get_curr(&pkt)", "simpleder", WPACKET_get_curr(&pkt), written[0], simpleder, sizeof(simpleder))
+)
+        return cleanup(&pkt);
+
+    /* Generate random packet data for test */
+    if (!test_int_gt("wpackettest.c", 416, "RAND_bytes(&testdata2[3], sizeof(testdata2) - 3)", "0", RAND_bytes(&testdata2[3], sizeof(testdata2) - 3), 0))
+        return 0;
+
+    /*
+     * Test with a sub-packet that has 2 length bytes. We do 2 passes - first
+     * with a NULL buffer, just to calculate lengths, and a second pass with a
+     * real buffer to actually generate a packet
+     */
+    for (i = 0; i < 2; i++) {
+        if (i == 0) {
+            if (!test_true("wpackettest.c", 426, "WPACKET_init_null_der(&pkt)", (WPACKET_init_null_der(&pkt)) != 0))
+                return 0;
+        } else {
+            if (!test_true("wpackettest.c", 429, "WPACKET_init_der(&pkt, sbuf, sizeof(sbuf))", (WPACKET_init_der(&pkt, sbuf, sizeof(sbuf))) != 0))
+                return 0;
+        }
+        if (!test_true("wpackettest.c", 432, "WPACKET_start_sub_packet(&pkt)", (WPACKET_start_sub_packet(&pkt)) != 0)
+            || !test_true("wpackettest.c", 433, "WPACKET_memcpy(&pkt, &testdata2[3], sizeof(testdata2) - 3)", (WPACKET_memcpy(&pkt, &testdata2[3], sizeof(testdata2) - 3)) != 0)
+
+            || !test_true("wpackettest.c", 435, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+            || !test_true("wpackettest.c", 436, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+            || !test_true("wpackettest.c", 437, "WPACKET_get_total_written(&pkt, &written[i])", (WPACKET_get_total_written(&pkt, &written[i])) != 0))
+            return cleanup(&pkt);
+    }
+
+    /*
+     * Check that the size calculated in the first pass equals the size of the
+     * packet actually generated in the second pass. Also check the generated
+     * packet looks as we expect it to.
+     */
+    if (!test_size_t_eq("wpackettest.c", 446, "written[0]", "written[1]", written[0], written[1])
+        || !test_mem_eq("wpackettest.c", 447, "WPACKET_get_curr(&pkt)", "testdata2", WPACKET_get_curr(&pkt), written[1], testdata2, sizeof(testdata2))
+)
+        return 0;
+
+    return 1;
+}
+
+private int test_WPACKET_quic(void)
+{
+    WPACKET pkt;
+    size_t written, len;
+    unsigned char *bytes;
+
+    /* QUIC sub-packet with 4-byte length prefix, containing a 1-byte vlint */
+    if (!test_true("wpackettest.c", 463, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 464, "WPACKET_start_quic_sub_packet(&pkt)", (WPACKET_start_quic_sub_packet(&pkt)) != 0)
+        || !test_true("wpackettest.c", 465, "WPACKET_quic_write_vlint(&pkt, 0x09)", (WPACKET_quic_write_vlint(&pkt, 0x09)) != 0)
+        /* Can't finish because we have a sub packet */
+        || !test_false("wpackettest.c", 467, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 468, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        /* Sub packet is closed so can't close again */
+        || !test_false("wpackettest.c", 470, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        /* Now a top level so finish should succeed */
+        || !test_true("wpackettest.c", 472, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 473, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 474, "buf->data", "quic1", buf->data, written, quic1, sizeof(quic1)))
+        return cleanup(&pkt);
+
+    /* QUIC sub-packet with 1-byte length prefix, containing a 1-byte vlint */
+    if (!test_true("wpackettest.c", 478, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 479, "WPACKET_start_quic_sub_packet_bound(&pkt, OSSL_QUIC_VLINT_1B_MAX)", (WPACKET_start_quic_sub_packet_bound(&pkt, (64 - 1))) != 0)
+        || !test_true("wpackettest.c", 480, "WPACKET_quic_write_vlint(&pkt, 0x09)", (WPACKET_quic_write_vlint(&pkt, 0x09)) != 0)
+        || !test_false("wpackettest.c", 481, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 482, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_false("wpackettest.c", 483, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 484, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 485, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 486, "buf->data", "quic2", buf->data, written, quic2, sizeof(quic2)))
+        return cleanup(&pkt);
+
+    /* QUIC sub-packet with 2-byte length prefix, containing a 2-byte vlint */
+    if (!test_true("wpackettest.c", 490, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 491, "WPACKET_start_quic_sub_packet_bound(&pkt, OSSL_QUIC_VLINT_2B_MIN)", (WPACKET_start_quic_sub_packet_bound(&pkt, 64)) != 0)
+        || !test_true("wpackettest.c", 492, "WPACKET_quic_write_vlint(&pkt, 0x41)", (WPACKET_quic_write_vlint(&pkt, 0x41)) != 0)
+        || !test_false("wpackettest.c", 493, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 494, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_false("wpackettest.c", 495, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 496, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 497, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 498, "buf->data", "quic3", buf->data, written, quic3, sizeof(quic3)))
+        return cleanup(&pkt);
+
+    /* QUIC sub-packet with 8-byte length prefix, containing a 4-byte vlint */
+    if (!test_true("wpackettest.c", 502, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 503, "WPACKET_start_quic_sub_packet_bound(&pkt, OSSL_QUIC_VLINT_8B_MIN)", (WPACKET_start_quic_sub_packet_bound(&pkt, 1073741824)) != 0)
+        || !test_true("wpackettest.c", 504, "WPACKET_quic_write_vlint(&pkt, 0x13c6a)", (WPACKET_quic_write_vlint(&pkt, 0x13c6a)) != 0)
+        || !test_false("wpackettest.c", 505, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 506, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_false("wpackettest.c", 507, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 508, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 509, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 510, "buf->data", "quic4", buf->data, written, quic4, sizeof(quic4)))
+        return cleanup(&pkt);
+
+    /* QUIC sub-packet with 8-byte length prefix, containing a 8-byte vlint */
+    if (!test_true("wpackettest.c", 514, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 515, "WPACKET_start_quic_sub_packet_bound(&pkt, OSSL_QUIC_VLINT_8B_MIN)", (WPACKET_start_quic_sub_packet_bound(&pkt, 1073741824)) != 0)
+        || !test_true("wpackettest.c", 516, "WPACKET_quic_write_vlint(&pkt, 0x2f77213f3f505ba5ULL)", (WPACKET_quic_write_vlint(&pkt, 0x2f77213f3f505ba5ULL)) != 0)
+        || !test_false("wpackettest.c", 517, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 518, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_false("wpackettest.c", 519, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 520, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 521, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 522, "buf->data", "quic5", buf->data, written, quic5, sizeof(quic5)))
+        return cleanup(&pkt);
+
+    /* QUIC sub-packet, length known up-front */
+    if (!test_true("wpackettest.c", 526, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 527, "WPACKET_quic_sub_allocate_bytes(&pkt, 3, &bytes)", (WPACKET_quic_sub_allocate_bytes(&pkt, 3, &bytes)) != 0))
+        return cleanup(&pkt);
+
+    bytes[0] = 0x55;
+    bytes[1] = 0x66;
+    bytes[2] = 0x77;
+
+    if (!test_true("wpackettest.c", 534, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 535, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 536, "buf->data", "quic6", buf->data, written, quic6, sizeof(quic6)))
+        return cleanup(&pkt);
+
+    /* Nested and sequential sub-packets with length prefixes */
+    if (!test_true("wpackettest.c", 540, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_true("wpackettest.c", 541, "WPACKET_quic_write_vlint(&pkt, 0x07)", (WPACKET_quic_write_vlint(&pkt, 0x07)) != 0)
+        || !test_true("wpackettest.c", 542, "WPACKET_get_length(&pkt, &len)", (WPACKET_get_length(&pkt, &len)) != 0)
+        || !test_size_t_eq("wpackettest.c", 543, "len", "1", len, 1)
+        || !test_true("wpackettest.c", 544, "WPACKET_start_quic_sub_packet_bound(&pkt, OSSL_QUIC_VLINT_4B_MIN)", (WPACKET_start_quic_sub_packet_bound(&pkt, 16384)) != 0)
+        || !test_true("wpackettest.c", 545, "WPACKET_quic_write_vlint(&pkt, 0x2514)", (WPACKET_quic_write_vlint(&pkt, 0x2514)) != 0)
+        || !test_true("wpackettest.c", 546, "WPACKET_get_length(&pkt, &len)", (WPACKET_get_length(&pkt, &len)) != 0)
+        || !test_size_t_eq("wpackettest.c", 547, "len", "2", len, 2)
+        || !test_true("wpackettest.c", 548, "WPACKET_start_quic_sub_packet_bound(&pkt, OSSL_QUIC_VLINT_2B_MIN)", (WPACKET_start_quic_sub_packet_bound(&pkt, 64)) != 0)
+        || !test_true("wpackettest.c", 549, "WPACKET_quic_write_vlint(&pkt, 0x05)", (WPACKET_quic_write_vlint(&pkt, 0x05)) != 0)
+        || !test_true("wpackettest.c", 550, "WPACKET_get_length(&pkt, &len)", (WPACKET_get_length(&pkt, &len)) != 0)
+        || !test_size_t_eq("wpackettest.c", 551, "len", "1", len, 1)
+        || !test_true("wpackettest.c", 552, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 553, "WPACKET_start_quic_sub_packet_bound(&pkt, OSSL_QUIC_VLINT_2B_MIN)", (WPACKET_start_quic_sub_packet_bound(&pkt, 64)) != 0)
+        || !test_true("wpackettest.c", 554, "WPACKET_quic_write_vlint(&pkt, 0x11)", (WPACKET_quic_write_vlint(&pkt, 0x11)) != 0)
+        || !test_true("wpackettest.c", 555, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 556, "WPACKET_get_length(&pkt, &len)", (WPACKET_get_length(&pkt, &len)) != 0)
+        || !test_size_t_eq("wpackettest.c", 557, "len", "8", len, 8)
+        || !test_true("wpackettest.c", 558, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 559, "WPACKET_start_quic_sub_packet_bound(&pkt, OSSL_QUIC_VLINT_2B_MIN)", (WPACKET_start_quic_sub_packet_bound(&pkt, 64)) != 0)
+        || !test_true("wpackettest.c", 560, "WPACKET_quic_write_vlint(&pkt, 0x12)", (WPACKET_quic_write_vlint(&pkt, 0x12)) != 0)
+        || !test_true("wpackettest.c", 561, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 562, "WPACKET_start_quic_sub_packet_bound(&pkt, OSSL_QUIC_VLINT_2B_MIN)", (WPACKET_start_quic_sub_packet_bound(&pkt, 64)) != 0)
+        || !test_true("wpackettest.c", 563, "WPACKET_quic_write_vlint(&pkt, 0x13)", (WPACKET_quic_write_vlint(&pkt, 0x13)) != 0)
+        || !test_true("wpackettest.c", 564, "WPACKET_close(&pkt)", (WPACKET_close(&pkt)) != 0)
+        || !test_true("wpackettest.c", 565, "WPACKET_finish(&pkt)", (WPACKET_finish(&pkt)) != 0)
+        || !test_true("wpackettest.c", 566, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0)
+        || !test_mem_eq("wpackettest.c", 567, "buf->data", "quic7", buf->data, written, quic7, sizeof(quic7)))
+        return cleanup(&pkt);
+
+    /* Trying to encode a value above OSSL_QUIC_VLINT_MAX should fail */
+    if (!test_true("wpackettest.c", 571, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+        || !test_false("wpackettest.c", 572, "WPACKET_quic_write_vlint(&pkt, OSSL_QUIC_VLINT_MAX + 1)", (WPACKET_quic_write_vlint(&pkt, (((uint64_t)1 << 62) - 1) + 1)) != 0)
+        || !test_true("wpackettest.c", 573, "WPACKET_quic_write_vlint(&pkt, OSSL_QUIC_VLINT_MAX)", (WPACKET_quic_write_vlint(&pkt, (((uint64_t)1 << 62) - 1))) != 0))
+        return cleanup(&pkt);
+
+    WPACKET_cleanup(&pkt);
+    return 1;
+}
+
+private int test_WPACKET_quic_vlint_random(void)
+{
+    size_t i, written;
+    uint64_t expected, actual = 0;
+    unsigned char rand_data[9];
+    WPACKET pkt;
+    PACKET read_pkt = { nullptr };
+
+    for (i = 0; i < 10000; ++i) {
+        if (!test_int_gt("wpackettest.c", 589, "RAND_bytes(rand_data, sizeof(rand_data))", "0", RAND_bytes(rand_data, sizeof(rand_data)), 0))
+            return 0;
+
+        memcpy(&expected, rand_data, sizeof(expected));
+
+        /*
+         * Ensure that all size classes get tested with equal probability.
+         */
+        switch (rand_data[8] & 3) {
+        case 0:
+            expected &= (64 - 1);
+        case 1:
+            expected &= (16384 - 1);
+        case 2:
+            expected &= (1073741824 - 1);
+        case 3:
+            expected &= (((uint64_t)1 << 62) - 1);
+        }
+
+        if (!test_true("wpackettest.c", 612, "WPACKET_init(&pkt, buf)", (WPACKET_init(&pkt, buf)) != 0)
+            || !test_true("wpackettest.c", 613, "WPACKET_quic_write_vlint(&pkt, expected)", (WPACKET_quic_write_vlint(&pkt, expected)) != 0)
+            || !test_true("wpackettest.c", 614, "WPACKET_get_total_written(&pkt, &written)", (WPACKET_get_total_written(&pkt, &written)) != 0))
+            return cleanup(&pkt);
+
+        if (!test_true("wpackettest.c", 617, "PACKET_buf_init(&read_pkt, (unsigned char *)buf->data, written)", (PACKET_buf_init(&read_pkt, (unsigned char *)buf->data, written)) != 0)
+            || !test_true("wpackettest.c", 618, "PACKET_get_quic_vlint(&read_pkt, &actual)", (PACKET_get_quic_vlint(&read_pkt, &actual)) != 0)
+            || !test_uint64_t_eq("wpackettest.c", 619, "expected", "actual", expected, actual))
+            return cleanup(&pkt);
+
+        WPACKET_cleanup(&pkt);
+    }
+
+    WPACKET_cleanup(&pkt);
+    return 1;
+}
+
+int wpackettest_setup_tests(void)
+{
+    if (!test_ptr("wpackettest.c", 633, "buf = BUF_MEM_new()", buf = BUF_MEM_new()))
+        return 0;
+
+    add_test("test_WPACKET_init", test_WPACKET_init);
+    add_test("test_WPACKET_set_max_size", test_WPACKET_set_max_size);
+    add_test("test_WPACKET_start_sub_packet", test_WPACKET_start_sub_packet);
+    add_test("test_WPACKET_set_flags", test_WPACKET_set_flags);
+    add_test("test_WPACKET_allocate_bytes", test_WPACKET_allocate_bytes);
+    add_test("test_WPACKET_memcpy", test_WPACKET_memcpy);
+    add_test("test_WPACKET_init_der", test_WPACKET_init_der);
+    add_test("test_WPACKET_quic", test_WPACKET_quic);
+    add_test("test_WPACKET_quic_vlint_random", test_WPACKET_quic_vlint_random);
+    return 1;
+}
+
+void wpackettest_cleanup_tests(void) { BUF_MEM_free(buf); }

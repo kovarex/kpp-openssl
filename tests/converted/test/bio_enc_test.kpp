@@ -1,0 +1,354 @@
+/*
+ * Copyright 2016-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const auto ENCRYPT = 1;
+private const auto DECRYPT = 0;
+
+private const auto DATA_SIZE = 1024;
+private const auto MAX_IV = 32;
+
+private const unsigned char KEY[] = {
+    0x51, 0x50, 0xd1, 0x77, 0x2f, 0x50, 0x83, 0x4a,
+    0x50, 0x3e, 0x06, 0x9a, 0x97, 0x3f, 0xbd, 0x7c,
+    0xe6, 0x1c, 0x43, 0x2b, 0x72, 0x0b, 0x19, 0xd1,
+    0x8e, 0xc8, 0xd8, 0x4b, 0xdc, 0x63, 0x15, 0x1b
+};
+
+private const unsigned char IV[] = {
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+    0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08
+};
+
+private int do_bio_cipher(const EVP_CIPHER *cipher, const unsigned char *key,
+    const unsigned char *iv)
+{
+    BIO *b, *mem;
+    static unsigned char inp[(DATA_SIZE + MAX_IV)] = { 0 };
+    unsigned char out[(DATA_SIZE + MAX_IV)], ref[(DATA_SIZE + MAX_IV)];
+    int i, lref, len, tmplen;
+
+    /* Fill buffer with non-zero data so that over steps can be detected */
+    if (!test_int_gt("bio_enc_test.c", 47, "RAND_bytes(inp, DATA_SIZE)", "0", RAND_bytes(inp, DATA_SIZE), 0))
+        return 0;
+
+    /* Encrypt tests */
+
+    /* reference output for single-chunk operation */
+    b = BIO_new(BIO_f_cipher());
+    if (!test_ptr("bio_enc_test.c", 54, "b", b))
+        return 0;
+    if (!test_true("bio_enc_test.c", 56, "BIO_set_cipher(b, cipher, key, iv, ENCRYPT)", (BIO_set_cipher(b, cipher, key, iv, ENCRYPT)) != 0))
+        goto err;
+    mem = BIO_new_mem_buf(inp, DATA_SIZE);
+    if (!test_ptr("bio_enc_test.c", 59, "mem", mem))
+        goto err;
+    BIO_push(b, mem);
+    lref = BIO_read(b, ref, sizeof(ref));
+    BIO_free_all(b);
+
+    /* perform split operations and compare to reference */
+    for (i = 1; i < lref; i++) {
+        b = BIO_new(BIO_f_cipher());
+        if (!test_ptr("bio_enc_test.c", 68, "b", b))
+            return 0;
+        if (!test_true("bio_enc_test.c", 70, "BIO_set_cipher(b, cipher, key, iv, ENCRYPT)", (BIO_set_cipher(b, cipher, key, iv, ENCRYPT)) != 0)) {
+            test_info("bio_enc_test.c", 71, "Split encrypt failed @ operation %d", i);
+            goto err;
+        }
+        mem = BIO_new_mem_buf(inp, DATA_SIZE);
+        if (!test_ptr("bio_enc_test.c", 75, "mem", mem))
+            goto err;
+        BIO_push(b, mem);
+        memset(out, 0, sizeof(out));
+        out[i] = ~ref[i];
+        tmplen = BIO_read(b, out, i);
+        if (tmplen < 0)
+            goto err;
+        len = tmplen;
+        /* check for overstep */
+        if (!test_uchar_eq("bio_enc_test.c", 85, "out[i]", "(unsigned char)~ref[i]", out[i], (unsigned char)~ref[i])) {
+            test_info("bio_enc_test.c", 86, "Encrypt overstep check failed @ operation %d", i);
+            goto err;
+        }
+        tmplen = BIO_read(b, out + len, sizeof(out) - len);
+        if (tmplen < 0)
+            goto err;
+        len += tmplen;
+
+        BIO_free_all(b);
+
+        if (!test_mem_eq("bio_enc_test.c", 96, "out", "ref", out, len, ref, lref)) {
+            test_info("bio_enc_test.c", 97, "Encrypt compare failed @ operation %d", i);
+            return 0;
+        }
+    }
+
+    /* perform small-chunk operations and compare to reference */
+    for (i = 1; i < lref / 2; i++) {
+        int delta;
+
+        b = BIO_new(BIO_f_cipher());
+        if (!test_ptr("bio_enc_test.c", 107, "b", b))
+            return 0;
+        if (!test_true("bio_enc_test.c", 109, "BIO_set_cipher(b, cipher, key, iv, ENCRYPT)", (BIO_set_cipher(b, cipher, key, iv, ENCRYPT)) != 0)) {
+            test_info("bio_enc_test.c", 110, "Small chunk encrypt failed @ operation %d", i);
+            goto err;
+        }
+        mem = BIO_new_mem_buf(inp, DATA_SIZE);
+        if (!test_ptr("bio_enc_test.c", 114, "mem", mem))
+            goto err;
+        BIO_push(b, mem);
+        memset(out, 0, sizeof(out));
+        for (len = 0; (delta = BIO_read(b, out + len, i));) {
+            len += delta;
+        }
+        BIO_free_all(b);
+
+        if (!test_mem_eq("bio_enc_test.c", 123, "out", "ref", out, len, ref, lref)) {
+            test_info("bio_enc_test.c", 124, "Small chunk encrypt compare failed @ operation %d", i);
+            return 0;
+        }
+    }
+
+    /* Decrypt tests */
+
+    /* reference output for single-chunk operation */
+    b = BIO_new(BIO_f_cipher());
+    if (!test_ptr("bio_enc_test.c", 133, "b", b))
+        return 0;
+    if (!test_true("bio_enc_test.c", 135, "BIO_set_cipher(b, cipher, key, iv, DECRYPT)", (BIO_set_cipher(b, cipher, key, iv, DECRYPT)) != 0))
+        goto err;
+    /* Use original reference output as input */
+    mem = BIO_new_mem_buf(ref, lref);
+    if (!test_ptr("bio_enc_test.c", 139, "mem", mem))
+        goto err;
+    BIO_push(b, mem);
+    memset(out, 0, sizeof(out));
+    len = BIO_read(b, out, sizeof(out));
+    BIO_free_all(b);
+
+    if (!test_mem_eq("bio_enc_test.c", 157, "inp", "out", inp, DATA_SIZE, out, len))
+        return 0;
+
+    /* perform split operations and compare to reference */
+    for (i = 1; i < lref; i++) {
+        b = BIO_new(BIO_f_cipher());
+        if (!test_ptr("bio_enc_test.c", 163, "b", b))
+            return 0;
+        if (!test_true("bio_enc_test.c", 165, "BIO_set_cipher(b, cipher, key, iv, DECRYPT)", (BIO_set_cipher(b, cipher, key, iv, DECRYPT)) != 0)) {
+            test_info("bio_enc_test.c", 166, "Split decrypt failed @ operation %d", i);
+            goto err;
+        }
+        mem = BIO_new_mem_buf(ref, lref);
+        if (!test_ptr("bio_enc_test.c", 170, "mem", mem))
+            goto err;
+        BIO_push(b, mem);
+        memset(out, 0, sizeof(out));
+        out[i] = ~ref[i];
+        len = BIO_read(b, out, i);
+        /* check for overstep */
+        if (!test_uchar_eq("bio_enc_test.c", 177, "out[i]", "(unsigned char)~ref[i]", out[i], (unsigned char)~ref[i])) {
+            test_info("bio_enc_test.c", 178, "Decrypt overstep check failed @ operation %d", i);
+            goto err;
+        }
+        len += BIO_read(b, out + len, sizeof(out) - len);
+        BIO_free_all(b);
+
+        if (!test_mem_eq("bio_enc_test.c", 184, "inp", "out", inp, DATA_SIZE, out, len)) {
+            test_info("bio_enc_test.c", 185, "Decrypt compare failed @ operation %d", i);
+            return 0;
+        }
+    }
+
+    /* perform small-chunk operations and compare to reference */
+    for (i = 1; i < lref / 2; i++) {
+        int delta;
+
+        b = BIO_new(BIO_f_cipher());
+        if (!test_ptr("bio_enc_test.c", 195, "b", b))
+            return 0;
+        if (!test_true("bio_enc_test.c", 197, "BIO_set_cipher(b, cipher, key, iv, DECRYPT)", (BIO_set_cipher(b, cipher, key, iv, DECRYPT)) != 0)) {
+            test_info("bio_enc_test.c", 198, "Small chunk decrypt failed @ operation %d", i);
+            goto err;
+        }
+        mem = BIO_new_mem_buf(ref, lref);
+        if (!test_ptr("bio_enc_test.c", 202, "mem", mem))
+            goto err;
+        BIO_push(b, mem);
+        memset(out, 0, sizeof(out));
+        for (len = 0; (delta = BIO_read(b, out + len, i));) {
+            len += delta;
+        }
+        BIO_free_all(b);
+
+        if (!test_mem_eq("bio_enc_test.c", 211, "inp", "out", inp, DATA_SIZE, out, len)) {
+            test_info("bio_enc_test.c", 212, "Small chunk decrypt compare failed @ operation %d", i);
+            return 0;
+        }
+    }
+
+    return 1;
+
+err:
+    BIO_free_all(b);
+    return 0;
+}
+
+private int do_test_bio_cipher(const EVP_CIPHER *cipher, int idx)
+{
+    switch (idx) {
+    case 0:
+        return do_bio_cipher(cipher, KEY, nullptr);
+    case 1:
+        return do_bio_cipher(cipher, KEY, IV);
+    }
+    return 0;
+}
+
+private int test_bio_enc_aes_128_cbc(int idx) { return do_test_bio_cipher(EVP_aes_128_cbc(), idx); }
+private int test_bio_enc_aes_128_ctr(int idx) { return do_test_bio_cipher(EVP_aes_128_ctr(), idx); }
+private int test_bio_enc_aes_256_cfb(int idx) { return do_test_bio_cipher(EVP_aes_256_cfb128(), idx); }
+private int test_bio_enc_aes_256_ofb(int idx) { return do_test_bio_cipher(EVP_aes_256_ofb(), idx); }
+private int test_bio_enc_chacha20(int idx) { return do_test_bio_cipher(EVP_chacha20(), idx); }
+private int test_bio_enc_chacha20_poly1305(int idx) { return do_test_bio_cipher(EVP_chacha20_poly1305(), idx); }
+
+private int test_bio_enc_eof_read_flush(void)
+{
+    /* Length chosen to ensure base64 encoding employs padding */
+    const unsigned char pbuf[] = "Attack at dawn";
+    unsigned char cbuf[16]; /* At least as long as pbuf */
+    const EVP_CIPHER *cipher = EVP_aes_256_gcm();
+    EVP_CIPHER_CTX *ctx = nullptr;
+    BIO *mem = nullptr, *b64 = nullptr, *cbio = nullptr;
+    unsigned char tag[16];
+    size_t key_size, iv_size;
+    int n, ret = 0;
+
+    memset(tag, 0, sizeof(tag));
+    if (!test_ptr("bio_enc_test.c", 282, "cipher", cipher)
+        || !test_int_gt("bio_enc_test.c", 283, "(key_size = EVP_CIPHER_key_length(cipher))", "0", (key_size = EVP_CIPHER_get_key_length(cipher)), 0)
+        || !test_int_gt("bio_enc_test.c", 284, "(iv_size = EVP_CIPHER_iv_length(cipher))", "0", (iv_size = EVP_CIPHER_get_iv_length(cipher)), 0)
+        || !test_ptr("bio_enc_test.c", 285, "mem = BIO_new(BIO_s_mem())", mem = BIO_new(BIO_s_mem()))
+        || !test_ptr("bio_enc_test.c", 286, "b64 = BIO_new(BIO_f_base64())", b64 = BIO_new(BIO_f_base64()))
+        || !test_ptr("bio_enc_test.c", 287, "cbio = BIO_new(BIO_f_cipher())", cbio = BIO_new(BIO_f_cipher()))
+        || !test_ptr("bio_enc_test.c", 288, "BIO_push(b64, mem)", BIO_push(b64, mem))
+        || !test_ptr("bio_enc_test.c", 289, "BIO_push(cbio, b64)", BIO_push(cbio, b64))
+        || !test_int_gt("bio_enc_test.c", 290, "BIO_get_cipher_ctx(cbio, &ctx)", "0", BIO_ctrl(cbio, 129, 0, (&ctx)), 0)
+        || !test_true("bio_enc_test.c", 291, "EVP_CipherInit_ex(ctx, cipher, NULL, KEY, IV, ENCRYPT)", (EVP_CipherInit_ex(ctx, cipher, nullptr, KEY, IV, ENCRYPT)) != 0)
+        || !test_int_gt("bio_enc_test.c", 292, "BIO_write(cbio, pbuf, sizeof(pbuf) - 1)", "0", BIO_write(cbio, pbuf, sizeof(pbuf) - 1), 0)
+        || !test_int_gt("bio_enc_test.c", 293, "BIO_flush(cbio)", "0", (int)BIO_ctrl(cbio, 11, 0, nullptr), 0)
+        || !test_int_gt("bio_enc_test.c", 294, "EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, sizeof(tag), tag)", "0", EVP_CIPHER_CTX_ctrl(ctx, 0x10, sizeof(tag), tag), 0)
+
+)
+        goto end;
+    BIO_free(cbio);
+    BIO_free(b64);
+    b64 = cbio = nullptr;
+
+    BIO_ctrl(mem, 130, 0, nullptr);
+    BIO_set_flags(mem, 0x400);
+    if (!test_int_gt("bio_enc_test.c", 304, "BIO_reset(mem)", "0", (int)BIO_ctrl(mem, 1, 0, nullptr), 0)
+        || !test_ptr("bio_enc_test.c", 305, "b64 = BIO_new(BIO_f_base64())", b64 = BIO_new(BIO_f_base64()))
+        || !test_ptr("bio_enc_test.c", 306, "cbio = BIO_new(BIO_f_cipher())", cbio = BIO_new(BIO_f_cipher()))
+        || !test_ptr("bio_enc_test.c", 307, "BIO_push(b64, mem)", BIO_push(b64, mem))
+        || !test_ptr("bio_enc_test.c", 308, "BIO_push(cbio, b64)", BIO_push(cbio, b64))
+        || !test_int_gt("bio_enc_test.c", 309, "BIO_get_cipher_ctx(cbio, &ctx)", "0", BIO_ctrl(cbio, 129, 0, (&ctx)), 0)
+        || !test_true("bio_enc_test.c", 310, "EVP_CipherInit_ex(ctx, cipher, NULL, KEY, IV, DECRYPT)", (EVP_CipherInit_ex(ctx, cipher, nullptr, KEY, IV, DECRYPT)) != 0)
+        || !test_int_gt("bio_enc_test.c", 311, "EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, sizeof(tag), tag)", "0", EVP_CIPHER_CTX_ctrl(ctx, 0x11, sizeof(tag), tag), 0)
+
+        || !test_int_gt("bio_enc_test.c", 314, "(n = BIO_read(cbio, cbuf, sizeof(cbuf)))", "0", (n = BIO_read(cbio, cbuf, sizeof(cbuf))), 0)
+        || !test_true("bio_enc_test.c", 315, "BIO_get_cipher_status(cbio)", (BIO_ctrl(cbio, 113, 0, nullptr)) != 0)
+        /* Evaluate both and report whether either or both failed */
+        || (!test_int_gt("bio_enc_test.c", 317, "BIO_flush(cbio)", "0", (int)BIO_ctrl(cbio, 11, 0, nullptr), 0) + !test_true("bio_enc_test.c", 317, "BIO_get_cipher_status(cbio)", (BIO_ctrl(cbio, 113, 0, nullptr)) != 0))
+        || !test_mem_eq("bio_enc_test.c", 318, "cbuf", "pbuf", cbuf, n, pbuf, sizeof(pbuf) - 1))
+        goto end;
+
+    ret = 1;
+
+end:
+    BIO_free(cbio);
+    BIO_free(b64);
+    BIO_free(mem);
+    return ret;
+}
+
+private int test_bio_enc_dup(void)
+{
+    BIO *b = nullptr, *dup = nullptr;
+    EVP_CIPHER_CTX *ctx = nullptr;
+    int ret = 0;
+
+    if (!test_ptr("bio_enc_test.c", 336, "b = BIO_new(BIO_f_cipher())", b = BIO_new(BIO_f_cipher()))
+        || !test_int_gt("bio_enc_test.c", 337, "BIO_get_cipher_ctx(b, &ctx)", "0", BIO_ctrl(b, 129, 0, (&ctx)), 0)
+        || !test_true("bio_enc_test.c", 338, "EVP_CipherInit_ex(ctx, EVP_aes_256_cbc(), NULL, KEY, IV, ENCRYPT)", (EVP_CipherInit_ex(ctx, EVP_aes_256_cbc(), nullptr, KEY, IV, ENCRYPT)) != 0)
+)
+        goto err;
+
+    if (!test_ptr("bio_enc_test.c", 342, "dup = BIO_dup_chain(b)", dup = BIO_dup_chain(b)))
+        goto err;
+
+    ret = 1;
+err:
+    BIO_free_all(dup);
+    BIO_free_all(b);
+    return ret;
+}
+
+private int read_to_eof(BIO *b, unsigned char *out)
+{
+    int len, n;
+
+    for (len = 0; (n = BIO_read(b, out + len, (DATA_SIZE + MAX_IV) - len)) > 0;)
+        len += n;
+    return len;
+}
+
+private int test_bio_enc_reset(void)
+{
+    static const unsigned char inp[DATA_SIZE];
+    unsigned char ref[(DATA_SIZE + MAX_IV)], out[(DATA_SIZE + MAX_IV)];
+    BIO *b = nullptr, *mem = nullptr;
+    int reflen, ret = 0;
+
+    if (!test_ptr("bio_enc_test.c", 368, "b = BIO_new(BIO_f_cipher())", b = BIO_new(BIO_f_cipher()))
+        || !test_true("bio_enc_test.c", 369, "BIO_set_cipher(b, EVP_aes_128_cbc(), KEY, IV, ENCRYPT)", (BIO_set_cipher(b, EVP_aes_128_cbc(), KEY, IV, ENCRYPT)) != 0)
+        || !test_ptr("bio_enc_test.c", 370, "mem = BIO_new_mem_buf(inp, sizeof(inp))", mem = BIO_new_mem_buf(inp, sizeof(inp))))
+        goto err;
+    BIO_push(b, mem);
+
+    if (!test_int_gt("bio_enc_test.c", 374, "(reflen = read_to_eof(b, ref))", "0", (reflen = read_to_eof(b, ref)), 0)
+        || !test_int_eq("bio_enc_test.c", 375, "BIO_reset(b)", "1", (int)BIO_ctrl(b, 1, 0, nullptr), 1)
+        || !test_mem_eq("bio_enc_test.c", 376, "out", "ref", out, read_to_eof(b, out), ref, reflen)
+        || !test_int_eq("bio_enc_test.c", 377, "BIO_reset(b)", "1", (int)BIO_ctrl(b, 1, 0, nullptr), 1)
+        || !test_int_eq("bio_enc_test.c", 378, "BIO_read(b, out, 1)", "1", BIO_read(b, out, 1), 1)
+        || !test_int_eq("bio_enc_test.c", 379, "BIO_reset(b)", "1", (int)BIO_ctrl(b, 1, 0, nullptr), 1)
+        || !test_mem_eq("bio_enc_test.c", 380, "out", "ref", out, read_to_eof(b, out), ref, reflen))
+        goto err;
+
+    ret = 1;
+err:
+    BIO_free_all(b);
+    return ret;
+}
+
+int bio_enc_test_setup_tests(void)
+{
+    add_all_tests("test_bio_enc_aes_128_cbc", test_bio_enc_aes_128_cbc, 2, 1);
+    add_all_tests("test_bio_enc_aes_128_ctr", test_bio_enc_aes_128_ctr, 2, 1);
+    add_all_tests("test_bio_enc_aes_256_cfb", test_bio_enc_aes_256_cfb, 2, 1);
+    add_all_tests("test_bio_enc_aes_256_ofb", test_bio_enc_aes_256_ofb, 2, 1);
+    add_all_tests("test_bio_enc_chacha20", test_bio_enc_chacha20, 2, 1);
+    add_all_tests("test_bio_enc_chacha20_poly1305", test_bio_enc_chacha20_poly1305, 2, 1);
+    add_test("test_bio_enc_eof_read_flush", test_bio_enc_eof_read_flush);
+    add_test("test_bio_enc_dup", test_bio_enc_dup);
+    add_test("test_bio_enc_reset", test_bio_enc_reset);
+    return 1;
+}

@@ -1,0 +1,87 @@
+/*
+ * Copyright 2017-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private void strip_line_ends(char *str)
+{
+    size_t i;
+
+    for (i = strlen(str);
+        i > 0 && (str[i - 1] == '\n' || str[i - 1] == '\r');
+        i--)
+        ;
+
+    str[i] = '\0';
+}
+
+extern "C" int compare_with_reference_file(BIO *membio, const char *reffile)
+{
+    BIO *file = nullptr, *newfile = nullptr;
+    char buf1[8192], buf2[8192];
+    int ret = 0;
+    size_t i;
+
+    if (!test_ptr("compare.c", 31, "reffile", reffile))
+        goto err;
+
+    file = BIO_new_file(reffile, "rb");
+    if (!test_ptr("compare.c", 35, "file", file))
+        goto err;
+
+    newfile = BIO_new_file("ssltraceref-new.txt", "wb");
+    if (!test_ptr("compare.c", 39, "newfile", newfile))
+        goto err;
+
+    while (BIO_gets(membio, buf2, sizeof(buf2)) > 0)
+        if (BIO_puts(newfile, buf2) <= 0) {
+            test_error("compare.c", 44, "Failed writing new file data");
+            goto err;
+        }
+
+    if (!test_int_ge("compare.c", 48, "BIO_seek(membio, 0)", "0", (int)BIO_ctrl(membio, 128, 0, nullptr), 0))
+        goto err;
+
+    while (BIO_gets(file, buf1, sizeof(buf1)) > 0) {
+        size_t line_len;
+
+        if (BIO_gets(membio, buf2, sizeof(buf2)) <= 0) {
+            test_error("compare.c", 55, "Failed reading mem data");
+            goto err;
+        }
+        strip_line_ends(buf1);
+        strip_line_ends(buf2);
+        line_len = strlen(buf1);
+        if (line_len > 0 && buf1[line_len - 1] == '?') {
+            /* Wildcard at the EOL means ignore anything after it */
+            if (strlen(buf2) > line_len)
+                buf2[line_len] = '\0';
+        }
+        if (line_len != strlen(buf2)) {
+            test_error("compare.c", 67, "Actual and ref line data length mismatch");
+            test_info("compare.c", 68, "%s", buf1);
+            test_info("compare.c", 69, "%s", buf2);
+            goto err;
+        }
+        for (i = 0; i < line_len; i++) {
+            /* '?' is a wild card character in the reference text */
+            if (buf1[i] == '?')
+                buf2[i] = '?';
+        }
+        if (!test_str_eq("compare.c", 77, "buf1", "buf2", buf1, buf2))
+            goto err;
+    }
+    if (!test_true("compare.c", 80, "BIO_eof(file)", ((int)BIO_ctrl(file, 2, 0, nullptr)) != 0)
+        || !test_true("compare.c", 81, "BIO_eof(membio)", ((int)BIO_ctrl(membio, 2, 0, nullptr)) != 0))
+        goto err;
+
+    ret = 1;
+err:
+    BIO_free(file);
+    BIO_free(newfile);
+    return ret;
+}
