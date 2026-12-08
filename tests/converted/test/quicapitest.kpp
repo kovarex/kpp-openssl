@@ -1,0 +1,4241 @@
+/*
+ * Copyright 2022-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private OSSL_LIB_CTX *libctx = nullptr;
+private OSSL_PROVIDER *defctxnull = nullptr;
+private char *certsdir = nullptr;
+private char *cert = nullptr;
+private char *ccert = nullptr;
+private char *cauthca = nullptr;
+private char *privkey = nullptr;
+private char *cprivkey = nullptr;
+private char *datadir = nullptr;
+
+private int is_fips = 0;
+
+/* The ssltrace test assumes some options are switched on/off */
+// macro written out at its uses: DO_SSL_TRACE_TEST
+
+/*
+ * Test that we read what we've written.
+ * Test 0: Non-blocking
+ * Test 1: Blocking
+ * Test 2: Blocking, introduce socket error, test error handling.
+ */
+private int test_quic_write_read(int idx)
+{
+    SSL_CTX *cctx = nullptr;
+    SSL_CTX *sctx = nullptr;
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int j, k, ret = 0;
+    unsigned char buf[20], scratch[64];
+    static char *msg = (char*)"A test message";
+    size_t msglen = strlen(msg);
+    size_t numbytes = 0;
+    int ssock = 0, csock = 0;
+    uint64_t sid = UINT64_MAX;
+    SSL_SESSION *sess = nullptr;
+
+    if (idx >= 1 && !qtest_supports_blocking())
+        return test_skip("quicapitest.c", 73, "Blocking tests not supported in this build");
+
+    cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    for (k = 0; k < 2; k++) {
+        if (!test_ptr("quicapitest.c", 77, "cctx", cctx)
+            || !test_true("quicapitest.c", 78, "qtest_create_quic_objects(libctx, cctx, sctx, cert, privkey, idx >= 1 ? QTEST_FLAG_BLOCK : 0, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, sctx, cert, privkey, idx >= 1 ? (1 << 0) : 0, &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+            || !test_true("quicapitest.c", 85, "SSL_set_tlsext_host_name(clientquic, \"localhost\")", (SSL_ctrl(clientquic, 55, 0, (void *)"localhost")) != 0))
+            goto end;
+
+        if (sess != nullptr && !test_true("quicapitest.c", 88, "SSL_set_session(clientquic, sess)", (SSL_set_session(clientquic, sess)) != 0))
+            goto end;
+
+        if (!test_true("quicapitest.c", 91, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+            goto end;
+
+        if (idx >= 1) {
+            if (!test_true("quicapitest.c", 95, "BIO_get_fd(ossl_quic_tserver_get0_rbio(qtserv), &ssock)", (BIO_ctrl(ossl_quic_tserver_get0_rbio(qtserv), 105, 0, (char *)(&ssock))) != 0)
+)
+                goto end;
+            if (!test_int_gt("quicapitest.c", 98, "csock = SSL_get_rfd(clientquic)", "0", csock = SSL_get_rfd(clientquic), 0))
+                goto end;
+        }
+
+        sid = 0; /* client-initiated bidirectional stream */
+
+        for (j = 0; j < 2; j++) {
+            /* Check that sending and receiving app data is ok */
+            if (!test_true("quicapitest.c", 106, "SSL_write_ex(clientquic, msg, msglen, &numbytes)", (SSL_write_ex(clientquic, msg, msglen, &numbytes)) != 0)
+                || !test_size_t_eq("quicapitest.c", 107, "numbytes", "msglen", numbytes, msglen))
+                goto end;
+            if (idx >= 1) {
+                do {
+                    if (!test_true("quicapitest.c", 111, "wait_until_sock_readable(ssock)", (wait_until_sock_readable(ssock)) != 0))
+                        goto end;
+
+                    ossl_quic_tserver_tick(qtserv);
+
+                    if (!test_true("quicapitest.c", 116, "ossl_quic_tserver_read(qtserv, sid, buf, sizeof(buf), &numbytes)", (ossl_quic_tserver_read(qtserv, sid, buf, sizeof(buf), &numbytes)) != 0)
+
+)
+                        goto end;
+                } while (numbytes == 0);
+
+                if (!test_mem_eq("quicapitest.c", 122, "buf", "msg", buf, numbytes, msg, msglen))
+                    goto end;
+            }
+
+            if (idx >= 2 && j > 0)
+                /* Introduce permanent socket error */
+                BIO_closesocket(csock);
+
+            ossl_quic_tserver_tick(qtserv);
+            if (!test_true("quicapitest.c", 131, "ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg, msglen, &numbytes)", (ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg, msglen, &numbytes)) != 0)
+
+)
+                goto end;
+            ossl_quic_tserver_tick(qtserv);
+            SSL_handle_events(clientquic);
+
+            if (idx >= 2 && j > 0) {
+                if (!test_false("quicapitest.c", 139, "SSL_read_ex(clientquic, buf, 1, &numbytes)", (SSL_read_ex(clientquic, buf, 1, &numbytes)) != 0)
+                    || !test_int_eq("quicapitest.c", 140, "SSL_get_error(clientquic, 0)", "SSL_ERROR_SYSCALL", SSL_get_error(clientquic, 0), 5)
+
+                    || !test_false("quicapitest.c", 142, "SSL_write_ex(clientquic, msg, msglen, &numbytes)", (SSL_write_ex(clientquic, msg, msglen, &numbytes)) != 0)
+
+                    || !test_int_eq("quicapitest.c", 144, "SSL_get_error(clientquic, 0)", "SSL_ERROR_SYSCALL", SSL_get_error(clientquic, 0), 5)
+)
+                    goto end;
+                break;
+            }
+
+            /*
+             * In blocking mode the SSL_read_ex call will block until the socket
+             * is readable and has our data. In non-blocking mode we're doing
+             * everything in memory, so it should be immediately available
+             */
+            if (!test_true("quicapitest.c", 155, "SSL_read_ex(clientquic, buf, 1, &numbytes)", (SSL_read_ex(clientquic, buf, 1, &numbytes)) != 0)
+                || !test_size_t_eq("quicapitest.c", 156, "numbytes", "1", numbytes, 1)
+                || !test_true("quicapitest.c", 157, "SSL_has_pending(clientquic)", (SSL_has_pending(clientquic)) != 0)
+                || !test_int_eq("quicapitest.c", 158, "SSL_pending(clientquic)", "msglen - 1", SSL_pending(clientquic), msglen - 1)
+                || !test_true("quicapitest.c", 159, "SSL_read_ex(clientquic, buf + 1, sizeof(buf) - 1, &numbytes)", (SSL_read_ex(clientquic, buf + 1, sizeof(buf) - 1, &numbytes)) != 0)
+
+                || !test_mem_eq("quicapitest.c", 161, "buf", "msg", buf, numbytes + 1, msg, msglen))
+                goto end;
+        }
+
+        /* Test that exporters work. */
+        if (!test_true("quicapitest.c", 166, "SSL_export_keying_material(clientquic, scratch, sizeof(scratch), \"test\", 4, (unsigned char *)\"ctx\", 3, 1)", (SSL_export_keying_material(clientquic, scratch, sizeof(scratch), "test", 4, (unsigned char *)"ctx", 3, 1)) != 0)
+
+)
+            goto end;
+
+        if (sess == nullptr) {
+            /* We didn't supply a session so we're not expecting resumption */
+            if (!test_false("quicapitest.c", 173, "SSL_session_reused(clientquic)", (SSL_session_reused(clientquic)) != 0))
+                goto end;
+            /* We should have a session ticket by now */
+            sess = SSL_get1_session(clientquic);
+            if (!test_ptr("quicapitest.c", 177, "sess", sess))
+                goto end;
+        } else {
+            /* We supplied a session so we should have resumed */
+            if (!test_true("quicapitest.c", 181, "SSL_session_reused(clientquic)", (SSL_session_reused(clientquic)) != 0))
+                goto end;
+        }
+
+        if (!test_true("quicapitest.c", 185, "qtest_shutdown(qtserv, clientquic)", (qtest_shutdown(qtserv, clientquic)) != 0))
+            goto end;
+
+        if (sctx == nullptr) {
+            sctx = ossl_quic_tserver_get0_ssl_ctx(qtserv);
+            if (!test_true("quicapitest.c", 190, "SSL_CTX_up_ref(sctx)", (SSL_CTX_up_ref(sctx)) != 0)) {
+                sctx = nullptr;
+                goto end;
+            }
+        }
+        ossl_quic_tserver_free(qtserv);
+        qtserv = nullptr;
+        SSL_free(clientquic);
+        clientquic = nullptr;
+
+        if (idx >= 2)
+            break;
+    }
+
+    ret = 1;
+
+end:
+    SSL_SESSION_free(sess);
+    ossl_quic_tserver_free(qtserv);
+    SSL_free(clientquic);
+    SSL_CTX_free(cctx);
+    SSL_CTX_free(sctx);
+
+    return ret;
+}
+
+/*
+ * Test that sending FIN with no data to a client blocking in SSL_read_ex() will
+ * wake up the client.
+ */
+private int test_fin_only_blocking(void)
+{
+    SSL_CTX *cctx = nullptr;
+    SSL_CTX *sctx = nullptr;
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    const char *msg = "Hello World";
+    uint64_t sid;
+    size_t numbytes;
+    unsigned char buf[32];
+    int ret = 0;
+    OSSL_TIME timer, timediff;
+
+    if (!qtest_supports_blocking())
+        return test_skip("quicapitest.c", 234, "Blocking tests not supported in this build");
+
+    cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    if (!test_ptr("quicapitest.c", 237, "cctx", cctx)
+        || !test_true("quicapitest.c", 238, "qtest_create_quic_objects(libctx, cctx, sctx, cert, privkey, QTEST_FLAG_BLOCK, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, sctx, cert, privkey, (1 << 0), &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+        || !test_true("quicapitest.c", 243, "SSL_set_tlsext_host_name(clientquic, \"localhost\")", (SSL_ctrl(clientquic, 55, 0, (void *)"localhost")) != 0))
+        goto end;
+
+    if (!test_true("quicapitest.c", 246, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto end;
+
+    if (!test_true("quicapitest.c", 249, "ossl_quic_tserver_stream_new(qtserv, 0, &sid)", (ossl_quic_tserver_stream_new(qtserv, 0, &sid)) != 0)
+        || !test_true("quicapitest.c", 250, "ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg, strlen(msg), &numbytes)", (ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg, strlen(msg), &numbytes)) != 0)
+
+        || !test_size_t_eq("quicapitest.c", 253, "strlen(msg)", "numbytes", strlen(msg), numbytes))
+        goto end;
+
+    ossl_quic_tserver_tick(qtserv);
+
+    if (!test_true("quicapitest.c", 258, "SSL_read_ex(clientquic, buf, sizeof(buf), &numbytes)", (SSL_read_ex(clientquic, buf, sizeof(buf), &numbytes)) != 0)
+        || !test_mem_eq("quicapitest.c", 259, "msg", "buf", msg, strlen(msg), buf, numbytes))
+
+        goto end;
+
+    if (!test_true("quicapitest.c", 263, "ossl_quic_tserver_conclude(qtserv, sid)", (ossl_quic_tserver_conclude(qtserv, sid)) != 0))
+        goto end;
+
+    timer = ossl_time_now();
+    if (!test_false("quicapitest.c", 267, "SSL_read_ex(clientquic, buf, sizeof(buf), &numbytes)", (SSL_read_ex(clientquic, buf, sizeof(buf), &numbytes)) != 0))
+        goto end;
+    timediff = ossl_time_subtract(ossl_time_now(), timer);
+
+    if (!test_int_eq("quicapitest.c", 271, "SSL_get_error(clientquic, 0)", "SSL_ERROR_ZERO_RETURN", SSL_get_error(clientquic, 0), 6)
+        /*
+         * We expect the SSL_read_ex to not have blocked so this should
+         * be very fast. 40ms should be plenty.
+         */
+        || !test_uint64_t_le("quicapitest.c", 276, "ossl_time2ms(timediff)", "40", (ossl_time2ticks(timediff) / (((uint64_t)1000000000) / 1000)), 40))
+        goto end;
+
+    if (!test_true("quicapitest.c", 279, "qtest_shutdown(qtserv, clientquic)", (qtest_shutdown(qtserv, clientquic)) != 0))
+        goto end;
+
+    ret = 1;
+
+end:
+    ossl_quic_tserver_free(qtserv);
+    SSL_free(clientquic);
+    SSL_CTX_free(cctx);
+    SSL_CTX_free(sctx);
+
+    return ret;
+}
+
+/* Test that a vanilla QUIC SSL object has the expected ciphersuites available */
+private int test_ciphersuites(void)
+{
+    SSL_CTX *ctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *ssl = nullptr;
+    int testresult = 0;
+    const struct stack_st_SSL_CIPHER *ciphers = nullptr;
+    const SSL_CIPHER *cipher;
+    /* We expect this exact list of ciphersuites by default */
+    int cipherids[] = {
+        0x03001302,
+        0x03001303,
+        0x03001301
+    };
+    size_t i, j;
+
+    if (!test_ptr("quicapitest.c", 311, "ctx", ctx))
+        return 0;
+
+    /*
+     * Attempting to set TLSv1.2 ciphersuites should succeed, even though they
+     * aren't used in QUIC.
+     */
+    if (!test_true("quicapitest.c", 318, "SSL_CTX_set_cipher_list(ctx, \"DEFAULT\")", (SSL_CTX_set_cipher_list(ctx, "DEFAULT")) != 0))
+        goto err;
+
+    ssl = SSL_new(ctx);
+    if (!test_ptr("quicapitest.c", 322, "ssl", ssl))
+        goto err;
+
+    if (!test_true("quicapitest.c", 325, "SSL_set_cipher_list(ssl, \"DEFAULT\")", (SSL_set_cipher_list(ssl, "DEFAULT")) != 0))
+        goto err;
+
+    ciphers = SSL_get_ciphers(ssl);
+
+    for (i = 0, j = 0; i < (sizeof(cipherids) / sizeof((cipherids)[0])); i++) {
+        if (cipherids[i] == 0x03001303 && is_fips)
+            continue;
+        cipher = ((const SSL_CIPHER *)OPENSSL_sk_value(ossl_check_const_SSL_CIPHER_sk_type(ciphers), (j++)));
+        if (!test_ptr("quicapitest.c", 334, "cipher", cipher))
+            goto err;
+        if (!test_uint_eq("quicapitest.c", 336, "SSL_CIPHER_get_id(cipher)", "cipherids[i]", SSL_CIPHER_get_id(cipher), cipherids[i]))
+            goto err;
+    }
+
+    /* We should have checked all the ciphers in the stack */
+    if (!test_int_eq("quicapitest.c", 341, "sk_SSL_CIPHER_num(ciphers)", "j", OPENSSL_sk_num(ossl_check_const_SSL_CIPHER_sk_type(ciphers)), j))
+        goto err;
+
+    testresult = 1;
+err:
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+
+    return testresult;
+}
+
+private int test_cipher_find(void)
+{
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *clientquic = nullptr;
+    struct {
+        const unsigned char *cipherbytes;
+        int ok;
+    } testciphers[] = {
+        { ((const unsigned char *)"\x13\x01"), 1 },
+        { ((const unsigned char *)"\x13\x02"), 1 },
+        { ((const unsigned char *)"\x13\x03"), 1 },
+        { ((const unsigned char *)"\x13\x04"), 0 },
+        { ((const unsigned char *)"\x13\05"), 0 },
+        { ((const unsigned char *)"\xC0\xB4"), 0 },
+        { ((const unsigned char *)"\xC0\xB5"), 0 }
+    };
+    size_t i;
+    int testresult = 0;
+
+    if (!test_ptr("quicapitest.c", 373, "cctx", cctx))
+        goto err;
+
+    clientquic = SSL_new(cctx);
+    if (!test_ptr("quicapitest.c", 377, "clientquic", clientquic))
+        goto err;
+
+    for (i = 0; i < (sizeof(testciphers) / sizeof((testciphers)[0])); i++)
+        if (testciphers[i].ok) {
+            if (!test_ptr("quicapitest.c", 382, "SSL_CIPHER_find(clientquic, testciphers[i].cipherbytes)", SSL_CIPHER_find(clientquic, testciphers[i].cipherbytes))
+)
+                goto err;
+        } else {
+            if (!test_ptr_null("quicapitest.c", 386, "SSL_CIPHER_find(clientquic, testciphers[i].cipherbytes)", SSL_CIPHER_find(clientquic, testciphers[i].cipherbytes))
+)
+                goto err;
+        }
+
+    testresult = 1;
+err:
+    SSL_free(clientquic);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+/*
+ * Test that SSL_version, SSL_get_version, SSL_is_quic, SSL_is_tls and
+ * SSL_is_dtls return the expected results for a QUIC connection. Compare with
+ * test_version() in sslapitest.c which does the same thing for TLS/DTLS
+ * connections.
+ */
+private int test_version(void)
+{
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+
+    if (!test_ptr("quicapitest.c", 412, "cctx", cctx)
+        || !test_true("quicapitest.c", 413, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, 0, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, 0, &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+        || !test_true("quicapitest.c", 416, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto err;
+
+    if (!test_int_eq("quicapitest.c", 419, "SSL_version(clientquic)", "OSSL_QUIC1_VERSION", SSL_version(clientquic), 0x0000001)
+        || !test_str_eq("quicapitest.c", 420, "SSL_get_version(clientquic)", "\"QUICv1\"", SSL_get_version(clientquic), "QUICv1"))
+        goto err;
+
+    if (!test_true("quicapitest.c", 423, "SSL_is_quic(clientquic)", (SSL_is_quic(clientquic)) != 0)
+        || !test_false("quicapitest.c", 424, "SSL_is_tls(clientquic)", (SSL_is_tls(clientquic)) != 0)
+        || !test_false("quicapitest.c", 425, "SSL_is_dtls(clientquic)", (SSL_is_dtls(clientquic)) != 0))
+        goto err;
+
+    testresult = 1;
+err:
+    ossl_quic_tserver_free(qtserv);
+    SSL_free(clientquic);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+/*
+ * Tests that the SSL_trace() msg_callback works as expected with a QUIC
+ * connection. This also provides testing of the msg_callback at the same time.
+ */
+private int test_ssl_trace(void)
+{
+    SSL_CTX *cctx = nullptr;
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+    BIO *bio = nullptr;
+    char *reffile = nullptr;
+
+    if (!test_ptr("quicapitest.c", 451, "cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method())", cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method()))
+        || !test_ptr("quicapitest.c", 452, "bio = BIO_new(BIO_s_mem())", bio = BIO_new(BIO_s_mem()))
+        || !test_true("quicapitest.c", 453, "SSL_CTX_set_ciphersuites(cctx, \"TLS_AES_128_GCM_SHA256\")", (SSL_CTX_set_ciphersuites(cctx, "TLS_AES_128_GCM_SHA256")) != 0)
+        || !test_true("quicapitest.c", 454, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, QTEST_FLAG_FAKE_TIME, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, (1 << 1), &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+)
+        goto err;
+
+    SSL_set_msg_callback(clientquic, SSL_trace);
+    SSL_ctrl((clientquic), 16, 0, (bio));
+
+    if (!test_true("quicapitest.c", 464, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto err;
+
+    /* Skip the comparison of the trace when the fips provider is used. */
+    if (is_fips) {
+        /* Check whether there was something written. */
+        if (!test_int_gt("quicapitest.c", 470, "BIO_pending(bio)", "0", (int)BIO_ctrl(bio, 10, 0, nullptr), 0))
+            goto err;
+    } else {
+        reffile = test_mk_file_path(datadir, "ssltraceref.txt");
+        if (!test_true("quicapitest.c", 479, "compare_with_reference_file(bio, reffile)", (compare_with_reference_file(bio, reffile)) != 0))
+            goto err;
+    }
+
+    testresult = 1;
+err:
+    ossl_quic_tserver_free(qtserv);
+    SSL_free(clientquic);
+    SSL_CTX_free(cctx);
+    BIO_free(bio);
+    CRYPTO_free(reffile, "quicapitest.c", 489);
+
+    return testresult;
+}
+
+private enum {
+    INITIAL = 0,
+    GATHER_TOKEN = 1,
+    CHECK_TOKEN = 2,
+    SUCCESS = 3,
+    FAILED = 4
+};
+
+private int find_new_token_data(BIO *membio)
+{
+    char buf[1024];
+    int state = INITIAL;
+    char *tmpstring;
+    char *tokenval = nullptr;
+    /*
+     * This is a state machine, in which we traverse the ssl trace
+     * looking for a sequence of items
+     * The states are:
+     * +---Current State---|----------Action-------------|---Next State---+
+     * |      INITIAL      | "Received Frame: New token" | GATHER_TOKEN   |
+     * |                   | !"Received Frame: New token"| INITIAL        |
+     * |-------------------|-----------------------------|----------------|
+     * |    GATHER_TOKEN   | "Token: <TOKENVAL>"         | CHECK_TOKEN    |
+     * |                   | !"Token: <TOKENVAL>"        | FAILED         |
+     * |-------------------|-----------------------------|----------------|
+     * |    CHECK_TOKEN    | "Token: <TOKENVAL>"         | SUCCESS        |
+     * |                   | EOF                         | FAILED         |
+     * +-------------------|-----------------------------|----------------|
+     */
+
+    while (state != SUCCESS
+        && state != FAILED
+        && BIO_gets(membio, buf, sizeof(buf)) > 0) {
+        switch (state) {
+        case INITIAL:
+            if (strstr(buf, "Received Frame: New token"))
+                state = GATHER_TOKEN;
+        case GATHER_TOKEN:
+            test_info("quicapitest.c", 535, "Found New Token Marker\n");
+            tmpstring = strstr(buf, "Token: ");
+            if (tmpstring == nullptr) {
+                test_info("quicapitest.c", 538, "Next line did not contain a new token\n");
+                state = FAILED;
+            } else {
+                if (!test_ptr("quicapitest.c", 541, "tokenval = OPENSSL_strdup(tmpstring)", tokenval = CRYPTO_strdup(tmpstring, "quicapitest.c", 541)))
+                    return 0;
+                state = CHECK_TOKEN;
+                test_info("quicapitest.c", 544, "Recorded Token %s\n", tokenval);
+            }
+        case CHECK_TOKEN:
+            tmpstring = strstr(buf, "Token: ");
+            if (tmpstring != nullptr
+                && !strcmp(tmpstring, tokenval)) {
+                state = SUCCESS;
+                test_info("quicapitest.c", 552, "Matched next connection token %s\n", tmpstring);
+            }
+            fallthrough;
+        default:
+        }
+    }
+
+    CRYPTO_free(tokenval, "quicapitest.c", 559);
+    return (state == SUCCESS);
+}
+
+private int test_new_token(void)
+{
+    SSL_CTX *cctx = nullptr;
+    SSL *clientquic = nullptr;
+    SSL *clientquic2 = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    QUIC_TSERVER *qtserv2 = nullptr;
+    int testresult = 0;
+    BIO *bio = nullptr;
+    char msg[] = "The Quic Brown Fox";
+    size_t written;
+
+    if (!test_ptr("quicapitest.c", 575, "cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method())", cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method()))
+        || !test_ptr("quicapitest.c", 576, "bio = BIO_new(BIO_s_mem())", bio = BIO_new(BIO_s_mem()))
+        || !test_true("quicapitest.c", 577, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, QTEST_FLAG_FAKE_TIME, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, (1 << 1), &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+)
+
+        goto err;
+
+    SSL_set_msg_callback(clientquic, SSL_trace);
+    SSL_ctrl((clientquic), 16, 0, (bio));
+
+    if (!test_true("quicapitest.c", 588, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto err;
+
+    /* Send data from the client */
+    if (!SSL_write_ex(clientquic, msg, sizeof(msg), &written))
+        goto err;
+
+    if (written != sizeof(msg))
+        goto err;
+
+    /* Receive data at the server */
+    ossl_quic_tserver_tick(qtserv);
+
+    if (!test_true("quicapitest.c", 601, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, QTEST_FLAG_FAKE_TIME, &qtserv2, &clientquic2, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, (1 << 1), &qtserv2, &clientquic2, nullptr, nullptr)) != 0)
+
+)
+        goto err;
+
+    SSL_set_msg_callback(clientquic2, SSL_trace);
+    SSL_ctrl((clientquic2), 16, 0, (bio));
+
+    /* once we have our new token, create the subsequent connection */
+    if (!test_true("quicapitest.c", 612, "qtest_create_quic_connection(qtserv2, clientquic2)", (qtest_create_quic_connection(qtserv2, clientquic2)) != 0))
+        goto err;
+
+    /* Skip the comparison of the trace when the fips provider is used. */
+    if (!test_true("quicapitest.c", 616, "find_new_token_data(bio)", (find_new_token_data(bio)) != 0))
+        goto err;
+
+    testresult = 1;
+err:
+    ossl_quic_tserver_free(qtserv);
+    ossl_quic_tserver_free(qtserv2);
+    SSL_free(clientquic);
+    SSL_free(clientquic2);
+    SSL_CTX_free(cctx);
+    BIO_free(bio);
+
+    return testresult;
+}
+
+private int ensure_valid_ciphers(const struct stack_st_SSL_CIPHER *ciphers)
+{
+    size_t i;
+
+    /* Ensure ciphersuite list is suitably subsetted. */
+    for (i = 0; i < (size_t)OPENSSL_sk_num(ossl_check_const_SSL_CIPHER_sk_type(ciphers)); ++i) {
+        const SSL_CIPHER *cipher = ((const SSL_CIPHER *)OPENSSL_sk_value(ossl_check_const_SSL_CIPHER_sk_type(ciphers), (i)));
+        switch (SSL_CIPHER_get_id(cipher)) {
+        case 0x03001301, 0x03001302, 0x03001303:
+        default:
+            test_error("quicapitest.c", 645, "forbidden cipher: %s", SSL_CIPHER_get_name(cipher));
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+/*
+ * Test that handshake-layer APIs which shouldn't work don't work with QUIC.
+ */
+private int test_quic_forbidden_apis_ctx(void)
+{
+    int testresult = 0;
+    SSL_CTX *ctx = nullptr;
+
+    if (!test_ptr("quicapitest.c", 661, "ctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method())", ctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method())))
+        goto err;
+
+    /* This function returns 0 on success and 1 on error, and should fail. */
+    if (!test_true("quicapitest.c", 666, "SSL_CTX_set_tlsext_use_srtp(ctx, \"SRTP_AEAD_AES_128_GCM\")", (SSL_CTX_set_tlsext_use_srtp(ctx, "SRTP_AEAD_AES_128_GCM")) != 0))
+        goto err;
+
+    /*
+     * List of ciphersuites we do and don't allow in QUIC.
+     */
+// TODO(kpp) macro: #define QUIC_CIPHERSUITES     \
+//     "TLS_AES_128_GCM_SHA256:" \
+//     "TLS_AES_256_GCM_SHA384:" \
+//     "TLS_CHACHA20_POLY1305_SHA256"
+
+// TODO(kpp) macro: #define NON_QUIC_CIPHERSUITES   \
+//     "TLS_AES_128_CCM_SHA256:"   \
+//     "TLS_AES_256_CCM_SHA384:"   \
+//     "TLS_AES_128_CCM_8_SHA256:" \
+//     "TLS_SHA256_SHA256:"        \
+//     "TLS_SHA384_SHA384"
+
+    /* Set TLSv1.3 ciphersuite list for the SSL_CTX. */
+    if (!test_true("quicapitest.c", 686, "SSL_CTX_set_ciphersuites(ctx, QUIC_CIPHERSUITES \":\" NON_QUIC_CIPHERSUITES)", (SSL_CTX_set_ciphersuites(ctx, "TLS_AES_128_GCM_SHA256:"      "TLS_AES_256_GCM_SHA384:"      "TLS_CHACHA20_POLY1305_SHA256" ":" "TLS_AES_128_CCM_SHA256:"        "TLS_AES_256_CCM_SHA384:"        "TLS_AES_128_CCM_8_SHA256:"      "TLS_SHA256_SHA256:"             "TLS_SHA384_SHA384")) != 0)
+)
+        goto err;
+
+    /*
+     * Forbidden ciphersuites should show up in SSL_CTX accessors, they are only
+     * filtered in SSL_get1_supported_ciphers, so we don't check for
+     * non-inclusion here.
+     */
+
+    testresult = 1;
+err:
+    SSL_CTX_free(ctx);
+    return testresult;
+}
+
+private int test_quic_forbidden_apis(void)
+{
+    int testresult = 0;
+    SSL_CTX *ctx = nullptr;
+    SSL *ssl = nullptr;
+    struct stack_st_SSL_CIPHER *ciphers = nullptr;
+
+    if (!test_ptr("quicapitest.c", 709, "ctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method())", ctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method())))
+        goto err;
+
+    if (!test_ptr("quicapitest.c", 712, "ssl = SSL_new(ctx)", ssl = SSL_new(ctx)))
+        goto err;
+
+    /* This function returns 0 on success and 1 on error, and should fail. */
+    if (!test_true("quicapitest.c", 717, "SSL_set_tlsext_use_srtp(ssl, \"SRTP_AEAD_AES_128_GCM\")", (SSL_set_tlsext_use_srtp(ssl, "SRTP_AEAD_AES_128_GCM")) != 0))
+        goto err;
+
+    /* Set TLSv1.3 ciphersuite list for the SSL_CTX. */
+    if (!test_true("quicapitest.c", 722, "SSL_set_ciphersuites(ssl, QUIC_CIPHERSUITES \":\" NON_QUIC_CIPHERSUITES)", (SSL_set_ciphersuites(ssl, "TLS_AES_128_GCM_SHA256:"      "TLS_AES_256_GCM_SHA384:"      "TLS_CHACHA20_POLY1305_SHA256" ":" "TLS_AES_128_CCM_SHA256:"        "TLS_AES_256_CCM_SHA384:"        "TLS_AES_128_CCM_8_SHA256:"      "TLS_SHA256_SHA256:"             "TLS_SHA384_SHA384")) != 0)
+)
+        goto err;
+
+    /* Non-QUIC ciphersuites must not appear in supported ciphers list. */
+    if (!test_ptr("quicapitest.c", 727, "ciphers = SSL_get1_supported_ciphers(ssl)", ciphers = SSL_get1_supported_ciphers(ssl))
+        || !test_true("quicapitest.c", 728, "ensure_valid_ciphers(ciphers)", (ensure_valid_ciphers(ciphers)) != 0))
+        goto err;
+
+    testresult = 1;
+err:
+    OPENSSL_sk_free(ossl_check_SSL_CIPHER_sk_type(ciphers));
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    return testresult;
+}
+
+private int test_quic_forbidden_options(void)
+{
+    int testresult = 0;
+    SSL_CTX *ctx = nullptr;
+    SSL *ssl = nullptr;
+    char buf[16];
+    size_t len;
+
+    if (!test_ptr("quicapitest.c", 747, "ctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method())", ctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method())))
+        goto err;
+
+    /* QUIC options restrictions do not affect SSL_CTX */
+    SSL_CTX_set_options(ctx, UINT64_MAX);
+
+    if (!test_uint64_t_eq("quicapitest.c", 753, "SSL_CTX_get_options(ctx)", "UINT64_MAX", SSL_CTX_get_options(ctx), UINT64_MAX))
+        goto err;
+
+    /* Set options on CTX which should not be inherited (tested below). */
+    SSL_CTX_ctrl(ctx, 41, 1, nullptr);
+    SSL_CTX_set_max_early_data(ctx, 1);
+    SSL_CTX_set_recv_max_early_data(ctx, 1);
+    SSL_CTX_set_quiet_shutdown(ctx, 1);
+
+    if (!test_ptr("quicapitest.c", 762, "ssl = SSL_new(ctx)", ssl = SSL_new(ctx)))
+        goto err;
+
+    /* Only permitted options get transferred to SSL object */
+    if (!test_uint64_t_eq("quicapitest.c", 766, "SSL_get_options(ssl)", "OSSL_QUIC_PERMITTED_OPTIONS", SSL_get_options(ssl), (((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)22) | ((uint64_t)1 << (uint64_t)9) | ((uint64_t)1 << (uint64_t)32) | ((uint64_t)1 << (uint64_t)33) | ((uint64_t)1 << (uint64_t)21) | ((uint64_t)1 << (uint64_t)12) | ((uint64_t)1 << (uint64_t)14) | ((uint64_t)1 << (uint64_t)24)) | ((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)1)))))
+        goto err;
+
+    /* Try again using SSL_set_options */
+    SSL_set_options(ssl, UINT64_MAX);
+
+    if (!test_uint64_t_eq("quicapitest.c", 772, "SSL_get_options(ssl)", "OSSL_QUIC_PERMITTED_OPTIONS", SSL_get_options(ssl), (((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)22) | ((uint64_t)1 << (uint64_t)9) | ((uint64_t)1 << (uint64_t)32) | ((uint64_t)1 << (uint64_t)33) | ((uint64_t)1 << (uint64_t)21) | ((uint64_t)1 << (uint64_t)12) | ((uint64_t)1 << (uint64_t)14) | ((uint64_t)1 << (uint64_t)24)) | ((0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0 | 0x0) | (((uint64_t)1 << (uint64_t)31) | ((uint64_t)1 << (uint64_t)11) | ((uint64_t)1 << (uint64_t)8) | ((uint64_t)1 << (uint64_t)18) | ((uint64_t)1 << (uint64_t)17) | ((uint64_t)1 << (uint64_t)25) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)28) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)26) | ((uint64_t)1 << (uint64_t)27) | ((uint64_t)1 << (uint64_t)16) | ((uint64_t)1 << (uint64_t)15) | ((uint64_t)1 << (uint64_t)30) | ((uint64_t)1 << (uint64_t)0) | ((uint64_t)1 << (uint64_t)19) | ((uint64_t)1 << (uint64_t)13) | ((uint64_t)1 << (uint64_t)2) | ((uint64_t)1 << (uint64_t)7)) | ((uint64_t)1 << (uint64_t)1)))))
+        goto err;
+
+    /* Clear everything */
+    SSL_clear_options(ssl, UINT64_MAX);
+
+    if (!test_uint64_t_eq("quicapitest.c", 778, "SSL_get_options(ssl)", "0", SSL_get_options(ssl), 0))
+        goto err;
+
+    /* Readahead */
+    if (!test_false("quicapitest.c", 782, "SSL_get_read_ahead(ssl)", (SSL_get_read_ahead(ssl)) != 0))
+        goto err;
+
+    SSL_set_read_ahead(ssl, 1);
+    if (!test_false("quicapitest.c", 786, "SSL_get_read_ahead(ssl)", (SSL_get_read_ahead(ssl)) != 0))
+        goto err;
+
+    /* Block padding */
+    if (!test_true("quicapitest.c", 790, "SSL_set_block_padding(ssl, 0)", (SSL_set_block_padding(ssl, 0)) != 0)
+        || !test_true("quicapitest.c", 791, "SSL_set_block_padding(ssl, 1)", (SSL_set_block_padding(ssl, 1)) != 0)
+        || !test_false("quicapitest.c", 792, "SSL_set_block_padding(ssl, 2)", (SSL_set_block_padding(ssl, 2)) != 0))
+        goto err;
+
+    /* Max fragment length */
+    if (!test_true("quicapitest.c", 796, "SSL_set_tlsext_max_fragment_length(ssl, TLSEXT_max_fragment_length_DISABLED)", (SSL_set_tlsext_max_fragment_length(ssl, 0)) != 0)
+        || !test_false("quicapitest.c", 797, "SSL_set_tlsext_max_fragment_length(ssl, TLSEXT_max_fragment_length_512)", (SSL_set_tlsext_max_fragment_length(ssl, 1)) != 0))
+        goto err;
+
+    /* Max early data */
+    if (!test_false("quicapitest.c", 801, "SSL_set_recv_max_early_data(ssl, 1)", (SSL_set_recv_max_early_data(ssl, 1)) != 0)
+        || !test_false("quicapitest.c", 802, "SSL_set_max_early_data(ssl, 1)", (SSL_set_max_early_data(ssl, 1)) != 0))
+        goto err;
+
+    /* Read/Write */
+    if (!test_false("quicapitest.c", 806, "SSL_read_early_data(ssl, buf, sizeof(buf), &len)", (SSL_read_early_data(ssl, buf, sizeof(buf), &len)) != 0)
+        || !test_false("quicapitest.c", 807, "SSL_write_early_data(ssl, buf, sizeof(buf), &len)", (SSL_write_early_data(ssl, buf, sizeof(buf), &len)) != 0))
+        goto err;
+
+    /* Buffer Management */
+    if (!test_true("quicapitest.c", 811, "SSL_alloc_buffers(ssl)", (SSL_alloc_buffers(ssl)) != 0)
+        || !test_false("quicapitest.c", 812, "SSL_free_buffers(ssl)", (SSL_free_buffers(ssl)) != 0))
+        goto err;
+
+    /* Pipelining */
+    if (!test_false("quicapitest.c", 816, "SSL_set_max_send_fragment(ssl, 2)", (SSL_ctrl(ssl, 52, 2, nullptr)) != 0)
+        || !test_false("quicapitest.c", 817, "SSL_set_split_send_fragment(ssl, 2)", (SSL_ctrl(ssl, 125, 2, nullptr)) != 0)
+        || !test_false("quicapitest.c", 818, "SSL_set_max_pipelines(ssl, 2)", (SSL_ctrl(ssl, 126, 2, nullptr)) != 0))
+        goto err;
+
+    /* HRR */
+    if (!test_false("quicapitest.c", 822, "SSL_stateless(ssl)", (SSL_stateless(ssl)) != 0))
+        goto err;
+
+    /* Quiet Shutdown */
+    if (!test_false("quicapitest.c", 826, "SSL_get_quiet_shutdown(ssl)", (SSL_get_quiet_shutdown(ssl)) != 0))
+        goto err;
+
+    /* No duplication */
+    if (!test_ptr_null("quicapitest.c", 830, "SSL_dup(ssl)", SSL_dup(ssl)))
+        goto err;
+
+    /* No clear */
+    if (!test_false("quicapitest.c", 834, "SSL_clear(ssl)", (SSL_clear(ssl)) != 0))
+        goto err;
+
+    testresult = 1;
+err:
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    return testresult;
+}
+
+private int test_quic_set_fd(int idx)
+{
+    int testresult = 0;
+    SSL_CTX *ctx = nullptr;
+    SSL *ssl = nullptr;
+    int fd = -1, resfd = -1;
+    BIO *bio = nullptr;
+
+    if (!test_ptr("quicapitest.c", 852, "ctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method())", ctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method())))
+        goto err;
+
+    if (!test_ptr("quicapitest.c", 855, "ssl = SSL_new(ctx)", ssl = SSL_new(ctx)))
+        goto err;
+
+    if (!test_int_ge("quicapitest.c", 858, "fd = BIO_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP, 0)", "0", fd = BIO_socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP, 0), 0))
+        goto err;
+
+    if (idx == 0) {
+        if (!test_true("quicapitest.c", 862, "SSL_set_fd(ssl, fd)", (SSL_set_fd(ssl, fd)) != 0))
+            goto err;
+        if (!test_ptr("quicapitest.c", 864, "bio = SSL_get_rbio(ssl)", bio = SSL_get_rbio(ssl)))
+            goto err;
+        if (!test_ptr_eq("quicapitest.c", 866, "bio", "SSL_get_wbio(ssl)", bio, SSL_get_wbio(ssl)))
+            goto err;
+    } else if (idx == 1) {
+        if (!test_true("quicapitest.c", 869, "SSL_set_rfd(ssl, fd)", (SSL_set_rfd(ssl, fd)) != 0))
+            goto err;
+        if (!test_ptr("quicapitest.c", 871, "bio = SSL_get_rbio(ssl)", bio = SSL_get_rbio(ssl)))
+            goto err;
+        if (!test_ptr_null("quicapitest.c", 873, "SSL_get_wbio(ssl)", SSL_get_wbio(ssl)))
+            goto err;
+    } else {
+        if (!test_true("quicapitest.c", 876, "SSL_set_wfd(ssl, fd)", (SSL_set_wfd(ssl, fd)) != 0))
+            goto err;
+        if (!test_ptr("quicapitest.c", 878, "bio = SSL_get_wbio(ssl)", bio = SSL_get_wbio(ssl)))
+            goto err;
+        if (!test_ptr_null("quicapitest.c", 880, "SSL_get_rbio(ssl)", SSL_get_rbio(ssl)))
+            goto err;
+    }
+
+    if (!test_int_eq("quicapitest.c", 884, "BIO_method_type(bio)", "BIO_TYPE_DGRAM", BIO_method_type(bio), (21 | 0x0400 | 0x0100)))
+        goto err;
+
+    if (!test_true("quicapitest.c", 887, "BIO_get_fd(bio, &resfd)", (BIO_ctrl(bio, 105, 0, (char *)(&resfd))) != 0)
+        || !test_int_eq("quicapitest.c", 888, "resfd", "fd", resfd, fd))
+        goto err;
+
+    testresult = 1;
+err:
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    if (fd >= 0)
+        BIO_closesocket(fd);
+    return testresult;
+}
+
+private const auto MAXLOOPS = 1000;
+
+private int test_bio_ssl(void)
+{
+    /*
+     * We just use OSSL_QUIC_client_method() rather than
+     * OSSL_QUIC_client_thread_method(). We will never leave the connection idle
+     * so we will always be implicitly handling time events anyway via other
+     * IO calls.
+     */
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *clientquic = nullptr, *stream = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+    BIO *cbio = nullptr, *strbio = nullptr, *thisbio;
+    const char *msg = "Hello world";
+    int abortctr = 0, err, clienterr = 0, servererr = 0, retc = 0, rets = 0;
+    size_t written, readbytes, msglen;
+    int sid = 0, i;
+    unsigned char buf[80];
+
+    if (!test_ptr("quicapitest.c", 921, "cctx", cctx))
+        goto err;
+
+    cbio = BIO_new_ssl(cctx, 1);
+    if (!test_ptr("quicapitest.c", 925, "cbio", cbio))
+        goto err;
+
+    /*
+     * We must configure the ALPN/peer address etc so we get the SSL object in
+     * order to pass it to qtest_create_quic_objects for configuration.
+     */
+    if (!test_int_eq("quicapitest.c", 932, "BIO_get_ssl(cbio, &clientquic)", "1", BIO_ctrl(cbio, 110, 0, (char *)(&clientquic)), 1))
+        goto err;
+
+    if (!test_true("quicapitest.c", 935, "qtest_create_quic_objects(libctx, NULL, NULL, cert, privkey, QTEST_FLAG_FAKE_TIME, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, nullptr, nullptr, cert, privkey, (1 << 1), &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+)
+        goto err;
+
+    msglen = strlen(msg);
+
+    do {
+        err = 0x02;
+        while (!clienterr && !retc && err == 0x02) {
+            retc = BIO_write_ex(cbio, msg, msglen, &written);
+            if (!retc) {
+                if (BIO_test_flags(cbio, 0x08))
+                    err = BIO_test_flags(cbio, (0x01 | 0x02 | 0x04));
+                else
+                    err = 0;
+            }
+        }
+
+        if (!clienterr && retc <= 0 && err != 0x01) {
+            test_info("quicapitest.c", 955, "BIO_write_ex() failed %d, %d", retc, err);
+            test_openssl_errors();
+            clienterr = 1;
+        }
+
+        if (!servererr && rets <= 0) {
+            ossl_quic_tserver_tick(qtserv);
+            qtest_add_time(100);
+            servererr = ossl_quic_tserver_is_term_any(qtserv);
+            if (!servererr)
+                rets = ossl_quic_tserver_is_handshake_confirmed(qtserv);
+        }
+
+        if (clienterr && servererr)
+            goto err;
+
+        if (++abortctr == MAXLOOPS) {
+            test_info("quicapitest.c", 972, "No progress made");
+            goto err;
+        }
+    } while ((!retc && !clienterr) || (rets <= 0 && !servererr));
+
+    /*
+     * 2 loops: The first using the default stream, and the second using a new
+     * client initiated bidi stream.
+     */
+    for (i = 0, thisbio = cbio; i < 2; i++) {
+        if (!test_true("quicapitest.c", 982, "ossl_quic_tserver_read(qtserv, sid, buf, sizeof(buf), &readbytes)", (ossl_quic_tserver_read(qtserv, sid, buf, sizeof(buf), &readbytes)) != 0)
+
+            || !test_mem_eq("quicapitest.c", 984, "msg", "buf", msg, msglen, buf, readbytes))
+            goto err;
+
+        if (!test_true("quicapitest.c", 987, "ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg, msglen, &written)", (ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg, msglen, &written)) != 0)
+)
+            goto err;
+        ossl_quic_tserver_tick(qtserv);
+
+        if (!test_true("quicapitest.c", 992, "BIO_read_ex(thisbio, buf, sizeof(buf), &readbytes)", (BIO_read_ex(thisbio, buf, sizeof(buf), &readbytes)) != 0)
+            || !test_mem_eq("quicapitest.c", 993, "msg", "buf", msg, msglen, buf, readbytes))
+            goto err;
+
+        if (i == 1)
+            break;
+
+        if (!test_true("quicapitest.c", 999, "SSL_set_mode(clientquic, 0)", (SSL_ctrl((clientquic), 33, (0), nullptr)) != 0))
+            goto err;
+
+        /*
+         * Now create a new stream and repeat. The bottom two bits of the stream
+         * id represents whether the stream is bidi and whether it is client
+         * initiated or not. For client initiated bidi they are both 0. So the
+         * first client initiated bidi stream is 0 and the next one is 4.
+         */
+        sid = 4;
+        stream = SSL_new_stream(clientquic, 0);
+        if (!test_ptr("quicapitest.c", 1010, "stream", stream))
+            goto err;
+
+        if (!test_true("quicapitest.c", 1013, "SSL_set_mode(stream, 0)", (SSL_ctrl((stream), 33, (0), nullptr)) != 0))
+            goto err;
+
+        thisbio = strbio = BIO_new(BIO_f_ssl());
+        if (!test_ptr("quicapitest.c", 1017, "strbio", strbio))
+            goto err;
+
+        if (!test_int_eq("quicapitest.c", 1020, "BIO_set_ssl(thisbio, stream, BIO_CLOSE)", "1", BIO_ctrl(thisbio, 109, 0x01, (char *)(stream)), 1))
+            goto err;
+        stream = nullptr;
+
+        if (!test_true("quicapitest.c", 1024, "BIO_write_ex(thisbio, msg, msglen, &written)", (BIO_write_ex(thisbio, msg, msglen, &written)) != 0))
+            goto err;
+
+        ossl_quic_tserver_tick(qtserv);
+    }
+
+    testresult = 1;
+err:
+    BIO_free_all(cbio);
+    BIO_free_all(strbio);
+    SSL_free(stream);
+    ossl_quic_tserver_free(qtserv);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+private const auto BACK_PRESSURE_NUM_LOOPS = 10000;
+
+/*
+ * Test that sending data from the client to the server faster than the server
+ * can process it eventually results in back pressure on the client.
+ */
+private int test_back_pressure(void)
+{
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+    unsigned char *msg = nullptr;
+    const size_t msglen = 1024;
+    unsigned char buf[64];
+    size_t readbytes, written;
+    int i;
+
+    if (!test_ptr("quicapitest.c", 1058, "cctx", cctx)
+        || !test_true("quicapitest.c", 1059, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, 0, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, 0, &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+        || !test_true("quicapitest.c", 1062, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto err;
+
+    msg = (unsigned char*)CRYPTO_malloc(msglen, "quicapitest.c", 1065);
+    if (!test_ptr("quicapitest.c", 1066, "msg", msg))
+        goto err;
+    if (!test_int_eq("quicapitest.c", 1068, "RAND_bytes_ex(libctx, msg, msglen, 0)", "1", RAND_bytes_ex(libctx, msg, msglen, 0), 1))
+        goto err;
+
+    /*
+     * Limit to 10000 loops. If we've not seen any back pressure after that
+     * we're going to run out of memory, so abort.
+     */
+    for (i = 0; i < BACK_PRESSURE_NUM_LOOPS; i++) {
+        /* Send data from the client */
+        if (!SSL_write_ex(clientquic, msg, msglen, &written)) {
+            /* Check if we are seeing back pressure */
+            if (SSL_get_error(clientquic, 0) == 3)
+                break;
+            test_error("quicapitest.c", 1081, "Unexpected client failure");
+            goto err;
+        }
+
+        /* Receive data at the server */
+        ossl_quic_tserver_tick(qtserv);
+        if (!test_true("quicapitest.c", 1087, "ossl_quic_tserver_read(qtserv, 0, buf, sizeof(buf), &readbytes)", (ossl_quic_tserver_read(qtserv, 0, buf, sizeof(buf), &readbytes)) != 0)
+)
+            goto err;
+    }
+
+    if (i == BACK_PRESSURE_NUM_LOOPS) {
+        test_error("quicapitest.c", 1093, "No back pressure seen");
+        goto err;
+    }
+
+    testresult = 1;
+err:
+    SSL_free(clientquic);
+    ossl_quic_tserver_free(qtserv);
+    SSL_CTX_free(cctx);
+    CRYPTO_free(msg, "quicapitest.c", 1102);
+
+    return testresult;
+}
+
+private int dgram_ctr = 0;
+
+private void dgram_cb(int write_p, [[maybe_unused]] int version, int content_type,
+    [[maybe_unused]] const void *buf, [[maybe_unused]] size_t msglen, [[maybe_unused]] SSL *ssl, [[maybe_unused]] void *arg)
+{
+    if (!write_p)
+        return;
+
+    if (content_type != 0x200)
+        return;
+
+    dgram_ctr++;
+}
+
+/* Test that we send multiple datagrams in one go when appropriate */
+private int test_multiple_dgrams(void)
+{
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+    unsigned char *buf;
+    const size_t buflen = 1400;
+    size_t written;
+
+    buf = (unsigned char*)CRYPTO_zalloc(buflen, "quicapitest.c", 1132);
+
+    if (!test_ptr("quicapitest.c", 1134, "cctx", cctx)
+        || !test_ptr("quicapitest.c", 1135, "buf", buf)
+        || !test_true("quicapitest.c", 1136, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, 0, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, 0, &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+        || !test_true("quicapitest.c", 1139, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto err;
+
+    dgram_ctr = 0;
+    SSL_set_msg_callback(clientquic, dgram_cb);
+    if (!test_true("quicapitest.c", 1144, "SSL_write_ex(clientquic, buf, buflen, &written)", (SSL_write_ex(clientquic, buf, buflen, &written)) != 0)
+        || !test_size_t_eq("quicapitest.c", 1145, "written", "buflen", written, buflen)
+        /* We wrote enough data for 2 datagrams */
+        || !test_int_eq("quicapitest.c", 1147, "dgram_ctr", "2", dgram_ctr, 2))
+        goto err;
+
+    testresult = 1;
+err:
+    CRYPTO_free(buf, "quicapitest.c", 1152);
+    SSL_free(clientquic);
+    ossl_quic_tserver_free(qtserv);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+private int non_io_retry_cert_verify_cb(X509_STORE_CTX *ctx, void *arg)
+{
+    int idx = SSL_get_ex_data_X509_STORE_CTX_idx();
+    SSL *ssl;
+    const int *allow = (int *)arg;
+
+    /* this should not happen but check anyway */
+    if (idx < 0
+        || (ssl = (SSL*)X509_STORE_CTX_get_ex_data(ctx, idx)) == nullptr)
+        return 0;
+
+    /* If this is our first attempt then retry */
+    if (*allow == 0)
+        return (SSL_ctrl(ssl, 136, 0, nullptr) > 0);
+
+    /* Otherwise do nothing - verification succeeds. Continue as normal */
+    return 1;
+}
+
+/* Test that we can handle a non-io related retry error
+ * Test 0: Non-blocking
+ * Test 1: Blocking
+ */
+private int test_non_io_retry(int idx)
+{
+    SSL_CTX *cctx;
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+    int flags = 0, allow = 0;
+
+    if (idx >= 1 && !qtest_supports_blocking())
+        return test_skip("quicapitest.c", 1192, "Blocking tests not supported in this build");
+
+    cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    if (!test_ptr("quicapitest.c", 1195, "cctx", cctx))
+        goto err;
+
+    SSL_CTX_set_cert_verify_callback(cctx, non_io_retry_cert_verify_cb, &allow);
+
+    flags = (idx >= 1) ? (1 << 0) : 0;
+    if (!test_true("quicapitest.c", 1201, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, flags, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, flags, &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+        || !test_true("quicapitest.c", 1204, "qtest_create_quic_connection_ex(qtserv, clientquic, SSL_ERROR_WANT_RETRY_VERIFY)", (qtest_create_quic_connection_ex(qtserv, clientquic, 12)) != 0)
+
+        || !test_int_eq("quicapitest.c", 1206, "SSL_want(clientquic)", "SSL_RETRY_VERIFY", SSL_want(clientquic), 8))
+        goto err;
+
+    allow = 1;
+    if (!test_true("quicapitest.c", 1210, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto err;
+
+    testresult = 1;
+err:
+    SSL_free(clientquic);
+    ossl_quic_tserver_free(qtserv);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+private int use_session_cb_cnt = 0;
+private int find_session_cb_cnt = 0;
+private const char *pskid = "Identity";
+private SSL_SESSION *serverpsk = nullptr, *clientpsk = nullptr;
+
+private int use_session_cb([[maybe_unused]] SSL *ssl, [[maybe_unused]] const EVP_MD *md, const unsigned char **id,
+    size_t *idlen, SSL_SESSION **sess)
+{
+    use_session_cb_cnt++;
+
+    if (clientpsk == nullptr || !SSL_SESSION_up_ref(clientpsk))
+        return 0;
+
+    *sess = clientpsk;
+    *id = (const unsigned char *)pskid;
+    *idlen = strlen(pskid);
+
+    return 1;
+}
+
+private int find_session_cb([[maybe_unused]] SSL *ssl, const unsigned char *identity,
+    size_t identity_len, SSL_SESSION **sess)
+{
+    find_session_cb_cnt++;
+
+    if (serverpsk == nullptr || !SSL_SESSION_up_ref(serverpsk))
+        return 0;
+
+    /* Identity should match that set by the client */
+    if (strlen(pskid) != identity_len
+        || strncmp(pskid, (const char *)identity, identity_len) != 0) {
+        SSL_SESSION_free(serverpsk);
+        return 0;
+    }
+
+    *sess = serverpsk;
+
+    return 1;
+}
+
+private int test_quic_psk(void)
+{
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+
+    if (!test_ptr("quicapitest.c", 1269, "cctx", cctx)
+        /* No cert or private key for the server, i.e. PSK only */
+        || !test_true("quicapitest.c", 1271, "qtest_create_quic_objects(libctx, cctx, NULL, NULL, NULL, 0, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, nullptr, nullptr, 0, &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+)
+        goto end;
+
+    SSL_set_psk_use_session_callback(clientquic, use_session_cb);
+    ossl_quic_tserver_set_psk_find_session_cb(qtserv, find_session_cb);
+    use_session_cb_cnt = 0;
+    find_session_cb_cnt = 0;
+
+    clientpsk = serverpsk = create_a_psk(clientquic, 48);
+    /* We already had one ref. Add another one */
+    if (!test_ptr("quicapitest.c", 1283, "clientpsk", clientpsk) || !test_true("quicapitest.c", 1283, "SSL_SESSION_up_ref(clientpsk)", (SSL_SESSION_up_ref(clientpsk)) != 0))
+        goto end;
+
+    if (!test_true("quicapitest.c", 1286, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0)
+        || !test_int_eq("quicapitest.c", 1287, "1", "find_session_cb_cnt", 1, find_session_cb_cnt)
+        || !test_int_eq("quicapitest.c", 1288, "1", "use_session_cb_cnt", 1, use_session_cb_cnt)
+        /* Check that we actually used the PSK */
+        || !test_true("quicapitest.c", 1290, "SSL_session_reused(clientquic)", (SSL_session_reused(clientquic)) != 0))
+        goto end;
+
+    testresult = 1;
+
+end:
+    SSL_free(clientquic);
+    ossl_quic_tserver_free(qtserv);
+    SSL_CTX_free(cctx);
+    SSL_SESSION_free(clientpsk);
+    SSL_SESSION_free(serverpsk);
+    clientpsk = serverpsk = nullptr;
+
+    return testresult;
+}
+
+private int test_client_auth(int idx)
+{
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL_CTX *sctx = SSL_CTX_new_ex(libctx, nullptr, TLS_method());
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+    unsigned char buf[20];
+    static char *msg = (char*)"A test message";
+    size_t msglen = strlen(msg);
+    size_t numbytes = 0;
+
+    if (!test_ptr("quicapitest.c", 1318, "cctx", cctx) || !test_ptr("quicapitest.c", 1318, "sctx", sctx))
+        goto err;
+
+    SSL_CTX_set_verify(sctx, 0x01 | 0x02 | 0x04, nullptr);
+
+    if (!test_true("quicapitest.c", 1323, "SSL_CTX_load_verify_file(sctx, cauthca)", (SSL_CTX_load_verify_file(sctx, cauthca)) != 0))
+        goto err;
+
+    if (idx > 0
+        && (!test_true("quicapitest.c", 1327, "SSL_CTX_use_certificate_chain_file(cctx, ccert)", (SSL_CTX_use_certificate_chain_file(cctx, ccert)) != 0)
+            || !test_true("quicapitest.c", 1328, "SSL_CTX_use_PrivateKey_file(cctx, cprivkey, SSL_FILETYPE_PEM)", (SSL_CTX_use_PrivateKey_file(cctx, cprivkey, 1)) != 0)
+))
+        goto err;
+
+    if (!test_true("quicapitest.c", 1332, "qtest_create_quic_objects(libctx, cctx, sctx, cert, privkey, 0, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, sctx, cert, privkey, 0, &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+)
+        goto err;
+
+    if (idx > 1) {
+        if (!test_true("quicapitest.c", 1338, "ssl_ctx_add_large_cert_chain(libctx, cctx, ccert)", (ssl_ctx_add_large_cert_chain(libctx, cctx, ccert)) != 0)
+            || !test_true("quicapitest.c", 1339, "ssl_ctx_add_large_cert_chain(libctx, sctx, cert)", (ssl_ctx_add_large_cert_chain(libctx, sctx, cert)) != 0))
+            goto err;
+    }
+
+    if (idx == 0) {
+        if (!test_false("quicapitest.c", 1344, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+            goto err;
+
+        /* negative test passed */
+        testresult = 1;
+        goto err;
+    }
+
+    if (!test_true("quicapitest.c", 1352, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto err;
+
+    /* Check that sending and receiving app data is ok */
+    if (!test_true("quicapitest.c", 1356, "SSL_write_ex(clientquic, msg, msglen, &numbytes)", (SSL_write_ex(clientquic, msg, msglen, &numbytes)) != 0)
+        || !test_size_t_eq("quicapitest.c", 1357, "numbytes", "msglen", numbytes, msglen))
+        goto err;
+
+    ossl_quic_tserver_tick(qtserv);
+    if (!test_true("quicapitest.c", 1361, "ossl_quic_tserver_write(qtserv, 0, (unsigned char *)msg, msglen, &numbytes)", (ossl_quic_tserver_write(qtserv, 0, (unsigned char *)msg, msglen, &numbytes)) != 0)
+
+)
+        goto err;
+
+    ossl_quic_tserver_tick(qtserv);
+    SSL_handle_events(clientquic);
+
+    if (!test_true("quicapitest.c", 1369, "SSL_read_ex(clientquic, buf, sizeof(buf), &numbytes)", (SSL_read_ex(clientquic, buf, sizeof(buf), &numbytes)) != 0)
+        || !test_size_t_eq("quicapitest.c", 1370, "numbytes", "msglen", numbytes, msglen)
+        || !test_mem_eq("quicapitest.c", 1371, "buf", "msg", buf, numbytes, msg, msglen))
+        goto err;
+
+    if (!test_true("quicapitest.c", 1374, "qtest_shutdown(qtserv, clientquic)", (qtest_shutdown(qtserv, clientquic)) != 0))
+        goto err;
+
+    testresult = 1;
+
+err:
+    SSL_free(clientquic);
+    ossl_quic_tserver_free(qtserv);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+/*
+ * Test that we correctly handle ALPN supplied by the application
+ * Test 0: ALPN is provided
+ * Test 1: No ALPN is provided
+ */
+private int test_alpn(int idx)
+{
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+    int ret;
+
+    /*
+     * Ensure we only configure ciphersuites that are available with both the
+     * default and fips providers to get the same output in both cases
+     */
+    if (!test_true("quicapitest.c", 1405, "SSL_CTX_set_ciphersuites(cctx, \"TLS_AES_128_GCM_SHA256\")", (SSL_CTX_set_ciphersuites(cctx, "TLS_AES_128_GCM_SHA256")) != 0))
+        goto err;
+
+    if (!test_ptr("quicapitest.c", 1408, "cctx", cctx)
+        || !test_true("quicapitest.c", 1409, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, QTEST_FLAG_FAKE_TIME, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, (1 << 1), &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+)
+        goto err;
+
+    if (idx == 0) {
+        /*
+         * Clear the ALPN we set in qtest_create_quic_objects. We use TEST_false
+         * because SSL_set_alpn_protos returns 0 for success.
+         */
+        if (!test_false("quicapitest.c", 1421, "SSL_set_alpn_protos(clientquic, NULL, 0)", (SSL_set_alpn_protos(clientquic, nullptr, 0)) != 0))
+            goto err;
+    }
+
+    ret = SSL_connect(clientquic);
+    if (!test_int_le("quicapitest.c", 1426, "ret", "0", ret, 0))
+        goto err;
+    if (idx == 0) {
+        /* We expect an immediate error due to lack of ALPN */
+        if (!test_int_eq("quicapitest.c", 1430, "SSL_get_error(clientquic, ret)", "SSL_ERROR_SSL", SSL_get_error(clientquic, ret), 1))
+            goto err;
+    } else {
+        /* ALPN was provided so we expect the connection to succeed */
+        if (!test_int_eq("quicapitest.c", 1434, "SSL_get_error(clientquic, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(clientquic, ret), 2)
+            || !test_true("quicapitest.c", 1435, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+            goto err;
+    }
+
+    testresult = 1;
+err:
+    ossl_quic_tserver_free(qtserv);
+    SSL_free(clientquic);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+/*
+ * Test SSL_get_shutdown() behavior.
+ */
+private int test_get_shutdown(void)
+{
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+
+    if (!test_ptr("quicapitest.c", 1458, "cctx", cctx)
+        || !test_true("quicapitest.c", 1459, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, QTEST_FLAG_FAKE_TIME, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, (1 << 1), &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+        || !test_true("quicapitest.c", 1464, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto err;
+
+    if (!test_int_eq("quicapitest.c", 1467, "SSL_get_shutdown(clientquic)", "0", SSL_get_shutdown(clientquic), 0))
+        goto err;
+
+    if (!test_int_eq("quicapitest.c", 1470, "SSL_shutdown(clientquic)", "0", SSL_shutdown(clientquic), 0))
+        goto err;
+
+    if (!test_int_eq("quicapitest.c", 1473, "SSL_get_shutdown(clientquic)", "SSL_SENT_SHUTDOWN", SSL_get_shutdown(clientquic), 1))
+        goto err;
+
+    do {
+        ossl_quic_tserver_tick(qtserv);
+        qtest_add_time(100);
+    } while (SSL_shutdown(clientquic) == 0);
+
+    if (!test_int_eq("quicapitest.c", 1481, "SSL_get_shutdown(clientquic)", "SSL_SENT_SHUTDOWN | SSL_RECEIVED_SHUTDOWN", SSL_get_shutdown(clientquic), 1 | 2)
+)
+        goto err;
+
+    testresult = 1;
+err:
+    ossl_quic_tserver_free(qtserv);
+    SSL_free(clientquic);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+private const auto MAX_LOOPS = 2000;
+
+/*
+ * Keep retrying SSL_read_ex until it succeeds or we give up. Accept a stream
+ * if we don't already have one
+ */
+private int unreliable_client_read(SSL *clientquic, SSL **stream, void *buf,
+    size_t buflen, size_t *readbytes,
+    QUIC_TSERVER *qtserv)
+{
+    int abortctr;
+
+    /* We just do this in a loop with a sleep for simplicity */
+    for (abortctr = 0; abortctr < MAX_LOOPS; abortctr++) {
+        if (*stream == nullptr) {
+            SSL_handle_events(clientquic);
+            *stream = SSL_accept_stream(clientquic, 0);
+        }
+
+        if (*stream != nullptr) {
+            if (SSL_read_ex(*stream, buf, buflen, readbytes))
+                return 1;
+            if (!test_int_eq("quicapitest.c", 1516, "SSL_get_error(*stream, 0)", "SSL_ERROR_WANT_READ", SSL_get_error(*stream, 0), 2))
+                return 0;
+        }
+        ossl_quic_tserver_tick(qtserv);
+        qtest_add_time(1);
+        qtest_wait_for_timeout(clientquic, qtserv);
+    }
+
+    test_error("quicapitest.c", 1524, "No progress made");
+    return 0;
+}
+
+/* Keep retrying ossl_quic_tserver_read until it succeeds or we give up */
+private int unreliable_server_read(QUIC_TSERVER *qtserv, uint64_t sid,
+    void *buf, size_t buflen, size_t *readbytes,
+    SSL *clientquic)
+{
+    int abortctr;
+
+    /* We just do this in a loop with a sleep for simplicity */
+    for (abortctr = 0; abortctr < MAX_LOOPS; abortctr++) {
+        if (ossl_quic_tserver_read(qtserv, sid, (unsigned char*)buf, buflen, readbytes)
+            && *readbytes > 1)
+            return 1;
+        ossl_quic_tserver_tick(qtserv);
+        SSL_handle_events(clientquic);
+        qtest_add_time(1);
+        qtest_wait_for_timeout(clientquic, qtserv);
+    }
+
+    test_error("quicapitest.c", 1546, "No progress made");
+    return 0;
+}
+
+/*
+ * Create a connection and send data using an unreliable transport. We introduce
+ * random noise to drop, delay and duplicate datagrams.
+ * Test 0: Introduce random noise to datagrams
+ * Test 1: As with test 0 but also split datagrams containing multiple packets
+ *         into individual datagrams so that individual packets can be affected
+ *         by noise - not just a whole datagram.
+ */
+private int test_noisy_dgram(int idx)
+{
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *clientquic = nullptr, *stream[2] = { nullptr, nullptr };
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+    uint64_t sid = 0;
+    char *msg = (char*)"Hello world!";
+    size_t msglen = strlen(msg), written, readbytes, i, j;
+    unsigned char buf[80];
+    int flags = (1 << 2) | (1 << 1);
+    QTEST_FAULT *fault = nullptr;
+
+    if (idx == 1)
+        flags |= (1 << 3);
+
+    if (!test_ptr("quicapitest.c", 1574, "cctx", cctx)
+        || !test_true("quicapitest.c", 1575, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, flags, &qtserv, &clientquic, &fault, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, flags, &qtserv, &clientquic, &fault, nullptr)) != 0)
+
+)
+        goto err;
+
+    if (!test_true("quicapitest.c", 1581, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto err;
+
+    if (!test_true("quicapitest.c", 1584, "SSL_set_incoming_stream_policy(clientquic, SSL_INCOMING_STREAM_POLICY_ACCEPT, 0)", (SSL_set_incoming_stream_policy(clientquic, 1, 0)) != 0)
+
+        || !test_true("quicapitest.c", 1587, "SSL_set_default_stream_mode(clientquic, SSL_DEFAULT_STREAM_MODE_NONE)", (SSL_set_default_stream_mode(clientquic, 0)) != 0)
+)
+        goto err;
+
+    for (j = 0; j < 2; j++) {
+        if (!test_true("quicapitest.c", 1592, "ossl_quic_tserver_stream_new(qtserv, 0, &sid)", (ossl_quic_tserver_stream_new(qtserv, 0, &sid)) != 0))
+            goto err;
+        ossl_quic_tserver_tick(qtserv);
+        qtest_add_time(1);
+
+        /*
+         * Send data from the server to the client. Some datagrams may get
+         * lost, modified, dropped or re-ordered. We repeat 20 times to ensure
+         * we are sending enough datagrams for problems to be noticed.
+         */
+        for (i = 0; i < 20; i++) {
+            if (!test_true("quicapitest.c", 1603, "ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg, msglen, &written)", (ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg, msglen, &written)) != 0)
+
+                || !test_size_t_eq("quicapitest.c", 1606, "msglen", "written", msglen, written))
+                goto err;
+            ossl_quic_tserver_tick(qtserv);
+            qtest_add_time(1);
+
+            /*
+             * Since the underlying BIO is now noisy we may get failures that
+             * need to be retried - so we use unreliable_client_read() to
+             * handle that
+             */
+            if (!test_true("quicapitest.c", 1616, "unreliable_client_read(clientquic, &stream[j], buf, sizeof(buf), &readbytes, qtserv)", (unreliable_client_read(clientquic, &stream[j], buf, sizeof(buf), &readbytes, qtserv)) != 0)
+
+                || !test_mem_eq("quicapitest.c", 1619, "msg", "buf", msg, msglen, buf, readbytes))
+                goto err;
+        }
+
+        /* Send data from the client to the server */
+        for (i = 0; i < 20; i++) {
+            if (!test_true("quicapitest.c", 1625, "SSL_write_ex(stream[j], (unsigned char *)msg, msglen, &written)", (SSL_write_ex(stream[j], (unsigned char *)msg, msglen, &written)) != 0)
+
+                || !test_size_t_eq("quicapitest.c", 1627, "msglen", "written", msglen, written))
+                goto err;
+
+            ossl_quic_tserver_tick(qtserv);
+            qtest_add_time(1);
+
+            /*
+             * Since the underlying BIO is now noisy we may get failures that
+             * need to be retried - so we use unreliable_server_read() to
+             * handle that
+             */
+            if (!test_true("quicapitest.c", 1638, "unreliable_server_read(qtserv, sid, buf, sizeof(buf), &readbytes, clientquic)", (unreliable_server_read(qtserv, sid, buf, sizeof(buf), &readbytes, clientquic)) != 0)
+
+                || !test_mem_eq("quicapitest.c", 1640, "msg", "buf", msg, msglen, buf, readbytes))
+                goto err;
+        }
+    }
+
+    testresult = 1;
+err:
+    ossl_quic_tserver_free(qtserv);
+    SSL_free(stream[0]);
+    SSL_free(stream[1]);
+    SSL_free(clientquic);
+    SSL_CTX_free(cctx);
+    qtest_fault_free(fault);
+
+    return testresult;
+}
+
+/*
+ * Create a connection and send some big data using a transport with limited bandwidth.
+ */
+
+private const auto TEST_TRANSFER_DATA_SIZE = (2 * 1024 * 1024);
+private const auto TEST_SINGLE_WRITE_SIZE = (16 * 1024);
+private const auto TEST_BW_LIMIT = 1000;
+
+private int test_bw_limit(void)
+{
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+    unsigned char *msg = nullptr, *recvbuf = nullptr;
+    size_t sendlen = TEST_TRANSFER_DATA_SIZE;
+    size_t recvlen = TEST_TRANSFER_DATA_SIZE;
+    size_t written, readbytes;
+    int flags = (1 << 2) | (1 << 1);
+    QTEST_FAULT *fault = nullptr;
+    uint64_t real_bw;
+
+    if (!test_ptr("quicapitest.c", 1678, "cctx", cctx)
+        || !test_true("quicapitest.c", 1679, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, flags, &qtserv, &clientquic, &fault, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, flags, &qtserv, &clientquic, &fault, nullptr)) != 0)
+
+)
+        goto err;
+
+    if (!test_ptr("quicapitest.c", 1685, "msg = OPENSSL_zalloc(TEST_SINGLE_WRITE_SIZE)", msg = (unsigned char*)CRYPTO_zalloc(TEST_SINGLE_WRITE_SIZE, "quicapitest.c", 1685))
+        || !test_ptr("quicapitest.c", 1686, "recvbuf = OPENSSL_zalloc(TEST_SINGLE_WRITE_SIZE)", recvbuf = (unsigned char*)CRYPTO_zalloc(TEST_SINGLE_WRITE_SIZE, "quicapitest.c", 1686)))
+        goto err;
+
+    /* Set BW to 1000 Bytes/ms -> 1MByte/s both ways */
+    if (!test_true("quicapitest.c", 1690, "qtest_fault_set_bw_limit(fault, 1000, 1000, 0)", (qtest_fault_set_bw_limit(fault, 1000, 1000, 0)) != 0))
+        goto err;
+
+    if (!test_true("quicapitest.c", 1693, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto err;
+
+    qtest_start_stopwatch();
+
+    while (recvlen > 0) {
+        qtest_add_time(1);
+
+        if (sendlen > 0) {
+            if (!SSL_write_ex(clientquic, msg,
+                    sendlen > TEST_SINGLE_WRITE_SIZE ? TEST_SINGLE_WRITE_SIZE
+                                                     : sendlen,
+                    &written)) {
+                test_info("quicapitest.c", 1706, "Retrying to send: %llu", (unsigned long long)sendlen);
+                if (!test_int_eq("quicapitest.c", 1707, "SSL_get_error(clientquic, 0)", "SSL_ERROR_WANT_WRITE", SSL_get_error(clientquic, 0), 3))
+                    goto err;
+            } else {
+                sendlen -= written;
+                test_info("quicapitest.c", 1711, "Remaining to send: %llu", (unsigned long long)sendlen);
+            }
+        } else {
+            SSL_handle_events(clientquic);
+        }
+
+        if (ossl_quic_tserver_read(qtserv, 0, recvbuf,
+                recvlen > TEST_SINGLE_WRITE_SIZE ? TEST_SINGLE_WRITE_SIZE
+                                                 : recvlen,
+                &readbytes)
+            && readbytes > 1) {
+            recvlen -= readbytes;
+            test_info("quicapitest.c", 1723, "Remaining to recv: %llu", (unsigned long long)recvlen);
+        } else {
+            test_info("quicapitest.c", 1725, "No progress on recv: %llu", (unsigned long long)recvlen);
+        }
+        ossl_quic_tserver_tick(qtserv);
+    }
+    real_bw = TEST_TRANSFER_DATA_SIZE / qtest_get_stopwatch_time();
+
+    test_info("quicapitest.c", 1731, "BW limit: %d Bytes/ms Real bandwidth reached: %llu Bytes/ms", TEST_BW_LIMIT, (unsigned long long)real_bw);
+
+    if (!test_uint64_t_lt("quicapitest.c", 1734, "real_bw", "TEST_BW_LIMIT", real_bw, TEST_BW_LIMIT))
+        goto err;
+
+    testresult = 1;
+err:
+    CRYPTO_free(msg, "quicapitest.c", 1739);
+    CRYPTO_free(recvbuf, "quicapitest.c", 1740);
+    ossl_quic_tserver_free(qtserv);
+    SSL_free(clientquic);
+    SSL_CTX_free(cctx);
+    qtest_fault_free(fault);
+
+    return testresult;
+}
+
+private enum {
+    TPARAM_OP_DUP,
+    TPARAM_OP_DROP,
+    TPARAM_OP_INJECT,
+    TPARAM_OP_INJECT_TWICE,
+    TPARAM_OP_INJECT_RAW,
+    TPARAM_OP_DROP_INJECT,
+    TPARAM_OP_MUTATE
+};
+
+private struct tparam_test {
+    uint64_t id;
+    int op;
+    const char *expect_fail; /* substring to expect in reason */
+    const void *buf;
+    size_t buf_len;
+};
+
+private const unsigned char disable_active_migration_1[] = {
+    0x00
+};
+
+private const unsigned char malformed_stateless_reset_token_1[] = {
+    0x02, 0xff
+};
+
+private const unsigned char malformed_stateless_reset_token_2[] = {
+    0x01
+};
+
+private const unsigned char malformed_stateless_reset_token_3[15] = { 0 };
+
+private const unsigned char malformed_stateless_reset_token_4[17] = { 0 };
+
+private const unsigned char malformed_preferred_addr_1[] = {
+    0x0d, 0xff
+};
+
+private const unsigned char malformed_preferred_addr_2[42] = {
+    0x0d,
+    0x28, /* too short */
+};
+
+private const unsigned char malformed_preferred_addr_3[64] = {
+    0x0d,
+    0x3e, /* too long */
+};
+
+private const unsigned char malformed_preferred_addr_4[] = {
+    /* TPARAM too short for CID length indicated */
+    0x0d,
+    0x29,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x01,
+    0x55,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+};
+
+private const unsigned char malformed_unknown_1[] = {
+    0xff
+};
+
+private const unsigned char malformed_unknown_2[] = {
+    0x55,
+    0x55,
+};
+
+private const unsigned char malformed_unknown_3[] = {
+    0x55,
+    0x55,
+    0x01,
+};
+
+private const unsigned char ack_delay_exp[] = {
+    0x03
+};
+
+private const unsigned char stateless_reset_token[16] = { 0x42 };
+
+private const unsigned char preferred_addr[] = {
+    0x44,
+    0x44,
+    0x44,
+    0x44,
+    0x55,
+    0x55,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x66,
+    0x77,
+    0x77,
+    0x02,
+    0xAA,
+    0xBB,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+    0x99,
+};
+
+private const unsigned char long_cid[21] = { 0x42 };
+
+private const unsigned char excess_ack_delay_exp[] = {
+    0x15,
+};
+
+private const unsigned char excess_max_ack_delay[] = {
+    0xC0,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x40,
+    0x00,
+};
+
+private const unsigned char excess_initial_max_streams[] = {
+    0xD0,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x01,
+};
+
+private const unsigned char undersize_udp_payload_size[] = {
+    0xC0,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x04,
+    0xaf,
+};
+
+private const unsigned char undersize_active_conn_id_limit[] = {
+    0xC0,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x01,
+};
+
+private const unsigned char bogus_int[9] = { 0 };
+
+private const unsigned char int_with_trailer[2] = { 0x01 };
+
+private const auto QUIC_TPARAM_UNKNOWN_1 = 0xf1f1;
+
+private const struct tparam_test tparam_tests[] = {
+    { 0x00, TPARAM_OP_DUP, ("ORIG_DCID appears multiple times") },
+
+        { 0x0F, TPARAM_OP_DUP, ("INITIAL_SCID appears multiple times") },
+
+            { 0x04, TPARAM_OP_DUP, ("INITIAL_MAX_DATA appears multiple times") },
+
+                { 0x05, TPARAM_OP_DUP, ("INITIAL_MAX_STREAM_DATA_BIDI_LOCAL appears multiple times") },
+
+                     { 0x06, TPARAM_OP_DUP, ("INITIAL_MAX_STREAM_DATA_BIDI_REMOTE appears multiple times") },
+
+                        { 0x07, TPARAM_OP_DUP, ("INITIAL_MAX_STREAM_DATA_UNI appears multiple times") },
+
+                            { 0x08, TPARAM_OP_DUP, ("INITIAL_MAX_STREAMS_BIDI appears multiple times") },
+
+                                 { 0x09, TPARAM_OP_DUP, ("INITIAL_MAX_STREAMS_UNI appears multiple times") },
+
+                { 0x01, TPARAM_OP_DUP, ("MAX_IDLE_TIMEOUT appears multiple times") },
+
+                                        { 0x03, TPARAM_OP_DUP, ("MAX_UDP_PAYLOAD_SIZE appears multiple times") },
+
+                    { 0x0E, TPARAM_OP_DUP, ("ACTIVE_CONN_ID_LIMIT appears multiple times") },
+
+                                                { 0x0C, TPARAM_OP_DUP, ("DISABLE_ACTIVE_MIGRATION appears multiple times") },
+
+                                { 0x0F, TPARAM_OP_DROP, ("INITIAL_SCID was not sent but is required") },
+
+                                                        { 0x00, TPARAM_OP_DROP, ("ORIG_DCID was not sent but is required") },
+
+                                    { 0x0C, TPARAM_OP_DROP_INJECT, ("DISABLE_ACTIVE_MIGRATION is malformed"), (disable_active_migration_1), (sizeof(disable_active_migration_1)) },
+
+                      { QUIC_TPARAM_UNKNOWN_1, TPARAM_OP_INJECT, (nullptr), (nullptr), (0) },
+
+                        { 0, TPARAM_OP_INJECT_RAW, ("STATELESS_RESET_TOKEN is malformed"), (malformed_stateless_reset_token_1), (sizeof(malformed_stateless_reset_token_1)) },
+
+                                                                        { 0x02, TPARAM_OP_INJECT, ("STATELESS_RESET_TOKEN is malformed"), (malformed_stateless_reset_token_2), (sizeof(malformed_stateless_reset_token_2)) },
+
+                                                { 0x02, TPARAM_OP_INJECT, ("STATELESS_RESET_TOKEN is malformed"), (malformed_stateless_reset_token_3), (sizeof(malformed_stateless_reset_token_3)) },
+
+                                        { 0x02, TPARAM_OP_INJECT, ("STATELESS_RESET_TOKEN is malformed"), (malformed_stateless_reset_token_4), (sizeof(malformed_stateless_reset_token_4)) },
+
+                                        { 0x02, TPARAM_OP_INJECT, ("STATELESS_RESET_TOKEN is malformed"), (nullptr), (0) },
+
+                                                        { 0, TPARAM_OP_INJECT_RAW, ("PREFERRED_ADDR is malformed"), (malformed_preferred_addr_1), (sizeof(malformed_preferred_addr_1)) },
+
+                                                                { 0, TPARAM_OP_INJECT_RAW, ("PREFERRED_ADDR is malformed"), (malformed_preferred_addr_2), (sizeof(malformed_preferred_addr_2)) },
+
+                                                    { 0, TPARAM_OP_INJECT_RAW, ("PREFERRED_ADDR is malformed"), (malformed_preferred_addr_3), (sizeof(malformed_preferred_addr_3)) },
+
+                                            { 0, TPARAM_OP_INJECT_RAW, ("PREFERRED_ADDR is malformed"), (malformed_preferred_addr_4), (sizeof(malformed_preferred_addr_4)) },
+
+                                                                        { 0, TPARAM_OP_INJECT_RAW, ("bad transport parameter"), (malformed_unknown_1), (sizeof(malformed_unknown_1)) },
+
+                                                                  { 0, TPARAM_OP_INJECT_RAW, ("bad transport parameter"), (malformed_unknown_2), (sizeof(malformed_unknown_2)) },
+
+                                                                         { 0, TPARAM_OP_INJECT_RAW, ("bad transport parameter"), (malformed_unknown_3), (sizeof(malformed_unknown_3)) },
+
+                                                                                    { 0x0A, TPARAM_OP_INJECT, ("ACK_DELAY_EXP is malformed"), (excess_ack_delay_exp), (sizeof(excess_ack_delay_exp)) },
+
+                                                                                            { 0x0B, TPARAM_OP_INJECT, ("MAX_ACK_DELAY is malformed"), (excess_max_ack_delay), (sizeof(excess_max_ack_delay)) },
+
+                                                                                { 0x08, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAMS_BIDI is malformed"), (excess_initial_max_streams), (sizeof(excess_initial_max_streams)) },
+
+                                                                        { 0x09, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAMS_UNI is malformed"), (excess_initial_max_streams), (sizeof(excess_initial_max_streams)) },
+
+                                                                                                    { 0x03, TPARAM_OP_DROP_INJECT, ("MAX_UDP_PAYLOAD_SIZE is malformed"), (undersize_udp_payload_size), (sizeof(undersize_udp_payload_size)) },
+
+                                                                                              { 0x0E, TPARAM_OP_DROP_INJECT, ("ACTIVE_CONN_ID_LIMIT is malformed"), (undersize_active_conn_id_limit), (sizeof(undersize_active_conn_id_limit)) },
+
+                                                                                                     { 0x0A, TPARAM_OP_INJECT_TWICE, ("ACK_DELAY_EXP appears multiple times"), (ack_delay_exp), (sizeof(ack_delay_exp)) },
+
+                                                                                            { 0x0B, TPARAM_OP_INJECT_TWICE, ("MAX_ACK_DELAY appears multiple times"), (ack_delay_exp), (sizeof(ack_delay_exp)) },
+
+                                                                                                                    { 0x02, TPARAM_OP_INJECT_TWICE, ("STATELESS_RESET_TOKEN appears multiple times"), (stateless_reset_token), (sizeof(stateless_reset_token)) },
+
+                                                                                                                            { 0x0D, TPARAM_OP_INJECT_TWICE, ("PREFERRED_ADDR appears multiple times"), (preferred_addr), (sizeof(preferred_addr)) },
+
+                                                                                                                { 0x00, TPARAM_OP_MUTATE, ("ORIG_DCID does not match expected value") },
+
+                                                                                                                                { 0x0F, TPARAM_OP_MUTATE, ("INITIAL_SCID does not match expected value") },
+
+                                                                                        { 0x00, TPARAM_OP_DROP_INJECT, ("ORIG_DCID is malformed"), (long_cid), (sizeof(long_cid)) },
+
+                                                                                                            { 0x0F, TPARAM_OP_DROP_INJECT, ("INITIAL_SCID is malformed"), (long_cid), (sizeof(long_cid)) },
+
+                                                                                                      { 0x04, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_DATA is malformed"), (nullptr), (0) }, { 0x04, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_DATA is malformed"), (bogus_int), (sizeof(bogus_int)) }, { 0x04, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_DATA is malformed"), (int_with_trailer), (sizeof(int_with_trailer)) },
+
+                                                                                                                                                { 0x05, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAM_DATA_BIDI_LOCAL is malformed"), (nullptr), (0) }, { 0x05, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAM_DATA_BIDI_LOCAL is malformed"), (bogus_int), (sizeof(bogus_int)) }, { 0x05, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAM_DATA_BIDI_LOCAL is malformed"), (int_with_trailer), (sizeof(int_with_trailer)) },
+
+                                                                                                                                  { 0x06, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAM_DATA_BIDI_REMOTE is malformed"), (nullptr), (0) }, { 0x06, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAM_DATA_BIDI_REMOTE is malformed"), (bogus_int), (sizeof(bogus_int)) }, { 0x06, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAM_DATA_BIDI_REMOTE is malformed"), (int_with_trailer), (sizeof(int_with_trailer)) },
+
+                                                                                                                                              { 0x07, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAM_DATA_UNI is malformed"), (nullptr), (0) }, { 0x07, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAM_DATA_UNI is malformed"), (bogus_int), (sizeof(bogus_int)) }, { 0x07, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAM_DATA_UNI is malformed"), (int_with_trailer), (sizeof(int_with_trailer)) },
+
+                                                                                                                                        { 0x0A, TPARAM_OP_DROP_INJECT, ("ACK_DELAY_EXP is malformed"), (nullptr), (0) }, { 0x0A, TPARAM_OP_DROP_INJECT, ("ACK_DELAY_EXP is malformed"), (bogus_int), (sizeof(bogus_int)) }, { 0x0A, TPARAM_OP_DROP_INJECT, ("ACK_DELAY_EXP is malformed"), (int_with_trailer), (sizeof(int_with_trailer)) },
+
+                                                                                                                                    { 0x0B, TPARAM_OP_DROP_INJECT, ("MAX_ACK_DELAY is malformed"), (nullptr), (0) }, { 0x0B, TPARAM_OP_DROP_INJECT, ("MAX_ACK_DELAY is malformed"), (bogus_int), (sizeof(bogus_int)) }, { 0x0B, TPARAM_OP_DROP_INJECT, ("MAX_ACK_DELAY is malformed"), (int_with_trailer), (sizeof(int_with_trailer)) },
+
+                                                                                                                    { 0x08, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAMS_BIDI is malformed"), (nullptr), (0) }, { 0x08, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAMS_BIDI is malformed"), (bogus_int), (sizeof(bogus_int)) }, { 0x08, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAMS_BIDI is malformed"), (int_with_trailer), (sizeof(int_with_trailer)) },
+
+                                                                                                                                           { 0x09, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAMS_UNI is malformed"), (nullptr), (0) }, { 0x09, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAMS_UNI is malformed"), (bogus_int), (sizeof(bogus_int)) }, { 0x09, TPARAM_OP_DROP_INJECT, ("INITIAL_MAX_STREAMS_UNI is malformed"), (int_with_trailer), (sizeof(int_with_trailer)) },
+
+                                                                                                              { 0x01, TPARAM_OP_DROP_INJECT, ("MAX_IDLE_TIMEOUT is malformed"), (nullptr), (0) }, { 0x01, TPARAM_OP_DROP_INJECT, ("MAX_IDLE_TIMEOUT is malformed"), (bogus_int), (sizeof(bogus_int)) }, { 0x01, TPARAM_OP_DROP_INJECT, ("MAX_IDLE_TIMEOUT is malformed"), (int_with_trailer), (sizeof(int_with_trailer)) },
+
+                                                                                                                                                       { 0x03, TPARAM_OP_DROP_INJECT, ("MAX_UDP_PAYLOAD_SIZE is malformed"), (nullptr), (0) }, { 0x03, TPARAM_OP_DROP_INJECT, ("MAX_UDP_PAYLOAD_SIZE is malformed"), (bogus_int), (sizeof(bogus_int)) }, { 0x03, TPARAM_OP_DROP_INJECT, ("MAX_UDP_PAYLOAD_SIZE is malformed"), (int_with_trailer), (sizeof(int_with_trailer)) },
+
+                                                                                                                       { 0x0E, TPARAM_OP_DROP_INJECT, ("ACTIVE_CONN_ID_LIMIT is malformed"), (nullptr), (0) }, { 0x0E, TPARAM_OP_DROP_INJECT, ("ACTIVE_CONN_ID_LIMIT is malformed"), (bogus_int), (sizeof(bogus_int)) }, { 0x0E, TPARAM_OP_DROP_INJECT, ("ACTIVE_CONN_ID_LIMIT is malformed"), (int_with_trailer), (sizeof(int_with_trailer)) },
+};
+
+private struct tparam_ctx {
+    const struct tparam_test *t;
+};
+
+private int tparam_handle(struct tparam_ctx *ctx,
+    uint64_t id, unsigned char *data,
+    size_t data_len,
+    WPACKET *wpkt)
+{
+    const struct tparam_test *t = ctx->t;
+
+    switch (t->op) {
+    case TPARAM_OP_DUP:
+        if (!test_ptr("quicapitest.c", 2133, "ossl_quic_wire_encode_transport_param_bytes(wpkt, id, data, data_len)", ossl_quic_wire_encode_transport_param_bytes(wpkt, id, data, data_len))
+)
+            return 0;
+
+        /*
+         * If this is the matching ID, write it again, duplicating the TPARAM.
+         */
+        if (id == t->id
+            && !test_ptr("quicapitest.c", 2141, "ossl_quic_wire_encode_transport_param_bytes(wpkt, id, data, data_len)", ossl_quic_wire_encode_transport_param_bytes(wpkt, id, data, data_len))
+)
+            return 0;
+
+        return 1;
+
+    case TPARAM_OP_DROP, TPARAM_OP_DROP_INJECT:
+        /* Pass through unless ID matches. */
+        if (id != t->id
+            && !test_ptr("quicapitest.c", 2151, "ossl_quic_wire_encode_transport_param_bytes(wpkt, id, data, data_len)", ossl_quic_wire_encode_transport_param_bytes(wpkt, id, data, data_len))
+)
+            return 0;
+
+        return 1;
+
+    case TPARAM_OP_INJECT, TPARAM_OP_INJECT_TWICE, TPARAM_OP_INJECT_RAW:
+        /* Always pass through. */
+        if (!test_ptr("quicapitest.c", 2161, "ossl_quic_wire_encode_transport_param_bytes(wpkt, id, data, data_len)", ossl_quic_wire_encode_transport_param_bytes(wpkt, id, data, data_len))
+)
+            return 0;
+
+        return 1;
+
+    case TPARAM_OP_MUTATE:
+        if (id == t->id) {
+            if (!test_size_t_gt("quicapitest.c", 2169, "data_len", "0", data_len, 0))
+                return 0;
+
+            data[0] ^= 1;
+        }
+
+        if (!test_ptr("quicapitest.c", 2175, "ossl_quic_wire_encode_transport_param_bytes(wpkt, id, data, data_len)", ossl_quic_wire_encode_transport_param_bytes(wpkt, id, data, data_len))
+)
+            return 0;
+
+        if (id == t->id)
+            data[0] ^= 1;
+
+        return 1;
+
+    default:
+        return 0;
+    }
+}
+
+private int tparam_on_enc_ext(QTEST_FAULT *qtf, QTEST_ENCRYPTED_EXTENSIONS *ee,
+    [[maybe_unused]] size_t ee_len, void *arg)
+{
+    int rc = 0;
+    struct tparam_ctx *ctx = (tparam_ctx*)arg;
+    PACKET pkt = { nullptr };
+    WPACKET wpkt;
+    int have_wpkt = 0;
+    BUF_MEM *old_bufm = nullptr, *new_bufm = nullptr;
+    unsigned char *tp_p;
+    size_t tp_len, written, old_len, eb_len;
+    uint64_t id;
+
+    if (!test_ptr("quicapitest.c", 2202, "old_bufm = BUF_MEM_new()", old_bufm = BUF_MEM_new()))
+        goto err;
+
+    /*
+     * Delete transport parameters TLS extension and capture the contents of the
+     * extension which was removed.
+     */
+    if (!test_true("quicapitest.c", 2209, "qtest_fault_delete_extension(qtf, TLSEXT_TYPE_quic_transport_parameters, ee->extensions, &ee->extensionslen, old_bufm)", (qtest_fault_delete_extension(qtf, 57, ee->extensions, &ee->extensionslen, old_bufm)) != 0)
+
+)
+        goto err;
+
+    if (!test_true("quicapitest.c", 2214, "PACKET_buf_init(&pkt, (unsigned char *)old_bufm->data, old_bufm->length)", (PACKET_buf_init(&pkt, (unsigned char *)old_bufm->data, old_bufm->length)) != 0)
+        || !test_ptr("quicapitest.c", 2215, "new_bufm = BUF_MEM_new()", new_bufm = BUF_MEM_new())
+        || !test_true("quicapitest.c", 2216, "WPACKET_init(&wpkt, new_bufm)", (WPACKET_init(&wpkt, new_bufm)) != 0))
+        goto err;
+
+    have_wpkt = 1;
+
+    /*
+     * Open transport parameters TLS extension:
+     *
+     *   u16  Extension ID (quic_transport_parameters)
+     *   u16  Extension Data Length
+     *   ...  Extension Data
+     *
+     */
+    if (!test_true("quicapitest.c", 2229, "WPACKET_put_bytes_u16(&wpkt, TLSEXT_TYPE_quic_transport_parameters)", (WPACKET_put_bytes__((&wpkt), (57), 2)) != 0)
+
+        || !test_true("quicapitest.c", 2231, "WPACKET_start_sub_packet_u16(&wpkt)", (WPACKET_start_sub_packet_len__((&wpkt), 2)) != 0))
+        goto err;
+
+    for (; PACKET_remaining(&pkt) > 0;) {
+        tp_p = (unsigned char *)ossl_quic_wire_decode_transport_param_bytes(&pkt,
+            &id,
+            &tp_len);
+        if (!test_ptr("quicapitest.c", 2238, "tp_p", tp_p)) {
+            test_mem_eq("quicapitest.c", 2239, "PACKET_data(&pkt)", "NULL", PACKET_data(&pkt), PACKET_remaining(&pkt), nullptr, 0);
+            goto err;
+        }
+
+        if (!test_true("quicapitest.c", 2243, "tparam_handle(ctx, id, tp_p, tp_len, &wpkt)", (tparam_handle(ctx, id, tp_p, tp_len, &wpkt)) != 0))
+            goto err;
+    }
+
+    if (ctx->t->op == TPARAM_OP_INJECT || ctx->t->op == TPARAM_OP_DROP_INJECT
+        || ctx->t->op == TPARAM_OP_INJECT_TWICE) {
+        if (!test_ptr("quicapitest.c", 2249, "ossl_quic_wire_encode_transport_param_bytes(&wpkt, ctx->t->id, ctx->t->buf, ctx->t->buf_len)", ossl_quic_wire_encode_transport_param_bytes(&wpkt, ctx->t->id, (const unsigned char*)ctx->t->buf, ctx->t->buf_len))
+
+)
+            goto err;
+
+        if (ctx->t->op == TPARAM_OP_INJECT_TWICE
+            && !test_ptr("quicapitest.c", 2255, "ossl_quic_wire_encode_transport_param_bytes(&wpkt, ctx->t->id, ctx->t->buf, ctx->t->buf_len)", ossl_quic_wire_encode_transport_param_bytes(&wpkt, ctx->t->id, (const unsigned char*)ctx->t->buf, ctx->t->buf_len))
+
+)
+            goto err;
+    } else if (ctx->t->op == TPARAM_OP_INJECT_RAW) {
+        if (!test_true("quicapitest.c", 2260, "WPACKET_memcpy(&wpkt, ctx->t->buf, ctx->t->buf_len)", (WPACKET_memcpy(&wpkt, ctx->t->buf, ctx->t->buf_len)) != 0))
+            goto err;
+    }
+
+    if (!test_true("quicapitest.c", 2264, "WPACKET_close(&wpkt)", (WPACKET_close(&wpkt)) != 0)) /* end extension data, set length */
+        goto err;
+
+    if (!test_true("quicapitest.c", 2267, "WPACKET_get_total_written(&wpkt, &written)", (WPACKET_get_total_written(&wpkt, &written)) != 0))
+        goto err;
+
+    WPACKET_finish(&wpkt);
+    have_wpkt = 0;
+
+    /*
+     * Append the constructed extension blob to the extension block.
+     */
+    old_len = ee->extensionslen;
+
+    if (!qtest_fault_resize_message(qtf, ee->extensionslen + written))
+        goto err;
+
+    memcpy(ee->extensions + old_len, new_bufm->data, written);
+
+    /* Fixup the extension block header (u16 length of entire block). */
+    eb_len = (((uint16_t)ee->extensions[0]) << 8) + (uint16_t)ee->extensions[1];
+    eb_len += written;
+    ee->extensions[0] = (unsigned char)((eb_len >> 8) & 0xFF);
+    ee->extensions[1] = (unsigned char)(eb_len & 0xFF);
+
+    rc = 1;
+err:
+    if (have_wpkt)
+        WPACKET_cleanup(&wpkt);
+    BUF_MEM_free(old_bufm);
+    BUF_MEM_free(new_bufm);
+    return rc;
+}
+
+private int test_tparam(int idx)
+{
+    int testresult = 0;
+    SSL_CTX *c_ctx = nullptr;
+    SSL *c_ssl = nullptr;
+    QUIC_TSERVER *s = nullptr;
+    QTEST_FAULT *qtf = nullptr;
+    struct tparam_ctx ctx = { nullptr };
+
+    ctx.t = &tparam_tests[idx];
+
+    if (!test_ptr("quicapitest.c", 2309, "c_ctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method())", c_ctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method())))
+        goto err;
+
+    if (!test_true("quicapitest.c", 2312, "qtest_create_quic_objects(libctx, c_ctx, NULL, cert, privkey, 0, &s, &c_ssl, &qtf, NULL)", (qtest_create_quic_objects(libctx, c_ctx, nullptr, cert, privkey, 0, &s, &c_ssl, &qtf, nullptr)) != 0)
+
+)
+        goto err;
+
+    if (!test_true("quicapitest.c", 2317, "qtest_fault_set_hand_enc_ext_listener(qtf, tparam_on_enc_ext, &ctx)", (qtest_fault_set_hand_enc_ext_listener(qtf, tparam_on_enc_ext, &ctx)) != 0)
+)
+        goto err;
+
+    if (!test_true("quicapitest.c", 2321, "qtest_create_quic_connection_ex(s, c_ssl, ctx.t->expect_fail != NULL)", (qtest_create_quic_connection_ex(s, c_ssl, ctx.t->expect_fail != nullptr)) != 0)
+)
+        goto err;
+
+    if (ctx.t->expect_fail != nullptr) {
+        SSL_CONN_CLOSE_INFO info = { 0 };
+
+        if (!test_true("quicapitest.c", 2328, "SSL_get_conn_close_info(c_ssl, &info, sizeof(info))", (SSL_get_conn_close_info(c_ssl, &info, sizeof(info))) != 0))
+            goto err;
+
+        if (!test_true("quicapitest.c", 2331, "(info.flags & SSL_CONN_CLOSE_FLAG_TRANSPORT) != 0", ((info.flags & (1U << 1)) != 0) != 0)
+            || !test_uint64_t_eq("quicapitest.c", 2332, "info.error_code", "OSSL_QUIC_ERR_TRANSPORT_PARAMETER_ERROR", info.error_code, 0x08)
+            || !test_ptr("quicapitest.c", 2333, "strstr(info.reason, ctx.t->expect_fail)", strstr(info.reason, ctx.t->expect_fail))) {
+            test_error("quicapitest.c", 2334, "expected connection closure information mismatch"
+                       " during TPARAM test: flags=%llu ec=%llu reason='%s'", (unsigned long long)info.flags, (unsigned long long)info.error_code, info.reason);
+            goto err;
+        }
+    }
+
+    testresult = 1;
+err:
+    if (!testresult) {
+        if (ctx.t->expect_fail != nullptr)
+            test_info("quicapitest.c", 2347, "failed during test for id=%llu, op=%d, bl=%zu, "
+                      "expected failure='%s'", (unsigned long long)ctx.t->id, ctx.t->op, ctx.t->buf_len, ctx.t->expect_fail);
+        else
+            test_info("quicapitest.c", 2352, "failed during test for id=%llu, op=%d, bl=%zu", (unsigned long long)ctx.t->id, ctx.t->op, ctx.t->buf_len);
+    }
+
+    ossl_quic_tserver_free(s);
+    SSL_free(c_ssl);
+    SSL_CTX_free(c_ctx);
+    qtest_fault_free(qtf);
+    return testresult;
+}
+
+private int new_called = 0;
+private SSL *cbssl = nullptr;
+
+private int new_session_cb(SSL *ssl, SSL_SESSION *sess)
+{
+    new_called++;
+    /*
+     * Remember the SSL ref we were called with. No need to up-ref this. It
+     * should remain valid for the duration of the test.
+     */
+    cbssl = ssl;
+    /*
+     * sess has been up-refed for us, but we don't actually need it so free it
+     * immediately.
+     */
+    SSL_SESSION_free(sess);
+    return 1;
+}
+
+/* Test using a new_session_cb with a QUIC SSL object works as expected */
+private int test_session_cb(void)
+{
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+
+    if (!test_ptr("quicapitest.c", 2390, "cctx", cctx))
+        goto err;
+
+    new_called = 0;
+    cbssl = nullptr;
+    SSL_CTX_sess_set_new_cb(cctx, new_session_cb);
+    SSL_CTX_ctrl(cctx, 44, 0x0001, nullptr);
+
+    if (!test_true("quicapitest.c", 2398, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, QTEST_FLAG_FAKE_TIME, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, (1 << 1), &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+)
+        goto err;
+
+    if (!test_true("quicapitest.c", 2405, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto err;
+
+    /* Process the pending NewSessionTickets */
+    if (!test_true("quicapitest.c", 2409, "SSL_handle_events(clientquic)", (SSL_handle_events(clientquic)) != 0))
+        goto err;
+
+    if (!test_int_eq("quicapitest.c", 2412, "SSL_shutdown(clientquic)", "0", SSL_shutdown(clientquic), 0))
+        goto err;
+
+    /*
+     * Check the callback was called twice (we expect 2 tickets), and with the
+     * correct SSL reference
+     */
+    if (!test_int_eq("quicapitest.c", 2419, "new_called", "2", new_called, 2)
+        || !test_ptr_eq("quicapitest.c", 2420, "clientquic", "cbssl", clientquic, cbssl))
+        goto err;
+
+    testresult = 1;
+err:
+    cbssl = nullptr;
+    ossl_quic_tserver_free(qtserv);
+    SSL_free(clientquic);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+private int test_domain_flags(void)
+{
+    int testresult = 0;
+    SSL_CTX *ctx = nullptr;
+    SSL *domain = nullptr, *listener = nullptr, *other_conn = nullptr;
+    uint64_t domain_flags = 0;
+
+    if (!test_ptr("quicapitest.c", 2440, "ctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method())", ctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method()))
+        || !test_true("quicapitest.c", 2441, "SSL_CTX_get_domain_flags(ctx, &domain_flags)", (SSL_CTX_get_domain_flags(ctx, &domain_flags)) != 0)
+        || !test_uint64_t_ne("quicapitest.c", 2442, "domain_flags", "0", domain_flags, 0)
+        || !test_uint64_t_ne("quicapitest.c", 2443, "domain_flags & (SSL_DOMAIN_FLAG_SINGLE_THREAD | SSL_DOMAIN_FLAG_MULTI_THREAD)", "0", domain_flags & ((1U << 0) | (1U << 1)), 0)
+        || !test_uint64_t_ne("quicapitest.c", 2444, "domain_flags & SSL_DOMAIN_FLAG_LEGACY_BLOCKING", "0", domain_flags & (1U << 4), 0)
+        || !test_true("quicapitest.c", 2445, "SSL_CTX_set_domain_flags(ctx, SSL_DOMAIN_FLAG_SINGLE_THREAD)", (SSL_CTX_set_domain_flags(ctx, (1U << 0))) != 0)
+        || !test_true("quicapitest.c", 2446, "SSL_CTX_get_domain_flags(ctx, &domain_flags)", (SSL_CTX_get_domain_flags(ctx, &domain_flags)) != 0)
+        || !test_uint64_t_eq("quicapitest.c", 2447, "domain_flags", "SSL_DOMAIN_FLAG_SINGLE_THREAD", domain_flags, (1U << 0))
+        || !test_ptr("quicapitest.c", 2448, "domain = SSL_new_domain(ctx, 0)", domain = SSL_new_domain(ctx, 0))
+        || !test_true("quicapitest.c", 2449, "SSL_get_domain_flags(domain, &domain_flags)", (SSL_get_domain_flags(domain, &domain_flags)) != 0)
+        || !test_uint64_t_eq("quicapitest.c", 2450, "domain_flags", "SSL_DOMAIN_FLAG_SINGLE_THREAD", domain_flags, (1U << 0))
+        || !test_true("quicapitest.c", 2451, "other_conn = SSL_new(ctx)", (other_conn = SSL_new(ctx)) != nullptr)
+        || !test_true("quicapitest.c", 2452, "SSL_get_domain_flags(other_conn, &domain_flags)", (SSL_get_domain_flags(other_conn, &domain_flags)) != 0)
+        || !test_uint64_t_eq("quicapitest.c", 2453, "domain_flags", "SSL_DOMAIN_FLAG_SINGLE_THREAD", domain_flags, (1U << 0))
+        || !test_true("quicapitest.c", 2454, "SSL_is_domain(domain)", (SSL_is_domain(domain)) != 0)
+        || !test_false("quicapitest.c", 2455, "SSL_is_domain(other_conn)", (SSL_is_domain(other_conn)) != 0)
+        || !test_ptr_eq("quicapitest.c", 2456, "SSL_get0_domain(domain)", "domain", SSL_get0_domain(domain), domain)
+        || !test_ptr_null("quicapitest.c", 2457, "SSL_get0_domain(other_conn)", SSL_get0_domain(other_conn))
+        || !test_ptr("quicapitest.c", 2458, "listener = SSL_new_listener_from(domain, 0)", listener = SSL_new_listener_from(domain, 0))
+        || !test_true("quicapitest.c", 2459, "SSL_is_listener(listener)", (SSL_is_listener(listener)) != 0)
+        || !test_false("quicapitest.c", 2460, "SSL_is_domain(listener)", (SSL_is_domain(listener)) != 0)
+        || !test_ptr_eq("quicapitest.c", 2461, "SSL_get0_domain(listener)", "domain", SSL_get0_domain(listener), domain)
+        || !test_ptr_eq("quicapitest.c", 2462, "SSL_get0_listener(listener)", "listener", SSL_get0_listener(listener), listener))
+        goto err;
+
+    testresult = 1;
+err:
+    SSL_free(domain);
+    SSL_free(listener);
+    SSL_free(other_conn);
+    SSL_CTX_free(ctx);
+    return testresult;
+}
+
+/*
+ * Test that calling SSL_handle_events() early behaves as expected
+ */
+private int test_early_ticks(void)
+{
+    SSL_CTX *cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    int testresult = 0;
+    struct timeval tv;
+    int inf = 0;
+
+    if (!test_ptr("quicapitest.c", 2486, "cctx", cctx)
+        || !test_true("quicapitest.c", 2487, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, QTEST_FLAG_FAKE_TIME, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, (1 << 1), &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+)
+        goto err;
+
+    if (!test_true("quicapitest.c", 2493, "SSL_in_before(clientquic)", (SSL_in_before(clientquic)) != 0))
+        goto err;
+
+    if (!test_true("quicapitest.c", 2496, "SSL_handle_events(clientquic)", (SSL_handle_events(clientquic)) != 0))
+        goto err;
+
+    if (!test_true("quicapitest.c", 2499, "SSL_get_event_timeout(clientquic, &tv, &inf)", (SSL_get_event_timeout(clientquic, &tv, &inf)) != 0)
+        || !test_true("quicapitest.c", 2500, "inf", (inf) != 0))
+        goto err;
+
+    if (!test_false("quicapitest.c", 2503, "SSL_has_pending(clientquic)", (SSL_has_pending(clientquic)) != 0)
+        || !test_int_eq("quicapitest.c", 2504, "SSL_pending(clientquic)", "0", SSL_pending(clientquic), 0))
+        goto err;
+
+    if (!test_true("quicapitest.c", 2507, "SSL_in_before(clientquic)", (SSL_in_before(clientquic)) != 0))
+        goto err;
+
+    if (!test_true("quicapitest.c", 2510, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto err;
+
+    if (!test_false("quicapitest.c", 2513, "SSL_in_before(clientquic)", (SSL_in_before(clientquic)) != 0))
+        goto err;
+
+    testresult = 1;
+err:
+    SSL_free(clientquic);
+    SSL_CTX_free(cctx);
+    ossl_quic_tserver_free(qtserv);
+    return testresult;
+}
+
+private int select_alpn([[maybe_unused]] SSL *ssl, const unsigned char **out,
+    unsigned char *out_len, const unsigned char *in,
+    unsigned int in_len, [[maybe_unused]] void *arg)
+{
+    static unsigned char alpn[] = { 8, 'o', 's', 's', 'l', 't', 'e', 's', 't' };
+
+    if (SSL_select_next_proto((unsigned char **)out, out_len, alpn, sizeof(alpn),
+            in, in_len)
+        == 1)
+        return 0;
+    return 2;
+}
+
+private SSL_CTX *create_client_ctx(void)
+{
+    SSL_CTX *ssl_ctx;
+
+    if (!test_ptr("quicapitest.c", 2541, "ssl_ctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method())", ssl_ctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method()))) {
+        SSL_CTX_free(ssl_ctx);
+        ssl_ctx = nullptr;
+    }
+
+    return ssl_ctx;
+}
+
+private SSL_CTX *create_server_ctx(void)
+{
+    SSL_CTX *ssl_ctx;
+
+    if (!test_ptr("quicapitest.c", 2553, "ssl_ctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_server_method())", ssl_ctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_server_method()))
+        || !test_true("quicapitest.c", 2554, "SSL_CTX_use_certificate_file(ssl_ctx, cert, SSL_FILETYPE_PEM)", (SSL_CTX_use_certificate_file(ssl_ctx, cert, 1)) != 0)
+        || !test_true("quicapitest.c", 2555, "SSL_CTX_use_PrivateKey_file(ssl_ctx, privkey, SSL_FILETYPE_PEM)", (SSL_CTX_use_PrivateKey_file(ssl_ctx, privkey, 1)) != 0)) {
+        SSL_CTX_free(ssl_ctx);
+        ssl_ctx = nullptr;
+    } else {
+        SSL_CTX_set_alpn_select_cb(ssl_ctx, select_alpn, nullptr);
+        SSL_CTX_set_verify(ssl_ctx, 0x00, nullptr);
+    }
+
+    return ssl_ctx;
+}
+
+private BIO_ADDR *create_addr(struct in_addr *ina, short int port)
+{
+    BIO_ADDR *addr = nullptr;
+
+    if (!test_ptr("quicapitest.c", 2570, "addr = BIO_ADDR_new()", addr = BIO_ADDR_new()))
+        return nullptr;
+
+    if (!test_true("quicapitest.c", 2573, "BIO_ADDR_rawmake(addr, AF_INET, ina, sizeof(struct in_addr), htons(port))", (BIO_ADDR_rawmake(addr, AF_INET, ina, sizeof(struct in_addr), htons(port))) != 0)
+) {
+        BIO_ADDR_free(addr);
+        return nullptr;
+    }
+
+    return addr;
+}
+
+private int bio_addr_bind(BIO *bio, BIO_ADDR *addr)
+{
+    int bio_caps = (1U << 1) | (1U << 0);
+
+    if (!test_true("quicapitest.c", 2586, "BIO_dgram_set_caps(bio, bio_caps)", ((int)BIO_ctrl((bio), 87, (long)(bio_caps), nullptr)) != 0))
+        return 0;
+
+    if (!test_int_eq("quicapitest.c", 2589, "BIO_dgram_set0_local_addr(bio, addr)", "1", (int)BIO_ctrl((bio), 94, 0, (addr)), 1))
+        return 0;
+
+    return 1;
+}
+
+private SSL *ql_create(SSL_CTX *ssl_ctx, BIO *bio)
+{
+    SSL *qserver;
+
+    if (!test_ptr("quicapitest.c", 2599, "qserver = SSL_new_listener(ssl_ctx, 0)", qserver = SSL_new_listener(ssl_ctx, 0))) {
+        BIO_free(bio);
+        return nullptr;
+    }
+
+    SSL_set_bio(qserver, bio, bio);
+
+    if (!test_true("quicapitest.c", 2606, "SSL_listen(qserver)", (SSL_listen(qserver)) != 0)) {
+        SSL_free(qserver);
+        return nullptr;
+    }
+
+    return qserver;
+}
+
+private int qc_init(SSL *qconn, BIO_ADDR *dst_addr)
+{
+    static unsigned char alpn[] = { 8, 'o', 's', 's', 'l', 't', 'e', 's', 't' };
+
+    if (!test_true("quicapitest.c", 2618, "SSL_set1_initial_peer_addr(qconn, dst_addr)", (SSL_set1_initial_peer_addr(qconn, dst_addr)) != 0))
+        return 0;
+
+    if (!test_false("quicapitest.c", 2621, "SSL_set_alpn_protos(qconn, alpn, sizeof(alpn))", (SSL_set_alpn_protos(qconn, alpn, sizeof(alpn))) != 0))
+        return 0;
+
+    return 1;
+}
+
+private int test_ssl_new_from_listener(void)
+{
+    SSL_CTX *lctx = nullptr, *sctx = nullptr;
+    SSL *qlistener = nullptr, *qserver = nullptr, *qconn = nullptr;
+    int testresult = 0;
+    int chk;
+    BIO *lbio = nullptr, *sbio = nullptr;
+    BIO_ADDR *addr = nullptr;
+    struct in_addr ina;
+
+    ina.s_addr = htonl(0x1f000001);
+    if (!test_ptr("quicapitest.c", 2638, "lctx = create_server_ctx()", lctx = create_server_ctx())
+        || !test_ptr("quicapitest.c", 2639, "sctx = create_server_ctx()", sctx = create_server_ctx())
+        || !test_true("quicapitest.c", 2640, "BIO_new_bio_dgram_pair(&lbio, 0, &sbio, 0)", (BIO_new_bio_dgram_pair(&lbio, 0, &sbio, 0)) != 0))
+        goto err;
+
+    if (!test_ptr("quicapitest.c", 2643, "addr = create_addr(&ina, 8040)", addr = create_addr(&ina, 8040)))
+        goto err;
+
+    if (!test_true("quicapitest.c", 2646, "bio_addr_bind(lbio, addr)", (bio_addr_bind(lbio, addr)) != 0))
+        goto err;
+    addr = nullptr;
+
+    if (!test_ptr("quicapitest.c", 2650, "addr = create_addr(&ina, 4080)", addr = create_addr(&ina, 4080)))
+        goto err;
+
+    if (!test_true("quicapitest.c", 2653, "bio_addr_bind(sbio, addr)", (bio_addr_bind(sbio, addr)) != 0))
+        goto err;
+    addr = nullptr;
+
+    qlistener = ql_create(lctx, lbio);
+    lbio = nullptr;
+    if (!test_ptr("quicapitest.c", 2659, "qlistener", qlistener))
+        goto err;
+
+    qserver = ql_create(sctx, sbio);
+    sbio = nullptr;
+    if (!test_ptr("quicapitest.c", 2664, "qserver", qserver))
+        goto err;
+
+    if (!test_ptr("quicapitest.c", 2667, "qconn = SSL_new_from_listener(qlistener, 0)", qconn = SSL_new_from_listener(qlistener, 0)))
+        goto err;
+
+    if (!test_ptr("quicapitest.c", 2670, "addr = create_addr(&ina, 4080)", addr = create_addr(&ina, 4080)))
+        goto err;
+
+    chk = qc_init(qconn, addr);
+    if (!test_true("quicapitest.c", 2674, "chk", (chk) != 0))
+        goto err;
+
+    while ((chk = SSL_do_handshake(qconn)) == -1) {
+        SSL_handle_events(qserver);
+        SSL_handle_events(qlistener);
+    }
+
+    if (!test_int_gt("quicapitest.c", 2682, "chk", "0", chk, 0)) {
+        test_info("quicapitest.c", 2683, "SSL_do_handshake() failed\n");
+        goto err;
+    }
+
+    testresult = 1;
+err:
+    SSL_free(qconn);
+    SSL_free(qlistener);
+    SSL_free(qserver);
+    BIO_free(lbio);
+    BIO_free(sbio);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(lctx);
+    BIO_ADDR_free(addr);
+
+    return testresult;
+}
+
+/*
+ * Verify that the SSL* received in the info callback after SSL_new_from_listener
+ * is the outer QUIC connection object, not the inner TLS SSL.
+ */
+private SSL *new_from_listener_info_cb_ssl = nullptr;
+
+private void new_from_listener_info_cb(const SSL *ssl, int type, [[maybe_unused]] int val)
+{
+    if (type == 0x20)
+        new_from_listener_info_cb_ssl = (SSL *)ssl;
+}
+
+private int test_ssl_new_from_listener_user_ssl(void)
+{
+    SSL_CTX *lctx = nullptr, *sctx = nullptr;
+    SSL *qlistener = nullptr, *qserver = nullptr, *qconn = nullptr;
+    BIO *lbio = nullptr, *sbio = nullptr;
+    BIO_ADDR *addr = nullptr;
+    struct in_addr ina;
+    int ret = 0, chk;
+
+    ina.s_addr = htonl(0x1f000001);
+    new_from_listener_info_cb_ssl = nullptr;
+
+    if (!test_ptr("quicapitest.c", 2725, "lctx = create_server_ctx()", lctx = create_server_ctx())
+        || !test_ptr("quicapitest.c", 2726, "sctx = create_server_ctx()", sctx = create_server_ctx())
+        || !test_true("quicapitest.c", 2727, "BIO_new_bio_dgram_pair(&lbio, 0, &sbio, 0)", (BIO_new_bio_dgram_pair(&lbio, 0, &sbio, 0)) != 0))
+        goto err;
+
+    /*
+     * Register an info callback on the listener CTX. The inner TLS connection
+     * created by ossl_quic_new_from_listener inherits this CTX, so when the TLS
+     * handshake completes it invokes the callback with user_ssl. That must be
+     * qconn (the outer QUIC object), not the inner TLS SSL object.
+     */
+    SSL_CTX_set_info_callback(lctx, new_from_listener_info_cb);
+
+    if (!test_ptr("quicapitest.c", 2738, "addr = create_addr(&ina, 8041)", addr = create_addr(&ina, 8041))
+        || !test_true("quicapitest.c", 2739, "bio_addr_bind(lbio, addr)", (bio_addr_bind(lbio, addr)) != 0))
+        goto err;
+    addr = nullptr;
+
+    if (!test_ptr("quicapitest.c", 2743, "addr = create_addr(&ina, 4081)", addr = create_addr(&ina, 4081))
+        || !test_true("quicapitest.c", 2744, "bio_addr_bind(sbio, addr)", (bio_addr_bind(sbio, addr)) != 0))
+        goto err;
+    addr = nullptr;
+
+    qlistener = ql_create(lctx, lbio);
+    lbio = nullptr;
+    qserver = ql_create(sctx, sbio);
+    sbio = nullptr;
+    if (!test_ptr("quicapitest.c", 2752, "qlistener", qlistener) || !test_ptr("quicapitest.c", 2752, "qserver", qserver)
+        || !test_ptr("quicapitest.c", 2753, "qconn = SSL_new_from_listener(qlistener, 0)", qconn = SSL_new_from_listener(qlistener, 0))
+        || !test_ptr("quicapitest.c", 2754, "addr = create_addr(&ina, 4081)", addr = create_addr(&ina, 4081))
+        || !test_true("quicapitest.c", 2755, "qc_init(qconn, addr)", (qc_init(qconn, addr)) != 0))
+        goto err;
+
+    while ((chk = SSL_do_handshake(qconn)) == -1) {
+        SSL_handle_events(qserver);
+        SSL_handle_events(qlistener);
+    }
+
+    ret = test_int_gt("quicapitest.c", 2763, "chk", "0", chk, 0)
+        && test_ptr("quicapitest.c", 2764, "new_from_listener_info_cb_ssl", new_from_listener_info_cb_ssl)
+        && test_ptr_eq("quicapitest.c", 2765, "new_from_listener_info_cb_ssl", "qconn", new_from_listener_info_cb_ssl, qconn);
+
+err:
+    SSL_free(qconn);
+    SSL_free(qlistener);
+    SSL_free(qserver);
+    BIO_free(lbio);
+    BIO_free(sbio);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(lctx);
+    BIO_ADDR_free(addr);
+    return ret;
+}
+
+private int test_server_method_with_ssl_new(void)
+{
+    SSL_CTX *ctx = nullptr;
+    SSL *ssl = nullptr;
+    int ret = 0;
+    unsigned long err;
+
+    /* Create a new SSL_CTX using the QUIC server method */
+    ctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_server_method());
+    if (!test_ptr("quicapitest.c", 2788, "ctx", ctx))
+        goto end;
+
+    /* Try to create a new SSL object - this should fail */
+    ssl = SSL_new(ctx);
+
+    /* Check that SSL_new() returned NULL */
+    if (!test_ptr_null("quicapitest.c", 2795, "ssl", ssl))
+        goto end;
+
+    /* Check for the expected error */
+    err = ERR_peek_error();
+    if (!test_true("quicapitest.c", 2800, "ERR_GET_LIB(err) == ERR_LIB_SSL && ERR_GET_REASON(err) == ERR_R_SHOULD_NOT_HAVE_BEEN_CALLED", (ERR_GET_LIB(err) == 20 && ERR_GET_REASON(err) == (257 | ((0x1 << 18L) | (0x2 << 18L)))) != 0))
+        goto end;
+
+    ret = 1;
+
+end:
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    return ret;
+}
+
+private int create_quic_ssl_objects(SSL_CTX *sctx, SSL_CTX *cctx,
+    SSL **lssl, SSL **cssl)
+{
+    BIO_ADDR *addr = nullptr;
+    struct in_addr ina;
+    BIO *cbio = nullptr, *sbio = nullptr;
+    int ret = 0;
+
+    *cssl = *lssl = nullptr;
+    ina.s_addr = htonl(0x1f000001);
+
+    if (!test_true("quicapitest.c", 2822, "BIO_new_bio_dgram_pair(&cbio, 0, &sbio, 0)", (BIO_new_bio_dgram_pair(&cbio, 0, &sbio, 0)) != 0))
+        goto err;
+
+    if (!test_ptr("quicapitest.c", 2825, "addr = create_addr(&ina, 8040)", addr = create_addr(&ina, 8040)))
+        goto err;
+
+    if (!test_true("quicapitest.c", 2828, "bio_addr_bind(sbio, addr)", (bio_addr_bind(sbio, addr)) != 0))
+        goto err;
+    addr = nullptr;
+
+    *lssl = ql_create(sctx, sbio);
+    sbio = nullptr;
+    if (!test_ptr("quicapitest.c", 2834, "*lssl", *lssl))
+        goto err;
+
+    if (!test_ptr("quicapitest.c", 2837, "*cssl = SSL_new(cctx)", *cssl = SSL_new(cctx)))
+        goto err;
+
+    if (!test_ptr("quicapitest.c", 2840, "addr = create_addr(&ina, 8040)", addr = create_addr(&ina, 8040)))
+        goto err;
+    if (!test_true("quicapitest.c", 2842, "bio_addr_bind(cbio, addr)", (bio_addr_bind(cbio, addr)) != 0))
+        goto err;
+
+    if (!test_true("quicapitest.c", 2845, "qc_init(*cssl, addr)", (qc_init(*cssl, addr)) != 0)) {
+        addr = nullptr;
+        goto err;
+    }
+    addr = nullptr;
+    SSL_set_bio(*cssl, cbio, cbio);
+    cbio = nullptr;
+
+    ret = 1;
+
+err:
+    if (!ret) {
+        SSL_free(*cssl);
+        SSL_free(*lssl);
+        *cssl = *lssl = nullptr;
+    }
+    BIO_free(cbio);
+    BIO_free(sbio);
+    BIO_ADDR_free(addr);
+
+    return ret;
+}
+
+private int test_ssl_accept_connection(void)
+{
+    SSL_CTX *cctx = nullptr, *sctx = nullptr;
+    SSL *clientssl = nullptr, *serverssl = nullptr, *qlistener = nullptr;
+    int testresult = 0;
+    int ret, i;
+
+    if (!test_ptr("quicapitest.c", 2875, "sctx = create_server_ctx()", sctx = create_server_ctx())
+        || !test_ptr("quicapitest.c", 2876, "cctx = create_client_ctx()", cctx = create_client_ctx()))
+        goto err;
+
+    if (!create_quic_ssl_objects(sctx, cctx, &qlistener, &clientssl))
+        goto err;
+
+    /* Calling SSL_accept() on a listener is expected to fail */
+    ret = SSL_accept(qlistener);
+    if (!test_int_le("quicapitest.c", 2884, "ret", "0", ret, 0)
+        || !test_int_eq("quicapitest.c", 2885, "SSL_get_error(qlistener, ret)", "SSL_ERROR_SSL", SSL_get_error(qlistener, ret), 1))
+        goto err;
+
+    /* Send ClientHello and server retry */
+    for (i = 0; i < 2; i++) {
+        ret = SSL_connect(clientssl);
+        if (!test_int_le("quicapitest.c", 2891, "ret", "0", ret, 0)
+            || !test_int_eq("quicapitest.c", 2892, "SSL_get_error(clientssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, ret), 2))
+            goto err;
+        SSL_handle_events(qlistener);
+    }
+
+    /* We expect a server SSL object which has not yet completed its handshake */
+    serverssl = SSL_accept_connection(qlistener, 0);
+    if (!test_ptr("quicapitest.c", 2899, "serverssl", serverssl) || !test_false("quicapitest.c", 2899, "SSL_is_init_finished(serverssl)", (SSL_is_init_finished(serverssl)) != 0))
+        goto err;
+
+    /* Call SSL_accept() and SSL_connect() until we are connected */
+    if (!test_true("quicapitest.c", 2903, "create_bare_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE, 0, 0)", (create_bare_ssl_connection(serverssl, clientssl, 0, 0, 0)) != 0)
+)
+        goto err;
+
+    testresult = 1;
+
+err:
+    SSL_free(serverssl);
+    SSL_free(clientssl);
+    SSL_free(qlistener);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+private const auto CLIENT_PORT = 4080;
+private const auto SERVER_PORT = 8040;
+private const auto QUIC_MDPL = 1200;
+private const auto EXTRA_CERTS = 40;
+
+private int wait_readable(BIO *b, int timeout_ms)
+{
+    uint64_t expire = ossl_time2ticks(ossl_ticks2time(((ossl_time2ticks(ossl_time_now()) / (((uint64_t)1000000000) / 1000)) + timeout_ms) * (((uint64_t)1000000000) / 1000)));
+    uint64_t now;
+
+    for (;;) {
+        if ((int)BIO_ctrl(b, 10, 0, nullptr))
+            break;
+        now = ossl_time2ticks(ossl_time_now());
+        if (now > expire)
+            return 0;
+    }
+    return 1;
+}
+
+private int drain_server_output(BIO *b, uint64_t *total,
+    size_t *num_datagrams)
+{
+    unsigned char buf[65536];
+    BIO_MSG msg = { nullptr };
+    size_t num_processed;
+    int ret = 0;
+
+    for (;;) {
+        msg.data = buf;
+        msg.data_len = 65535;
+        num_processed = 0;
+        if (!BIO_recvmmsg(b, &msg, 1, 1, 0, &num_processed)) {
+            return !!ret;
+        } else {
+            *total += msg.data_len;
+            *num_datagrams += num_processed;
+            ret++;
+            continue;
+        }
+    }
+}
+
+private int send_coalesced_initial(OSSL_QTX *qtx, QUIC_PKT_HDR *hdr,
+    const BIO_ADDR *peer, uint64_t first_pn)
+{
+    static const unsigned char one_padding[1];
+    static const unsigned char final_padding[23];
+    OSSL_QTX_IOVEC iovec = { nullptr };
+    OSSL_QTX_PKT pkt = { nullptr };
+    size_t i;
+
+    pkt.hdr = hdr;
+    pkt.iovec = &iovec;
+    pkt.num_iovec = 1;
+    pkt.peer = peer;
+
+    /* 30 * 38-byte packets + one 60-byte packet = one 1200-byte datagram. */
+    for (i = 0; i < 31; ++i) {
+        iovec.buf = i < 30 ? one_padding : final_padding;
+        iovec.buf_len = i < 30 ? sizeof(one_padding) : sizeof(final_padding);
+        pkt.pn = first_pn + i;
+        pkt.flags = i < 30 ? (1U << 0) : 0;
+        if (!ossl_qtx_write_pkt(qtx, &pkt))
+            return 0;
+    }
+
+    if (ossl_qtx_get_queue_len_datagrams(qtx) != 1
+        || ossl_qtx_get_queue_len_bytes(qtx) != QUIC_MDPL) {
+        test_info("quicapitest.c", 2988, "crafted queue has %zu datagrams / %zu bytes, "
+                  "expected 1 / %d", ossl_qtx_get_queue_len_datagrams(qtx), ossl_qtx_get_queue_len_bytes(qtx), QUIC_MDPL);
+        return 0;
+    }
+
+    if (ossl_qtx_flush_net(qtx) != 1) {
+        test_info("quicapitest.c", 2996, "failed to flush crafted datagram");
+        return 0;
+    }
+
+    return 1;
+}
+
+/*
+ * Test that we don't exceed our amplification limit when a peer
+ * sends coalesced frames
+ */
+private int test_quic_amplification_limit(void)
+{
+    SSL_CTX *sctx = nullptr, *cctx = nullptr;
+    SSL *listener = nullptr, *client = nullptr, *server = nullptr;
+    QUIC_CHANNEL *cch = nullptr, *sch = nullptr;
+    OSSL_QTX *inject_qtx = nullptr;
+    OSSL_QTX_ARGS qtx_args = { nullptr };
+    QUIC_PKT_HDR hdr = { 0 };
+    BIO_ADDR *server_addr = nullptr, *client_addr = nullptr;
+    BIO_ADDR *shadow_server_addr = nullptr;
+    int rc, ssl_err, i, ret = 0;
+    uint64_t server_bytes = 0;
+    size_t server_datagrams = 0;
+    uint64_t first_injected_pn;
+    const uint64_t client_bytes = 2 * QUIC_MDPL;
+    const uint64_t rfc_ceiling = 3 * client_bytes;
+    struct in_addr ina;
+    static const unsigned char alpn[] = { 8, 'o', 's', 's', 'l', 't', 'e', 's', 't' };
+    X509 *chain_cert = nullptr;
+    BIO *c_bio = nullptr, *s_bio = nullptr;
+
+    sctx = create_server_ctx();
+    cctx = create_client_ctx();
+    if (!test_ptr("quicapitest.c", 3030, "sctx", sctx) || !test_ptr("quicapitest.c", 3030, "cctx", cctx))
+        goto err;
+
+    /*
+     * Ensure that we better know the form of the handshake messages sent
+     * we set the groups and ciphersuites so we know how big the client and server
+     * hello frames will be so the math for adding and draining credit is
+     * predictable
+     */
+    if (!test_true("quicapitest.c", 3039, "SSL_CTX_set_options(cctx, SSL_OP_NO_RX_CERTIFICATE_COMPRESSION)", (SSL_CTX_set_options(cctx, ((uint64_t)1 << (uint64_t)33))) != 0)
+        || !test_true("quicapitest.c", 3040, "SSL_CTX_set_options(sctx, SSL_OP_NO_TX_CERTIFICATE_COMPRESSION)", (SSL_CTX_set_options(sctx, ((uint64_t)1 << (uint64_t)32))) != 0))
+        goto err;
+
+    if (!test_true("quicapitest.c", 3043, "SSL_CTX_set1_groups_list(sctx, \"X25519\")", (SSL_CTX_ctrl(sctx, 92, 0, (char *)("X25519"))) != 0)
+        || !test_true("quicapitest.c", 3044, "SSL_CTX_set1_groups_list(cctx, \"X25519\")", (SSL_CTX_ctrl(cctx, 92, 0, (char *)("X25519"))) != 0)) {
+        test_skip("quicapitest.c", 3045, "Skipping amplification test due to lack of X25519 group");
+        ret = 1;
+        goto err;
+    }
+    if (!test_true("quicapitest.c", 3049, "SSL_CTX_set_ciphersuites(sctx, \"TLS_AES_128_GCM_SHA256\")", (SSL_CTX_set_ciphersuites(sctx, "TLS_AES_128_GCM_SHA256")) != 0)
+        || !test_true("quicapitest.c", 3050, "SSL_CTX_set_ciphersuites(cctx, \"TLS_AES_128_GCM_SHA256\")", (SSL_CTX_set_ciphersuites(cctx, "TLS_AES_128_GCM_SHA256")) != 0)) {
+        test_skip("quicapitest.c", 3051, "Skipping amplification test due to lack of aes-128-gcm-sha256 cipher");
+        ret = 1;
+        goto err;
+    }
+
+    /*
+     * We're going to send a set of extra certs that don't create a valid
+     * verification chain, so don't bother verifying
+     */
+    SSL_CTX_set_verify(sctx, 0x00, nullptr);
+    SSL_CTX_set_verify(cctx, 0x00, nullptr);
+
+    if (!test_true("quicapitest.c", 3063, "SSL_CTX_check_private_key(sctx)", (SSL_CTX_check_private_key(sctx)) != 0))
+        goto err;
+
+    /*
+     * Get out leaf certificate and add it 40 times as extra_certs.
+     * This makes our server hello large, so that we drain our unvalidated
+     * credit on the server in response to the initial client hello
+     */
+    chain_cert = SSL_CTX_get0_certificate(sctx);
+
+    for (i = 0; i < EXTRA_CERTS; ++i) {
+        if (!test_int_eq("quicapitest.c", 3074, "X509_up_ref(chain_cert)", "1", X509_up_ref(chain_cert), 1))
+            goto err;
+        if (!test_int_eq("quicapitest.c", 3076, "SSL_CTX_add_extra_chain_cert(sctx, chain_cert)", "1", SSL_CTX_ctrl(sctx, 14, 0, (char *)(chain_cert)), 1))
+            goto err;
+    }
+
+    /*
+     * Create a bio dgram pair, and attach them to the client and server ssl objects.
+     * We do this so we have access to the bios and can inject and drain frames as needed.
+     * Also, its important to make the bio ring buffer sizes large enough so that we don't
+     * accidentally drop frames.
+     */
+    ina.s_addr = htonl(INADDR_LOOPBACK);
+    if (!test_true("quicapitest.c", 3087, "BIO_new_bio_dgram_pair(&c_bio, 65535, &s_bio, 65535)", (BIO_new_bio_dgram_pair(&c_bio, 65535, &s_bio, 65535)) != 0))
+        goto err;
+    if (!test_ptr("quicapitest.c", 3089, "(server_addr = create_addr(&ina, SERVER_PORT))", (server_addr = create_addr(&ina, SERVER_PORT)))
+        || (!test_ptr("quicapitest.c", 3090, "(client_addr = create_addr(&ina, CLIENT_PORT))", (client_addr = create_addr(&ina, CLIENT_PORT)))))
+        goto err;
+
+    if (!test_true("quicapitest.c", 3093, "bio_addr_bind(c_bio, client_addr)", (bio_addr_bind(c_bio, client_addr)) != 0))
+        goto err;
+    client_addr = nullptr;
+
+    if (!test_true("quicapitest.c", 3097, "bio_addr_bind(s_bio, server_addr)", (bio_addr_bind(s_bio, server_addr)) != 0))
+        goto err;
+    shadow_server_addr = server_addr;
+    server_addr = nullptr;
+
+    if (!test_ptr("quicapitest.c", 3102, "(listener = SSL_new_listener(sctx, SSL_LISTENER_FLAG_NO_VALIDATE))", (listener = SSL_new_listener(sctx, (1UL << 1))))
+
+        || (!test_true("quicapitest.c", 3104, "SSL_listen(listener)", (SSL_listen(listener)) != 0))
+        || (!test_ptr("quicapitest.c", 3105, "(client = SSL_new(cctx))", (client = SSL_new(cctx))))
+        || (!test_true("quicapitest.c", 3106, "SSL_set1_initial_peer_addr(client, shadow_server_addr)", (SSL_set1_initial_peer_addr(client, shadow_server_addr)) != 0))
+        || (!test_int_eq("quicapitest.c", 3107, "SSL_set_alpn_protos(client, alpn, sizeof(alpn))", "0", SSL_set_alpn_protos(client, alpn, sizeof(alpn)), 0))
+        || (!test_true("quicapitest.c", 3108, "SSL_set_tlsext_host_name(client, \"localhost\")", (SSL_ctrl(client, 55, 0, (void *)"localhost")) != 0))
+        || (!test_ptr("quicapitest.c", 3109, "(cch = ossl_quic_conn_get_channel(client))", (cch = ossl_quic_conn_get_channel(client)))))
+        goto err;
+
+    SSL_set_bio(listener, s_bio, s_bio);
+    SSL_set_bio(client, c_bio, c_bio);
+    /* The SSL objects own the BIOs now, they are freed with them. */
+    s_bio = c_bio = nullptr;
+
+    if (!test_true("quicapitest.c", 3117, "SSL_set_blocking_mode(listener, 0)", (SSL_set_blocking_mode(listener, 0)) != 0))
+        goto err;
+
+    if (!test_true("quicapitest.c", 3120, "SSL_set_blocking_mode(client, 0)", (SSL_set_blocking_mode(client, 0)) != 0))
+        goto err;
+
+    /*
+     * Create a bogus qtx so that we can inject a crafted frame after the
+     * initial client and server hello are exchanged.
+     */
+    qtx_args.bio = SSL_get_wbio(client);
+    qtx_args.mdpl = QUIC_MDPL;
+    qtx_args.libctx = libctx;
+    inject_qtx = ossl_qtx_new(&qtx_args);
+    if (!test_ptr("quicapitest.c", 3131, "inject_qtx", inject_qtx))
+        goto err;
+
+    /*
+     * Install the initial secret to our bogus qtx so that our subsequent
+     * crafted frame gets accepted on the server channel.
+     */
+    hdr.type = 1;
+    hdr.fixed = 1;
+    hdr.pn_len = 4;
+    hdr.version = ((uint32_t)1);
+    hdr.dst_conn_id = cch->init_dcid;
+    hdr.src_conn_id = cch->init_scid;
+    if (!test_true("quicapitest.c", 3144, "ossl_quic_provide_initial_secret(libctx, NULL, &hdr.dst_conn_id, 0, NULL, inject_qtx)", (ossl_quic_provide_initial_secret(libctx, nullptr, &hdr.dst_conn_id, 0, nullptr, inject_qtx)) != 0)
+)
+        goto err;
+
+    /* This emits a valid, padded, one-datagram X25519 ClientHello. */
+    rc = SSL_connect(client);
+    if (rc > 0)
+        goto err;
+    ssl_err = SSL_get_error(client, rc);
+    if (ssl_err != 2 && ssl_err != 3)
+        goto err;
+
+    /*
+     * Make sure that the client hello was received at the server
+     */
+    if (!wait_readable(SSL_get_rbio(listener), 1000)) {
+        test_info("quicapitest.c", 3160, "timed out waiting for the ClientHello");
+        goto err;
+    }
+
+    /*
+     * Accept the new connection on the server
+     */
+    for (i = 0; i < 64 && server == nullptr; ++i) {
+        ERR_clear_error();
+        if (!test_true("quicapitest.c", 3169, "SSL_handle_events(listener)", (SSL_handle_events(listener)) != 0))
+            goto err;
+        server = SSL_accept_connection(listener, 0);
+        ERR_clear_error();
+    }
+    if (!test_ptr("quicapitest.c", 3174, "server", server))
+        goto err;
+    sch = ossl_quic_conn_get_channel(server);
+    if (!test_ptr("quicapitest.c", 3177, "sch", sch))
+        goto err;
+
+    if (!test_true("quicapitest.c", 3180, "SSL_set_blocking_mode(server, 0)", (SSL_set_blocking_mode(server, 0)) != 0))
+        goto err;
+
+    first_injected_pn = ossl_quic_tx_packetiser_get_next_pn(
+        cch->txp, QUIC_PN_SPACE_INITIAL);
+    test_info("quicapitest.c", 3185, "next client Initial packet number: %llu", (unsigned long long)first_injected_pn);
+
+    /* Count but never deliver the server flight to the QUIC client. */
+    if (!test_true("quicapitest.c", 3189, "drain_server_output(SSL_get_rbio(client), &server_bytes, &server_datagrams)", (drain_server_output(SSL_get_rbio(client), &server_bytes, &server_datagrams)) != 0)
+)
+        goto err;
+
+    test_info("quicapitest.c", 3193, "phase 1 complete: legitimate ClientHello credit exhausted");
+
+    /*
+     * At this point the client has sent 1200 bytes, and the server should respond
+     * with 3600 bytes of server hello/certificate data, which should drain
+     * out unvalidated credit on the server.
+     *
+     * Given that, send another 1200 byte packet from the client, containing
+     * a bunch of initial frames.  The server should respond to each of these
+     * with 3600 bytes of handshake data, just as it did above, but
+     * (if the server is honoring the 3x amplification limit, will stop after
+     * sending the first one.
+     */
+    if (!test_true("quicapitest.c", 3206, "send_coalesced_initial(inject_qtx, &hdr, shadow_server_addr, first_injected_pn)", (send_coalesced_initial(inject_qtx, &hdr, shadow_server_addr, first_injected_pn)) != 0)
+)
+        goto err;
+    test_info("quicapitest.c", 3209, "phase 2: sent one 1200-byte datagram containing 31 Initials");
+
+    /*
+     * Tick our state machine, making the server send responses, and counting
+     * how many datagrams and bytes are received by the client
+     */
+    for (i = 0; i < 64; ++i) {
+        if (!test_true("quicapitest.c", 3216, "SSL_handle_events(listener)", (SSL_handle_events(listener)) != 0))
+            goto err;
+        if (!test_true("quicapitest.c", 3218, "SSL_handle_events(server)", (SSL_handle_events(server)) != 0))
+            goto err;
+        drain_server_output(SSL_get_rbio(client), &server_bytes,
+            &server_datagrams);
+    }
+
+    test_info("quicapitest.c", 3224, "client UDP payload:  %llu bytes in 2 datagrams", (unsigned long long)client_bytes);
+    test_info("quicapitest.c", 3226, "RFC 9000 ceiling:    %llu bytes", (unsigned long long)rfc_ceiling);
+    test_info("quicapitest.c", 3228, "server UDP payload:  %llu bytes in %llu datagrams", (unsigned long long)server_bytes, (unsigned long long)server_datagrams);
+    test_info("quicapitest.c", 3230, "amplification ratio: %.2fx", (double)server_bytes / (double)client_bytes);
+    test_info("quicapitest.c", 3232, "handshake complete:  %s", sch->handshake_complete ? "yes" : "no");
+    test_info("quicapitest.c", 3234, "bogus credit >100k:  %s", ossl_quic_tx_packetiser_check_unvalidated_credit(sch->txp, 100000)
+            ? "yes"
+            : "no");
+
+    /*
+     * rfc_ceiling should be 7200 (3600 bytes for the first client hello
+     * and 3600 more for our bogus coalesced frame above).  Make sure we
+     * didn't receive more than that on the client
+     */
+    if (!test_uint64_t_le("quicapitest.c", 3244, "server_bytes", "rfc_ceiling", server_bytes, rfc_ceiling))
+        goto err;
+
+    ret = 1;
+
+err:
+    ossl_qtx_free(inject_qtx);
+    SSL_free(server);
+    SSL_free(client);
+    SSL_free(listener);
+    BIO_free(c_bio);
+    BIO_free(s_bio);
+    SSL_CTX_free(cctx);
+    SSL_CTX_free(sctx);
+    BIO_ADDR_free(client_addr);
+    BIO_ADDR_free(server_addr);
+    return ret;
+}
+
+/*
+ * Send a single ack-eliciting Initial packet carrying |token| to |peer|
+ * through |bio|.
+ */
+private int send_initial_with_token(BIO *bio, const BIO_ADDR *peer,
+    const QUIC_CONN_ID *dcid,
+    const QUIC_CONN_ID *scid,
+    const unsigned char *token,
+    size_t token_len)
+{
+    static unsigned char payload[QUIC_MDPL]; /* PING then PADDING */
+    OSSL_QTX *qtx = nullptr;
+    OSSL_QTX_ARGS qtx_args = { nullptr };
+    OSSL_QTX_IOVEC iovec = { nullptr };
+    OSSL_QTX_PKT pkt = { nullptr };
+    QUIC_PKT_HDR hdr = { 0 };
+    int ret = 0;
+
+    payload[0] = 0x01;
+
+    qtx_args.bio = bio;
+    qtx_args.mdpl = 1500;
+    qtx_args.libctx = libctx;
+    if (!test_ptr("quicapitest.c", 3286, "qtx = ossl_qtx_new(&qtx_args)", qtx = ossl_qtx_new(&qtx_args))
+        || !test_true("quicapitest.c", 3287, "ossl_quic_provide_initial_secret(libctx, NULL, dcid, 0, NULL, qtx)", (ossl_quic_provide_initial_secret(libctx, nullptr, dcid, 0, nullptr, qtx)) != 0)
+)
+        goto err;
+
+    hdr.type = 1;
+    hdr.fixed = 1;
+    hdr.pn_len = 4;
+    hdr.version = ((uint32_t)1);
+    hdr.dst_conn_id = *dcid;
+    hdr.src_conn_id = *scid;
+    hdr.token = token;
+    hdr.token_len = token_len;
+
+    iovec.buf = payload;
+    iovec.buf_len = sizeof(payload);
+    pkt.hdr = &hdr;
+    pkt.iovec = &iovec;
+    pkt.num_iovec = 1;
+    pkt.peer = peer;
+
+    if (!test_true("quicapitest.c", 3307, "ossl_qtx_write_pkt(qtx, &pkt)", (ossl_qtx_write_pkt(qtx, &pkt)) != 0)
+        || !test_int_eq("quicapitest.c", 3308, "ossl_qtx_flush_net(qtx)", "QTX_FLUSH_NET_RES_OK", ossl_qtx_flush_net(qtx), 1))
+        goto err;
+
+    ret = 1;
+err:
+    ossl_qtx_free(qtx);
+    return ret;
+}
+
+/*
+ * Test that the server does not answer a Retry token it minted itself, but
+ * which then fails validation, with yet another Retry. The client has already
+ * processed one Retry and must ignore any further ones (RFC 9000 s 17.2.5.2),
+ * so the server should drop the packet instead (RFC 9000 s 8.1.2).
+ */
+private int test_quic_retry_token_refused(void)
+{
+    SSL_CTX *sctx = nullptr, *cctx = nullptr;
+    SSL *listener = nullptr, *client = nullptr;
+    QUIC_CHANNEL *cch = nullptr;
+    QUIC_PKT_HDR rhdr = { 0 };
+    QUIC_CONN_ID bad_dcid;
+    PACKET pkt;
+    BIO_MSG msg = { nullptr };
+    BIO_ADDR *server_addr = nullptr, *client_addr = nullptr;
+    BIO_ADDR *shadow_server_addr = nullptr;
+    BIO *c_bio = nullptr, *s_bio = nullptr;
+    unsigned char retry[1500];
+    size_t num_processed = 0, server_datagrams = 0;
+    uint64_t server_bytes = 0;
+    int rc, ssl_err, i, ret = 0;
+    struct in_addr ina;
+    static const unsigned char alpn[] = { 8, 'o', 's', 's', 'l', 't', 'e', 's', 't' };
+
+    sctx = create_server_ctx();
+    cctx = create_client_ctx();
+    if (!test_ptr("quicapitest.c", 3344, "sctx", sctx) || !test_ptr("quicapitest.c", 3344, "cctx", cctx))
+        goto err;
+
+    ina.s_addr = htonl(INADDR_LOOPBACK);
+    if (!test_true("quicapitest.c", 3348, "BIO_new_bio_dgram_pair(&c_bio, 65535, &s_bio, 65535)", (BIO_new_bio_dgram_pair(&c_bio, 65535, &s_bio, 65535)) != 0))
+        goto err;
+    if (!test_ptr("quicapitest.c", 3350, "(server_addr = create_addr(&ina, SERVER_PORT))", (server_addr = create_addr(&ina, SERVER_PORT)))
+        || !test_ptr("quicapitest.c", 3351, "(client_addr = create_addr(&ina, CLIENT_PORT))", (client_addr = create_addr(&ina, CLIENT_PORT))))
+        goto err;
+
+    if (!test_true("quicapitest.c", 3354, "bio_addr_bind(c_bio, client_addr)", (bio_addr_bind(c_bio, client_addr)) != 0))
+        goto err;
+    client_addr = nullptr;
+
+    if (!test_true("quicapitest.c", 3358, "bio_addr_bind(s_bio, server_addr)", (bio_addr_bind(s_bio, server_addr)) != 0))
+        goto err;
+    shadow_server_addr = server_addr;
+    server_addr = nullptr;
+
+    /* Address validation is on by default, so the server sends a Retry. */
+    if (!test_ptr("quicapitest.c", 3364, "(listener = SSL_new_listener(sctx, 0))", (listener = SSL_new_listener(sctx, 0)))
+        || !test_true("quicapitest.c", 3365, "SSL_listen(listener)", (SSL_listen(listener)) != 0)
+        || !test_ptr("quicapitest.c", 3366, "(client = SSL_new(cctx))", (client = SSL_new(cctx)))
+        || !test_true("quicapitest.c", 3367, "SSL_set1_initial_peer_addr(client, shadow_server_addr)", (SSL_set1_initial_peer_addr(client, shadow_server_addr)) != 0)
+        || !test_int_eq("quicapitest.c", 3368, "SSL_set_alpn_protos(client, alpn, sizeof(alpn))", "0", SSL_set_alpn_protos(client, alpn, sizeof(alpn)), 0)
+        || !test_ptr("quicapitest.c", 3369, "(cch = ossl_quic_conn_get_channel(client))", (cch = ossl_quic_conn_get_channel(client))))
+        goto err;
+
+    SSL_set_bio(listener, s_bio, s_bio);
+    SSL_set_bio(client, c_bio, c_bio);
+    /* The SSL objects own the BIOs now, they are freed with them. */
+    s_bio = c_bio = nullptr;
+
+    if (!test_true("quicapitest.c", 3377, "SSL_set_blocking_mode(listener, 0)", (SSL_set_blocking_mode(listener, 0)) != 0)
+        || !test_true("quicapitest.c", 3378, "SSL_set_blocking_mode(client, 0)", (SSL_set_blocking_mode(client, 0)) != 0))
+        goto err;
+
+    /* Client sends its first Initial, without a token. */
+    rc = SSL_connect(client);
+    if (!test_int_le("quicapitest.c", 3383, "rc", "0", rc, 0))
+        goto err;
+    ssl_err = SSL_get_error(client, rc);
+    if (!test_true("quicapitest.c", 3386, "ssl_err == SSL_ERROR_WANT_READ || ssl_err == SSL_ERROR_WANT_WRITE", (ssl_err == 2 || ssl_err == 3) != 0)
+)
+        goto err;
+
+    if (!test_true("quicapitest.c", 3390, "wait_readable(SSL_get_rbio(listener), 1000)", (wait_readable(SSL_get_rbio(listener), 1000)) != 0))
+        goto err;
+
+    for (i = 0; i < 8 && (int)BIO_ctrl(SSL_get_rbio(client), 10, 0, nullptr) == 0; ++i)
+        if (!test_true("quicapitest.c", 3394, "SSL_handle_events(listener)", (SSL_handle_events(listener)) != 0))
+            goto err;
+
+    /* Take the Retry before the client sees it and pull out the token. */
+    msg.data = retry;
+    msg.data_len = sizeof(retry);
+    if (!test_true("quicapitest.c", 3400, "BIO_recvmmsg(SSL_get_rbio(client), &msg, sizeof(msg), 1, 0, &num_processed)", (BIO_recvmmsg(SSL_get_rbio(client), &msg, sizeof(msg), 1, 0, &num_processed)) != 0)
+
+        || !test_size_t_eq("quicapitest.c", 3402, "num_processed", "1", num_processed, 1)
+        || !test_true("quicapitest.c", 3403, "PACKET_buf_init(&pkt, retry, msg.data_len)", (PACKET_buf_init(&pkt, retry, msg.data_len)) != 0)
+        || !test_true("quicapitest.c", 3404, "ossl_quic_wire_decode_pkt_hdr(&pkt, 0, 0, 0, &rhdr, NULL, NULL)", (ossl_quic_wire_decode_pkt_hdr(&pkt, 0, 0, 0, &rhdr, nullptr, nullptr)) != 0)
+
+        || !test_int_eq("quicapitest.c", 3406, "rhdr.type", "QUIC_PKT_TYPE_RETRY", rhdr.type, 4)
+        || !test_size_t_gt("quicapitest.c", 3407, "rhdr.len", "QUIC_RETRY_INTEGRITY_TAG_LEN", rhdr.len, 16))
+        goto err;
+
+    /*
+     * The ClientHello may span several Initial datagrams, each of which gets
+     * its own Retry. Discard the rest so they are not counted below.
+     */
+    drain_server_output(SSL_get_rbio(client), &server_bytes, &server_datagrams);
+    server_bytes = 0;
+    server_datagrams = 0;
+
+    /*
+     * Send the token back with a DCID other than the Retry's SCID. The token
+     * decrypts and is one of ours, but port_validate_token() refuses it.
+     */
+    bad_dcid = rhdr.src_conn_id;
+    bad_dcid.id[0] ^= 0xff;
+    if (!test_true("quicapitest.c", 3424, "send_initial_with_token(SSL_get_wbio(client), shadow_server_addr, &bad_dcid, &cch->init_scid, rhdr.data, rhdr.len - QUIC_RETRY_INTEGRITY_TAG_LEN)", (send_initial_with_token(SSL_get_wbio(client), shadow_server_addr, &bad_dcid, &cch->init_scid, rhdr.data, rhdr.len - 16)) != 0)
+
+)
+        goto err;
+
+    for (i = 0; i < 8; ++i) {
+        if (!test_true("quicapitest.c", 3432, "SSL_handle_events(listener)", (SSL_handle_events(listener)) != 0))
+            goto err;
+        drain_server_output(SSL_get_rbio(client), &server_bytes,
+            &server_datagrams);
+    }
+
+    /* Before the fix, the server answered with another Retry here. */
+    if (!test_size_t_eq("quicapitest.c", 3439, "server_datagrams", "0", server_datagrams, 0))
+        goto err;
+
+    /*
+     * Control: the same token with the right DCID is accepted, and the
+     * new connection ACKs our PING.
+     */
+    if (!test_true("quicapitest.c", 3446, "send_initial_with_token(SSL_get_wbio(client), shadow_server_addr, &rhdr.src_conn_id, &cch->init_scid, rhdr.data, rhdr.len - QUIC_RETRY_INTEGRITY_TAG_LEN)", (send_initial_with_token(SSL_get_wbio(client), shadow_server_addr, &rhdr.src_conn_id, &cch->init_scid, rhdr.data, rhdr.len - 16)) != 0)
+
+)
+        goto err;
+
+    for (i = 0; i < 64 && server_datagrams == 0; ++i) {
+        if (!test_true("quicapitest.c", 3454, "SSL_handle_events(listener)", (SSL_handle_events(listener)) != 0))
+            goto err;
+        drain_server_output(SSL_get_rbio(client), &server_bytes,
+            &server_datagrams);
+    }
+
+    if (!test_size_t_gt("quicapitest.c", 3460, "server_datagrams", "0", server_datagrams, 0))
+        goto err;
+
+    ret = 1;
+
+err:
+    SSL_free(client);
+    SSL_free(listener);
+    BIO_free(c_bio);
+    BIO_free(s_bio);
+    SSL_CTX_free(cctx);
+    SSL_CTX_free(sctx);
+    BIO_ADDR_free(client_addr);
+    BIO_ADDR_free(server_addr);
+    return ret;
+}
+
+/*
+ * Test that after a Retry the client sends its whole ClientHello again at
+ * once, also when it spans more than one Initial packet. The server should
+ * then be able to answer the client's first flight after the Retry with its
+ * Handshake packets, without hearing from the client again. Nothing is lost,
+ * so the client's congestion window must not shrink either.
+ */
+private int test_quic_retry_split_client_hello(void)
+{
+    SSL_CTX *cctx = nullptr, *sctx = nullptr;
+    SSL *clientssl = nullptr, *serverssl = nullptr, *qlistener = nullptr;
+    QUIC_CHANNEL *cch, *sch;
+    QUIC_PN pn;
+    OSSL_PARAM params[2];
+    uint64_t cwnd = 0, init_cwnd;
+    int testresult = 0, i, ret;
+
+    if (is_fips && fips_provider_version_match(libctx, "<3.5.0"))
+        return test_skip("quicapitest.c", 3496, "FIPS provider does not support X25519MLKEM768");
+
+    if (!test_ptr("quicapitest.c", 3498, "sctx = create_server_ctx()", sctx = create_server_ctx())
+        || !test_ptr("quicapitest.c", 3499, "cctx = create_client_ctx()", cctx = create_client_ctx()))
+        goto err;
+
+    /* This key share puts the ClientHello into two Initial packets. */
+    if (!test_true("quicapitest.c", 3503, "SSL_CTX_set1_groups_list(cctx, \"X25519MLKEM768\")", (SSL_CTX_ctrl(cctx, 92, 0, (char *)("X25519MLKEM768"))) != 0))
+        goto err;
+
+    if (!create_quic_ssl_objects(sctx, cctx, &qlistener, &clientssl)
+        || !test_ptr("quicapitest.c", 3507, "cch = ossl_quic_conn_get_channel(clientssl)", cch = ossl_quic_conn_get_channel(clientssl)))
+        goto err;
+
+    params[0] = OSSL_PARAM_construct_uint64("cur_cwnd_size",
+        &cwnd);
+    params[1] = OSSL_PARAM_construct_end();
+    if (!test_true("quicapitest.c", 3513, "cch->cc_method->bind_diagnostics(cch->cc_data, params)", (cch->cc_method->bind_diagnostics(cch->cc_data, params)) != 0))
+        goto err;
+
+    init_cwnd = cwnd;
+
+    /* Send ClientHello and server retry */
+    ret = SSL_connect(clientssl);
+    if (!test_int_le("quicapitest.c", 3520, "ret", "0", ret, 0)
+        || !test_int_eq("quicapitest.c", 3521, "SSL_get_error(clientssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, ret), 2))
+        goto err;
+
+    /* The ClientHello must have needed more than one Initial packet. */
+    pn = ossl_quic_tx_packetiser_get_next_pn(cch->txp, QUIC_PN_SPACE_INITIAL);
+    if (!test_uint64_t_ge("quicapitest.c", 3526, "pn", "2", pn, 2))
+        goto err;
+
+    SSL_handle_events(qlistener);
+
+    /* The client processes the Retry and sends its ClientHello again. */
+    ret = SSL_connect(clientssl);
+    if (!test_int_le("quicapitest.c", 3533, "ret", "0", ret, 0)
+        || !test_int_eq("quicapitest.c", 3534, "SSL_get_error(clientssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, ret), 2))
+        goto err;
+
+    /*
+     * Only the server runs now, so it must make do with what the client sent
+     * right after the Retry. If that was only the first part of the
+     * ClientHello, the server can do no more than ACK it, and sends no
+     * Handshake packets.
+     */
+    for (i = 0; i < 8; i++)
+        SSL_handle_events(qlistener);
+
+    if (!test_ptr("quicapitest.c", 3546, "serverssl = SSL_accept_connection(qlistener, 0)", serverssl = SSL_accept_connection(qlistener, 0))
+        || !test_ptr("quicapitest.c", 3547, "sch = ossl_quic_conn_get_channel(serverssl)", sch = ossl_quic_conn_get_channel(serverssl)))
+        goto err;
+
+    pn = ossl_quic_tx_packetiser_get_next_pn(sch->txp, QUIC_PN_SPACE_HANDSHAKE);
+    if (!test_uint64_t_gt("quicapitest.c", 3551, "pn", "0", pn, 0))
+        goto err;
+
+    if (!test_true("quicapitest.c", 3554, "create_bare_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE, 0, 0)", (create_bare_ssl_connection(serverssl, clientssl, 0, 0, 0)) != 0)
+
+        || !test_uint64_t_ge("quicapitest.c", 3556, "cwnd", "init_cwnd", cwnd, init_cwnd))
+        goto err;
+
+    testresult = 1;
+
+err:
+    SSL_CTX_free(cctx);
+    SSL_CTX_free(sctx);
+    SSL_free(clientssl);
+    SSL_free(serverssl);
+    SSL_free(qlistener);
+
+    return testresult;
+}
+
+private struct initial_version {
+    size_t to_alter;
+    QUIC_PKT_HDR hdr;
+};
+
+/*
+ * Packet mutator giving the next to_alter Initial packets the client sends a
+ * version the server does not support, so that the server answers each of
+ * them with a Version Negotiation packet.
+ */
+private int alter_initial_version(const QUIC_PKT_HDR *hdrin,
+    const OSSL_QTX_IOVEC *iovecin, size_t numin,
+    QUIC_PKT_HDR **hdrout,
+    const OSSL_QTX_IOVEC **iovecout,
+    size_t *numout,
+    void *arg)
+{
+    struct initial_version *iv = (initial_version*)arg;
+
+    iv->hdr = *hdrin;
+    if (iv->to_alter > 0 && hdrin->type == 1) {
+        iv->hdr.version = 0xdeadbeef;
+        --iv->to_alter;
+    }
+
+    *hdrout = &iv->hdr;
+    *iovecout = iovecin;
+    *numout = numin;
+    return 1;
+}
+
+/*
+ * Test that the client copes with a Version Negotiation packet and a Retry
+ * that it processes together, before it sends again. The ClientHello spans
+ * two Initial packets, and only the first has an unsupported version, so the
+ * server answers that one with a Version Negotiation packet and the second
+ * with a Retry. The Version Negotiation packet leaves no Initial packet in
+ * flight when the Retry follows, but the ClientHello is already queued to be
+ * sent again, so the handshake must still complete.
+ */
+private int test_quic_retry_after_version_neg(void)
+{
+    SSL_CTX *cctx = nullptr, *sctx = nullptr;
+    SSL *clientssl = nullptr, *serverssl = nullptr, *qlistener = nullptr;
+    QUIC_CHANNEL *cch;
+    QUIC_PN pn;
+    struct initial_version iv = { 0 };
+    int testresult = 0, i, ret;
+
+    if (is_fips && fips_provider_version_match(libctx, "<3.5.0"))
+        return test_skip("quicapitest.c", 3627, "FIPS provider does not support X25519MLKEM768");
+
+    if (!test_ptr("quicapitest.c", 3629, "sctx = create_server_ctx()", sctx = create_server_ctx())
+        || !test_ptr("quicapitest.c", 3630, "cctx = create_client_ctx()", cctx = create_client_ctx()))
+        goto err;
+
+    /* This key share puts the ClientHello into two Initial packets. */
+    if (!test_true("quicapitest.c", 3634, "SSL_CTX_set1_groups_list(cctx, \"X25519MLKEM768\")", (SSL_CTX_ctrl(cctx, 92, 0, (char *)("X25519MLKEM768"))) != 0))
+        goto err;
+
+    if (!create_quic_ssl_objects(sctx, cctx, &qlistener, &clientssl)
+        || !test_ptr("quicapitest.c", 3638, "cch = ossl_quic_conn_get_channel(clientssl)", cch = ossl_quic_conn_get_channel(clientssl))
+        || !test_true("quicapitest.c", 3639, "ossl_quic_channel_set_mutator(cch, alter_initial_version, NULL, &iv)", (ossl_quic_channel_set_mutator(cch, alter_initial_version, nullptr, &iv)) != 0)
+)
+        goto err;
+
+    iv.to_alter = 1;
+    ret = SSL_connect(clientssl);
+    if (!test_int_le("quicapitest.c", 3645, "ret", "0", ret, 0)
+        || !test_int_eq("quicapitest.c", 3646, "SSL_get_error(clientssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, ret), 2)
+        || !test_size_t_eq("quicapitest.c", 3647, "iv.to_alter", "0", iv.to_alter, 0))
+        goto err;
+
+    /* The ClientHello must have needed more than one Initial packet. */
+    pn = ossl_quic_tx_packetiser_get_next_pn(cch->txp, QUIC_PN_SPACE_INITIAL);
+    if (!test_uint64_t_ge("quicapitest.c", 3652, "pn", "2", pn, 2))
+        goto err;
+
+    /* The server answers with a Version Negotiation packet and a Retry. */
+    SSL_handle_events(qlistener);
+
+    /* The client reads and processes both before it sends again. */
+    ret = SSL_connect(clientssl);
+    if (!test_int_le("quicapitest.c", 3660, "ret", "0", ret, 0)
+        || !test_int_eq("quicapitest.c", 3661, "SSL_get_error(clientssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, ret), 2)
+        || !test_true("quicapitest.c", 3662, "cch->doing_retry", (cch->doing_retry) != 0))
+        goto err;
+
+    for (i = 0; i < 8; i++)
+        SSL_handle_events(qlistener);
+
+    if (!test_ptr("quicapitest.c", 3668, "serverssl = SSL_accept_connection(qlistener, 0)", serverssl = SSL_accept_connection(qlistener, 0))
+        || !test_true("quicapitest.c", 3669, "create_bare_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE, 0, 0)", (create_bare_ssl_connection(serverssl, clientssl, 0, 0, 0)) != 0)
+)
+        goto err;
+
+    testresult = 1;
+
+err:
+    SSL_CTX_free(cctx);
+    SSL_CTX_free(sctx);
+    SSL_free(clientssl);
+    SSL_free(serverssl);
+    SSL_free(qlistener);
+
+    return testresult;
+}
+
+/*
+ * Test that the client sends its whole ClientHello again after a Version
+ * Negotiation packet, also when it spans more than one Initial packet. Every
+ * Initial packet the client sends first has an unsupported version, so the
+ * server answers with Version Negotiation packets alone.
+ *
+ * Test 0: The server does not validate addresses, so it answers the
+ *         ClientHello the client sends after Version Negotiation with its
+ *         Handshake packets, without hearing from the client again.
+ * Test 1: The server answers that ClientHello with a Retry, which the client
+ *         processes on a later tick. The Retry has the ClientHello sent again
+ *         anyway, so the client must have sent it whole before.
+ */
+private int test_quic_version_neg_split_client_hello(int idx)
+{
+    SSL_CTX *cctx = nullptr, *sctx = nullptr;
+    SSL *clientssl = nullptr, *serverssl = nullptr, *qlistener = nullptr;
+    BIO *sbio;
+    QUIC_CHANNEL *cch, *sch;
+    QUIC_PN first_pn, pn;
+    struct initial_version iv = { 0 };
+    int testresult = 0, i, ret;
+
+    if (is_fips && fips_provider_version_match(libctx, "<3.5.0"))
+        return test_skip("quicapitest.c", 3713, "FIPS provider does not support X25519MLKEM768");
+
+    if (!test_ptr("quicapitest.c", 3715, "sctx = create_server_ctx()", sctx = create_server_ctx())
+        || !test_ptr("quicapitest.c", 3716, "cctx = create_client_ctx()", cctx = create_client_ctx()))
+        goto err;
+
+    /* This key share puts the ClientHello into two Initial packets. */
+    if (!test_true("quicapitest.c", 3720, "SSL_CTX_set1_groups_list(cctx, \"X25519MLKEM768\")", (SSL_CTX_ctrl(cctx, 92, 0, (char *)("X25519MLKEM768"))) != 0))
+        goto err;
+
+    if (!create_quic_ssl_objects(sctx, cctx, &qlistener, &clientssl)
+        || !test_ptr("quicapitest.c", 3724, "cch = ossl_quic_conn_get_channel(clientssl)", cch = ossl_quic_conn_get_channel(clientssl))
+        || !test_true("quicapitest.c", 3725, "ossl_quic_channel_set_mutator(cch, alter_initial_version, NULL, &iv)", (ossl_quic_channel_set_mutator(cch, alter_initial_version, nullptr, &iv)) != 0)
+)
+        goto err;
+
+    if (idx == 0) {
+        /* Replace the listener with one that does not validate addresses. */
+        sbio = SSL_get_rbio(qlistener);
+        if (!test_true("quicapitest.c", 3732, "BIO_up_ref(sbio)", (BIO_up_ref(sbio)) != 0))
+            goto err;
+        SSL_free(qlistener);
+        qlistener = SSL_new_listener(sctx, (1UL << 1));
+        if (!test_ptr("quicapitest.c", 3736, "qlistener", qlistener)) {
+            BIO_free(sbio);
+            goto err;
+        }
+        SSL_set_bio(qlistener, sbio, sbio);
+        if (!test_true("quicapitest.c", 3741, "SSL_listen(qlistener)", (SSL_listen(qlistener)) != 0))
+            goto err;
+    }
+
+    iv.to_alter = SIZE_MAX;
+    ret = SSL_connect(clientssl);
+    if (!test_int_le("quicapitest.c", 3747, "ret", "0", ret, 0)
+        || !test_int_eq("quicapitest.c", 3748, "SSL_get_error(clientssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, ret), 2))
+        goto err;
+    iv.to_alter = 0;
+
+    /* The ClientHello must have needed more than one Initial packet. */
+    first_pn = ossl_quic_tx_packetiser_get_next_pn(cch->txp,
+        QUIC_PN_SPACE_INITIAL);
+    if (!test_uint64_t_ge("quicapitest.c", 3755, "first_pn", "2", first_pn, 2))
+        goto err;
+
+    /* The server answers with Version Negotiation packets. */
+    SSL_handle_events(qlistener);
+
+    /* The client processes them and sends its ClientHello again. */
+    ret = SSL_connect(clientssl);
+    if (!test_int_le("quicapitest.c", 3763, "ret", "0", ret, 0)
+        || !test_int_eq("quicapitest.c", 3764, "SSL_get_error(clientssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, ret), 2)
+        || !test_false("quicapitest.c", 3765, "cch->doing_retry", (cch->doing_retry) != 0))
+        goto err;
+
+    /*
+     * The whole ClientHello takes as many Initial packets as it did the first
+     * time. If only its first part was sent again, the rest waits for loss
+     * detection.
+     */
+    pn = ossl_quic_tx_packetiser_get_next_pn(cch->txp, QUIC_PN_SPACE_INITIAL);
+    if (!test_uint64_t_ge("quicapitest.c", 3774, "pn - first_pn", "first_pn", pn - first_pn, first_pn))
+        goto err;
+
+    if (idx == 1) {
+        /* The server answers with a Retry, and the client processes it. */
+        SSL_handle_events(qlistener);
+
+        ret = SSL_connect(clientssl);
+        if (!test_int_le("quicapitest.c", 3782, "ret", "0", ret, 0)
+            || !test_int_eq("quicapitest.c", 3783, "SSL_get_error(clientssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, ret), 2)
+            || !test_true("quicapitest.c", 3784, "cch->doing_retry", (cch->doing_retry) != 0))
+            goto err;
+    }
+
+    /*
+     * Only the server runs now, so it must make do with what the client sent
+     * last.
+     */
+    for (i = 0; i < 8; i++)
+        SSL_handle_events(qlistener);
+
+    if (!test_ptr("quicapitest.c", 3795, "serverssl = SSL_accept_connection(qlistener, 0)", serverssl = SSL_accept_connection(qlistener, 0))
+        || !test_ptr("quicapitest.c", 3796, "sch = ossl_quic_conn_get_channel(serverssl)", sch = ossl_quic_conn_get_channel(serverssl)))
+        goto err;
+
+    pn = ossl_quic_tx_packetiser_get_next_pn(sch->txp, QUIC_PN_SPACE_HANDSHAKE);
+    if (!test_uint64_t_gt("quicapitest.c", 3800, "pn", "0", pn, 0))
+        goto err;
+
+    if (!test_true("quicapitest.c", 3803, "create_bare_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE, 0, 0)", (create_bare_ssl_connection(serverssl, clientssl, 0, 0, 0)) != 0)
+)
+        goto err;
+
+    testresult = 1;
+
+err:
+    SSL_CTX_free(cctx);
+    SSL_CTX_free(sctx);
+    SSL_free(clientssl);
+    SSL_free(serverssl);
+    SSL_free(qlistener);
+
+    return testresult;
+}
+
+private SSL *quic_verify_ssl = nullptr;
+
+private int quic_verify_cb([[maybe_unused]] int ok, X509_STORE_CTX *ctx)
+{
+    SSL *cssl = (SSL *)X509_STORE_CTX_get_ex_data(ctx, SSL_get_ex_data_X509_STORE_CTX_idx());
+
+    /* Confirm we got the SSL object we were expecting */
+    return test_ptr_eq("quicapitest.c", 3829, "cssl", "quic_verify_ssl", cssl, quic_verify_ssl);
+}
+
+private int test_ssl_set_verify(void)
+{
+    SSL_CTX *cctx = nullptr, *sctx = nullptr;
+    SSL *clientssl = nullptr, *serverssl = nullptr, *qlistener = nullptr;
+    int testresult = 0;
+    int ret, i;
+
+    if (!test_ptr("quicapitest.c", 3839, "sctx = create_server_ctx()", sctx = create_server_ctx())
+        || !test_ptr("quicapitest.c", 3840, "cctx = create_client_ctx()", cctx = create_client_ctx()))
+        goto err;
+
+    if (!create_quic_ssl_objects(sctx, cctx, &qlistener, &clientssl))
+        goto err;
+
+    quic_verify_ssl = clientssl;
+    SSL_set_verify(clientssl, 0x01, quic_verify_cb);
+
+    /* Send ClientHello and server retry */
+    for (i = 0; i < 2; i++) {
+        ret = SSL_connect(clientssl);
+        if (!test_int_le("quicapitest.c", 3852, "ret", "0", ret, 0)
+            || !test_int_eq("quicapitest.c", 3853, "SSL_get_error(clientssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, ret), 2))
+            goto err;
+        SSL_handle_events(qlistener);
+    }
+
+    /* We expect a server SSL object which has not yet completed its handshake */
+    serverssl = SSL_accept_connection(qlistener, 0);
+
+    /* Call SSL_accept() and SSL_connect() until we are connected */
+    if (!test_ptr("quicapitest.c", 3862, "serverssl", serverssl)
+        || !test_true("quicapitest.c", 3863, "create_bare_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE, 0, 0)", (create_bare_ssl_connection(serverssl, clientssl, 0, 0, 0)) != 0))
+        goto err;
+
+    testresult = 1;
+
+err:
+    SSL_free(serverssl);
+    SSL_free(clientssl);
+    SSL_free(qlistener);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+/*
+ * Streams rejected by the incoming stream policy are never placed on the accept
+ * queue. Check that they are still garbage collected and that the peer is
+ * granted credit for another stream, so that a peer which keeps opening streams
+ * neither grows the stream map without bound nor exhausts its stream limit.
+ */
+private int test_reject_stream_gc(void)
+{
+    /* Comfortably more than the default initial stream limit of 100. */
+    static const int num_streams = 250;
+    SSL_CTX *cctx = nullptr, *sctx = nullptr;
+    SSL *clientssl = nullptr, *serverssl = nullptr, *qlistener = nullptr;
+    SSL *streamssl = nullptr;
+    QUIC_CHANNEL *ch;
+    QUIC_STREAM_MAP *qsm;
+    size_t written = 0;
+    int testresult = 0, ret, i;
+
+    if (!test_ptr("quicapitest.c", 3896, "sctx = create_server_ctx()", sctx = create_server_ctx())
+        || !test_ptr("quicapitest.c", 3897, "cctx = create_client_ctx()", cctx = create_client_ctx())
+        || !create_quic_ssl_objects(sctx, cctx, &qlistener, &clientssl))
+        goto err;
+
+    for (i = 0; i < 2; i++) {
+        ret = SSL_connect(clientssl);
+        if (!test_int_le("quicapitest.c", 3903, "ret", "0", ret, 0)
+            || !test_int_eq("quicapitest.c", 3904, "SSL_get_error(clientssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, ret), 2)
+)
+            goto err;
+        SSL_handle_events(qlistener);
+    }
+
+    if (!test_ptr("quicapitest.c", 3910, "serverssl = SSL_accept_connection(qlistener, 0)", serverssl = SSL_accept_connection(qlistener, 0))
+        || !test_true("quicapitest.c", 3911, "create_bare_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE, 0, 0)", (create_bare_ssl_connection(serverssl, clientssl, 0, 0, 0)) != 0)
+
+        || !test_true("quicapitest.c", 3913, "SSL_set_incoming_stream_policy(clientssl, SSL_INCOMING_STREAM_POLICY_REJECT, 42)", (SSL_set_incoming_stream_policy(clientssl, 2, 42)) != 0)
+
+        || !test_ptr("quicapitest.c", 3915, "ch = ossl_quic_conn_get_channel(clientssl)", ch = ossl_quic_conn_get_channel(clientssl)))
+        goto err;
+
+    qsm = ossl_quic_channel_get_qsm(ch);
+
+    for (i = 0; i < num_streams; i++) {
+        if (!test_ptr("quicapitest.c", 3921, "streamssl = SSL_new_stream(serverssl, 0)", streamssl = SSL_new_stream(serverssl, 0))
+            || !test_true("quicapitest.c", 3922, "SSL_write_ex(streamssl, \"x\", 1, &written)", (SSL_write_ex(streamssl, "x", 1, &written)) != 0))
+            goto err;
+        SSL_free(streamssl);
+        streamssl = nullptr;
+
+        /*
+         * Let the client reject the stream and the server pick up both the
+         * resulting frames and the MAX_STREAMS credit they release.
+         */
+        if (!test_int_eq("quicapitest.c", 3931, "SSL_handle_events(clientssl)", "1", SSL_handle_events(clientssl), 1)
+            || !test_int_eq("quicapitest.c", 3932, "SSL_handle_events(serverssl)", "1", SSL_handle_events(serverssl), 1)
+            || !test_int_eq("quicapitest.c", 3933, "SSL_handle_events(clientssl)", "1", SSL_handle_events(clientssl), 1))
+            goto err;
+    }
+
+    /*
+     * Every rejected stream should have been collected by now, so the map must
+     * not have grown in proportion to the number of streams opened.
+     */
+    if (!test_size_t_lt("quicapitest.c", 3941, "OPENSSL_LH_num_items((OPENSSL_LHASH *)qsm->map)", "(size_t)num_streams / 10", OPENSSL_LH_num_items((OPENSSL_LHASH *)qsm->map), (size_t)num_streams / 10)
+
+        || !test_size_t_eq("quicapitest.c", 3943, "SSL_get_accept_stream_queue_len(clientssl)", "0", SSL_get_accept_stream_queue_len(clientssl), 0))
+        goto err;
+
+    testresult = 1;
+err:
+    SSL_free(streamssl);
+    SSL_free(serverssl);
+    SSL_free(clientssl);
+    SSL_free(qlistener);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+/*
+ * When the server has a different primary group than the client, the server
+ * should not fail on the client hello retry.
+ */
+private int test_client_hello_retry(void)
+{
+    SSL_CTX *cctx = nullptr, *sctx = nullptr;
+    SSL *clientssl = nullptr, *serverssl = nullptr, *qlistener = nullptr;
+    int testresult = 0, i = 0, ret = 0;
+
+    if (!test_ptr("quicapitest.c", 3969, "sctx = create_server_ctx()", sctx = create_server_ctx())
+        || !test_ptr("quicapitest.c", 3970, "cctx = create_client_ctx()", cctx = create_client_ctx()))
+        goto err;
+    /*
+     * set the specific groups for the test
+     */
+    if (!test_true("quicapitest.c", 3975, "SSL_CTX_set1_groups_list(cctx, \"secp384r1:secp256r1\")", (SSL_CTX_ctrl(cctx, 92, 0, (char *)("secp384r1:secp256r1"))) != 0))
+        goto err;
+    if (!test_true("quicapitest.c", 3977, "SSL_CTX_set1_groups_list(sctx, \"secp256r1\")", (SSL_CTX_ctrl(sctx, 92, 0, (char *)("secp256r1"))) != 0))
+        goto err;
+
+    if (!create_quic_ssl_objects(sctx, cctx, &qlistener, &clientssl))
+        goto err;
+
+    /* Send ClientHello and server retry */
+    for (i = 0; i < 2; i++) {
+        ret = SSL_connect(clientssl);
+        if (!test_int_le("quicapitest.c", 3986, "ret", "0", ret, 0)
+            || !test_int_eq("quicapitest.c", 3987, "SSL_get_error(clientssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, ret), 2))
+            goto err;
+        SSL_handle_events(qlistener);
+    }
+
+    /* We expect a server SSL object which has not yet completed its handshake */
+    serverssl = SSL_accept_connection(qlistener, 0);
+
+    /* Call SSL_accept() and SSL_connect() until we are connected */
+    if (!test_ptr("quicapitest.c", 3996, "serverssl", serverssl)
+        || !test_true("quicapitest.c", 3997, "create_bare_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE, 0, 0)", (create_bare_ssl_connection(serverssl, clientssl, 0, 0, 0)) != 0))
+        goto err;
+
+    testresult = 1;
+
+err:
+    SSL_CTX_free(cctx);
+    SSL_CTX_free(sctx);
+    SSL_free(clientssl);
+    SSL_free(serverssl);
+    SSL_free(qlistener);
+
+    return testresult;
+}
+
+private int test_quic_resize_txe(void)
+{
+    SSL_CTX *cctx = nullptr;
+    SSL *clientquic = nullptr;
+    QUIC_TSERVER *qtserv = nullptr;
+    QUIC_CHANNEL *ch = nullptr;
+    unsigned char msg[] = "resize test";
+    unsigned char buf[sizeof(msg)];
+    size_t numbytes = 0;
+    int ret = 0;
+
+    if (!test_ptr("quicapitest.c", 4026, "cctx = SSL_CTX_new_ex(libctx, NULL, OSSL_QUIC_client_method())", cctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method())))
+        goto end;
+
+    if (!test_true("quicapitest.c", 4029, "qtest_create_quic_objects(libctx, cctx, NULL, cert, privkey, 0, &qtserv, &clientquic, NULL, NULL)", (qtest_create_quic_objects(libctx, cctx, nullptr, cert, privkey, 0, &qtserv, &clientquic, nullptr, nullptr)) != 0)
+
+)
+        goto end;
+
+    if (!test_true("quicapitest.c", 4035, "qtest_create_quic_connection(qtserv, clientquic)", (qtest_create_quic_connection(qtserv, clientquic)) != 0))
+        goto end;
+
+    /*
+     * Client writes first to open stream 0 (client-initiated bidirectional).
+     * The server must see the stream before it can write back on it.
+     */
+    if (!test_true("quicapitest.c", 4042, "SSL_write_ex(clientquic, msg, sizeof(msg), &numbytes)", (SSL_write_ex(clientquic, msg, sizeof(msg), &numbytes)) != 0)
+        || !test_size_t_eq("quicapitest.c", 4043, "numbytes", "sizeof(msg)", numbytes, sizeof(msg)))
+        goto end;
+
+    ossl_quic_tserver_tick(qtserv);
+    if (!test_true("quicapitest.c", 4047, "ossl_quic_tserver_read(qtserv, 0, buf, sizeof(buf), &numbytes)", (ossl_quic_tserver_read(qtserv, 0, buf, sizeof(buf), &numbytes)) != 0)
+)
+        goto end;
+
+    /*
+     * Increase the server's QTX MDPL above the initial allocation size
+     * (QUIC_MIN_INITIAL_DGRAM_LEN = 1200). All TXEs in the free list have
+     * alloc_len = 1200, so the next write will trigger qtx_resize_txe.
+     */
+    ch = ossl_quic_tserver_get_channel(qtserv);
+    if (!test_true("quicapitest.c", 4057, "ossl_qtx_set_mdpl(ch->qtx, QUIC_MIN_INITIAL_DGRAM_LEN + 250)", (ossl_qtx_set_mdpl(ch->qtx, 1200 + 250)) != 0)
+)
+        goto end;
+
+    /* Trigger a server write: exercises qtx_resize_txe via qtx_reserve_txe */
+    if (!test_true("quicapitest.c", 4062, "ossl_quic_tserver_write(qtserv, 0, msg, sizeof(msg), &numbytes)", (ossl_quic_tserver_write(qtserv, 0, msg, sizeof(msg), &numbytes)) != 0)
+
+        || !test_size_t_eq("quicapitest.c", 4064, "numbytes", "sizeof(msg)", numbytes, sizeof(msg)))
+        goto end;
+
+    ossl_quic_tserver_tick(qtserv);
+    SSL_handle_events(clientquic);
+
+    if (!test_true("quicapitest.c", 4070, "SSL_read_ex(clientquic, buf, sizeof(buf), &numbytes)", (SSL_read_ex(clientquic, buf, sizeof(buf), &numbytes)) != 0)
+        || !test_mem_eq("quicapitest.c", 4071, "buf", "msg", buf, numbytes, msg, sizeof(msg)))
+        goto end;
+
+    ret = 1;
+end:
+    ossl_quic_tserver_free(qtserv);
+    SSL_free(clientquic);
+    SSL_CTX_free(cctx);
+    return ret;
+}
+
+private const auto PENDING_LIMIT = 5;
+private const auto HANDSHAKE_STEPS = 10;
+
+private int test_pending_limit(void)
+{
+    SSL_CTX *cctx = nullptr, *sctx = nullptr;
+    SSL *clientssl = nullptr, *serverssl_listener = nullptr, *serverssl = nullptr;
+    SSL *extra_clients[PENDING_LIMIT * 2] = { nullptr };
+    BIO *bio;
+    unsigned int i, handshake_step;
+    int done;
+    int testresult = 0;
+    int ok;
+    QUIC_PORT *port;
+    size_t pending_connections = 0;
+
+    if (!test_true("quicapitest.c", 4097, "create_quic_ctx_pair(libctx, &cctx, &sctx, cert, privkey)", (create_quic_ctx_pair(libctx, &cctx, &sctx, cert, privkey)) != 0))
+        return 0;
+
+    if (!test_true("quicapitest.c", 4100, "create_quic_conn_objects(cctx, sctx, &clientssl, &serverssl_listener)", (create_quic_conn_objects(cctx, sctx, &clientssl, &serverssl_listener)) != 0))
+        goto end;
+
+    ok = SSL_set_value_uint((serverssl_listener), 0, (16), (PENDING_LIMIT));
+    if (!test_true("quicapitest.c", 4105, "ok", (ok) != 0)) {
+        test_info("quicapitest.c", 4106, "%s call to SSL_set_generic_request_uint"
+                  "(SSL_VALUE_QUIC_MAX_PENDING_CONNS failed", "test_pending_limit");
+        goto end;
+    }
+
+    if (!test_true("quicapitest.c", 4112, "SSL_listen(serverssl_listener)", (SSL_listen(serverssl_listener)) != 0)) {
+        test_info("quicapitest.c", 4113, "%s SSL_listen() failed", "test_pending_limit");
+        goto end;
+    }
+
+    port = ossl_quic_listener_get_port(serverssl_listener);
+    if (!test_ptr("quicapitest.c", 4118, "port", port))
+        goto end;
+
+    bio = SSL_get_rbio(clientssl);
+    if (!test_ptr("quicapitest.c", 4122, "bio", bio))
+        goto end;
+
+    if (!test_ptr_eq("quicapitest.c", 4125, "bio", "SSL_get_wbio(clientssl)", bio, SSL_get_wbio(clientssl)))
+        goto end;
+
+    for (i = 0; i < (sizeof(extra_clients) / sizeof((extra_clients)[0])); i++) {
+        extra_clients[i] = create_quic_client(cctx, bio);
+        if (!test_ptr("quicapitest.c", 4130, "extra_clients[i]", extra_clients[i]))
+            goto end;
+    }
+
+    for (i = 0; i < PENDING_LIMIT; i++) {
+        handshake_step = 0;
+        done = 0;
+        while (!done && handshake_step++ < HANDSHAKE_STEPS) {
+            /*
+             * connections are never accepted by the server. The SSL_connect()
+             * for non-blocking client returns -1 to keep connect retrying
+             */
+            if (!test_int_lt("quicapitest.c", 4142, "SSL_connect(extra_clients[i])", "0", SSL_connect(extra_clients[i]), 0))
+                goto end;
+            SSL_handle_events(serverssl_listener);
+            pending_connections = ossl_quic_port_get_num_incoming_channels(port);
+            done = (pending_connections == (i + 1));
+        }
+    }
+
+    if (!test_size_t_eq("quicapitest.c", 4150, "pending_connections", "PENDING_LIMIT", pending_connections, PENDING_LIMIT))
+        goto end;
+
+    /*
+     * initiate yet another connection. The connection must not be inserted
+     * to pending queue. The pending_connections must be 5.
+     */
+    for (i = PENDING_LIMIT; i < (sizeof(extra_clients) / sizeof((extra_clients)[0])); i++) {
+        handshake_step = 0;
+        done = 0;
+        while (!done && handshake_step++ < HANDSHAKE_STEPS) {
+            /*
+             * connections are never accepted by the server. The SSL_connect()
+             * for non-blocking client returns -1 to keep connect retrying
+             */
+            if (!test_int_le("quicapitest.c", 4165, "SSL_connect(extra_clients[i])", "0", SSL_connect(extra_clients[i]), 0))
+                goto end;
+            SSL_handle_events(serverssl_listener);
+            pending_connections = ossl_quic_port_get_num_incoming_channels(port);
+            done = (pending_connections == (i + 1));
+        }
+    }
+    pending_connections = ossl_quic_port_get_num_incoming_channels(port);
+    if (!test_size_t_eq("quicapitest.c", 4173, "pending_connections", "PENDING_LIMIT", pending_connections, PENDING_LIMIT))
+        goto end;
+
+    /*
+     * accept one connection and check the length of the queue dropped to 4.
+     */
+    done = 0;
+    handshake_step = 0;
+    while (!done && handshake_step++ < HANDSHAKE_STEPS) {
+        if (!test_int_lt("quicapitest.c", 4182, "SSL_connect(extra_clients[0])", "0", SSL_connect(extra_clients[0]), 0))
+            goto end;
+        SSL_handle_events(serverssl_listener);
+        serverssl = SSL_accept_connection(serverssl_listener, 0);
+        done = (serverssl != nullptr);
+    }
+    pending_connections = ossl_quic_port_get_num_incoming_channels(port);
+    if (!test_size_t_eq("quicapitest.c", 4189, "pending_connections", "PENDING_LIMIT - 1", pending_connections, PENDING_LIMIT - 1))
+        goto end;
+
+    testresult = 1;
+end:
+    for (i = 0; i < (sizeof(extra_clients) / sizeof((extra_clients)[0])); i++)
+        SSL_free(extra_clients[i]);
+    SSL_free(clientssl);
+    SSL_free(serverssl);
+    SSL_free(serverssl_listener);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+
+    return testresult;
+}
+
+private int test_quic_set0_bio_leak(void)
+{
+    int testresult = 0;
+    unsigned int i;
+    SSL_CTX *ctx_client = nullptr;
+    SSL_CTX *ctx_server = nullptr;
+    SSL *ssl_c = nullptr;
+    SSL *ssl_l = nullptr;
+    SSL *ssl[2];
+    BIO *bio = nullptr;
+
+    ctx_client = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
+    if (!test_ptr("quicapitest.c", 4217, "ctx_client", ctx_client))
+        goto end;
+
+    ctx_server = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_server_method());
+    if (!test_ptr("quicapitest.c", 4221, "ctx_server", ctx_server))
+        goto end;
+
+    ssl_c = SSL_new(ctx_client);
+    if (!test_ptr("quicapitest.c", 4225, "ssl_c", ssl_c))
+        goto end;
+
+    ssl_l = SSL_new_listener(ctx_server, 0);
+    if (!test_ptr("quicapitest.c", 4229, "ssl_l", ssl_l))
+        goto end;
+
+    bio = BIO_new(BIO_s_dgram_mem());
+    if (!test_ptr("quicapitest.c", 4233, "bio", bio))
+        goto end;
+
+    ssl[0] = ssl_c;
+    ssl[1] = ssl_l;
+
+    for (i = 0; i < 2; i++) {
+        /*
+         * obtain reference to bio and pass it to SSL as reader bio
+         */
+        if (!test_true("quicapitest.c", 4243, "BIO_up_ref(bio)", (BIO_up_ref(bio)) != 0))
+            goto end;
+        SSL_set0_rbio(ssl[i], bio);
+
+        /*
+         * obtain reference to bio and pass it to SSL as writer bio
+         */
+        if (!test_true("quicapitest.c", 4250, "BIO_up_ref(bio)", (BIO_up_ref(bio)) != 0))
+            goto end;
+        SSL_set0_wbio(ssl[i], bio);
+
+        /*
+         * try to trigger reference leak. Setting the same bio to
+         * ssl instance must free the reference to bio. The caller
+         * to SSL_set0_{r,w}bio() always looses ownership.
+         */
+        if (!test_true("quicapitest.c", 4259, "BIO_up_ref(bio)", (BIO_up_ref(bio)) != 0))
+            goto end;
+        SSL_set0_rbio(ssl[i], bio);
+
+        if (!test_true("quicapitest.c", 4263, "BIO_up_ref(bio)", (BIO_up_ref(bio)) != 0))
+            goto end;
+        SSL_set0_wbio(ssl[i], bio);
+    }
+
+    testresult = 1;
+
+end:
+    BIO_free(bio);
+    SSL_free(ssl_l);
+    SSL_free(ssl_c);
+    SSL_CTX_free(ctx_server);
+    SSL_CTX_free(ctx_client);
+
+    return testresult;
+}
+
+/***********************************************************************************/
+const OPTIONS *quicapitest_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "provider config certsdir datadir\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int quicapitest_setup_tests(void)
+{
+    char *modulename;
+    char *configfile;
+
+    libctx = OSSL_LIB_CTX_new();
+    if (!test_ptr("quicapitest.c", 4289, "libctx", libctx))
+        return 0;
+
+    defctxnull = OSSL_PROVIDER_load(nullptr, "null");
+
+    /*
+     * Verify that the default and fips providers in the default libctx are not
+     * available
+     */
+    if (!test_false("quicapitest.c", 4298, "OSSL_PROVIDER_available(NULL, \"default\")", (OSSL_PROVIDER_available(nullptr, "default")) != 0)
+        || !test_false("quicapitest.c", 4299, "OSSL_PROVIDER_available(NULL, \"fips\")", (OSSL_PROVIDER_available(nullptr, "fips")) != 0))
+        goto err;
+
+    if (!test_skip_common_options()) {
+        test_error("quicapitest.c", 4303, "Error parsing test options\n");
+        goto err;
+    }
+
+    if (!test_ptr("quicapitest.c", 4307, "modulename = test_get_argument(0)", modulename = test_get_argument(0))
+        || !test_ptr("quicapitest.c", 4308, "configfile = test_get_argument(1)", configfile = test_get_argument(1))
+        || !test_ptr("quicapitest.c", 4309, "certsdir = test_get_argument(2)", certsdir = test_get_argument(2))
+        || !test_ptr("quicapitest.c", 4310, "datadir = test_get_argument(3)", datadir = test_get_argument(3)))
+        goto err;
+
+    if (!test_true("quicapitest.c", 4313, "OSSL_LIB_CTX_load_config(libctx, configfile)", (OSSL_LIB_CTX_load_config(libctx, configfile)) != 0))
+        goto err;
+
+    /* Check we have the expected provider available */
+    if (!test_true("quicapitest.c", 4317, "OSSL_PROVIDER_available(libctx, modulename)", (OSSL_PROVIDER_available(libctx, modulename)) != 0))
+        goto err;
+
+    /* Check the default provider is not available */
+    if (strcmp(modulename, "default") != 0
+        && !test_false("quicapitest.c", 4322, "OSSL_PROVIDER_available(libctx, \"default\")", (OSSL_PROVIDER_available(libctx, "default")) != 0))
+        goto err;
+
+    if (strcmp(modulename, "fips") == 0)
+        is_fips = 1;
+
+    cert = test_mk_file_path(certsdir, "servercert.pem");
+    if (cert == nullptr)
+        goto err;
+
+    ccert = test_mk_file_path(certsdir, "ee-client-chain.pem");
+    if (ccert == nullptr)
+        goto err;
+
+    cauthca = test_mk_file_path(certsdir, "root-cert.pem");
+    if (cauthca == nullptr)
+        goto err;
+
+    privkey = test_mk_file_path(certsdir, "serverkey.pem");
+    if (privkey == nullptr)
+        goto err;
+
+    cprivkey = test_mk_file_path(certsdir, "ee-key.pem");
+    if (privkey == nullptr)
+        goto err;
+
+    add_all_tests("test_quic_write_read", test_quic_write_read, 3, 1);
+    add_test("test_fin_only_blocking", test_fin_only_blocking);
+    add_test("test_ciphersuites", test_ciphersuites);
+    add_test("test_cipher_find", test_cipher_find);
+    add_test("test_version", test_version);
+    add_test("test_ssl_trace", test_ssl_trace);
+    add_test("test_quic_forbidden_apis_ctx", test_quic_forbidden_apis_ctx);
+    add_test("test_quic_forbidden_apis", test_quic_forbidden_apis);
+    add_test("test_quic_forbidden_options", test_quic_forbidden_options);
+    add_all_tests("test_quic_set_fd", test_quic_set_fd, 3, 1);
+    add_test("test_bio_ssl", test_bio_ssl);
+    add_test("test_back_pressure", test_back_pressure);
+    add_test("test_multiple_dgrams", test_multiple_dgrams);
+    add_all_tests("test_non_io_retry", test_non_io_retry, 2, 1);
+    add_test("test_quic_psk", test_quic_psk);
+    add_all_tests("test_client_auth", test_client_auth, 3, 1);
+    add_all_tests("test_alpn", test_alpn, 2, 1);
+    add_all_tests("test_noisy_dgram", test_noisy_dgram, 2, 1);
+    add_test("test_bw_limit", test_bw_limit);
+    add_test("test_get_shutdown", test_get_shutdown);
+    add_all_tests("test_tparam", test_tparam, (sizeof(tparam_tests) / sizeof((tparam_tests)[0])), 1);
+    add_test("test_session_cb", test_session_cb);
+    add_test("test_domain_flags", test_domain_flags);
+    add_test("test_early_ticks", test_early_ticks);
+    add_test("test_ssl_new_from_listener", test_ssl_new_from_listener);
+    add_test("test_ssl_new_from_listener_user_ssl", test_ssl_new_from_listener_user_ssl);
+    add_test("test_new_token", test_new_token);
+    add_test("test_server_method_with_ssl_new", test_server_method_with_ssl_new);
+    add_test("test_ssl_accept_connection", test_ssl_accept_connection);
+    add_test("test_quic_amplification_limit", test_quic_amplification_limit);
+    add_test("test_quic_retry_token_refused", test_quic_retry_token_refused);
+    add_test("test_quic_retry_split_client_hello", test_quic_retry_split_client_hello);
+    add_test("test_quic_retry_after_version_neg", test_quic_retry_after_version_neg);
+    add_all_tests("test_quic_version_neg_split_client_hello", test_quic_version_neg_split_client_hello, 2, 1);
+    add_test("test_ssl_set_verify", test_ssl_set_verify);
+    add_test("test_reject_stream_gc", test_reject_stream_gc);
+    add_test("test_client_hello_retry", test_client_hello_retry);
+    add_test("test_quic_resize_txe", test_quic_resize_txe);
+    add_test("test_pending_limit", test_pending_limit);
+    add_test("test_quic_set0_bio_leak", test_quic_set0_bio_leak);
+
+    return 1;
+err:
+    quicapitest_cleanup_tests();
+    return 0;
+}
+
+void quicapitest_cleanup_tests(void)
+{
+    bio_f_noisy_dgram_filter_free();
+    bio_f_pkt_split_dgram_filter_free();
+    CRYPTO_free(cert, "quicapitest.c", 4403);
+    CRYPTO_free(privkey, "quicapitest.c", 4404);
+    CRYPTO_free(ccert, "quicapitest.c", 4405);
+    CRYPTO_free(cauthca, "quicapitest.c", 4406);
+    CRYPTO_free(cprivkey, "quicapitest.c", 4407);
+    OSSL_PROVIDER_unload(defctxnull);
+    OSSL_LIB_CTX_free(libctx);
+}

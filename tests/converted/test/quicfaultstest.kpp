@@ -1,0 +1,405 @@
+/*
+ * Copyright 2022-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private char *cert = nullptr;
+private char *privkey = nullptr;
+
+/*
+ * Basic test that just creates a connection and sends some data without any
+ * faults injected.
+ */
+private int test_basic(void)
+{
+    int testresult = 0;
+    SSL_CTX *cctx = SSL_CTX_new(OSSL_QUIC_client_method());
+    QUIC_TSERVER *qtserv = nullptr;
+    SSL *cssl = nullptr;
+    char *msg = (char*)"Hello World!";
+    size_t msglen = strlen(msg);
+    unsigned char buf[80];
+    size_t bytesread;
+
+    if (!test_ptr("quicfaultstest.c", 34, "cctx", cctx))
+        goto err;
+
+    if (!test_true("quicfaultstest.c", 37, "qtest_create_quic_objects(NULL, cctx, NULL, cert, privkey, 0, &qtserv, &cssl, NULL, NULL)", (qtest_create_quic_objects(nullptr, cctx, nullptr, cert, privkey, 0, &qtserv, &cssl, nullptr, nullptr)) != 0)
+)
+        goto err;
+
+    if (!test_true("quicfaultstest.c", 41, "qtest_create_quic_connection(qtserv, cssl)", (qtest_create_quic_connection(qtserv, cssl)) != 0))
+        goto err;
+
+    if (!test_int_eq("quicfaultstest.c", 44, "SSL_write(cssl, msg, msglen)", "msglen", SSL_write(cssl, msg, msglen), msglen))
+        goto err;
+
+    ossl_quic_tserver_tick(qtserv);
+    if (!test_true("quicfaultstest.c", 48, "ossl_quic_tserver_read(qtserv, 0, buf, sizeof(buf), &bytesread)", (ossl_quic_tserver_read(qtserv, 0, buf, sizeof(buf), &bytesread)) != 0))
+        goto err;
+
+    /*
+     * We assume the entire message is read from the server in one go. In
+     * theory this could get fragmented but its a small message so we assume
+     * not.
+     */
+    if (!test_mem_eq("quicfaultstest.c", 56, "msg", "buf", msg, msglen, buf, bytesread))
+        goto err;
+
+    testresult = 1;
+err:
+    SSL_free(cssl);
+    ossl_quic_tserver_free(qtserv);
+    SSL_CTX_free(cctx);
+    return testresult;
+}
+
+/*
+ * Test that adding an unknown frame type is handled correctly
+ */
+private int add_unknown_frame_cb(QTEST_FAULT *fault, [[maybe_unused]] QUIC_PKT_HDR *hdr,
+    [[maybe_unused]] unsigned char *buf, [[maybe_unused]] size_t len, [[maybe_unused]] void *cbarg)
+{
+    static size_t done = 0;
+    /*
+     * There are no "reserved" frame types which are definitately safe for us
+     * to use for testing purposes - but we just use the highest possible
+     * value (8 byte length integer) and with no payload bytes
+     */
+    unsigned char unknown_frame[] = {
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+    };
+
+    /* We only ever add the unknown frame to one packet */
+    if (done++)
+        return 1;
+
+    return qtest_fault_prepend_frame(fault, unknown_frame,
+        sizeof(unknown_frame));
+}
+
+private int test_unknown_frame(void)
+{
+    int testresult = 0, ret;
+    SSL_CTX *cctx = SSL_CTX_new(OSSL_QUIC_client_method());
+    QUIC_TSERVER *qtserv = nullptr;
+    SSL *cssl = nullptr;
+    char *msg = (char*)"Hello World!";
+    size_t msglen = strlen(msg);
+    unsigned char buf[80];
+    size_t byteswritten;
+    QTEST_FAULT *fault = nullptr;
+    uint64_t sid = UINT64_MAX;
+
+    if (!test_ptr("quicfaultstest.c", 104, "cctx", cctx))
+        goto err;
+
+    if (!test_true("quicfaultstest.c", 107, "qtest_create_quic_objects(NULL, cctx, NULL, cert, privkey, 0, &qtserv, &cssl, &fault, NULL)", (qtest_create_quic_objects(nullptr, cctx, nullptr, cert, privkey, 0, &qtserv, &cssl, &fault, nullptr)) != 0)
+)
+        goto err;
+
+    if (!test_true("quicfaultstest.c", 111, "qtest_create_quic_connection(qtserv, cssl)", (qtest_create_quic_connection(qtserv, cssl)) != 0))
+        goto err;
+
+    /*
+     * Write a message from the server to the client and add an unknown frame
+     * type
+     */
+    if (!test_true("quicfaultstest.c", 118, "qtest_fault_set_packet_plain_listener(fault, add_unknown_frame_cb, NULL)", (qtest_fault_set_packet_plain_listener(fault, add_unknown_frame_cb, nullptr)) != 0)
+
+)
+        goto err;
+
+    if (!test_true("quicfaultstest.c", 123, "ossl_quic_tserver_stream_new(qtserv, 0, &sid)", (ossl_quic_tserver_stream_new(qtserv, 0, &sid)) != 0)
+        || !test_uint64_t_eq("quicfaultstest.c", 124, "sid", "1", sid, 1))
+        goto err;
+
+    if (!test_true("quicfaultstest.c", 127, "ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg, msglen, &byteswritten)", (ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg, msglen, &byteswritten)) != 0)
+)
+        goto err;
+
+    if (!test_size_t_eq("quicfaultstest.c", 131, "msglen", "byteswritten", msglen, byteswritten))
+        goto err;
+
+    ossl_quic_tserver_tick(qtserv);
+    if (!test_true("quicfaultstest.c", 135, "SSL_handle_events(cssl)", (SSL_handle_events(cssl)) != 0))
+        goto err;
+
+    if (!test_int_le("quicfaultstest.c", 138, "ret = SSL_read(cssl, buf, sizeof(buf))", "0", ret = SSL_read(cssl, buf, sizeof(buf)), 0))
+        goto err;
+
+    if (!test_int_eq("quicfaultstest.c", 141, "SSL_get_error(cssl, ret)", "SSL_ERROR_SSL", SSL_get_error(cssl, ret), 1))
+        goto err;
+
+    if (!test_int_eq("quicfaultstest.c", 144, "ERR_GET_REASON(ERR_peek_error())", "SSL_R_QUIC_PROTOCOL_ERROR", ERR_GET_REASON(ERR_peek_error()), 382)
+)
+        goto err;
+
+    if (!test_true("quicfaultstest.c", 148, "qtest_check_server_frame_encoding_err(qtserv)", (qtest_check_server_frame_encoding_err(qtserv)) != 0))
+        goto err;
+
+    testresult = 1;
+err:
+    qtest_fault_free(fault);
+    SSL_free(cssl);
+    ossl_quic_tserver_free(qtserv);
+    SSL_CTX_free(cctx);
+    return testresult;
+}
+
+/*
+ * Test that a server that fails to provide transport params cannot be
+ * connected to.
+ */
+private int drop_extensions_cb(QTEST_FAULT *fault,
+    QTEST_ENCRYPTED_EXTENSIONS *ee,
+    [[maybe_unused]] size_t eelen, void *encextcbarg)
+{
+    int *ext = (int *)encextcbarg;
+
+    if (!qtest_fault_delete_extension(fault, *ext, ee->extensions,
+            &ee->extensionslen, nullptr))
+        return 0;
+
+    return 1;
+}
+
+private int test_drop_extensions(int idx)
+{
+    int testresult = 0;
+    SSL_CTX *cctx = SSL_CTX_new(OSSL_QUIC_client_method());
+    QUIC_TSERVER *qtserv = nullptr;
+    SSL *cssl = nullptr;
+    QTEST_FAULT *fault = nullptr;
+    int ext, err;
+
+    if (!test_ptr("quicfaultstest.c", 186, "cctx", cctx))
+        goto err;
+
+    if (!test_true("quicfaultstest.c", 189, "qtest_create_quic_objects(NULL, cctx, NULL, cert, privkey, 0, &qtserv, &cssl, &fault, NULL)", (qtest_create_quic_objects(nullptr, cctx, nullptr, cert, privkey, 0, &qtserv, &cssl, &fault, nullptr)) != 0)
+)
+        goto err;
+
+    if (idx == 0) {
+        ext = 57;
+        err = (0x0100 + (109));
+    } else {
+        ext = 16;
+        err = (0x0100 + (120));
+    }
+
+    if (!test_true("quicfaultstest.c", 201, "qtest_fault_set_hand_enc_ext_listener(fault, drop_extensions_cb, &ext)", (qtest_fault_set_hand_enc_ext_listener(fault, drop_extensions_cb, &ext)) != 0)
+
+)
+        goto err;
+
+    /*
+     * We expect the connection to fail because the server failed to provide
+     * transport parameters
+     */
+    if (!test_false("quicfaultstest.c", 210, "qtest_create_quic_connection(qtserv, cssl)", (qtest_create_quic_connection(qtserv, cssl)) != 0))
+        goto err;
+
+    if (!test_true("quicfaultstest.c", 213, "qtest_check_server_transport_err(qtserv, err)", (qtest_check_server_transport_err(qtserv, err)) != 0))
+        goto err;
+
+    testresult = 1;
+err:
+    qtest_fault_free(fault);
+    SSL_free(cssl);
+    ossl_quic_tserver_free(qtserv);
+    SSL_CTX_free(cctx);
+    return testresult;
+}
+
+/*
+ * Test that corrupted packets/datagrams are dropped and retransmitted
+ */
+private int docorrupt = 0;
+
+private int on_packet_cipher_cb([[maybe_unused]] QTEST_FAULT *fault, [[maybe_unused]] QUIC_PKT_HDR *hdr,
+    unsigned char *buf, size_t len, [[maybe_unused]] void *cbarg)
+{
+    if (!docorrupt || len == 0)
+        return 1;
+
+    buf[(size_t)test_random() % len] ^= 0xff;
+    docorrupt = 0;
+
+    return 1;
+}
+
+private int on_datagram_cb(QTEST_FAULT *fault, BIO_MSG *m, [[maybe_unused]] size_t stride,
+    [[maybe_unused]] void *cbarg)
+{
+    if (!docorrupt || m->data_len == 0)
+        return 1;
+
+    if (!qtest_fault_resize_datagram(fault, m->data_len - 1))
+        return 1;
+
+    docorrupt = 0;
+
+    return 1;
+}
+
+/*
+ * Test 1: Corrupt by flipping bits in an encrypted packet
+ * Test 2: Corrupt by truncating an entire datagram
+ */
+private int test_corrupted_data(int idx)
+{
+    QTEST_FAULT *fault = nullptr;
+    int testresult = 0;
+    SSL_CTX *cctx = SSL_CTX_new(OSSL_QUIC_client_method());
+    QUIC_TSERVER *qtserv = nullptr;
+    SSL *cssl = nullptr;
+    char *msg = (char*)"Hello World!";
+    size_t msglen = strlen(msg);
+    unsigned char buf[80];
+    size_t bytesread, byteswritten;
+    uint64_t sid = UINT64_MAX;
+
+    if (!test_ptr("quicfaultstest.c", 273, "cctx", cctx))
+        goto err;
+
+    if (!test_true("quicfaultstest.c", 276, "qtest_create_quic_objects(NULL, cctx, NULL, cert, privkey, QTEST_FLAG_FAKE_TIME, &qtserv, &cssl, &fault, NULL)", (qtest_create_quic_objects(nullptr, cctx, nullptr, cert, privkey, (1 << 1), &qtserv, &cssl, &fault, nullptr)) != 0)
+
+)
+        goto err;
+
+    if (idx == 0) {
+        /* Listen for encrypted packets being sent */
+        if (!test_true("quicfaultstest.c", 283, "qtest_fault_set_packet_cipher_listener(fault, on_packet_cipher_cb, NULL)", (qtest_fault_set_packet_cipher_listener(fault, on_packet_cipher_cb, nullptr)) != 0)
+
+)
+            goto err;
+    } else {
+        /* Listen for datagrams being sent */
+        if (!test_true("quicfaultstest.c", 289, "qtest_fault_set_datagram_listener(fault, on_datagram_cb, NULL)", (qtest_fault_set_datagram_listener(fault, on_datagram_cb, nullptr)) != 0)
+
+)
+            goto err;
+    }
+    if (!test_true("quicfaultstest.c", 294, "qtest_create_quic_connection(qtserv, cssl)", (qtest_create_quic_connection(qtserv, cssl)) != 0))
+        goto err;
+
+    /* Corrupt the next server packet*/
+    docorrupt = 1;
+
+    if (!test_true("quicfaultstest.c", 300, "ossl_quic_tserver_stream_new(qtserv, 0, &sid)", (ossl_quic_tserver_stream_new(qtserv, 0, &sid)) != 0)
+        || !test_uint64_t_eq("quicfaultstest.c", 301, "sid", "1", sid, 1))
+        goto err;
+
+    /*
+     * Send first 5 bytes of message. This will get corrupted and is treated as
+     * "lost"
+     */
+    if (!test_true("quicfaultstest.c", 308, "ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg, 5, &byteswritten)", (ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg, 5, &byteswritten)) != 0)
+)
+        goto err;
+
+    if (!test_size_t_eq("quicfaultstest.c", 312, "byteswritten", "5", byteswritten, 5))
+        goto err;
+
+    /*
+     * Introduce a small delay so that the above packet has time to be detected
+     * as lost. Loss detection times are based on RTT which should be very
+     * fast for us since there isn't really a network. The loss delay timer is
+     * always at least 1ms though. We skip forward 100ms
+     */
+    qtest_add_time(100);
+
+    /* Send rest of message */
+    if (!test_true("quicfaultstest.c", 324, "ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg + 5, msglen - 5, &byteswritten)", (ossl_quic_tserver_write(qtserv, sid, (unsigned char *)msg + 5, msglen - 5, &byteswritten)) != 0)
+)
+        goto err;
+
+    if (!test_size_t_eq("quicfaultstest.c", 328, "byteswritten", "msglen - 5", byteswritten, msglen - 5))
+        goto err;
+
+    /*
+     * Receive the corrupted packet. This should get dropped and is effectively
+     * "lost". We also process the second packet which should be decrypted
+     * successfully. Therefore we ack the frames in it
+     */
+    if (!test_true("quicfaultstest.c", 336, "SSL_handle_events(cssl)", (SSL_handle_events(cssl)) != 0))
+        goto err;
+
+    /*
+     * Process the ack. Detect that the first part of the message must have
+     * been lost due to the time elapsed since it was sent and resend it
+     */
+    ossl_quic_tserver_tick(qtserv);
+
+    /* Receive and process the newly arrived message data resend */
+    if (!test_true("quicfaultstest.c", 346, "SSL_handle_events(cssl)", (SSL_handle_events(cssl)) != 0))
+        goto err;
+
+    /* The whole message should now have arrived */
+    if (!test_true("quicfaultstest.c", 350, "SSL_read_ex(cssl, buf, sizeof(buf), &bytesread)", (SSL_read_ex(cssl, buf, sizeof(buf), &bytesread)) != 0))
+        goto err;
+
+    if (!test_mem_eq("quicfaultstest.c", 353, "msg", "buf", msg, msglen, buf, bytesread))
+        goto err;
+
+    /*
+     * If the test was successful then we corrupted exactly one packet and
+     * docorrupt was reset
+     */
+    if (!test_false("quicfaultstest.c", 360, "docorrupt", (docorrupt) != 0))
+        goto err;
+
+    testresult = 1;
+err:
+    qtest_fault_free(fault);
+    SSL_free(cssl);
+    ossl_quic_tserver_free(qtserv);
+    SSL_CTX_free(cctx);
+    return testresult;
+}
+
+const OPTIONS *quicfaultstest_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "certsdir\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int quicfaultstest_setup_tests(void)
+{
+    char *certsdir = nullptr;
+
+    if (!test_skip_common_options()) {
+        test_error("quicfaultstest.c", 379, "Error parsing test options\n");
+        return 0;
+    }
+
+    if (!test_ptr("quicfaultstest.c", 383, "certsdir = test_get_argument(0)", certsdir = test_get_argument(0)))
+        return 0;
+
+    cert = test_mk_file_path(certsdir, "servercert.pem");
+    if (cert == nullptr)
+        goto err;
+
+    privkey = test_mk_file_path(certsdir, "serverkey.pem");
+    if (privkey == nullptr)
+        goto err;
+
+    add_test("test_basic", test_basic);
+    add_test("test_unknown_frame", test_unknown_frame);
+    add_all_tests("test_drop_extensions", test_drop_extensions, 2, 1);
+    add_all_tests("test_corrupted_data", test_corrupted_data, 2, 1);
+
+    return 1;
+
+err:
+    CRYPTO_free(cert, "quicfaultstest.c", 402);
+    CRYPTO_free(privkey, "quicfaultstest.c", 403);
+    return 0;
+}
+
+void quicfaultstest_cleanup_tests(void)
+{
+    CRYPTO_free(cert, "quicfaultstest.c", 409);
+    CRYPTO_free(privkey, "quicfaultstest.c", 410);
+}

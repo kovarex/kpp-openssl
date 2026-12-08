@@ -1,0 +1,134 @@
+/*
+ * Copyright 2021-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private char *configfile = nullptr;
+private char *recurseconfigfile = nullptr;
+private char *pathedconfig = nullptr;
+
+/*
+ * Test to make sure there are no leaks or failures from loading the config
+ * file twice.
+ */
+private int test_double_config(void)
+{
+    OSSL_LIB_CTX *ctx = OSSL_LIB_CTX_new();
+    int testresult = 0;
+    EVP_MD *sha256 = nullptr;
+
+    if (!test_ptr("prov_config_test.c", 29, "ctx", ctx))
+        return 0;
+
+    if (!test_true("prov_config_test.c", 32, "OSSL_LIB_CTX_load_config(ctx, configfile)", (OSSL_LIB_CTX_load_config(ctx, configfile)) != 0))
+        goto err;
+    if (!test_true("prov_config_test.c", 34, "OSSL_LIB_CTX_load_config(ctx, configfile)", (OSSL_LIB_CTX_load_config(ctx, configfile)) != 0))
+        goto err;
+
+    /* Check we can actually fetch something */
+    sha256 = EVP_MD_fetch(ctx, "SHA2-256", nullptr);
+    if (!test_ptr("prov_config_test.c", 39, "sha256", sha256))
+        goto err;
+
+    testresult = 1;
+err:
+    EVP_MD_free(sha256);
+    OSSL_LIB_CTX_free(ctx);
+    return testresult;
+}
+
+private int test_recursive_config(void)
+{
+    OSSL_LIB_CTX *ctx = OSSL_LIB_CTX_new();
+    int testresult = 0;
+    unsigned long err;
+
+    if (!test_ptr("prov_config_test.c", 55, "ctx", ctx))
+        goto err;
+
+    if (!test_false("prov_config_test.c", 58, "OSSL_LIB_CTX_load_config(ctx, recurseconfigfile)", (OSSL_LIB_CTX_load_config(ctx, recurseconfigfile)) != 0))
+        goto err;
+
+    err = ERR_peek_error();
+    /* We expect to get a recursion error here */
+    if (ERR_GET_REASON(err) == 126)
+        testresult = 1;
+err:
+    OSSL_LIB_CTX_free(ctx);
+    return testresult;
+}
+
+private int test_path_config(void)
+{
+    OSSL_LIB_CTX *ctx = nullptr;
+    OSSL_PROVIDER *prov;
+    int testresult = 0;
+    struct stat sbuf;
+    char *module_path = getenv("OPENSSL_MODULES");
+    char *full_path = nullptr;
+    int rc;
+
+    if (!test_ptr("prov_config_test.c", 81, "module_path", module_path))
+        return 0;
+
+    full_path = (char*)CRYPTO_zalloc(strlen(module_path) + strlen("/../test/p_test.so") + 1, "prov_config_test.c", 84);
+    if (!test_ptr("prov_config_test.c", 85, "full_path", full_path))
+        return 0;
+
+    strcpy(full_path, module_path);
+    full_path = strcat(full_path, "/../test/p_test.so");
+    test_info("prov_config_test.c", 90, "full path is %s", full_path);
+    rc = stat(full_path, &sbuf);
+    CRYPTO_free(full_path, "prov_config_test.c", 92);
+    if (rc == -1)
+        return test_skip("prov_config_test.c", 94, "Skipping modulepath test as provider not present");
+
+    if (!test_ptr("prov_config_test.c", 96, "pathedconfig", pathedconfig))
+        return 0;
+
+    ctx = OSSL_LIB_CTX_new();
+    if (!test_ptr("prov_config_test.c", 100, "ctx", ctx))
+        return 0;
+
+    if (!test_true("prov_config_test.c", 103, "OSSL_LIB_CTX_load_config(ctx, pathedconfig)", (OSSL_LIB_CTX_load_config(ctx, pathedconfig)) != 0))
+        goto err;
+
+    /* attempt to manually load the test provider */
+    if (!test_ptr("prov_config_test.c", 107, "prov = OSSL_PROVIDER_load(ctx, \"test\")", prov = OSSL_PROVIDER_load(ctx, "test")))
+        goto err;
+
+    OSSL_PROVIDER_unload(prov);
+
+    testresult = 1;
+err:
+    OSSL_LIB_CTX_free(ctx);
+    return testresult;
+}
+
+const OPTIONS *prov_config_test_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "configfile\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int prov_config_test_setup_tests(void)
+{
+    if (!test_skip_common_options()) {
+        test_error("prov_config_test.c", 123, "Error parsing test options\n");
+        return 0;
+    }
+
+    if (!test_ptr("prov_config_test.c", 127, "configfile = test_get_argument(0)", configfile = test_get_argument(0)))
+        return 0;
+
+    if (!test_ptr("prov_config_test.c", 130, "recurseconfigfile = test_get_argument(1)", recurseconfigfile = test_get_argument(1)))
+        return 0;
+
+    if (!test_ptr("prov_config_test.c", 133, "pathedconfig = test_get_argument(2)", pathedconfig = test_get_argument(2)))
+        return 0;
+
+    add_test("test_recursive_config", test_recursive_config);
+    add_test("test_double_config", test_double_config);
+    add_test("test_path_config", test_path_config);
+    return 1;
+}

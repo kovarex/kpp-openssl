@@ -1,0 +1,391 @@
+/*
+ * Copyright 2019-2022 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * SHA256 low level APIs are deprecated for public use, but still ok for
+ * internal use.  Note, that due to symbols not being exported, only the
+ * #defines can be accessed.  In this case SHA256_CBLOCK.
+ */
+
+private char *config_file = nullptr;
+private char *alg = (char*)"digest";
+private int use_default_ctx = 0;
+private char *fetch_property = nullptr;
+private int expected_fetch_result = 1;
+
+private typedef enum OPTION_choice {
+    OPT_ERR = -1,
+    OPT_EOF = 0,
+    OPT_ALG_FETCH_TYPE,
+    OPT_FETCH_PROPERTY,
+    OPT_FETCH_FAILURE,
+    OPT_USE_DEFAULTCTX,
+    OPT_CONFIG_FILE,
+    OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED
+} OPTION_CHOICEOfevp_fetch_prov_test;
+
+const OPTIONS *evp_fetch_prov_test_test_get_options(void)
+{
+    static const OPTIONS test_options[] = {
+        { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "[provname...]\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" },
+        { "config", OPT_CONFIG_FILE, '<', "The configuration file to use for the libctx" },
+        { "type", OPT_ALG_FETCH_TYPE, 's', "The fetch type to test" },
+        { "property", OPT_FETCH_PROPERTY, 's', "The fetch property e.g. provider=fips" },
+        { "fetchfail", OPT_FETCH_FAILURE, '-', "fetch is expected to fail" },
+        { "defaultctx", OPT_USE_DEFAULTCTX, '-',
+            "Use the default context if this is set" },
+        { OPT_HELP_STR, 1, '-', "file\tProvider names to explicitly load\n" },
+        { nullptr }
+    };
+    return test_options;
+}
+
+private int calculate_digest(const EVP_MD *md, const char *msg, size_t len,
+    const unsigned char *exptd)
+{
+    unsigned char out[32];
+    EVP_MD_CTX *ctx;
+    int ret = 0;
+
+    if (!test_ptr("evp_fetch_prov_test.c", 64, "ctx = EVP_MD_CTX_new()", ctx = EVP_MD_CTX_new())
+        || !test_true("evp_fetch_prov_test.c", 65, "EVP_DigestInit_ex(ctx, md, NULL)", (EVP_DigestInit_ex(ctx, md, nullptr)) != 0)
+        || !test_true("evp_fetch_prov_test.c", 66, "EVP_DigestUpdate(ctx, msg, len)", (EVP_DigestUpdate(ctx, msg, len)) != 0)
+        || !test_true("evp_fetch_prov_test.c", 67, "EVP_DigestFinal_ex(ctx, out, NULL)", (EVP_DigestFinal_ex(ctx, out, nullptr)) != 0)
+        || !test_mem_eq("evp_fetch_prov_test.c", 68, "out", "exptd", out, 32, exptd, 32)
+
+        || !test_true("evp_fetch_prov_test.c", 70, "md == EVP_MD_CTX_get0_md(ctx)", (md == EVP_MD_CTX_get0_md(ctx)) != 0))
+        goto err;
+
+    ret = 1;
+err:
+    EVP_MD_CTX_free(ctx);
+    return ret;
+}
+
+private int load_providers(OSSL_LIB_CTX **libctx, OSSL_PROVIDER **prov)
+{
+    OSSL_LIB_CTX *ctx = nullptr;
+    int ret = 0;
+    size_t i;
+
+    ctx = OSSL_LIB_CTX_new();
+    if (!test_ptr("evp_fetch_prov_test.c", 86, "ctx", ctx))
+        goto err;
+
+    if (!test_true("evp_fetch_prov_test.c", 89, "OSSL_LIB_CTX_load_config(ctx, config_file)", (OSSL_LIB_CTX_load_config(ctx, config_file)) != 0))
+        goto err;
+    if (test_get_argument_count() > 2)
+        goto err;
+
+    for (i = 0; i < test_get_argument_count(); ++i) {
+        char *provname = test_get_argument(i);
+        prov[i] = OSSL_PROVIDER_load(ctx, provname);
+        if (!test_ptr("evp_fetch_prov_test.c", 97, "prov[i]", prov[i]))
+            goto err;
+    }
+
+    ret = 1;
+    *libctx = ctx;
+err:
+    if (ret == 0)
+        OSSL_LIB_CTX_free(ctx);
+    return ret;
+}
+
+private void unload_providers(OSSL_LIB_CTX **libctx, OSSL_PROVIDER **prov)
+{
+    if (prov[0] != nullptr)
+        OSSL_PROVIDER_unload(prov[0]);
+    if (prov[1] != nullptr)
+        OSSL_PROVIDER_unload(prov[1]);
+    /* Not normally needed, but we would like to test that
+     * OPENSSL_thread_stop_ex() behaves as expected.
+     */
+    if (libctx != nullptr && *libctx != nullptr) {
+        OPENSSL_thread_stop_ex(*libctx);
+        OSSL_LIB_CTX_free(*libctx);
+    }
+}
+
+private int test_legacy_provider_unloaded(void)
+{
+    OSSL_LIB_CTX *ctx = nullptr;
+    int rc = 0;
+
+    ctx = OSSL_LIB_CTX_new();
+    if (!test_ptr("evp_fetch_prov_test.c", 130, "ctx", ctx))
+        goto err;
+
+    if (!test_true("evp_fetch_prov_test.c", 133, "OSSL_LIB_CTX_load_config(ctx, config_file)", (OSSL_LIB_CTX_load_config(ctx, config_file)) != 0))
+        goto err;
+
+    if (!test_int_eq("evp_fetch_prov_test.c", 136, "OSSL_PROVIDER_available(ctx, \"legacy\")", "0", OSSL_PROVIDER_available(ctx, "legacy"), 0))
+        goto err;
+
+    rc = 1;
+err:
+    OSSL_LIB_CTX_free(ctx);
+    return rc;
+}
+
+private X509_ALGOR *make_algor(int nid)
+{
+    X509_ALGOR *algor;
+
+    if (!test_ptr("evp_fetch_prov_test.c", 149, "algor = X509_ALGOR_new()", algor = X509_ALGOR_new())
+        || !test_true("evp_fetch_prov_test.c", 150, "X509_ALGOR_set0(algor, OBJ_nid2obj(nid), V_ASN1_UNDEF, NULL)", (X509_ALGOR_set0(algor, OBJ_nid2obj(nid), -1, nullptr)) != 0)
+) {
+        X509_ALGOR_free(algor);
+        return nullptr;
+    }
+    return algor;
+}
+
+/*
+ * Test EVP_MD_fetch()
+ */
+private int test_md(const EVP_MD *md)
+{
+    const char testmsg[] = "Hello world";
+    const unsigned char exptd[] = {
+        0x27, 0x51, 0x8b, 0xa9, 0x68, 0x30, 0x11, 0xf6, 0xb3, 0x96, 0x07, 0x2c,
+        0x05, 0xf6, 0x65, 0x6d, 0x04, 0xf5, 0xfb, 0xc3, 0x78, 0x7c, 0xf9, 0x24,
+        0x90, 0xec, 0x60, 0x6e, 0x50, 0x92, 0xe3, 0x26
+    };
+
+    return test_ptr("evp_fetch_prov_test.c", 170, "md", md)
+        && test_true("evp_fetch_prov_test.c", 171, "EVP_MD_is_a(md, \"SHA256\")", (EVP_MD_is_a(md, "SHA256")) != 0)
+        && test_true("evp_fetch_prov_test.c", 172, "calculate_digest(md, testmsg, sizeof(testmsg), exptd)", (calculate_digest(md, testmsg, sizeof(testmsg), exptd)) != 0)
+        && test_int_eq("evp_fetch_prov_test.c", 173, "EVP_MD_get_size(md)", "SHA256_DIGEST_LENGTH", EVP_MD_get_size(md), 32)
+        && test_int_eq("evp_fetch_prov_test.c", 174, "EVP_MD_get_block_size(md)", "SHA256_CBLOCK", EVP_MD_get_block_size(md), (16 * 4));
+}
+
+private int test_implicit_EVP_MD_fetch(void)
+{
+    OSSL_LIB_CTX *ctx = nullptr;
+    OSSL_PROVIDER *prov[2] = { nullptr, nullptr };
+    int ret = 0;
+
+    ret = (use_default_ctx == 0 || load_providers(&ctx, prov))
+        && test_md(EVP_sha256());
+
+    unload_providers(&ctx, prov);
+    return ret;
+}
+
+private int test_explicit_EVP_MD_fetch(const char *id)
+{
+    OSSL_LIB_CTX *ctx = nullptr;
+    EVP_MD *md = nullptr;
+    OSSL_PROVIDER *prov[2] = { nullptr, nullptr };
+    int ret = 0;
+
+    if (use_default_ctx == 0 && !load_providers(&ctx, prov))
+        goto err;
+
+    md = EVP_MD_fetch(ctx, id, fetch_property);
+    if (expected_fetch_result != 0) {
+        if (!test_md(md))
+            goto err;
+
+        /* Also test EVP_MD_up_ref() while we're doing this */
+        if (!test_true("evp_fetch_prov_test.c", 206, "EVP_MD_up_ref(md)", (EVP_MD_up_ref(md)) != 0))
+            goto err;
+        /* Ref count should now be 2. Release first one here */
+        EVP_MD_free(md);
+    } else {
+        if (!test_ptr_null("evp_fetch_prov_test.c", 211, "md", md))
+            goto err;
+    }
+    ret = 1;
+
+err:
+    EVP_MD_free(md);
+    unload_providers(&ctx, prov);
+    return ret;
+}
+
+private int test_explicit_EVP_MD_fetch_by_name(void) { return test_explicit_EVP_MD_fetch("SHA256"); }
+
+/*
+ * idx 0: Allow names from OBJ_obj2txt()
+ * idx 1: Force an OID in text form from OBJ_obj2txt()
+ */
+private int test_explicit_EVP_MD_fetch_by_X509_ALGOR(int idx)
+{
+    int ret = 0;
+    X509_ALGOR *algor = make_algor(672);
+    const ASN1_OBJECT *obj;
+    char id[50] = { 0 };
+
+    if (algor == nullptr)
+        return 0;
+
+    X509_ALGOR_get0(&obj, nullptr, nullptr, algor);
+    switch (idx) {
+    case 0:
+        if (!test_int_gt("evp_fetch_prov_test.c", 244, "OBJ_obj2txt(id, sizeof(id), obj, 0)", "0", OBJ_obj2txt(id, sizeof(id), obj, 0), 0))
+            goto end;
+    case 1:
+        if (!test_int_gt("evp_fetch_prov_test.c", 248, "OBJ_obj2txt(id, sizeof(id), obj, 1)", "0", OBJ_obj2txt(id, sizeof(id), obj, 1), 0))
+            goto end;
+    }
+
+    ret = test_explicit_EVP_MD_fetch(id);
+end:
+    X509_ALGOR_free(algor);
+    return ret;
+}
+
+/*
+ * Test EVP_CIPHER_fetch()
+ */
+private int encrypt_decrypt(const EVP_CIPHER *cipher, const unsigned char *msg,
+    size_t len)
+{
+    int ret = 0, ctlen, ptlen;
+    EVP_CIPHER_CTX *ctx = nullptr;
+    unsigned char key[128 / 8];
+    unsigned char ct[64], pt[64];
+
+    memset(key, 0, sizeof(key));
+    if (!test_ptr("evp_fetch_prov_test.c", 271, "ctx = EVP_CIPHER_CTX_new()", ctx = EVP_CIPHER_CTX_new())
+        || !test_true("evp_fetch_prov_test.c", 272, "EVP_CipherInit_ex(ctx, cipher, NULL, key, NULL, 1)", (EVP_CipherInit_ex(ctx, cipher, nullptr, key, nullptr, 1)) != 0)
+        || !test_true("evp_fetch_prov_test.c", 273, "EVP_CipherUpdate(ctx, ct, &ctlen, msg, len)", (EVP_CipherUpdate(ctx, ct, &ctlen, msg, len)) != 0)
+        || !test_true("evp_fetch_prov_test.c", 274, "EVP_CipherFinal_ex(ctx, ct, &ctlen)", (EVP_CipherFinal_ex(ctx, ct, &ctlen)) != 0)
+        || !test_true("evp_fetch_prov_test.c", 275, "EVP_CipherInit_ex(ctx, cipher, NULL, key, NULL, 0)", (EVP_CipherInit_ex(ctx, cipher, nullptr, key, nullptr, 0)) != 0)
+        || !test_true("evp_fetch_prov_test.c", 276, "EVP_CipherUpdate(ctx, pt, &ptlen, ct, ctlen)", (EVP_CipherUpdate(ctx, pt, &ptlen, ct, ctlen)) != 0)
+        || !test_true("evp_fetch_prov_test.c", 277, "EVP_CipherFinal_ex(ctx, pt, &ptlen)", (EVP_CipherFinal_ex(ctx, pt, &ptlen)) != 0)
+        || !test_mem_eq("evp_fetch_prov_test.c", 278, "pt", "msg", pt, ptlen, msg, len))
+        goto err;
+
+    ret = 1;
+err:
+    EVP_CIPHER_CTX_free(ctx);
+    return ret;
+}
+
+private int test_cipher(const EVP_CIPHER *cipher)
+{
+    const unsigned char testmsg[] = "Hello world";
+
+    return test_ptr("evp_fetch_prov_test.c", 291, "cipher", cipher)
+        && test_true("evp_fetch_prov_test.c", 292, "encrypt_decrypt(cipher, testmsg, sizeof(testmsg))", (encrypt_decrypt(cipher, testmsg, sizeof(testmsg))) != 0);
+}
+
+private int test_implicit_EVP_CIPHER_fetch(void)
+{
+    OSSL_LIB_CTX *ctx = nullptr;
+    OSSL_PROVIDER *prov[2] = { nullptr, nullptr };
+    int ret = 0;
+
+    ret = (use_default_ctx == 0 || load_providers(&ctx, prov))
+        && test_cipher(EVP_aes_128_cbc());
+
+    unload_providers(&ctx, prov);
+    return ret;
+}
+
+private int test_explicit_EVP_CIPHER_fetch(const char *id)
+{
+    OSSL_LIB_CTX *ctx = nullptr;
+    EVP_CIPHER *cipher = nullptr;
+    OSSL_PROVIDER *prov[2] = { nullptr, nullptr };
+    int ret = 0;
+
+    if (use_default_ctx == 0 && !load_providers(&ctx, prov))
+        goto err;
+
+    cipher = EVP_CIPHER_fetch(ctx, id, fetch_property);
+    if (expected_fetch_result != 0) {
+        if (!test_cipher(cipher))
+            goto err;
+
+        if (!test_true("evp_fetch_prov_test.c", 323, "EVP_CIPHER_up_ref(cipher)", (EVP_CIPHER_up_ref(cipher)) != 0))
+            goto err;
+        /* Ref count should now be 2. Release first one here */
+        EVP_CIPHER_free(cipher);
+    } else {
+        if (!test_ptr_null("evp_fetch_prov_test.c", 328, "cipher", cipher))
+            goto err;
+    }
+    ret = 1;
+err:
+    EVP_CIPHER_free(cipher);
+    unload_providers(&ctx, prov);
+    return ret;
+}
+
+private int test_explicit_EVP_CIPHER_fetch_by_name(void) { return test_explicit_EVP_CIPHER_fetch("AES-128-CBC"); }
+
+/*
+ * idx 0: Allow names from OBJ_obj2txt()
+ * idx 1: Force an OID in text form from OBJ_obj2txt()
+ */
+private int test_explicit_EVP_CIPHER_fetch_by_X509_ALGOR(int idx)
+{
+    int ret = 0;
+    X509_ALGOR *algor = make_algor(419);
+    const ASN1_OBJECT *obj;
+    char id[50] = { 0 };
+
+    if (algor == nullptr)
+        return 0;
+
+    X509_ALGOR_get0(&obj, nullptr, nullptr, algor);
+    switch (idx) {
+    case 0:
+        if (!test_int_gt("evp_fetch_prov_test.c", 360, "OBJ_obj2txt(id, sizeof(id), obj, 0)", "0", OBJ_obj2txt(id, sizeof(id), obj, 0), 0))
+            goto end;
+    case 1:
+        if (!test_int_gt("evp_fetch_prov_test.c", 364, "OBJ_obj2txt(id, sizeof(id), obj, 1)", "0", OBJ_obj2txt(id, sizeof(id), obj, 1), 0))
+            goto end;
+    }
+
+    ret = test_explicit_EVP_CIPHER_fetch(id);
+end:
+    X509_ALGOR_free(algor);
+    return ret;
+}
+
+int evp_fetch_prov_test_setup_tests(void)
+{
+    OPTION_CHOICEOfevp_fetch_prov_test o;
+
+    while ((o = (OPTION_CHOICEOfevp_fetch_prov_test)opt_next()) != OPT_EOF) {
+        switch (o) {
+        case OPT_CONFIG_FILE:
+            config_file = opt_arg();
+        case OPT_ALG_FETCH_TYPE:
+            alg = opt_arg();
+        case OPT_FETCH_PROPERTY:
+            fetch_property = opt_arg();
+        case OPT_FETCH_FAILURE:
+            expected_fetch_result = 0;
+        case OPT_USE_DEFAULTCTX:
+            use_default_ctx = 1;
+        case OPT_TEST_HELP:                case OPT_TEST_LIST:           case OPT_TEST_SINGLE:         case OPT_TEST_ITERATION:      case OPT_TEST_INDENT:         case OPT_TEST_SEED:
+        default:
+            fallthrough;
+        case OPT_ERR:
+            return 0;
+        }
+    }
+    add_test("test_legacy_provider_unloaded", test_legacy_provider_unloaded);
+    if (strcmp(alg, "digest") == 0) {
+        add_test("test_implicit_EVP_MD_fetch", test_implicit_EVP_MD_fetch);
+        add_test("test_explicit_EVP_MD_fetch_by_name", test_explicit_EVP_MD_fetch_by_name);
+        add_all_tests("test_explicit_EVP_MD_fetch_by_X509_ALGOR", test_explicit_EVP_MD_fetch_by_X509_ALGOR, 2, 0);
+    } else {
+        add_test("test_implicit_EVP_CIPHER_fetch", test_implicit_EVP_CIPHER_fetch);
+        add_test("test_explicit_EVP_CIPHER_fetch_by_name", test_explicit_EVP_CIPHER_fetch_by_name);
+        add_all_tests("test_explicit_EVP_CIPHER_fetch_by_X509_ALGOR", test_explicit_EVP_CIPHER_fetch_by_X509_ALGOR, 2, 0);
+    }
+    return 1;
+}

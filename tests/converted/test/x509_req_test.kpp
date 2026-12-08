@@ -1,0 +1,147 @@
+/*
+ * Copyright 2024-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private char *certsDir = nullptr;
+
+/*
+ * Test for the missing X509 version check discussed in issue #5738 and
+ * added in PR #24677.
+ * This test tries to verify a malformed CSR with the X509 version set
+ * version 6, instead of 1. As this request is malformed, even its
+ * signature is valid, the verification must fail.
+ */
+private int test_x509_req_detect_invalid_version(void)
+{
+    char *certFilePath;
+    BIO *bio = nullptr;
+    EVP_PKEY *pkey = nullptr;
+    X509_REQ *req = nullptr;
+    int ret = 0;
+
+    certFilePath = test_mk_file_path(certsDir, "x509-req-detect-invalid-version.pem");
+    if (certFilePath == nullptr)
+        goto err;
+    if (!test_ptr("x509_req_test.c", 37, "bio = BIO_new_file(certFilePath, \"r\")", bio = BIO_new_file(certFilePath, "r")))
+        goto err;
+    req = PEM_read_bio_X509_REQ(bio, nullptr, nullptr, nullptr);
+    if (req == nullptr) {
+        ret = 1; /* success, reading PEM with invalid CSR data is allowed to fail. */
+        goto err;
+    }
+    if (!test_ptr("x509_req_test.c", 44, "pkey = X509_REQ_get_pubkey(req)", pkey = X509_REQ_get_pubkey(req)))
+        goto err;
+    /* Verification MUST fail at this point. ret != 1. */
+    if (!test_int_ne("x509_req_test.c", 47, "X509_REQ_verify(req, pkey)", "1", X509_REQ_verify(req, pkey), 1))
+        goto err;
+    ret = 1; /* success */
+err:
+    EVP_PKEY_free(pkey);
+    X509_REQ_free(req);
+    BIO_free(bio);
+    CRYPTO_free(certFilePath, "x509_req_test.c", 54);
+    return ret;
+}
+
+private int add_ext(struct stack_st_X509_EXTENSION *sk, int nid, char *value)
+{
+    X509_EXTENSION *ex;
+    ex = X509V3_EXT_conf_nid(nullptr, nullptr, nid, value);
+    if (!ex)
+        return 0;
+    if (OPENSSL_sk_push(ossl_check_X509_EXTENSION_sk_type(sk), ossl_check_X509_EXTENSION_type(ex)) <= 0) {
+        X509_EXTENSION_free(ex);
+        return 0;
+    }
+
+    return 1;
+}
+
+private int test_x509_req_add_exts(void)
+{
+    X509_REQ *x = nullptr;
+    struct stack_st_X509_EXTENSION *exts = nullptr;
+    EVP_PKEY_CTX *ctx = nullptr;
+    EVP_PKEY *pkey = nullptr;
+    int ret = 0;
+    int nid = 0;
+    OSSL_PARAM params[2];
+    size_t bits = 2048;
+
+    params[0] = OSSL_PARAM_construct_size_t("bits", &bits);
+    params[1] = OSSL_PARAM_construct_end();
+
+    ctx = EVP_PKEY_CTX_new_id(6, nullptr);
+    if (ctx == nullptr
+        || EVP_PKEY_keygen_init(ctx) <= 0
+        || EVP_PKEY_CTX_set_params(ctx, params) <= 0
+        || EVP_PKEY_keygen(ctx, &pkey) <= 0
+        || (x = X509_REQ_new()) == nullptr
+        || X509_REQ_set_pubkey(x, pkey) <= 0)
+        goto err;
+
+    exts = ((struct stack_st_X509_EXTENSION *)OPENSSL_sk_new_null());
+    if (!test_ptr("x509_req_test.c", 96, "exts", exts))
+        goto err;
+
+    /*
+     * For request extensions they are all packed in a single attribute. We
+     * save them in a STACK and add them all at once later...
+     */
+
+    if (!test_int_eq("x509_req_test.c", 104, "add_ext(exts, NID_netscape_cert_type, \"client,email\")", "1", add_ext(exts, 71, (char*)"client,email"), 1)
+        || !test_int_eq("x509_req_test.c", 105, "add_ext(exts, NID_subject_alt_name, \"email:steve@openssl.org\")", "1", add_ext(exts, 85, (char*)"email:steve@openssl.org"), 1)
+        || !test_int_eq("x509_req_test.c", 106, "add_ext(exts, NID_crl_distribution_points, \"URI:http://example.org\")", "1", add_ext(exts, 103, (char*)"URI:http://example.org"), 1)
+        /* These tests require some underlying config but we just check that we don't crash */
+        || !test_int_eq("x509_req_test.c", 108, "add_ext(exts, NID_proxyCertInfo, \"text:xxx\")", "0", add_ext(exts, 663, (char*)"text:xxx"), 0)
+        || !test_int_eq("x509_req_test.c", 109, "add_ext(exts, NID_certificate_policies, \"xxx:yyy\")", "0", add_ext(exts, 89, (char*)"xxx:yyy"), 0)
+        /* Some Netscape specific extensions */
+        || !test_int_eq("x509_req_test.c", 111, "add_ext(exts, NID_netscape_cert_type, \"client,email\")", "1", add_ext(exts, 71, (char*)"client,email"), 1))
+        goto err;
+
+    /* Maybe even add our own extension based on existing */
+    nid = OBJ_create("1.2.3.4", "MyAlias", "My Test Alias Extension");
+    if (!test_int_ne("x509_req_test.c", 116, "nid", "NID_undef", nid, 0)
+        || !test_int_gt("x509_req_test.c", 117, "X509V3_EXT_add_alias(nid, NID_netscape_comment)", "0", X509V3_EXT_add_alias(nid, 78), 0)
+        || !test_int_eq("x509_req_test.c", 118, "add_ext(exts, nid, \"example comment alias\")", "1", add_ext(exts, nid, (char*)"example comment alias"), 1)
+        || !test_int_eq("x509_req_test.c", 119, "X509_REQ_add_extensions(x, exts)", "1", X509_REQ_add_extensions(x, exts), 1))
+        goto err;
+
+    if (!X509_REQ_sign(x, pkey, EVP_sha256()))
+        goto err;
+
+    ret = 1;
+err:
+    EVP_PKEY_CTX_free(ctx);
+
+    X509_REQ_free(x);
+    EVP_PKEY_free(pkey);
+    OPENSSL_sk_pop_free(ossl_check_X509_EXTENSION_sk_type(exts),ossl_check_X509_EXTENSION_freefunc_type(X509_EXTENSION_free));
+
+    return ret;
+}
+
+const OPTIONS *x509_req_test_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "certdir\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int x509_req_test_setup_tests(void)
+{
+    if (!test_skip_common_options()) {
+        test_error("x509_req_test.c", 140, "Error parsing test options\n");
+        return 0;
+    }
+    if (!test_ptr("x509_req_test.c", 143, "certsDir = test_get_argument(0)", certsDir = test_get_argument(0)))
+        return 0;
+
+    add_test("test_x509_req_detect_invalid_version", test_x509_req_detect_invalid_version);
+    add_test("test_x509_req_add_exts", test_x509_req_add_exts);
+    return 1;
+}
+
+void x509_req_test_cleanup_tests(void)
+{
+}

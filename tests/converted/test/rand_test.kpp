@@ -1,0 +1,307 @@
+/*
+ * Copyright 2021-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the >License>).  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private char *configfile;
+
+private int test_rand(void)
+{
+    EVP_RAND_CTX *privctx;
+    const OSSL_PROVIDER *prov;
+    int indicator = 1;
+    OSSL_PARAM params[2], *p = params;
+    unsigned char entropy1[] = { 0x00, 0x01, 0x02, 0x03, 0x04, 0x05 };
+    unsigned char entropy2[] = { 0xff, 0xfe, 0xfd };
+    unsigned char nonce[] = { 0x00, 0x01, 0x02, 0x03, 0x04 };
+    unsigned char outbuf[3];
+
+    *p++ = OSSL_PARAM_construct_octet_string("test_entropy",
+        entropy1, sizeof(entropy1));
+    *p = OSSL_PARAM_construct_end();
+
+    if (!test_ptr("rand_test.c", 35, "privctx = RAND_get0_private(NULL)", privctx = RAND_get0_private(nullptr))
+        || !test_true("rand_test.c", 36, "EVP_RAND_CTX_set_params(privctx, params)", (EVP_RAND_CTX_set_params(privctx, params)) != 0)
+        || !test_int_gt("rand_test.c", 37, "RAND_priv_bytes(outbuf, sizeof(outbuf))", "0", RAND_priv_bytes(outbuf, sizeof(outbuf)), 0)
+        || !test_mem_eq("rand_test.c", 38, "outbuf", "entropy1", outbuf, sizeof(outbuf), entropy1, sizeof(outbuf))
+        || !test_int_le("rand_test.c", 39, "RAND_priv_bytes(outbuf, sizeof(outbuf) + 1)", "0", RAND_priv_bytes(outbuf, sizeof(outbuf) + 1), 0)
+        || !test_int_gt("rand_test.c", 40, "RAND_priv_bytes(outbuf, sizeof(outbuf))", "0", RAND_priv_bytes(outbuf, sizeof(outbuf)), 0)
+        || !test_mem_eq("rand_test.c", 41, "outbuf", "entropy1 + sizeof(outbuf)", outbuf, sizeof(outbuf), entropy1 + sizeof(outbuf), sizeof(outbuf))
+)
+        return 0;
+
+    *params = OSSL_PARAM_construct_octet_string("test_entropy",
+        entropy2, sizeof(entropy2));
+    if (!test_true("rand_test.c", 47, "EVP_RAND_CTX_set_params(privctx, params)", (EVP_RAND_CTX_set_params(privctx, params)) != 0)
+        || !test_int_gt("rand_test.c", 48, "RAND_priv_bytes(outbuf, sizeof(outbuf))", "0", RAND_priv_bytes(outbuf, sizeof(outbuf)), 0)
+        || !test_mem_eq("rand_test.c", 49, "outbuf", "entropy2", outbuf, sizeof(outbuf), entropy2, sizeof(outbuf)))
+        return 0;
+
+    *params = OSSL_PARAM_construct_octet_string("test_nonce",
+        nonce, sizeof(nonce));
+    if (!test_true("rand_test.c", 54, "EVP_RAND_CTX_set_params(privctx, params)", (EVP_RAND_CTX_set_params(privctx, params)) != 0)
+        || !test_true("rand_test.c", 55, "EVP_RAND_nonce(privctx, outbuf, sizeof(outbuf))", (EVP_RAND_nonce(privctx, outbuf, sizeof(outbuf))) != 0)
+        || !test_mem_eq("rand_test.c", 56, "outbuf", "nonce", outbuf, sizeof(outbuf), nonce, sizeof(outbuf)))
+        return 0;
+
+    if (fips_provider_version_lt(nullptr, 3, 4, 0)) {
+        /* Skip the rest and pass the test */
+        return 1;
+    }
+    /* Verify that the FIPS indicator can be read and is false */
+    prov = EVP_RAND_get0_provider(EVP_RAND_CTX_get0_rand(privctx));
+    if (prov != nullptr
+        && strcmp(OSSL_PROVIDER_get0_name(prov), "fips") == 0) {
+        params[0] = OSSL_PARAM_construct_int("fips-indicator",
+            &indicator);
+        if (!test_true("rand_test.c", 69, "EVP_RAND_CTX_get_params(privctx, params)", (EVP_RAND_CTX_get_params(privctx, params)) != 0)
+            || !test_int_eq("rand_test.c", 70, "indicator", "0", indicator, 0))
+            return 0;
+    }
+    return 1;
+}
+
+private int test_rand_uniform(void)
+{
+    uint32_t x, i, j;
+    int err = 0, res = 0;
+    OSSL_LIB_CTX *ctx;
+
+    if (!test_get_libctx(&ctx, nullptr, nullptr, nullptr, nullptr))
+        goto err;
+
+    for (i = 1; i < 100; i += 13) {
+        x = ossl_rand_uniform_uint32(ctx, i, &err);
+        if (!test_int_eq("rand_test.c", 128, "err", "0", err, 0)
+            || !test_uint_ge("rand_test.c", 129, "x", "0", x, 0)
+            || !test_uint_lt("rand_test.c", 130, "x", "i", x, i))
+            return 0;
+    }
+    for (i = 1; i < 100; i += 17)
+        for (j = i + 1; j < 150; j += 11) {
+            x = ossl_rand_range_uint32(ctx, i, j, &err);
+            if (!test_int_eq("rand_test.c", 136, "err", "0", err, 0)
+                || !test_uint_ge("rand_test.c", 137, "x", "i", x, i)
+                || !test_uint_lt("rand_test.c", 138, "x", "j", x, j))
+                return 0;
+        }
+
+    res = 1;
+err:
+    OSSL_LIB_CTX_free(ctx);
+    return res;
+}
+
+/* Test the FIPS health tests */
+private int fips_health_test_one(const uint8_t *buf, size_t n, size_t gen)
+{
+    int res = 0;
+    EVP_RAND *crngt_alg = nullptr, *parent_alg = nullptr;
+    EVP_RAND_CTX *crngt = nullptr, *parent = nullptr;
+    OSSL_PARAM p[2];
+    uint8_t out[1000];
+    int indicator = -1;
+
+    p[0] = OSSL_PARAM_construct_octet_string("test_entropy",
+        (void *)buf, n);
+    p[1] = OSSL_PARAM_construct_end();
+
+    if (!test_ptr("rand_test.c", 162, "parent_alg = EVP_RAND_fetch(NULL, \"TEST-RAND\", \"-fips\")", parent_alg = EVP_RAND_fetch(nullptr, "TEST-RAND", "-fips"))
+        || !test_ptr("rand_test.c", 163, "crngt_alg = EVP_RAND_fetch(NULL, \"CRNG-TEST\", \"-fips\")", crngt_alg = EVP_RAND_fetch(nullptr, "CRNG-TEST", "-fips"))
+        || !test_ptr("rand_test.c", 164, "parent = EVP_RAND_CTX_new(parent_alg, NULL)", parent = EVP_RAND_CTX_new(parent_alg, nullptr))
+        || !test_ptr("rand_test.c", 165, "crngt = EVP_RAND_CTX_new(crngt_alg, parent)", crngt = EVP_RAND_CTX_new(crngt_alg, parent))
+        || !test_true("rand_test.c", 166, "EVP_RAND_instantiate(parent, 0, 0, (unsigned char *)\"abc\", 3, p)", (EVP_RAND_instantiate(parent, 0, 0, (unsigned char *)"abc", 3, p)) != 0)
+
+        || !test_true("rand_test.c", 168, "EVP_RAND_instantiate(crngt, 0, 0, (unsigned char *)\"def\", 3, NULL)", (EVP_RAND_instantiate(crngt, 0, 0, (unsigned char *)"def", 3, nullptr)) != 0)
+
+        || !test_size_t_le("rand_test.c", 170, "gen", "sizeof(out)", gen, sizeof(out)))
+        goto err;
+
+    /* Verify that the FIPS indicator is negative */
+    p[0] = OSSL_PARAM_construct_int("fips-indicator",
+        &indicator);
+    if (!test_true("rand_test.c", 176, "EVP_RAND_CTX_get_params(crngt, p)", (EVP_RAND_CTX_get_params(crngt, p)) != 0)
+        || !test_int_le("rand_test.c", 177, "indicator", "0", indicator, 0))
+        goto err;
+
+    ERR_set_mark();
+    res = EVP_RAND_generate(crngt, out, gen, 0, 0, nullptr, 0);
+    ERR_pop_to_mark();
+err:
+    EVP_RAND_CTX_free(crngt);
+    EVP_RAND_CTX_free(parent);
+    EVP_RAND_free(crngt_alg);
+    EVP_RAND_free(parent_alg);
+    return res;
+}
+
+private int fips_health_tests(void)
+{
+    uint8_t buf[1000];
+    size_t i;
+
+    /* Verify tests can pass */
+    for (i = 0; i < sizeof(buf); i++)
+        buf[i] = 0xff & i;
+    if (!test_true("rand_test.c", 199, "fips_health_test_one(buf, i, i)", (fips_health_test_one(buf, i, i)) != 0))
+        return 0;
+
+    /* Verify RCT accepts seven equal bytes and rejects eight */
+    memset(buf, 200, 8);
+    if (!test_true("rand_test.c", 204, "fips_health_test_one(buf, 7, 7)", (fips_health_test_one(buf, 7, 7)) != 0)
+        || !test_false("rand_test.c", 205, "fips_health_test_one(buf, 8, 8)", (fips_health_test_one(buf, 8, 8)) != 0))
+        return 0;
+
+    /*
+     * Verify APT accepts 34 anchor occurrences in a 512-byte window,
+     * including the first byte.  Space them apart to avoid an RCT failure.
+     */
+    for (i = 0; i < 512; i++)
+        buf[i] = 1 + i % 255;
+    for (i = 0; i < 34; i++)
+        buf[15 * i] = 0;
+    if (!test_true("rand_test.c", 216, "fips_health_test_one(buf, 512, 512)", (fips_health_test_one(buf, 512, 512)) != 0))
+        return 0;
+
+    /* A 35th anchor occurrence at the end of the window must fail */
+    buf[511] = 0;
+    if (!test_false("rand_test.c", 221, "fips_health_test_one(buf, 512, 512)", (fips_health_test_one(buf, 512, 512)) != 0))
+        return 0;
+    return 1;
+}
+
+private typedef struct r_test_ctx {
+    const OSSL_CORE_HANDLE *handle;
+} R_TEST_CTX;
+
+private void r_teardown(void *provctx)
+{
+    R_TEST_CTX *ctx = (R_TEST_CTX *)provctx;
+
+    free(ctx);
+}
+
+private int r_random_bytes( [[maybe_unused]] void *vprov,  [[maybe_unused]] int which,
+    void *buf, size_t n,  [[maybe_unused]] unsigned int strength)
+{
+    while (n-- > 0)
+        ((unsigned char *)buf)[n] = 0xff & n;
+    return 1;
+}
+
+private const OSSL_DISPATCH r_test_table[] = {
+    { 1032, (void (*)(void))r_random_bytes },
+    { 1024, (void (*)(void))r_teardown },
+    { 0, nullptr }
+};
+
+private int r_init(const OSSL_CORE_HANDLE *handle,
+     [[maybe_unused]] const OSSL_DISPATCH *oin,
+    const OSSL_DISPATCH **out,
+    void **provctx)
+{
+    R_TEST_CTX *ctx;
+
+    ctx = (R_TEST_CTX*)malloc(sizeof(*ctx));
+    if (ctx == nullptr)
+        return 0;
+    ctx->handle = handle;
+
+    *provctx = (void *)ctx;
+    *out = r_test_table;
+    return 1;
+}
+
+private int test_rand_random_provider(void)
+{
+    OSSL_LIB_CTX *ctx = nullptr;
+    OSSL_PROVIDER *prov = nullptr;
+    int res = 0;
+    static const unsigned char data[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    unsigned char buf[sizeof(data)], privbuf[sizeof(data)];
+
+    memset(buf, 255, sizeof(buf));
+    memset(privbuf, 255, sizeof(privbuf));
+
+    if (!test_get_libctx(&ctx, nullptr, nullptr, nullptr, nullptr)
+        || !test_true("rand_test.c", 280, "OSSL_PROVIDER_add_builtin(ctx, \"r_prov\", &r_init)", (OSSL_PROVIDER_add_builtin(ctx, "r_prov", &r_init)) != 0)
+        || !test_ptr("rand_test.c", 281, "prov = OSSL_PROVIDER_try_load(ctx, \"r_prov\", 1)", prov = OSSL_PROVIDER_try_load(ctx, "r_prov", 1))
+        || !test_true("rand_test.c", 282, "RAND_set1_random_provider(ctx, prov)", (RAND_set1_random_provider(ctx, prov)) != 0)
+        || !RAND_bytes_ex(ctx, buf, sizeof(buf), 256)
+        || !test_mem_eq("rand_test.c", 284, "buf", "data", buf, sizeof(buf), data, sizeof(data))
+        || !RAND_priv_bytes_ex(ctx, privbuf, sizeof(privbuf), 256)
+        || !test_mem_eq("rand_test.c", 286, "privbuf", "data", privbuf, sizeof(privbuf), data, sizeof(data)))
+        goto err;
+
+    /* Test we can revert to not using the provider based randomness */
+    if (!test_true("rand_test.c", 290, "RAND_set1_random_provider(ctx, NULL)", (RAND_set1_random_provider(ctx, nullptr)) != 0)
+        || !RAND_bytes_ex(ctx, buf, sizeof(buf), 256)
+        || !test_mem_ne("rand_test.c", 292, "buf", "data", buf, sizeof(buf), data, sizeof(data)))
+        goto err;
+
+    /* And back to the provided randomness */
+    if (!test_true("rand_test.c", 296, "RAND_set1_random_provider(ctx, prov)", (RAND_set1_random_provider(ctx, prov)) != 0)
+        || !RAND_bytes_ex(ctx, buf, sizeof(buf), 256)
+        || !test_mem_eq("rand_test.c", 298, "buf", "data", buf, sizeof(buf), data, sizeof(data)))
+        goto err;
+
+    res = 1;
+err:
+    OSSL_PROVIDER_unload(prov);
+    OSSL_LIB_CTX_free(ctx);
+    return res;
+}
+
+private int test_rand_get0_primary(void)
+{
+    OSSL_LIB_CTX *ctx = OSSL_LIB_CTX_new();
+    int res = 0;
+
+    if (!test_ptr("rand_test.c", 313, "ctx", ctx))
+        return 0;
+
+    if (!test_true("rand_test.c", 316, "OSSL_LIB_CTX_load_config(ctx, configfile)", (OSSL_LIB_CTX_load_config(ctx, configfile)) != 0))
+        goto err;
+
+    /* We simply test that we get a valid primary */
+    if (!test_ptr("rand_test.c", 320, "RAND_get0_primary(ctx)", RAND_get0_primary(ctx)))
+        goto err;
+
+    res = 1;
+err:
+    OSSL_LIB_CTX_free(ctx);
+    return res;
+}
+
+int rand_test_setup_tests(void)
+{
+    if (!test_skip_common_options()) {
+        test_error("rand_test.c", 332, "Error parsing test options\n");
+        return 0;
+    }
+
+    if (!test_ptr("rand_test.c", 336, "configfile = test_get_argument(0)", configfile = test_get_argument(0))
+        || !test_true("rand_test.c", 337, "RAND_set_DRBG_type(NULL, \"TEST-RAND\", \"fips=no\", NULL, NULL)", (RAND_set_DRBG_type(nullptr, "TEST-RAND", "fips=no", nullptr, nullptr)) != 0)
+
+        || (fips_provider_version_ge(nullptr, 3, 0, 8)
+            && !test_true("rand_test.c", 340, "OSSL_LIB_CTX_load_config(NULL, configfile)", (OSSL_LIB_CTX_load_config(nullptr, configfile)) != 0)))
+        return 0;
+
+    add_test("test_rand", test_rand);
+    add_test("test_rand_uniform", test_rand_uniform);
+
+    if (OSSL_PROVIDER_available(nullptr, "fips")
+        && fips_provider_version_ge(nullptr, 3, 4, 0))
+        add_test("fips_health_tests", fips_health_tests);
+
+    add_test("test_rand_random_provider", test_rand_random_provider);
+
+    if (!OSSL_PROVIDER_available(nullptr, "fips")
+        || fips_provider_version_ge(nullptr, 3, 5, 1))
+        add_test("test_rand_get0_primary", test_rand_get0_primary);
+    return 1;
+}

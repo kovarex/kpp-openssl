@@ -1,0 +1,2405 @@
+/*
+ * Copyright 2020-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Extended test macros to allow passing file & line number */
+
+private int default_libctx = 1;
+private int is_fips = 0;
+private int is_fips_3_0_0 = 0;
+private int is_fips_lt_3_5 = 0;
+
+private OSSL_LIB_CTX *testctx = nullptr;
+private OSSL_LIB_CTX *keyctx = nullptr;
+private char *testpropq = nullptr;
+
+private OSSL_PROVIDER *nullprov = nullptr;
+private OSSL_PROVIDER *deflprov = nullptr;
+private OSSL_PROVIDER *keyprov = nullptr;
+
+private BN_CTX *bnctx = nullptr;
+private OSSL_PARAM_BLD *bld_prime_nc = nullptr;
+private OSSL_PARAM_BLD *bld_prime = nullptr;
+private OSSL_PARAM *ec_explicit_prime_params_nc = nullptr;
+private OSSL_PARAM *ec_explicit_prime_params_explicit = nullptr;
+
+private OSSL_PARAM_BLD *bld_tri_nc = nullptr;
+private OSSL_PARAM_BLD *bld_tri = nullptr;
+private OSSL_PARAM *ec_explicit_tri_params_nc = nullptr;
+private OSSL_PARAM *ec_explicit_tri_params_explicit = nullptr;
+
+private EVP_PKEY *make_template(const char *type, OSSL_PARAM *genparams)
+{
+    EVP_PKEY *pkey = nullptr;
+    EVP_PKEY_CTX *ctx = nullptr;
+
+    /*
+     * Use 512-bit DH(X) keys with predetermined parameters for efficiency,
+     * for testing only. Use a minimum key size of 2048 for security purposes.
+     */
+    if (strcmp(type, "DH") == 0)
+        return get_dh512(keyctx);
+
+    if (strcmp(type, "X9.42 DH") == 0)
+        return get_dhx512(keyctx);
+
+    /*
+     * No real need to check the errors other than for the cascade
+     * effect.  |pkey| will simply remain NULL if something goes wrong.
+     */
+    (void)((ctx = EVP_PKEY_CTX_new_from_name(keyctx, type, testpropq)) != nullptr
+        && EVP_PKEY_paramgen_init(ctx) > 0
+        && (genparams == nullptr
+            || EVP_PKEY_CTX_set_params(ctx, genparams) > 0)
+        && EVP_PKEY_generate(ctx, &pkey) > 0);
+    EVP_PKEY_CTX_free(ctx);
+
+    return pkey;
+}
+
+private EVP_PKEY *make_key(const char *type, EVP_PKEY *template_,
+    OSSL_PARAM *genparams)
+{
+    EVP_PKEY *pkey = nullptr;
+    EVP_PKEY_CTX *ctx = template_ != nullptr
+        ? EVP_PKEY_CTX_new_from_pkey(keyctx, template_, testpropq)
+        : EVP_PKEY_CTX_new_from_name(keyctx, type, testpropq);
+
+    /*
+     * No real need to check the errors other than for the cascade
+     * effect.  |pkey| will simply remain NULL if something goes wrong.
+     */
+    (void)(ctx != nullptr
+        && EVP_PKEY_keygen_init(ctx) > 0
+        && (genparams == nullptr
+            || EVP_PKEY_CTX_set_params(ctx, genparams) > 0)
+        && EVP_PKEY_keygen(ctx, &pkey) > 0);
+    EVP_PKEY_CTX_free(ctx);
+    return pkey;
+}
+
+/* Main test driver */
+
+using encoder = int(const char *file, const int line,
+    void **encoded, long *encoded_len,
+    void *object, int selection,
+    const char *output_type, const char *output_structure,
+    const char *pass, const char *pcipher);
+using decoder = int(const char *file, const int line,
+    void **object, void *encoded, long encoded_len,
+    const char *input_type, const char *structure_type,
+    const char *keytype, int selection, const char *pass);
+using tester = int(const char *file, const int line,
+    const void *data1, size_t data1_len,
+    const void *data2, size_t data2_len);
+using checker = int(const char *file, const int line,
+    const char *type, const void *data, size_t data_len);
+using dumper = void(const char *label, const void *data, size_t data_len);
+
+private const auto FLAG_DECODE_WITH_TYPE = 0x0001;
+private const auto FLAG_FAIL_IF_FIPS = 0x0002;
+
+private int test_encode_decode(const char *file, const int line,
+    const char *type, EVP_PKEY *pkey,
+    int selection, const char *output_type,
+    const char *output_structure,
+    const char *pass, const char *pcipher,
+    encoder *encode_cb, decoder *decode_cb,
+    tester *test_cb, checker *check_cb,
+    dumper *dump_cb, int flags)
+{
+    void *encoded = nullptr;
+    long encoded_len = 0;
+    EVP_PKEY *pkey2 = nullptr;
+    EVP_PKEY *pkey3 = nullptr;
+    void *encoded2 = nullptr;
+    long encoded2_len = 0;
+    int ok = 0;
+
+    /*
+     * Encode |pkey|, decode the result into |pkey2|, and finish off by
+     * encoding |pkey2| as well.  That last encoding is for checking and
+     * dumping purposes.
+     */
+    if (!test_true("endecode_test.c", 177, "encode_cb(file, line, &encoded, &encoded_len, pkey, selection, output_type, output_structure, pass, pcipher)", (encode_cb(file, line, &encoded, &encoded_len, pkey, selection, output_type, output_structure, pass, pcipher)) != 0)
+)
+        goto end;
+
+    if ((flags & FLAG_FAIL_IF_FIPS) != 0 && is_fips && !is_fips_3_0_0) {
+        if (test_false("endecode_test.c", 182, "decode_cb(file, line, (void **)&pkey2, encoded, encoded_len, output_type, output_structure, (flags & FLAG_DECODE_WITH_TYPE ? type : NULL), selection, pass)", (decode_cb(file, line, (void **)&pkey2, encoded, encoded_len, output_type, output_structure, (flags & FLAG_DECODE_WITH_TYPE ? type : nullptr), selection, pass)) != 0)
+
+)
+            ok = 1;
+        goto end;
+    }
+
+    if (!test_true("endecode_test.c", 190, "check_cb(file, line, type, encoded, encoded_len)", (check_cb(file, line, type, encoded, encoded_len)) != 0)
+        || !test_true("endecode_test.c", 191, "decode_cb(file, line, (void **)&pkey2, encoded, encoded_len, output_type, output_structure, (flags & FLAG_DECODE_WITH_TYPE ? type : NULL), selection, pass)", (decode_cb(file, line, (void **)&pkey2, encoded, encoded_len, output_type, output_structure, (flags & FLAG_DECODE_WITH_TYPE ? type : nullptr), selection, pass)) != 0)
+
+        || ((output_structure == nullptr
+                || strcmp(output_structure, "type-specific") != 0)
+            && !test_true("endecode_test.c", 197, "decode_cb(file, line, (void **)&pkey3, encoded, encoded_len, output_type, output_structure, (flags & FLAG_DECODE_WITH_TYPE ? type : NULL), 0, pass)", (decode_cb(file, line, (void **)&pkey3, encoded, encoded_len, output_type, output_structure, (flags & FLAG_DECODE_WITH_TYPE ? type : nullptr), 0, pass)) != 0)
+
+)
+        || !test_true("endecode_test.c", 201, "encode_cb(file, line, &encoded2, &encoded2_len, pkey2, selection, output_type, output_structure, pass, pcipher)", (encode_cb(file, line, &encoded2, &encoded2_len, pkey2, selection, output_type, output_structure, pass, pcipher)) != 0)
+)
+        goto end;
+
+    if (selection == 0x04) {
+        if (!test_int_eq("endecode_test.c", 206, "EVP_PKEY_parameters_eq(pkey, pkey2)", "1", EVP_PKEY_parameters_eq(pkey, pkey2), 1)
+            || (pkey3 != nullptr
+                && !test_int_eq("endecode_test.c", 208, "EVP_PKEY_parameters_eq(pkey, pkey3)", "1", EVP_PKEY_parameters_eq(pkey, pkey3), 1)))
+            goto end;
+    } else {
+        if (!test_int_eq("endecode_test.c", 211, "EVP_PKEY_eq(pkey, pkey2)", "1", EVP_PKEY_eq(pkey, pkey2), 1)
+            || (pkey3 != nullptr
+                && !test_int_eq("endecode_test.c", 213, "EVP_PKEY_eq(pkey, pkey3)", "1", EVP_PKEY_eq(pkey, pkey3), 1)))
+            goto end;
+    }
+
+    /*
+     * Double check the encoding, but only for unprotected keys,
+     * as protected keys have a random component, which makes the output
+     * differ.
+     */
+    if ((pass == nullptr && pcipher == nullptr)
+        && !test_cb(file, line, encoded, encoded_len, encoded2, encoded2_len))
+        goto end;
+
+    ok = 1;
+end:
+    if (!ok) {
+        if (encoded != nullptr && encoded_len != 0)
+            dump_cb("|pkey| encoded", encoded, encoded_len);
+        if (encoded2 != nullptr && encoded2_len != 0)
+            dump_cb("|pkey2| encoded", encoded2, encoded2_len);
+    }
+
+    CRYPTO_free(encoded, "endecode_test.c", 235);
+    CRYPTO_free(encoded2, "endecode_test.c", 236);
+    EVP_PKEY_free(pkey2);
+    EVP_PKEY_free(pkey3);
+    return ok;
+}
+
+/* Encoding and decoding methods */
+
+private int encode_EVP_PKEY_prov(const char *file, const int line,
+    void **encoded, long *encoded_len,
+    void *object, int selection,
+    const char *output_type,
+    const char *output_structure,
+    const char *pass, const char *pcipher)
+{
+    EVP_PKEY *pkey = (EVP_PKEY*)object;
+    OSSL_ENCODER_CTX *ectx = nullptr;
+    BIO *mem_ser = nullptr;
+    BUF_MEM *mem_buf = nullptr;
+    const unsigned char *upass = (const unsigned char *)pass;
+    int ok = 0;
+
+    if (!test_ptr(file, line, "ectx = OSSL_ENCODER_CTX_new_for_pkey(pkey, selection, output_type, output_structure, testpropq)", ectx = OSSL_ENCODER_CTX_new_for_pkey(pkey, selection, output_type, output_structure, testpropq))
+
+        || !test_int_gt(file, line, "OSSL_ENCODER_CTX_get_num_encoders(ectx)", "0", OSSL_ENCODER_CTX_get_num_encoders(ectx), 0)
+        || (pass != nullptr
+            && !test_true(file, line, "OSSL_ENCODER_CTX_set_passphrase(ectx, upass, strlen(pass))", (OSSL_ENCODER_CTX_set_passphrase(ectx, upass, strlen(pass))) != 0)
+)
+        || (pcipher != nullptr
+            && !test_true(file, line, "OSSL_ENCODER_CTX_set_cipher(ectx, pcipher, NULL)", (OSSL_ENCODER_CTX_set_cipher(ectx, pcipher, nullptr)) != 0))
+        || !test_ptr(file, line, "mem_ser = BIO_new(BIO_s_mem())", mem_ser = BIO_new(BIO_s_mem()))
+        || !test_true(file, line, "OSSL_ENCODER_to_bio(ectx, mem_ser)", (OSSL_ENCODER_to_bio(ectx, mem_ser)) != 0)
+        || !test_true(file, line, "BIO_get_mem_ptr(mem_ser, &mem_buf) > 0", (BIO_ctrl(mem_ser, 115, 0, (char *)(&mem_buf)) > 0) != 0)
+        || !test_ptr(file, line, "*encoded = mem_buf->data", *encoded = mem_buf->data)
+        || !test_long_gt(file, line, "*encoded_len = mem_buf->length", "0", *encoded_len = mem_buf->length, 0))
+        goto end;
+
+    /* Detach the encoded output */
+    mem_buf->data = nullptr;
+    mem_buf->length = 0;
+    ok = 1;
+end:
+    BIO_free(mem_ser);
+    OSSL_ENCODER_CTX_free(ectx);
+    return ok;
+}
+
+private int decode_EVP_PKEY_prov(const char *file, const int line,
+    void **object, void *encoded, long encoded_len,
+    const char *input_type,
+    const char *structure_type,
+    const char *keytype, int selection,
+    const char *pass)
+{
+    EVP_PKEY *pkey = nullptr, *testpkey = nullptr;
+    OSSL_DECODER_CTX *dctx = nullptr;
+    BIO *encoded_bio = nullptr;
+    const unsigned char *upass = (const unsigned char *)pass;
+    int ok = 0;
+    int i;
+    const char *badtype;
+
+    if (strcmp(input_type, "DER") == 0)
+        badtype = "PEM";
+    else
+        badtype = "DER";
+
+    if (!test_ptr(file, line, "encoded_bio = BIO_new_mem_buf(encoded, encoded_len)", encoded_bio = BIO_new_mem_buf(encoded, encoded_len)))
+        goto end;
+
+    /*
+     * We attempt the decode 3 times. The first time we provide the expected
+     * starting input type. The second time we provide NULL for the starting
+     * type. The third time we provide a bad starting input type.
+     * The bad starting input type should fail. The other two should succeed
+     * and produce the same result.
+     */
+    for (i = 0; i < 3; i++) {
+        const char *testtype = (i == 0) ? input_type
+                                        : ((i == 1) ? nullptr : badtype);
+
+        if (!test_ptr(file, line, "dctx = OSSL_DECODER_CTX_new_for_pkey(&testpkey, testtype, structure_type, keytype, selection, testctx, testpropq)", dctx = OSSL_DECODER_CTX_new_for_pkey(&testpkey, testtype, structure_type, keytype, selection, testctx, testpropq))
+
+            || (pass != nullptr
+                && !OSSL_DECODER_CTX_set_passphrase(dctx, upass, strlen(pass)))
+            || !test_int_gt(file, line, "BIO_reset(encoded_bio)", "0", (int)BIO_ctrl(encoded_bio, 1, 0, nullptr), 0)
+            /* We expect to fail when using a bad input type */
+            || !test_int_eq(file, line, "OSSL_DECODER_from_bio(dctx, encoded_bio)", "(i == 2) ? 0 : 1", OSSL_DECODER_from_bio(dctx, encoded_bio), (i == 2) ? 0 : 1)
+)
+            goto end;
+        OSSL_DECODER_CTX_free(dctx);
+        dctx = nullptr;
+
+        if (i == 0) {
+            pkey = testpkey;
+            testpkey = nullptr;
+        } else if (i == 1) {
+            if (selection == 0x04) {
+                if (!test_int_eq(file, line, "EVP_PKEY_parameters_eq(pkey, testpkey)", "1", EVP_PKEY_parameters_eq(pkey, testpkey), 1))
+                    goto end;
+            } else {
+                if (!test_int_eq(file, line, "EVP_PKEY_eq(pkey, testpkey)", "1", EVP_PKEY_eq(pkey, testpkey), 1))
+                    goto end;
+            }
+        }
+    }
+    ok = 1;
+    *object = pkey;
+    pkey = nullptr;
+
+end:
+    EVP_PKEY_free(pkey);
+    EVP_PKEY_free(testpkey);
+    BIO_free(encoded_bio);
+    OSSL_DECODER_CTX_free(dctx);
+    return ok;
+}
+
+private int encode_EVP_PKEY_legacy_PEM(const char *file, const int line,
+    void **encoded, long *encoded_len,
+    void *object,  [[maybe_unused]] int selection,
+     [[maybe_unused]] const char *output_type,
+     [[maybe_unused]] const char *output_structure,
+    const char *pass, const char *pcipher)
+{
+    EVP_PKEY *pkey = (EVP_PKEY*)object;
+    EVP_CIPHER *cipher = nullptr;
+    BIO *mem_ser = nullptr;
+    BUF_MEM *mem_buf = nullptr;
+    const unsigned char *upass = (const unsigned char *)pass;
+    size_t passlen = 0;
+    int ok = 0;
+
+    if (pcipher != nullptr && pass != nullptr) {
+        passlen = strlen(pass);
+        if (!test_ptr(file, line, "cipher = EVP_CIPHER_fetch(testctx, pcipher, testpropq)", cipher = EVP_CIPHER_fetch(testctx, pcipher, testpropq)))
+            goto end;
+    }
+    if (!test_ptr(file, line, "mem_ser = BIO_new(BIO_s_mem())", mem_ser = BIO_new(BIO_s_mem()))
+        || !test_true(file, line, "PEM_write_bio_PrivateKey_traditional(mem_ser, pkey, cipher, upass, passlen, NULL, NULL)", (PEM_write_bio_PrivateKey_traditional(mem_ser, pkey, cipher, upass, passlen, nullptr, nullptr)) != 0)
+
+        || !test_true(file, line, "BIO_get_mem_ptr(mem_ser, &mem_buf) > 0", (BIO_ctrl(mem_ser, 115, 0, (char *)(&mem_buf)) > 0) != 0)
+        || !test_ptr(file, line, "*encoded = mem_buf->data", *encoded = mem_buf->data)
+        || !test_long_gt(file, line, "*encoded_len = mem_buf->length", "0", *encoded_len = mem_buf->length, 0))
+        goto end;
+
+    /* Detach the encoded output */
+    mem_buf->data = nullptr;
+    mem_buf->length = 0;
+    ok = 1;
+end:
+    BIO_free(mem_ser);
+    EVP_CIPHER_free(cipher);
+    return ok;
+}
+
+private int encode_EVP_PKEY_MSBLOB(const char *file, const int line,
+    void **encoded, long *encoded_len,
+    void *object, int selection,
+     [[maybe_unused]] const char *output_type,
+     [[maybe_unused]] const char *output_structure,
+     [[maybe_unused]] const char *pass,
+     [[maybe_unused]] const char *pcipher)
+{
+    EVP_PKEY *pkey = (EVP_PKEY*)object;
+    BIO *mem_ser = nullptr;
+    BUF_MEM *mem_buf = nullptr;
+    int ok = 0;
+
+    if (!test_ptr(file, line, "mem_ser = BIO_new(BIO_s_mem())", mem_ser = BIO_new(BIO_s_mem())))
+        goto end;
+
+    if ((selection & 0x01) != 0) {
+        if (!test_int_ge(file, line, "i2b_PrivateKey_bio(mem_ser, pkey)", "0", i2b_PrivateKey_bio(mem_ser, pkey), 0))
+            goto end;
+    } else {
+        if (!test_int_ge(file, line, "i2b_PublicKey_bio(mem_ser, pkey)", "0", i2b_PublicKey_bio(mem_ser, pkey), 0))
+            goto end;
+    }
+
+    if (!test_true(file, line, "BIO_get_mem_ptr(mem_ser, &mem_buf) > 0", (BIO_ctrl(mem_ser, 115, 0, (char *)(&mem_buf)) > 0) != 0)
+        || !test_ptr(file, line, "*encoded = mem_buf->data", *encoded = mem_buf->data)
+        || !test_long_gt(file, line, "*encoded_len = mem_buf->length", "0", *encoded_len = mem_buf->length, 0))
+        goto end;
+
+    /* Detach the encoded output */
+    mem_buf->data = nullptr;
+    mem_buf->length = 0;
+    ok = 1;
+end:
+    BIO_free(mem_ser);
+    return ok;
+}
+
+private int pass_pw(char *buf, int size, [[maybe_unused]] int rwflag, void *userdata)
+{
+    OPENSSL_strlcpy(buf, (const char*)userdata, size);
+    return strlen((const char*)userdata);
+}
+
+private int encode_EVP_PKEY_PVK(const char *file, const int line,
+    void **encoded, long *encoded_len,
+    void *object, int selection,
+     [[maybe_unused]] const char *output_type,
+     [[maybe_unused]] const char *output_structure,
+    const char *pass,
+     [[maybe_unused]] const char *pcipher)
+{
+    EVP_PKEY *pkey = (EVP_PKEY*)object;
+    BIO *mem_ser = nullptr;
+    BUF_MEM *mem_buf = nullptr;
+    int enc = (pass != nullptr);
+    int ok = 0;
+
+    if (!test_true(file, line, "ossl_assert((selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0)", (__builtin_expect(!!(((selection & 0x01) != 0) != 0), 1)) != 0)
+
+        || !test_ptr(file, line, "mem_ser = BIO_new(BIO_s_mem())", mem_ser = BIO_new(BIO_s_mem()))
+        || !test_int_ge(file, line, "i2b_PVK_bio_ex(mem_ser, pkey, enc, pass_pw, (void *)pass, testctx, testpropq)", "0", i2b_PVK_bio_ex(mem_ser, pkey, enc, pass_pw, (void *)pass, testctx, testpropq), 0)
+
+        || !test_true(file, line, "BIO_get_mem_ptr(mem_ser, &mem_buf) > 0", (BIO_ctrl(mem_ser, 115, 0, (char *)(&mem_buf)) > 0) != 0)
+        || !test_ptr(file, line, "*encoded = mem_buf->data", *encoded = mem_buf->data)
+        || !test_long_gt(file, line, "*encoded_len = mem_buf->length", "0", *encoded_len = mem_buf->length, 0))
+        goto end;
+
+    /* Detach the encoded output */
+    mem_buf->data = nullptr;
+    mem_buf->length = 0;
+    ok = 1;
+end:
+    BIO_free(mem_ser);
+    return ok;
+}
+
+private int test_text(const char *file, const int line,
+    const void *data1, size_t data1_len,
+    const void *data2, size_t data2_len)
+{
+    return test_strn_eq(file, line, "data1", "data2", (const char*)data1, data1_len, (const char*)data2, data2_len);
+}
+
+private int test_mem(const char *file, const int line,
+    const void *data1, size_t data1_len,
+    const void *data2, size_t data2_len) { return test_mem_eq(file, line, "data1", "data2", data1, data1_len, data2, data2_len); }
+
+/* Test cases and their dumpers / checkers */
+
+private void collect_name(const char *name, void *arg)
+{
+    char **namelist = (char**)arg;
+    char *new_namelist;
+    size_t space;
+
+    space = strlen(name);
+    if (*namelist != nullptr)
+        space += strlen(*namelist) + 2 /* for comma and space */;
+    space++; /* for terminating null byte */
+
+    new_namelist = (char*)CRYPTO_realloc(*namelist, space, "endecode_test.c", 507);
+    if (new_namelist == nullptr)
+        return;
+    if (*namelist != nullptr) {
+        strcat(new_namelist, ", ");
+        strcat(new_namelist, name);
+    } else {
+        strcpy(new_namelist, name);
+    }
+    *namelist = new_namelist;
+}
+
+private void dump_der(const char *label, const void *data, size_t data_len)
+{
+    test_output_memory(label, (const unsigned char*)data, data_len);
+}
+
+private void dump_pem(const char *label, const void *data, size_t data_len)
+{
+    test_output_string(label, (const char*)data, data_len - 1);
+}
+
+private int check_unprotected_PKCS8_DER(const char *file, const int line,
+    const char *type,
+    const void *data, size_t data_len)
+{
+    const unsigned char *datap = (const unsigned char*)data;
+    PKCS8_PRIV_KEY_INFO *p8inf = d2i_PKCS8_PRIV_KEY_INFO(nullptr, &datap, data_len);
+    int ok = 0;
+
+    if (test_ptr(file, line, "p8inf", p8inf)) {
+        EVP_PKEY *pkey = EVP_PKCS82PKEY_ex(p8inf, testctx, testpropq);
+        char *namelist = nullptr;
+
+        if (test_ptr(file, line, "pkey", pkey)) {
+            if (!(ok = test_true(file, line, "EVP_PKEY_is_a(pkey, type)", (EVP_PKEY_is_a(pkey, type)) != 0))) {
+                EVP_PKEY_type_names_do_all(pkey, collect_name, &namelist);
+                if (namelist != nullptr)
+                    test_note("%s isn't any of %s", type, namelist);
+                CRYPTO_free(namelist, "endecode_test.c", 546);
+            }
+            ok = ok && test_true(file, line, "evp_pkey_is_provided(pkey)", (((pkey)->keymgmt != nullptr)) != 0);
+            EVP_PKEY_free(pkey);
+        }
+    }
+    PKCS8_PRIV_KEY_INFO_free(p8inf);
+    return ok;
+}
+
+private int test_unprotected_via_DER(const char *type, EVP_PKEY *key, int fips)
+{
+    return test_encode_decode("endecode_test.c", 558, type, key,
+        (0x01 | 0x02)
+            | (0x04          | 0x80),
+        "DER", "PrivateKeyInfo", nullptr, nullptr,
+        encode_EVP_PKEY_prov, decode_EVP_PKEY_prov,
+        test_mem, check_unprotected_PKCS8_DER,
+        dump_der, fips ? 0 : FLAG_FAIL_IF_FIPS);
+}
+
+private int check_unprotected_PKCS8_PEM(const char *file, const int line,
+    [[maybe_unused]] const char *type,
+    const void *data, [[maybe_unused]] size_t data_len)
+{
+    static const char expected_pem_header[] = "-----BEGIN " "PRIVATE KEY" "-----";
+
+    return test_strn_eq(file, line, "data", "expected_pem_header", (const char*)data, sizeof(expected_pem_header) - 1, expected_pem_header, sizeof(expected_pem_header) - 1)
+;
+}
+
+private int test_unprotected_via_PEM(const char *type, EVP_PKEY *key, int fips)
+{
+    return test_encode_decode("endecode_test.c", 579, type, key,
+        (0x01 | 0x02)
+            | (0x04          | 0x80),
+        "PEM", "PrivateKeyInfo", nullptr, nullptr,
+        encode_EVP_PKEY_prov, decode_EVP_PKEY_prov,
+        test_text, check_unprotected_PKCS8_PEM,
+        dump_pem, fips ? 0 : FLAG_FAIL_IF_FIPS);
+}
+
+private int check_params_DER([[maybe_unused]] const char *file, [[maybe_unused]] const int line,
+    const char *type, const void *data, size_t data_len)
+{
+    const unsigned char *datap = (const unsigned char*)data;
+    int ok = 0;
+    int itype = 0;
+    EVP_PKEY *pkey = nullptr;
+
+    if (strcmp(type, "DH") == 0)
+        itype = 28;
+    else if (strcmp(type, "X9.42 DH") == 0)
+        itype = 920;
+    else if (strcmp(type, "DSA") == 0)
+        itype = 116;
+    else if (strcmp(type, "EC") == 0)
+        itype = 408;
+
+    if (itype != 0) {
+        pkey = d2i_KeyParams(itype, nullptr, &datap, data_len);
+        ok = (pkey != nullptr);
+        EVP_PKEY_free(pkey);
+    }
+
+    return ok;
+}
+
+private int check_params_PEM(const char *file, const int line,
+    const char *type,
+    const void *data, [[maybe_unused]] size_t data_len)
+{
+    static char expected_pem_header[80];
+
+    return test_int_gt(file, line, "BIO_snprintf(expected_pem_header, sizeof(expected_pem_header), \"-----BEGIN %s PARAMETERS-----\", type)", "0", BIO_snprintf(expected_pem_header, sizeof(expected_pem_header), "-----BEGIN %s PARAMETERS-----", type), 0)
+
+        && test_strn_eq(file, line, "data", "expected_pem_header", (const char*)data, strlen(expected_pem_header), expected_pem_header, strlen(expected_pem_header));
+}
+
+private int test_params_via_DER(const char *type, EVP_PKEY *key)
+{
+    return test_encode_decode("endecode_test.c", 630, type, key, 0x04,
+        "DER", "type-specific", nullptr, nullptr,
+        encode_EVP_PKEY_prov, decode_EVP_PKEY_prov,
+        test_mem, check_params_DER,
+        dump_der, FLAG_DECODE_WITH_TYPE);
+}
+
+private int test_params_via_PEM(const char *type, EVP_PKEY *key)
+{
+    return test_encode_decode("endecode_test.c", 639, type, key, 0x04,
+        "PEM", "type-specific", nullptr, nullptr,
+        encode_EVP_PKEY_prov, decode_EVP_PKEY_prov,
+        test_text, check_params_PEM,
+        dump_pem, 0);
+}
+
+private int check_unprotected_legacy_PEM(const char *file, const int line,
+    const char *type,
+    const void *data, [[maybe_unused]] size_t data_len)
+{
+    static char expected_pem_header[80];
+
+    return test_int_gt(file, line, "BIO_snprintf(expected_pem_header, sizeof(expected_pem_header), \"-----BEGIN %s PRIVATE KEY-----\", type)", "0", BIO_snprintf(expected_pem_header, sizeof(expected_pem_header), "-----BEGIN %s PRIVATE KEY-----", type), 0)
+
+        && test_strn_eq(file, line, "data", "expected_pem_header", (const char*)data, strlen(expected_pem_header), expected_pem_header, strlen(expected_pem_header));
+}
+
+private int test_unprotected_via_legacy_PEM(const char *type, EVP_PKEY *key)
+{
+    if (!default_libctx || is_fips)
+        return test_skip("endecode_test.c", 663, "Test not available if using a non-default library context or FIPS provider");
+
+    return test_encode_decode("endecode_test.c", 665, type, key,
+        (0x01 | 0x02)
+            | 0x04,
+        "PEM", "type-specific", nullptr, nullptr,
+        encode_EVP_PKEY_legacy_PEM, decode_EVP_PKEY_prov,
+        test_text, check_unprotected_legacy_PEM,
+        dump_pem, 0);
+}
+
+private int check_MSBLOB(const char *file, const int line,
+    [[maybe_unused]] const char *type, const void *data, size_t data_len)
+{
+    const unsigned char *datap = (const unsigned char*)data;
+    EVP_PKEY *pkey = b2i_PrivateKey(&datap, data_len);
+    int ok = test_ptr(file, line, "pkey", pkey);
+
+    EVP_PKEY_free(pkey);
+    return ok;
+}
+
+private int test_unprotected_via_MSBLOB(const char *type, EVP_PKEY *key)
+{
+    return test_encode_decode("endecode_test.c", 687, type, key,
+        (0x01 | 0x02)
+            | 0x04,
+        "MSBLOB", nullptr, nullptr, nullptr,
+        encode_EVP_PKEY_MSBLOB, decode_EVP_PKEY_prov,
+        test_mem, check_MSBLOB,
+        dump_der, 0);
+}
+
+private int check_PVK([[maybe_unused]] const char *file, [[maybe_unused]] const int line,
+    [[maybe_unused]] const char *type, const void *data, size_t data_len)
+{
+    const unsigned char *in = (const unsigned char*)data;
+    unsigned int saltlen = 0, keylen = 0;
+    int isdss = -1;
+
+    return ossl_do_PVK_header(&in, data_len, 0, &isdss, &saltlen, &keylen);
+}
+
+private int test_unprotected_via_PVK(const char *type, EVP_PKEY *key)
+{
+    return test_encode_decode("endecode_test.c", 708, type, key,
+        (0x01 | 0x02)
+            | 0x04,
+        "PVK", nullptr, nullptr, nullptr,
+        encode_EVP_PKEY_PVK, decode_EVP_PKEY_prov,
+        test_mem, check_PVK,
+        dump_der, 0);
+}
+
+private const char *pass_cipher = "AES-256-CBC";
+private const char *pass = "the holy handgrenade of antioch";
+
+private int check_protected_PKCS8_DER(const char *file, const int line,
+    [[maybe_unused]] const char *type,
+    const void *data, size_t data_len)
+{
+    const unsigned char *datap = (const unsigned char*)data;
+    X509_SIG *p8 = d2i_X509_SIG(nullptr, &datap, data_len);
+    int ok = test_ptr(file, line, "p8", p8);
+
+    X509_SIG_free(p8);
+    return ok;
+}
+
+private int test_protected_via_DER(const char *type, EVP_PKEY *key, int fips)
+{
+    return test_encode_decode("endecode_test.c", 734, type, key,
+        (0x01 | 0x02)
+            | 0x04,
+        "DER", "EncryptedPrivateKeyInfo",
+        pass, pass_cipher,
+        encode_EVP_PKEY_prov, decode_EVP_PKEY_prov,
+        test_mem, check_protected_PKCS8_DER,
+        dump_der, fips ? 0 : FLAG_FAIL_IF_FIPS);
+}
+
+private int check_protected_PKCS8_PEM(const char *file, const int line,
+    [[maybe_unused]] const char *type,
+    const void *data, [[maybe_unused]] size_t data_len)
+{
+    static const char expected_pem_header[] = "-----BEGIN " "ENCRYPTED PRIVATE KEY" "-----";
+
+    return test_strn_eq(file, line, "data", "expected_pem_header", (const char*)data, sizeof(expected_pem_header) - 1, expected_pem_header, sizeof(expected_pem_header) - 1)
+;
+}
+
+private int test_protected_via_PEM(const char *type, EVP_PKEY *key, int fips)
+{
+    return test_encode_decode("endecode_test.c", 756, type, key,
+        (0x01 | 0x02)
+            | 0x04,
+        "PEM", "EncryptedPrivateKeyInfo",
+        pass, pass_cipher,
+        encode_EVP_PKEY_prov, decode_EVP_PKEY_prov,
+        test_text, check_protected_PKCS8_PEM,
+        dump_pem, fips ? 0 : FLAG_FAIL_IF_FIPS);
+}
+
+private int check_protected_legacy_PEM(const char *file, const int line,
+    const char *type,
+    const void *data, [[maybe_unused]] size_t data_len)
+{
+    static char expected_pem_header[80];
+
+    return test_int_gt(file, line, "BIO_snprintf(expected_pem_header, sizeof(expected_pem_header), \"-----BEGIN %s PRIVATE KEY-----\", type)", "0", BIO_snprintf(expected_pem_header, sizeof(expected_pem_header), "-----BEGIN %s PRIVATE KEY-----", type), 0)
+
+        && test_strn_eq(file, line, "data", "expected_pem_header", (const char*)data, strlen(expected_pem_header), expected_pem_header, strlen(expected_pem_header))
+        && test_ptr(file, line, "strstr(data, \"\\nDEK-Info: \")", strstr((const char*)data, "\nDEK-Info: "));
+}
+
+private int test_protected_via_legacy_PEM(const char *type, EVP_PKEY *key)
+{
+    if (!default_libctx || is_fips)
+        return test_skip("endecode_test.c", 783, "Test not available if using a non-default library context or FIPS provider");
+
+    return test_encode_decode("endecode_test.c", 785, type, key,
+        (0x01 | 0x02)
+            | 0x04,
+        "PEM", "type-specific", pass, pass_cipher,
+        encode_EVP_PKEY_legacy_PEM, decode_EVP_PKEY_prov,
+        test_text, check_protected_legacy_PEM,
+        dump_pem, 0);
+}
+
+private int test_protected_via_PVK(const char *type, EVP_PKEY *key)
+{
+    int ret = 0;
+    OSSL_PROVIDER *lgcyprov = OSSL_PROVIDER_load(testctx, "legacy");
+    if (lgcyprov == nullptr)
+        return test_skip("endecode_test.c", 800, "Legacy provider not available");
+
+    ret = test_encode_decode("endecode_test.c", 802, type, key,
+        (0x01 | 0x02)
+            | 0x04,
+        "PVK", nullptr, pass, nullptr,
+        encode_EVP_PKEY_PVK, decode_EVP_PKEY_prov,
+        test_mem, check_PVK, dump_der, 0);
+    OSSL_PROVIDER_unload(lgcyprov);
+    return ret;
+}
+
+private int check_public_DER(const char *file, const int line,
+    const char *type, const void *data, size_t data_len)
+{
+    const unsigned char *datap = (const unsigned char*)data;
+    EVP_PKEY *pkey = d2i_PUBKEY_ex(nullptr, &datap, data_len, testctx, testpropq);
+    int ok = (test_ptr(file, line, "pkey", pkey) && test_true(file, line, "EVP_PKEY_is_a(pkey, type)", (EVP_PKEY_is_a(pkey, type)) != 0));
+
+    EVP_PKEY_free(pkey);
+    return ok;
+}
+
+private int test_public_via_DER(const char *type, EVP_PKEY *key, int fips)
+{
+    return test_encode_decode("endecode_test.c", 826, type, key,
+        0x02
+            | (0x04          | 0x80),
+        "DER", "SubjectPublicKeyInfo", nullptr, nullptr,
+        encode_EVP_PKEY_prov, decode_EVP_PKEY_prov,
+        test_mem, check_public_DER, dump_der,
+        fips ? 0 : FLAG_FAIL_IF_FIPS);
+}
+
+private int check_public_PEM(const char *file, const int line,
+    [[maybe_unused]] const char *type, const void *data, [[maybe_unused]] size_t data_len)
+{
+    static const char expected_pem_header[] = "-----BEGIN " "PUBLIC KEY" "-----";
+
+    return test_strn_eq(file, line, "data", "expected_pem_header", (const char*)data, sizeof(expected_pem_header) - 1, expected_pem_header, sizeof(expected_pem_header) - 1)
+;
+}
+
+private int test_public_via_PEM(const char *type, EVP_PKEY *key, int fips)
+{
+    return test_encode_decode("endecode_test.c", 846, type, key,
+        0x02
+            | (0x04          | 0x80),
+        "PEM", "SubjectPublicKeyInfo", nullptr, nullptr,
+        encode_EVP_PKEY_prov, decode_EVP_PKEY_prov,
+        test_text, check_public_PEM, dump_pem,
+        fips ? 0 : FLAG_FAIL_IF_FIPS);
+}
+
+private int check_public_MSBLOB(const char *file, const int line,
+    [[maybe_unused]] const char *type,
+    const void *data, size_t data_len)
+{
+    const unsigned char *datap = (const unsigned char*)data;
+    EVP_PKEY *pkey = b2i_PublicKey(&datap, data_len);
+    int ok = test_ptr(file, line, "pkey", pkey);
+
+    EVP_PKEY_free(pkey);
+    return ok;
+}
+
+private int test_public_via_MSBLOB(const char *type, EVP_PKEY *key)
+{
+    return test_encode_decode("endecode_test.c", 869, type, key, 0x02 | 0x04,
+        "MSBLOB", nullptr, nullptr, nullptr,
+        encode_EVP_PKEY_MSBLOB, decode_EVP_PKEY_prov,
+        test_mem, check_public_MSBLOB, dump_der, 0);
+}
+
+/*
+ * Build a public-only EVP_PKEY of the same algorithm as |src| by
+ * round-tripping the public component through OSSL_PARAMs.
+ */
+private EVP_PKEY *make_public_only_copy(EVP_PKEY *src)
+{
+    OSSL_PARAM *params = nullptr;
+    EVP_PKEY_CTX *cctx = nullptr;
+    EVP_PKEY *pub = nullptr;
+
+    if (!EVP_PKEY_todata(src, (((0x04          | 0x80)) | 0x02), &params))
+        goto end;
+    if ((cctx = EVP_PKEY_CTX_new_from_pkey(nullptr, src, nullptr)) == nullptr
+        || EVP_PKEY_fromdata_init(cctx) <= 0
+        || EVP_PKEY_fromdata(cctx, &pub, (((0x04          | 0x80)) | 0x02), params) <= 0) {
+        EVP_PKEY_free(pub);
+        pub = nullptr;
+    }
+end:
+    OSSL_PARAM_free(params);
+    EVP_PKEY_CTX_free(cctx);
+    return pub;
+}
+
+/*
+ * Build an "embryonic" EVP_PKEY of the same algorithm as |src|: just
+ * the keymgmt-bound type and (where applicable) domain parameters,
+ * with no key material.  Mirrors the idiom used in
+ * test/ml_kem_evp_extra_test.c.
+ */
+private EVP_PKEY *make_embryonic_copy(EVP_PKEY *src)
+{
+    EVP_PKEY *embryo = EVP_PKEY_new();
+
+    if (embryo == nullptr)
+        return nullptr;
+    if (EVP_PKEY_copy_parameters(embryo, src) <= 0) {
+        EVP_PKEY_free(embryo);
+        return nullptr;
+    }
+    return embryo;
+}
+
+/*
+ * Check that EVP_PKEY_dup() works for every supported provider-backed
+ * key type, and that the duplicate compares equal to the original.
+ *
+ * Exercised in three shapes:
+ *   1. The full keypair |key| (typically pub + priv).
+ *   2. A public-only key derived from |key|.
+ *   3. An "embryonic" key (algorithm + domain parameters only, no key
+ *      material) produced with EVP_PKEY_copy_parameters().  Not every
+ *      keymgmt allows building such a key (RSA's dup refuses any
+ *      selection without keypair bits); when EVP_PKEY_copy_parameters
+ *      fails we skip this arm with a TEST_info().
+ */
+private int test_dup(const char *type, EVP_PKEY *key)
+{
+    EVP_PKEY *dup = nullptr;
+    EVP_PKEY *pub_only = nullptr;
+    EVP_PKEY *embryo = nullptr;
+    int ok = 0;
+
+    if (!test_ptr("endecode_test.c", 938, "key", key)) {
+        test_info("endecode_test.c", 939, "%s: no source key", type);
+        return 0;
+    }
+
+    /* 1. Dup the full keypair. */
+    if (!test_ptr("endecode_test.c", 944, "dup = EVP_PKEY_dup(key)", dup = EVP_PKEY_dup(key))) {
+        test_info("endecode_test.c", 945, "%s: EVP_PKEY_dup of keypair returned NULL", type);
+        goto end;
+    }
+    if (!test_int_eq("endecode_test.c", 948, "EVP_PKEY_eq(key, dup)", "1", EVP_PKEY_eq(key, dup), 1)) {
+        test_info("endecode_test.c", 949, "%s: keypair dup does not compare equal to original", type);
+        goto end;
+    }
+    EVP_PKEY_free(dup);
+    dup = nullptr;
+
+    /* 2. Dup a public-only copy of the same key. */
+    if (!test_ptr("endecode_test.c", 956, "pub_only = make_public_only_copy(key)", pub_only = make_public_only_copy(key))) {
+        test_info("endecode_test.c", 957, "%s: could not derive a public-only key", type);
+        goto end;
+    }
+    if (!test_ptr("endecode_test.c", 960, "dup = EVP_PKEY_dup(pub_only)", dup = EVP_PKEY_dup(pub_only))) {
+        test_info("endecode_test.c", 961, "%s: EVP_PKEY_dup of public-only key returned NULL", type);
+        goto end;
+    }
+    if (!test_int_eq("endecode_test.c", 964, "EVP_PKEY_eq(pub_only, dup)", "1", EVP_PKEY_eq(pub_only, dup), 1)) {
+        test_info("endecode_test.c", 965, "%s: public-only dup does not compare equal to original", type);
+        goto end;
+    }
+    EVP_PKEY_free(dup);
+    dup = nullptr;
+
+    /*
+     * 3. Dup an embryonic key.  EVP_PKEY_parameters_eq() answers 1 for
+     * algorithms with real domain parameters and may answer -2 ("nothing
+     * to compare") for those without.  We only reject 0 (definitively
+     * unequal) and -1 (different keymgmts).
+     */
+    embryo = make_embryonic_copy(key);
+    if (embryo != nullptr) {
+        if (!test_ptr("endecode_test.c", 980, "dup = EVP_PKEY_dup(embryo)", dup = EVP_PKEY_dup(embryo))) {
+            test_info("endecode_test.c", 981, "%s: EVP_PKEY_dup of embryonic key returned NULL", type);
+            goto end;
+        }
+        {
+            int eq = EVP_PKEY_parameters_eq(embryo, dup);
+
+            if (!test_true("endecode_test.c", 988, "eq == 1 || eq == -2", (eq == 1 || eq == -2) != 0)) {
+                test_info("endecode_test.c", 989, "%s: embryonic dup parameters_eq %d (want 1 or -2)", type, eq);
+                goto end;
+            }
+        }
+    } else {
+        test_info("endecode_test.c", 995, "%s: skipping embryonic dup (no params-only key shape)", type);
+    }
+
+    ok = 1;
+end:
+    EVP_PKEY_free(dup);
+    EVP_PKEY_free(pub_only);
+    EVP_PKEY_free(embryo);
+    return ok;
+}
+
+/*
+ * Drive EVP_PKEY_fromdata with the supplied OSSL_PARAM[] (NULL =
+ * empty array) for the given selection.  Either outcome is accepted:
+ * fromdata may reject the input, or it may succeed and yield a key
+ * with at most algorithm-bound parameters.  In the success case a
+ * battery of common consumer ops must not crash on the resulting
+ * key; their return values are not asserted.
+ */
+private int run_empty_fromdata_probe(const char *type, EVP_PKEY_CTX *cctx,
+    int selection, OSSL_PARAM *params, const char *selname)
+{
+    EVP_PKEY *pkey = nullptr;
+    OSSL_PARAM empty[1];
+    int r;
+    int ok = 0;
+
+    if (params == nullptr) {
+        empty[0] = OSSL_PARAM_construct_end();
+        params = empty;
+    }
+
+    if (!test_int_gt("endecode_test.c", 1028, "EVP_PKEY_fromdata_init(cctx)", "0", EVP_PKEY_fromdata_init(cctx), 0)) {
+        test_info("endecode_test.c", 1029, "%s: fromdata_init failed (%s)", type, selname);
+        goto end;
+    }
+    r = EVP_PKEY_fromdata(cctx, &pkey, selection, params);
+    if (r <= 0) {
+        /* Rejection is fine, but the out-pointer must remain NULL. */
+        if (!test_ptr_null("endecode_test.c", 1035, "pkey", pkey)) {
+            test_info("endecode_test.c", 1036, "%s: fromdata returned %d but pkey != NULL (%s)", type, r, selname);
+            goto end;
+        }
+        ok = 1;
+        goto end;
+    }
+    if (!test_ptr("endecode_test.c", 1043, "pkey", pkey)) {
+        test_info("endecode_test.c", 1044, "%s: fromdata returned %d but pkey == NULL (%s)", type, r, selname);
+        goto end;
+    }
+    /*
+     * Walk a battery of common consumer ops on the resulting key.
+     * Their return values are not asserted - a contentless key may
+     * fail every op - only crashing is forbidden.
+     */
+    (void)EVP_PKEY_get_bits(pkey);
+    (void)EVP_PKEY_get_security_bits(pkey);
+    (void)EVP_PKEY_get_size(pkey);
+    (void)EVP_PKEY_eq(pkey, pkey);
+    (void)EVP_PKEY_parameters_eq(pkey, pkey);
+    {
+        OSSL_PARAM *out = nullptr;
+
+        if (EVP_PKEY_todata(pkey, selection, &out) > 0)
+            OSSL_PARAM_free(out);
+    }
+    {
+        EVP_PKEY *clone = EVP_PKEY_dup(pkey);
+
+        EVP_PKEY_free(clone);
+    }
+    {
+        BIO *bio = BIO_new(BIO_s_null());
+
+        if (bio != nullptr) {
+            (void)EVP_PKEY_print_public(bio, pkey, 0, nullptr);
+            (void)EVP_PKEY_print_private(bio, pkey, 0, nullptr);
+            (void)EVP_PKEY_print_params(bio, pkey, 0, nullptr);
+            BIO_free(bio);
+        }
+    }
+    {
+        /* The param/public/private/pairwise check family. */
+        EVP_PKEY_CTX *vctx = EVP_PKEY_CTX_new_from_pkey(nullptr, pkey, nullptr);
+
+        if (vctx != nullptr) {
+            (void)EVP_PKEY_param_check(vctx);
+            (void)EVP_PKEY_param_check_quick(vctx);
+            (void)EVP_PKEY_public_check(vctx);
+            (void)EVP_PKEY_public_check_quick(vctx);
+            (void)EVP_PKEY_private_check(vctx);
+            (void)EVP_PKEY_pairwise_check(vctx);
+            EVP_PKEY_CTX_free(vctx);
+        }
+    }
+    ok = 1;
+end:
+    EVP_PKEY_free(pkey);
+    return ok;
+}
+
+private int probe_empty_fromdata(const char *type, EVP_PKEY *prototype,
+    int selection, const char *selname)
+{
+    EVP_PKEY_CTX *cctx = nullptr;
+    int ok = 0;
+
+    if (!test_ptr("endecode_test.c", 1105, "cctx = EVP_PKEY_CTX_new_from_pkey(NULL, prototype, NULL)", cctx = EVP_PKEY_CTX_new_from_pkey(nullptr, prototype, nullptr))) {
+        test_info("endecode_test.c", 1106, "%s: CTX alloc failed for empty fromdata (%s)", type, selname);
+        goto end;
+    }
+    ok = run_empty_fromdata_probe(type, cctx, selection, nullptr, selname);
+end:
+    EVP_PKEY_CTX_free(cctx);
+    return ok;
+}
+
+/*
+ * Drive EVP_PKEY_fromdata with an empty OSSL_PARAM[] for both
+ * EVP_PKEY_PUBLIC_KEY and EVP_PKEY_KEYPAIR selections.  Either
+ * outcome is acceptable: fromdata rejects, or it succeeds and the
+ * resulting key survives the consumer-op battery without crashing.
+ */
+private int test_fromdata(const char *type, EVP_PKEY *prototype)
+{
+    if (!test_ptr("endecode_test.c", 1124, "prototype", prototype)) {
+        test_info("endecode_test.c", 1125, "%s: no prototype key", type);
+        return 0;
+    }
+    if (!probe_empty_fromdata(type, prototype, (((0x04          | 0x80)) | 0x02),
+            "EVP_PKEY_PUBLIC_KEY"))
+        return 0;
+    if (!probe_empty_fromdata(type, prototype, ((((0x04          | 0x80)) | 0x02) | 0x01),
+            "EVP_PKEY_KEYPAIR"))
+        return 0;
+    return 1;
+}
+
+/*
+ * Named-group-only partial-shape variants for prototype-matrix
+ * algorithms, plus any keymgmts without a keygen path.  Each entry
+ * is one (name, selection, params-builder) shape; a NULL builder
+ * means "use an empty OSSL_PARAM[]".  Algorithms not loadable under
+ * the active provider set are silently skipped.
+ */
+private typedef int (*fromdata_shape_build_fn)(OSSL_PARAM_BLD *bld);
+
+private struct fromdata_shape {
+    const char *name; /* keymgmt algorithm name */
+    int selection; /* EVP_PKEY_PUBLIC_KEY / KEYPAIR / etc. */
+    fromdata_shape_build_fn build; /* NULL -> empty OSSL_PARAM[] */
+    const char *label; /* diagnostic label */
+};
+
+private int build_dh_named_group(OSSL_PARAM_BLD *bld)
+{
+    return OSSL_PARAM_BLD_push_utf8_string(bld, "group",
+        "ffdhe2048", 0);
+}
+
+private int build_ec_named_group(OSSL_PARAM_BLD *bld)
+{
+    return OSSL_PARAM_BLD_push_utf8_string(bld, "group",
+        "P-256", 0);
+}
+
+private int build_sm2_named_group(OSSL_PARAM_BLD *bld)
+{
+    return OSSL_PARAM_BLD_push_utf8_string(bld, "group",
+        "SM2", 0);
+}
+
+// macro written out at its uses: TEST_FROMDATA_NO_KEYGEN
+
+private const struct fromdata_shape no_keygen_shapes[] = {
+/* Named-group-only partial shapes. */
+    { "DH", ((((0x04          | 0x80)) | 0x02) | 0x01), build_dh_named_group,
+        "DH / named group only / KEYPAIR" },
+    { "DH", (((0x04          | 0x80)) | 0x02), build_dh_named_group,
+        "DH / named group only / PUBLIC_KEY" },
+    { "EC", ((((0x04          | 0x80)) | 0x02) | 0x01), build_ec_named_group,
+        "EC / group only / KEYPAIR" },
+    { "EC", (((0x04          | 0x80)) | 0x02), build_ec_named_group,
+        "EC / group only / PUBLIC_KEY" },
+    { "SM2", ((((0x04          | 0x80)) | 0x02) | 0x01), build_sm2_named_group,
+        "SM2 / group only / KEYPAIR" },
+};
+
+/*
+ * Probe an algorithm by name rather than a prototype key, for keymgmts without
+ * a keygen path.  Algorithms not loadable under the active provider set are
+ * silently skipped.  |params| may be NULL (= empty OSSL_PARAM[]) or a
+ * caller-built partial array.
+ */
+private int probe_fromdata_by_name(const char *name, int selection,
+    OSSL_PARAM *params, const char *selname)
+{
+    EVP_PKEY_CTX *cctx = nullptr;
+    int ok = 1;
+
+    cctx = EVP_PKEY_CTX_new_from_name(nullptr, name, nullptr);
+    if (cctx == nullptr)
+        return 1;
+    ok = run_empty_fromdata_probe(name, cctx, selection, params, selname);
+    EVP_PKEY_CTX_free(cctx);
+    return ok;
+}
+
+private int test_fromdata_no_keygen(void)
+{
+    size_t i;
+
+    for (i = 0; i < (sizeof(no_keygen_shapes) / sizeof((no_keygen_shapes)[0])); i++) {
+        const struct fromdata_shape *s = &no_keygen_shapes[i];
+        OSSL_PARAM_BLD *bld = nullptr;
+        OSSL_PARAM *params = nullptr;
+        int ok;
+
+        if (s->build != nullptr) {
+            if (!test_ptr("endecode_test.c", 1232, "bld = OSSL_PARAM_BLD_new()", bld = OSSL_PARAM_BLD_new()))
+                return 0;
+            if (!s->build(bld)) {
+                test_info("endecode_test.c", 1235, "%s: builder failed", s->label);
+                OSSL_PARAM_BLD_free(bld);
+                return 0;
+            }
+            params = OSSL_PARAM_BLD_to_param(bld);
+            if (!test_ptr("endecode_test.c", 1240, "params", params)) {
+                OSSL_PARAM_BLD_free(bld);
+                return 0;
+            }
+        }
+        ok = probe_fromdata_by_name(s->name, s->selection, params, s->label);
+        OSSL_PARAM_free(params);
+        OSSL_PARAM_BLD_free(bld);
+        if (!ok)
+            return 0;
+    }
+    return 1;
+}
+
+private EVP_PKEY *template_DH = nullptr; private EVP_PKEY *key_DH = nullptr;
+private int test_unprotected_DH_via_DER(void) { return test_unprotected_via_DER("DH", key_DH, 1); }
+private int test_unprotected_DH_via_PEM(void) { return test_unprotected_via_PEM("DH", key_DH, 1); }
+private int test_protected_DH_via_DER(void) { return test_protected_via_DER("DH", key_DH, 1); }
+private int test_protected_DH_via_PEM(void) { return test_protected_via_PEM("DH", key_DH, 1); }
+private int test_public_DH_via_DER(void) { return test_public_via_DER("DH", key_DH, 1); }
+private int test_public_DH_via_PEM(void) { return test_public_via_PEM("DH", key_DH, 1); }
+private int test_dup_DH(void) { return test_dup("DH", key_DH); }
+private int test_fromdata_DH(void) { return test_fromdata("DH", key_DH); }
+private int test_params_DH_via_DER(void) { return test_params_via_DER("DH", key_DH); }
+private int test_params_DH_via_PEM(void) { return test_params_via_PEM("DH", key_DH); }
+private EVP_PKEY *template_DHX = nullptr; private EVP_PKEY *key_DHX = nullptr;
+private int test_unprotected_DHX_via_DER(void) { return test_unprotected_via_DER("X9.42 DH", key_DHX, 1); }
+private int test_unprotected_DHX_via_PEM(void) { return test_unprotected_via_PEM("X9.42 DH", key_DHX, 1); }
+private int test_protected_DHX_via_DER(void) { return test_protected_via_DER("X9.42 DH", key_DHX, 1); }
+private int test_protected_DHX_via_PEM(void) { return test_protected_via_PEM("X9.42 DH", key_DHX, 1); }
+private int test_public_DHX_via_DER(void) { return test_public_via_DER("X9.42 DH", key_DHX, 1); }
+private int test_public_DHX_via_PEM(void) { return test_public_via_PEM("X9.42 DH", key_DHX, 1); }
+private int test_dup_DHX(void) { return test_dup("X9.42 DH", key_DHX); }
+private int test_fromdata_DHX(void) { return test_fromdata("X9.42 DH", key_DHX); }
+private int test_params_DHX_via_DER(void) { return test_params_via_DER("X9.42 DH", key_DHX); }
+private int test_params_DHX_via_PEM(void) { return test_params_via_PEM("X9.42 DH", key_DHX); }
+/*
+ * DH has no support for PEM_write_bio_PrivateKey_traditional(),
+ * so no legacy tests.
+ */
+private EVP_PKEY *template_DSA = nullptr; private EVP_PKEY *key_DSA = nullptr;
+private int test_unprotected_DSA_via_DER(void) { return test_unprotected_via_DER("DSA", key_DSA, 1); }
+private int test_unprotected_DSA_via_PEM(void) { return test_unprotected_via_PEM("DSA", key_DSA, 1); }
+private int test_protected_DSA_via_DER(void) { return test_protected_via_DER("DSA", key_DSA, 1); }
+private int test_protected_DSA_via_PEM(void) { return test_protected_via_PEM("DSA", key_DSA, 1); }
+private int test_public_DSA_via_DER(void) { return test_public_via_DER("DSA", key_DSA, 1); }
+private int test_public_DSA_via_PEM(void) { return test_public_via_PEM("DSA", key_DSA, 1); }
+private int test_dup_DSA(void) { return test_dup("DSA", key_DSA); }
+private int test_fromdata_DSA(void) { return test_fromdata("DSA", key_DSA); }
+private int test_params_DSA_via_DER(void) { return test_params_via_DER("DSA", key_DSA); }
+private int test_params_DSA_via_PEM(void) { return test_params_via_PEM("DSA", key_DSA); }
+private int test_unprotected_DSA_via_legacy_PEM(void) { return test_unprotected_via_legacy_PEM("DSA", key_DSA); }
+private int test_protected_DSA_via_legacy_PEM(void) { return test_protected_via_legacy_PEM("DSA", key_DSA); }
+private int test_unprotected_DSA_via_MSBLOB(void) { return test_unprotected_via_MSBLOB("DSA", key_DSA); }
+private int test_public_DSA_via_MSBLOB(void) { return test_public_via_MSBLOB("DSA", key_DSA); }
+private int test_unprotected_DSA_via_PVK(void) { return test_unprotected_via_PVK("DSA", key_DSA); }
+private int test_protected_DSA_via_PVK(void) { return test_protected_via_PVK("DSA", key_DSA); }
+private EVP_PKEY *template_EC = nullptr; private EVP_PKEY *key_EC = nullptr;
+private int test_unprotected_EC_via_DER(void) { return test_unprotected_via_DER("EC", key_EC, 1); }
+private int test_unprotected_EC_via_PEM(void) { return test_unprotected_via_PEM("EC", key_EC, 1); }
+private int test_protected_EC_via_DER(void) { return test_protected_via_DER("EC", key_EC, 1); }
+private int test_protected_EC_via_PEM(void) { return test_protected_via_PEM("EC", key_EC, 1); }
+private int test_public_EC_via_DER(void) { return test_public_via_DER("EC", key_EC, 1); }
+private int test_public_EC_via_PEM(void) { return test_public_via_PEM("EC", key_EC, 1); }
+private int test_dup_EC(void) { return test_dup("EC", key_EC); }
+private int test_fromdata_EC(void) { return test_fromdata("EC", key_EC); }
+private int test_params_EC_via_DER(void) { return test_params_via_DER("EC", key_EC); }
+private int test_params_EC_via_PEM(void) { return test_params_via_PEM("EC", key_EC); }
+private int test_unprotected_EC_via_legacy_PEM(void) { return test_unprotected_via_legacy_PEM("EC", key_EC); }
+private int test_protected_EC_via_legacy_PEM(void) { return test_protected_via_legacy_PEM("EC", key_EC); }
+private EVP_PKEY *template_ECExplicitPrimeNamedCurve = nullptr; private EVP_PKEY *key_ECExplicitPrimeNamedCurve = nullptr;
+
+private int test_unprotected_ECExplicitPrimeNamedCurve_via_DER(void)
+{
+  return test_unprotected_via_DER("EC", key_ECExplicitPrimeNamedCurve, 1);
+}
+
+private int test_unprotected_ECExplicitPrimeNamedCurve_via_PEM(void)
+{
+  return test_unprotected_via_PEM("EC", key_ECExplicitPrimeNamedCurve, 1);
+}
+
+private int test_protected_ECExplicitPrimeNamedCurve_via_DER(void)
+{
+  return test_protected_via_DER("EC", key_ECExplicitPrimeNamedCurve, 1);
+}
+
+private int test_protected_ECExplicitPrimeNamedCurve_via_PEM(void)
+{
+  return test_protected_via_PEM("EC", key_ECExplicitPrimeNamedCurve, 1);
+}
+
+private int test_public_ECExplicitPrimeNamedCurve_via_DER(void)
+{
+  return test_public_via_DER("EC", key_ECExplicitPrimeNamedCurve, 1);
+}
+
+private int test_public_ECExplicitPrimeNamedCurve_via_PEM(void)
+{
+  return test_public_via_PEM("EC", key_ECExplicitPrimeNamedCurve, 1);
+}
+
+private int test_dup_ECExplicitPrimeNamedCurve(void) { return test_dup("EC", key_ECExplicitPrimeNamedCurve); }
+private int test_fromdata_ECExplicitPrimeNamedCurve(void) { return test_fromdata("EC", key_ECExplicitPrimeNamedCurve); }
+
+private int test_unprotected_ECExplicitPrimeNamedCurve_via_legacy_PEM(void)
+{
+  return test_unprotected_via_legacy_PEM("EC", key_ECExplicitPrimeNamedCurve);
+}
+
+private int test_protected_ECExplicitPrimeNamedCurve_via_legacy_PEM(void)
+{
+  return test_protected_via_legacy_PEM("EC", key_ECExplicitPrimeNamedCurve);
+}
+
+private EVP_PKEY *template_ECExplicitPrime2G = nullptr; private EVP_PKEY *key_ECExplicitPrime2G = nullptr;
+private int test_unprotected_ECExplicitPrime2G_via_DER(void) { return test_unprotected_via_DER("EC", key_ECExplicitPrime2G, 0); }
+private int test_unprotected_ECExplicitPrime2G_via_PEM(void) { return test_unprotected_via_PEM("EC", key_ECExplicitPrime2G, 0); }
+private int test_protected_ECExplicitPrime2G_via_DER(void) { return test_protected_via_DER("EC", key_ECExplicitPrime2G, 0); }
+private int test_protected_ECExplicitPrime2G_via_PEM(void) { return test_protected_via_PEM("EC", key_ECExplicitPrime2G, 0); }
+private int test_public_ECExplicitPrime2G_via_DER(void) { return test_public_via_DER("EC", key_ECExplicitPrime2G, 0); }
+private int test_public_ECExplicitPrime2G_via_PEM(void) { return test_public_via_PEM("EC", key_ECExplicitPrime2G, 0); }
+private int test_dup_ECExplicitPrime2G(void) { return test_dup("EC", key_ECExplicitPrime2G); }
+private int test_fromdata_ECExplicitPrime2G(void) { return test_fromdata("EC", key_ECExplicitPrime2G); }
+
+private int test_unprotected_ECExplicitPrime2G_via_legacy_PEM(void)
+{
+  return test_unprotected_via_legacy_PEM("EC", key_ECExplicitPrime2G);
+}
+
+private int test_protected_ECExplicitPrime2G_via_legacy_PEM(void)
+{
+  return test_protected_via_legacy_PEM("EC", key_ECExplicitPrime2G);
+}
+
+private EVP_PKEY *template_ECExplicitTriNamedCurve = nullptr; private EVP_PKEY *key_ECExplicitTriNamedCurve = nullptr;
+
+private int test_unprotected_ECExplicitTriNamedCurve_via_DER(void)
+{
+  return test_unprotected_via_DER("EC", key_ECExplicitTriNamedCurve, 1);
+}
+
+private int test_unprotected_ECExplicitTriNamedCurve_via_PEM(void)
+{
+  return test_unprotected_via_PEM("EC", key_ECExplicitTriNamedCurve, 1);
+}
+
+private int test_protected_ECExplicitTriNamedCurve_via_DER(void)
+{
+  return test_protected_via_DER("EC", key_ECExplicitTriNamedCurve, 1);
+}
+
+private int test_protected_ECExplicitTriNamedCurve_via_PEM(void)
+{
+  return test_protected_via_PEM("EC", key_ECExplicitTriNamedCurve, 1);
+}
+
+private int test_public_ECExplicitTriNamedCurve_via_DER(void)
+{
+  return test_public_via_DER("EC", key_ECExplicitTriNamedCurve, 1);
+}
+
+private int test_public_ECExplicitTriNamedCurve_via_PEM(void)
+{
+  return test_public_via_PEM("EC", key_ECExplicitTriNamedCurve, 1);
+}
+
+private int test_dup_ECExplicitTriNamedCurve(void) { return test_dup("EC", key_ECExplicitTriNamedCurve); }
+private int test_fromdata_ECExplicitTriNamedCurve(void) { return test_fromdata("EC", key_ECExplicitTriNamedCurve); }
+
+private int test_unprotected_ECExplicitTriNamedCurve_via_legacy_PEM(void)
+{
+  return test_unprotected_via_legacy_PEM("EC", key_ECExplicitTriNamedCurve);
+}
+
+private int test_protected_ECExplicitTriNamedCurve_via_legacy_PEM(void)
+{
+  return test_protected_via_legacy_PEM("EC", key_ECExplicitTriNamedCurve);
+}
+
+private EVP_PKEY *template_ECExplicitTri2G = nullptr; private EVP_PKEY *key_ECExplicitTri2G = nullptr;
+private int test_unprotected_ECExplicitTri2G_via_DER(void) { return test_unprotected_via_DER("EC", key_ECExplicitTri2G, 0); }
+private int test_unprotected_ECExplicitTri2G_via_PEM(void) { return test_unprotected_via_PEM("EC", key_ECExplicitTri2G, 0); }
+private int test_protected_ECExplicitTri2G_via_DER(void) { return test_protected_via_DER("EC", key_ECExplicitTri2G, 0); }
+private int test_protected_ECExplicitTri2G_via_PEM(void) { return test_protected_via_PEM("EC", key_ECExplicitTri2G, 0); }
+private int test_public_ECExplicitTri2G_via_DER(void) { return test_public_via_DER("EC", key_ECExplicitTri2G, 0); }
+private int test_public_ECExplicitTri2G_via_PEM(void) { return test_public_via_PEM("EC", key_ECExplicitTri2G, 0); }
+private int test_dup_ECExplicitTri2G(void) { return test_dup("EC", key_ECExplicitTri2G); }
+private int test_fromdata_ECExplicitTri2G(void) { return test_fromdata("EC", key_ECExplicitTri2G); }
+
+private int test_unprotected_ECExplicitTri2G_via_legacy_PEM(void)
+{
+  return test_unprotected_via_legacy_PEM("EC", key_ECExplicitTri2G);
+}
+
+private int test_protected_ECExplicitTri2G_via_legacy_PEM(void)
+{
+  return test_protected_via_legacy_PEM("EC", key_ECExplicitTri2G);
+}
+
+private EVP_PKEY *key_SM2 = nullptr;
+private int test_unprotected_SM2_via_DER(void) { return test_unprotected_via_DER("SM2", key_SM2, 0); }
+private int test_unprotected_SM2_via_PEM(void) { return test_unprotected_via_PEM("SM2", key_SM2, 0); }
+private int test_protected_SM2_via_DER(void) { return test_protected_via_DER("SM2", key_SM2, 0); }
+private int test_protected_SM2_via_PEM(void) { return test_protected_via_PEM("SM2", key_SM2, 0); }
+private int test_public_SM2_via_DER(void) { return test_public_via_DER("SM2", key_SM2, 0); }
+private int test_public_SM2_via_PEM(void) { return test_public_via_PEM("SM2", key_SM2, 0); }
+private int test_dup_SM2(void) { return test_dup("SM2", key_SM2); }
+private int test_fromdata_SM2(void) { return test_fromdata("SM2", key_SM2); }
+/*
+ * ED25519, ED448, X25519 and X448 have no support for
+ * PEM_write_bio_PrivateKey_traditional(), so no legacy tests.
+ */
+private EVP_PKEY *key_ED25519 = nullptr;
+private int test_unprotected_ED25519_via_DER(void) { return test_unprotected_via_DER("ED25519", key_ED25519, 1); }
+private int test_unprotected_ED25519_via_PEM(void) { return test_unprotected_via_PEM("ED25519", key_ED25519, 1); }
+private int test_protected_ED25519_via_DER(void) { return test_protected_via_DER("ED25519", key_ED25519, 1); }
+private int test_protected_ED25519_via_PEM(void) { return test_protected_via_PEM("ED25519", key_ED25519, 1); }
+private int test_public_ED25519_via_DER(void) { return test_public_via_DER("ED25519", key_ED25519, 1); }
+private int test_public_ED25519_via_PEM(void) { return test_public_via_PEM("ED25519", key_ED25519, 1); }
+private int test_dup_ED25519(void) { return test_dup("ED25519", key_ED25519); }
+private int test_fromdata_ED25519(void) { return test_fromdata("ED25519", key_ED25519); }
+private EVP_PKEY *key_ED448 = nullptr;
+private int test_unprotected_ED448_via_DER(void) { return test_unprotected_via_DER("ED448", key_ED448, 1); }
+private int test_unprotected_ED448_via_PEM(void) { return test_unprotected_via_PEM("ED448", key_ED448, 1); }
+private int test_protected_ED448_via_DER(void) { return test_protected_via_DER("ED448", key_ED448, 1); }
+private int test_protected_ED448_via_PEM(void) { return test_protected_via_PEM("ED448", key_ED448, 1); }
+private int test_public_ED448_via_DER(void) { return test_public_via_DER("ED448", key_ED448, 1); }
+private int test_public_ED448_via_PEM(void) { return test_public_via_PEM("ED448", key_ED448, 1); }
+private int test_dup_ED448(void) { return test_dup("ED448", key_ED448); }
+private int test_fromdata_ED448(void) { return test_fromdata("ED448", key_ED448); }
+private EVP_PKEY *key_X25519 = nullptr;
+private int test_unprotected_X25519_via_DER(void) { return test_unprotected_via_DER("X25519", key_X25519, 1); }
+private int test_unprotected_X25519_via_PEM(void) { return test_unprotected_via_PEM("X25519", key_X25519, 1); }
+private int test_protected_X25519_via_DER(void) { return test_protected_via_DER("X25519", key_X25519, 1); }
+private int test_protected_X25519_via_PEM(void) { return test_protected_via_PEM("X25519", key_X25519, 1); }
+private int test_public_X25519_via_DER(void) { return test_public_via_DER("X25519", key_X25519, 1); }
+private int test_public_X25519_via_PEM(void) { return test_public_via_PEM("X25519", key_X25519, 1); }
+private int test_dup_X25519(void) { return test_dup("X25519", key_X25519); }
+private int test_fromdata_X25519(void) { return test_fromdata("X25519", key_X25519); }
+private EVP_PKEY *key_X448 = nullptr;
+private int test_unprotected_X448_via_DER(void) { return test_unprotected_via_DER("X448", key_X448, 1); }
+private int test_unprotected_X448_via_PEM(void) { return test_unprotected_via_PEM("X448", key_X448, 1); }
+private int test_protected_X448_via_DER(void) { return test_protected_via_DER("X448", key_X448, 1); }
+private int test_protected_X448_via_PEM(void) { return test_protected_via_PEM("X448", key_X448, 1); }
+private int test_public_X448_via_DER(void) { return test_public_via_DER("X448", key_X448, 1); }
+private int test_public_X448_via_PEM(void) { return test_public_via_PEM("X448", key_X448, 1); }
+private int test_dup_X448(void) { return test_dup("X448", key_X448); }
+private int test_fromdata_X448(void) { return test_fromdata("X448", key_X448); }
+/*
+ * ML-KEM has no support for PEM_write_bio_PrivateKey_traditional(), so no
+ * legacy tests.
+ */
+private EVP_PKEY *key_ML_KEM_512 = nullptr;
+private int test_unprotected_ML_KEM_512_via_DER(void) { return test_unprotected_via_DER("ML-KEM-512", key_ML_KEM_512, 1); }
+private int test_unprotected_ML_KEM_512_via_PEM(void) { return test_unprotected_via_PEM("ML-KEM-512", key_ML_KEM_512, 1); }
+private int test_protected_ML_KEM_512_via_DER(void) { return test_protected_via_DER("ML-KEM-512", key_ML_KEM_512, 1); }
+private int test_protected_ML_KEM_512_via_PEM(void) { return test_protected_via_PEM("ML-KEM-512", key_ML_KEM_512, 1); }
+private int test_public_ML_KEM_512_via_DER(void) { return test_public_via_DER("ML-KEM-512", key_ML_KEM_512, 1); }
+private int test_public_ML_KEM_512_via_PEM(void) { return test_public_via_PEM("ML-KEM-512", key_ML_KEM_512, 1); }
+private int test_dup_ML_KEM_512(void) { return test_dup("ML-KEM-512", key_ML_KEM_512); }
+private int test_fromdata_ML_KEM_512(void) { return test_fromdata("ML-KEM-512", key_ML_KEM_512); }
+private EVP_PKEY *key_ML_KEM_768 = nullptr;
+private int test_unprotected_ML_KEM_768_via_DER(void) { return test_unprotected_via_DER("ML-KEM-768", key_ML_KEM_768, 1); }
+private int test_unprotected_ML_KEM_768_via_PEM(void) { return test_unprotected_via_PEM("ML-KEM-768", key_ML_KEM_768, 1); }
+private int test_protected_ML_KEM_768_via_DER(void) { return test_protected_via_DER("ML-KEM-768", key_ML_KEM_768, 1); }
+private int test_protected_ML_KEM_768_via_PEM(void) { return test_protected_via_PEM("ML-KEM-768", key_ML_KEM_768, 1); }
+private int test_public_ML_KEM_768_via_DER(void) { return test_public_via_DER("ML-KEM-768", key_ML_KEM_768, 1); }
+private int test_public_ML_KEM_768_via_PEM(void) { return test_public_via_PEM("ML-KEM-768", key_ML_KEM_768, 1); }
+private int test_dup_ML_KEM_768(void) { return test_dup("ML-KEM-768", key_ML_KEM_768); }
+private int test_fromdata_ML_KEM_768(void) { return test_fromdata("ML-KEM-768", key_ML_KEM_768); }
+private EVP_PKEY *key_ML_KEM_1024 = nullptr;
+private int test_unprotected_ML_KEM_1024_via_DER(void) { return test_unprotected_via_DER("ML-KEM-1024", key_ML_KEM_1024, 1); }
+private int test_unprotected_ML_KEM_1024_via_PEM(void) { return test_unprotected_via_PEM("ML-KEM-1024", key_ML_KEM_1024, 1); }
+private int test_protected_ML_KEM_1024_via_DER(void) { return test_protected_via_DER("ML-KEM-1024", key_ML_KEM_1024, 1); }
+private int test_protected_ML_KEM_1024_via_PEM(void) { return test_protected_via_PEM("ML-KEM-1024", key_ML_KEM_1024, 1); }
+private int test_public_ML_KEM_1024_via_DER(void) { return test_public_via_DER("ML-KEM-1024", key_ML_KEM_1024, 1); }
+private int test_public_ML_KEM_1024_via_PEM(void) { return test_public_via_PEM("ML-KEM-1024", key_ML_KEM_1024, 1); }
+private int test_dup_ML_KEM_1024(void) { return test_dup("ML-KEM-1024", key_ML_KEM_1024); }
+private int test_fromdata_ML_KEM_1024(void) { return test_fromdata("ML-KEM-1024", key_ML_KEM_1024); }
+private EVP_PKEY *key_SLH_DSA_SHA2_128s = nullptr;
+private EVP_PKEY *key_SLH_DSA_SHA2_128f = nullptr;
+private EVP_PKEY *key_SLH_DSA_SHA2_192s = nullptr;
+private EVP_PKEY *key_SLH_DSA_SHA2_192f = nullptr;
+private EVP_PKEY *key_SLH_DSA_SHA2_256s = nullptr;
+private EVP_PKEY *key_SLH_DSA_SHA2_256f = nullptr;
+private EVP_PKEY *key_SLH_DSA_SHAKE_128s = nullptr;
+private EVP_PKEY *key_SLH_DSA_SHAKE_128f = nullptr;
+private EVP_PKEY *key_SLH_DSA_SHAKE_192s = nullptr;
+private EVP_PKEY *key_SLH_DSA_SHAKE_192f = nullptr;
+private EVP_PKEY *key_SLH_DSA_SHAKE_256s = nullptr;
+private EVP_PKEY *key_SLH_DSA_SHAKE_256f = nullptr;
+
+private int test_unprotected_SLH_DSA_SHA2_128s_via_DER(void)
+{
+  return test_unprotected_via_DER("SLH-DSA-SHA2-128s", key_SLH_DSA_SHA2_128s, 1);
+}
+
+private int test_unprotected_SLH_DSA_SHA2_128s_via_PEM(void)
+{
+  return test_unprotected_via_PEM("SLH-DSA-SHA2-128s", key_SLH_DSA_SHA2_128s, 1);
+}
+
+private int test_protected_SLH_DSA_SHA2_128s_via_DER(void)
+{
+  return test_protected_via_DER("SLH-DSA-SHA2-128s", key_SLH_DSA_SHA2_128s, 1);
+}
+
+private int test_protected_SLH_DSA_SHA2_128s_via_PEM(void)
+{
+  return test_protected_via_PEM("SLH-DSA-SHA2-128s", key_SLH_DSA_SHA2_128s, 1);
+}
+
+private int test_public_SLH_DSA_SHA2_128s_via_DER(void)
+{
+  return test_public_via_DER("SLH-DSA-SHA2-128s", key_SLH_DSA_SHA2_128s, 1);
+}
+
+private int test_public_SLH_DSA_SHA2_128s_via_PEM(void)
+{
+  return test_public_via_PEM("SLH-DSA-SHA2-128s", key_SLH_DSA_SHA2_128s, 1);
+}
+
+private int test_dup_SLH_DSA_SHA2_128s(void) { return test_dup("SLH-DSA-SHA2-128s", key_SLH_DSA_SHA2_128s); }
+private int test_fromdata_SLH_DSA_SHA2_128s(void) { return test_fromdata("SLH-DSA-SHA2-128s", key_SLH_DSA_SHA2_128s); }
+
+private int test_unprotected_SLH_DSA_SHA2_128f_via_DER(void)
+{
+  return test_unprotected_via_DER("SLH-DSA-SHA2-128f", key_SLH_DSA_SHA2_128f, 1);
+}
+
+private int test_unprotected_SLH_DSA_SHA2_128f_via_PEM(void)
+{
+  return test_unprotected_via_PEM("SLH-DSA-SHA2-128f", key_SLH_DSA_SHA2_128f, 1);
+}
+
+private int test_protected_SLH_DSA_SHA2_128f_via_DER(void)
+{
+  return test_protected_via_DER("SLH-DSA-SHA2-128f", key_SLH_DSA_SHA2_128f, 1);
+}
+
+private int test_protected_SLH_DSA_SHA2_128f_via_PEM(void)
+{
+  return test_protected_via_PEM("SLH-DSA-SHA2-128f", key_SLH_DSA_SHA2_128f, 1);
+}
+
+private int test_public_SLH_DSA_SHA2_128f_via_DER(void)
+{
+  return test_public_via_DER("SLH-DSA-SHA2-128f", key_SLH_DSA_SHA2_128f, 1);
+}
+
+private int test_public_SLH_DSA_SHA2_128f_via_PEM(void)
+{
+  return test_public_via_PEM("SLH-DSA-SHA2-128f", key_SLH_DSA_SHA2_128f, 1);
+}
+
+private int test_dup_SLH_DSA_SHA2_128f(void) { return test_dup("SLH-DSA-SHA2-128f", key_SLH_DSA_SHA2_128f); }
+private int test_fromdata_SLH_DSA_SHA2_128f(void) { return test_fromdata("SLH-DSA-SHA2-128f", key_SLH_DSA_SHA2_128f); }
+
+private int test_unprotected_SLH_DSA_SHA2_192s_via_DER(void)
+{
+  return test_unprotected_via_DER("SLH-DSA-SHA2-192s", key_SLH_DSA_SHA2_192s, 1);
+}
+
+private int test_unprotected_SLH_DSA_SHA2_192s_via_PEM(void)
+{
+  return test_unprotected_via_PEM("SLH-DSA-SHA2-192s", key_SLH_DSA_SHA2_192s, 1);
+}
+
+private int test_protected_SLH_DSA_SHA2_192s_via_DER(void)
+{
+  return test_protected_via_DER("SLH-DSA-SHA2-192s", key_SLH_DSA_SHA2_192s, 1);
+}
+
+private int test_protected_SLH_DSA_SHA2_192s_via_PEM(void)
+{
+  return test_protected_via_PEM("SLH-DSA-SHA2-192s", key_SLH_DSA_SHA2_192s, 1);
+}
+
+private int test_public_SLH_DSA_SHA2_192s_via_DER(void)
+{
+  return test_public_via_DER("SLH-DSA-SHA2-192s", key_SLH_DSA_SHA2_192s, 1);
+}
+
+private int test_public_SLH_DSA_SHA2_192s_via_PEM(void)
+{
+  return test_public_via_PEM("SLH-DSA-SHA2-192s", key_SLH_DSA_SHA2_192s, 1);
+}
+
+private int test_dup_SLH_DSA_SHA2_192s(void) { return test_dup("SLH-DSA-SHA2-192s", key_SLH_DSA_SHA2_192s); }
+private int test_fromdata_SLH_DSA_SHA2_192s(void) { return test_fromdata("SLH-DSA-SHA2-192s", key_SLH_DSA_SHA2_192s); }
+
+private int test_unprotected_SLH_DSA_SHA2_192f_via_DER(void)
+{
+  return test_unprotected_via_DER("SLH-DSA-SHA2-192f", key_SLH_DSA_SHA2_192f, 1);
+}
+
+private int test_unprotected_SLH_DSA_SHA2_192f_via_PEM(void)
+{
+  return test_unprotected_via_PEM("SLH-DSA-SHA2-192f", key_SLH_DSA_SHA2_192f, 1);
+}
+
+private int test_protected_SLH_DSA_SHA2_192f_via_DER(void)
+{
+  return test_protected_via_DER("SLH-DSA-SHA2-192f", key_SLH_DSA_SHA2_192f, 1);
+}
+
+private int test_protected_SLH_DSA_SHA2_192f_via_PEM(void)
+{
+  return test_protected_via_PEM("SLH-DSA-SHA2-192f", key_SLH_DSA_SHA2_192f, 1);
+}
+
+private int test_public_SLH_DSA_SHA2_192f_via_DER(void)
+{
+  return test_public_via_DER("SLH-DSA-SHA2-192f", key_SLH_DSA_SHA2_192f, 1);
+}
+
+private int test_public_SLH_DSA_SHA2_192f_via_PEM(void)
+{
+  return test_public_via_PEM("SLH-DSA-SHA2-192f", key_SLH_DSA_SHA2_192f, 1);
+}
+
+private int test_dup_SLH_DSA_SHA2_192f(void) { return test_dup("SLH-DSA-SHA2-192f", key_SLH_DSA_SHA2_192f); }
+private int test_fromdata_SLH_DSA_SHA2_192f(void) { return test_fromdata("SLH-DSA-SHA2-192f", key_SLH_DSA_SHA2_192f); }
+
+private int test_unprotected_SLH_DSA_SHA2_256s_via_DER(void)
+{
+  return test_unprotected_via_DER("SLH-DSA-SHA2-256s", key_SLH_DSA_SHA2_256s, 1);
+}
+
+private int test_unprotected_SLH_DSA_SHA2_256s_via_PEM(void)
+{
+  return test_unprotected_via_PEM("SLH-DSA-SHA2-256s", key_SLH_DSA_SHA2_256s, 1);
+}
+
+private int test_protected_SLH_DSA_SHA2_256s_via_DER(void)
+{
+  return test_protected_via_DER("SLH-DSA-SHA2-256s", key_SLH_DSA_SHA2_256s, 1);
+}
+
+private int test_protected_SLH_DSA_SHA2_256s_via_PEM(void)
+{
+  return test_protected_via_PEM("SLH-DSA-SHA2-256s", key_SLH_DSA_SHA2_256s, 1);
+}
+
+private int test_public_SLH_DSA_SHA2_256s_via_DER(void)
+{
+  return test_public_via_DER("SLH-DSA-SHA2-256s", key_SLH_DSA_SHA2_256s, 1);
+}
+
+private int test_public_SLH_DSA_SHA2_256s_via_PEM(void)
+{
+  return test_public_via_PEM("SLH-DSA-SHA2-256s", key_SLH_DSA_SHA2_256s, 1);
+}
+
+private int test_dup_SLH_DSA_SHA2_256s(void) { return test_dup("SLH-DSA-SHA2-256s", key_SLH_DSA_SHA2_256s); }
+private int test_fromdata_SLH_DSA_SHA2_256s(void) { return test_fromdata("SLH-DSA-SHA2-256s", key_SLH_DSA_SHA2_256s); }
+
+private int test_unprotected_SLH_DSA_SHA2_256f_via_DER(void)
+{
+  return test_unprotected_via_DER("SLH-DSA-SHA2-256f", key_SLH_DSA_SHA2_256f, 1);
+}
+
+private int test_unprotected_SLH_DSA_SHA2_256f_via_PEM(void)
+{
+  return test_unprotected_via_PEM("SLH-DSA-SHA2-256f", key_SLH_DSA_SHA2_256f, 1);
+}
+
+private int test_protected_SLH_DSA_SHA2_256f_via_DER(void)
+{
+  return test_protected_via_DER("SLH-DSA-SHA2-256f", key_SLH_DSA_SHA2_256f, 1);
+}
+
+private int test_protected_SLH_DSA_SHA2_256f_via_PEM(void)
+{
+  return test_protected_via_PEM("SLH-DSA-SHA2-256f", key_SLH_DSA_SHA2_256f, 1);
+}
+
+private int test_public_SLH_DSA_SHA2_256f_via_DER(void)
+{
+  return test_public_via_DER("SLH-DSA-SHA2-256f", key_SLH_DSA_SHA2_256f, 1);
+}
+
+private int test_public_SLH_DSA_SHA2_256f_via_PEM(void)
+{
+  return test_public_via_PEM("SLH-DSA-SHA2-256f", key_SLH_DSA_SHA2_256f, 1);
+}
+
+private int test_dup_SLH_DSA_SHA2_256f(void) { return test_dup("SLH-DSA-SHA2-256f", key_SLH_DSA_SHA2_256f); }
+private int test_fromdata_SLH_DSA_SHA2_256f(void) { return test_fromdata("SLH-DSA-SHA2-256f", key_SLH_DSA_SHA2_256f); }
+
+private int test_unprotected_SLH_DSA_SHAKE_128s_via_DER(void)
+{
+  return test_unprotected_via_DER("SLH-DSA-SHAKE-128s", key_SLH_DSA_SHAKE_128s, 1);
+}
+
+private int test_unprotected_SLH_DSA_SHAKE_128s_via_PEM(void)
+{
+  return test_unprotected_via_PEM("SLH-DSA-SHAKE-128s", key_SLH_DSA_SHAKE_128s, 1);
+}
+
+private int test_protected_SLH_DSA_SHAKE_128s_via_DER(void)
+{
+  return test_protected_via_DER("SLH-DSA-SHAKE-128s", key_SLH_DSA_SHAKE_128s, 1);
+}
+
+private int test_protected_SLH_DSA_SHAKE_128s_via_PEM(void)
+{
+  return test_protected_via_PEM("SLH-DSA-SHAKE-128s", key_SLH_DSA_SHAKE_128s, 1);
+}
+
+private int test_public_SLH_DSA_SHAKE_128s_via_DER(void)
+{
+  return test_public_via_DER("SLH-DSA-SHAKE-128s", key_SLH_DSA_SHAKE_128s, 1);
+}
+
+private int test_public_SLH_DSA_SHAKE_128s_via_PEM(void)
+{
+  return test_public_via_PEM("SLH-DSA-SHAKE-128s", key_SLH_DSA_SHAKE_128s, 1);
+}
+
+private int test_dup_SLH_DSA_SHAKE_128s(void) { return test_dup("SLH-DSA-SHAKE-128s", key_SLH_DSA_SHAKE_128s); }
+private int test_fromdata_SLH_DSA_SHAKE_128s(void) { return test_fromdata("SLH-DSA-SHAKE-128s", key_SLH_DSA_SHAKE_128s); }
+
+private int test_unprotected_SLH_DSA_SHAKE_128f_via_DER(void)
+{
+  return test_unprotected_via_DER("SLH-DSA-SHAKE-128f", key_SLH_DSA_SHAKE_128f, 1);
+}
+
+private int test_unprotected_SLH_DSA_SHAKE_128f_via_PEM(void)
+{
+  return test_unprotected_via_PEM("SLH-DSA-SHAKE-128f", key_SLH_DSA_SHAKE_128f, 1);
+}
+
+private int test_protected_SLH_DSA_SHAKE_128f_via_DER(void)
+{
+  return test_protected_via_DER("SLH-DSA-SHAKE-128f", key_SLH_DSA_SHAKE_128f, 1);
+}
+
+private int test_protected_SLH_DSA_SHAKE_128f_via_PEM(void)
+{
+  return test_protected_via_PEM("SLH-DSA-SHAKE-128f", key_SLH_DSA_SHAKE_128f, 1);
+}
+
+private int test_public_SLH_DSA_SHAKE_128f_via_DER(void)
+{
+  return test_public_via_DER("SLH-DSA-SHAKE-128f", key_SLH_DSA_SHAKE_128f, 1);
+}
+
+private int test_public_SLH_DSA_SHAKE_128f_via_PEM(void)
+{
+  return test_public_via_PEM("SLH-DSA-SHAKE-128f", key_SLH_DSA_SHAKE_128f, 1);
+}
+
+private int test_dup_SLH_DSA_SHAKE_128f(void) { return test_dup("SLH-DSA-SHAKE-128f", key_SLH_DSA_SHAKE_128f); }
+private int test_fromdata_SLH_DSA_SHAKE_128f(void) { return test_fromdata("SLH-DSA-SHAKE-128f", key_SLH_DSA_SHAKE_128f); }
+
+private int test_unprotected_SLH_DSA_SHAKE_192s_via_DER(void)
+{
+  return test_unprotected_via_DER("SLH-DSA-SHAKE-192s", key_SLH_DSA_SHAKE_192s, 1);
+}
+
+private int test_unprotected_SLH_DSA_SHAKE_192s_via_PEM(void)
+{
+  return test_unprotected_via_PEM("SLH-DSA-SHAKE-192s", key_SLH_DSA_SHAKE_192s, 1);
+}
+
+private int test_protected_SLH_DSA_SHAKE_192s_via_DER(void)
+{
+  return test_protected_via_DER("SLH-DSA-SHAKE-192s", key_SLH_DSA_SHAKE_192s, 1);
+}
+
+private int test_protected_SLH_DSA_SHAKE_192s_via_PEM(void)
+{
+  return test_protected_via_PEM("SLH-DSA-SHAKE-192s", key_SLH_DSA_SHAKE_192s, 1);
+}
+
+private int test_public_SLH_DSA_SHAKE_192s_via_DER(void)
+{
+  return test_public_via_DER("SLH-DSA-SHAKE-192s", key_SLH_DSA_SHAKE_192s, 1);
+}
+
+private int test_public_SLH_DSA_SHAKE_192s_via_PEM(void)
+{
+  return test_public_via_PEM("SLH-DSA-SHAKE-192s", key_SLH_DSA_SHAKE_192s, 1);
+}
+
+private int test_dup_SLH_DSA_SHAKE_192s(void) { return test_dup("SLH-DSA-SHAKE-192s", key_SLH_DSA_SHAKE_192s); }
+private int test_fromdata_SLH_DSA_SHAKE_192s(void) { return test_fromdata("SLH-DSA-SHAKE-192s", key_SLH_DSA_SHAKE_192s); }
+
+private int test_unprotected_SLH_DSA_SHAKE_192f_via_DER(void)
+{
+  return test_unprotected_via_DER("SLH-DSA-SHAKE-192f", key_SLH_DSA_SHAKE_192f, 1);
+}
+
+private int test_unprotected_SLH_DSA_SHAKE_192f_via_PEM(void)
+{
+  return test_unprotected_via_PEM("SLH-DSA-SHAKE-192f", key_SLH_DSA_SHAKE_192f, 1);
+}
+
+private int test_protected_SLH_DSA_SHAKE_192f_via_DER(void)
+{
+  return test_protected_via_DER("SLH-DSA-SHAKE-192f", key_SLH_DSA_SHAKE_192f, 1);
+}
+
+private int test_protected_SLH_DSA_SHAKE_192f_via_PEM(void)
+{
+  return test_protected_via_PEM("SLH-DSA-SHAKE-192f", key_SLH_DSA_SHAKE_192f, 1);
+}
+
+private int test_public_SLH_DSA_SHAKE_192f_via_DER(void)
+{
+  return test_public_via_DER("SLH-DSA-SHAKE-192f", key_SLH_DSA_SHAKE_192f, 1);
+}
+
+private int test_public_SLH_DSA_SHAKE_192f_via_PEM(void)
+{
+  return test_public_via_PEM("SLH-DSA-SHAKE-192f", key_SLH_DSA_SHAKE_192f, 1);
+}
+
+private int test_dup_SLH_DSA_SHAKE_192f(void) { return test_dup("SLH-DSA-SHAKE-192f", key_SLH_DSA_SHAKE_192f); }
+private int test_fromdata_SLH_DSA_SHAKE_192f(void) { return test_fromdata("SLH-DSA-SHAKE-192f", key_SLH_DSA_SHAKE_192f); }
+
+private int test_unprotected_SLH_DSA_SHAKE_256s_via_DER(void)
+{
+  return test_unprotected_via_DER("SLH-DSA-SHAKE-256s", key_SLH_DSA_SHAKE_256s, 1);
+}
+
+private int test_unprotected_SLH_DSA_SHAKE_256s_via_PEM(void)
+{
+  return test_unprotected_via_PEM("SLH-DSA-SHAKE-256s", key_SLH_DSA_SHAKE_256s, 1);
+}
+
+private int test_protected_SLH_DSA_SHAKE_256s_via_DER(void)
+{
+  return test_protected_via_DER("SLH-DSA-SHAKE-256s", key_SLH_DSA_SHAKE_256s, 1);
+}
+
+private int test_protected_SLH_DSA_SHAKE_256s_via_PEM(void)
+{
+  return test_protected_via_PEM("SLH-DSA-SHAKE-256s", key_SLH_DSA_SHAKE_256s, 1);
+}
+
+private int test_public_SLH_DSA_SHAKE_256s_via_DER(void)
+{
+  return test_public_via_DER("SLH-DSA-SHAKE-256s", key_SLH_DSA_SHAKE_256s, 1);
+}
+
+private int test_public_SLH_DSA_SHAKE_256s_via_PEM(void)
+{
+  return test_public_via_PEM("SLH-DSA-SHAKE-256s", key_SLH_DSA_SHAKE_256s, 1);
+}
+
+private int test_dup_SLH_DSA_SHAKE_256s(void) { return test_dup("SLH-DSA-SHAKE-256s", key_SLH_DSA_SHAKE_256s); }
+private int test_fromdata_SLH_DSA_SHAKE_256s(void) { return test_fromdata("SLH-DSA-SHAKE-256s", key_SLH_DSA_SHAKE_256s); }
+
+private int test_unprotected_SLH_DSA_SHAKE_256f_via_DER(void)
+{
+  return test_unprotected_via_DER("SLH-DSA-SHAKE-256f", key_SLH_DSA_SHAKE_256f, 1);
+}
+
+private int test_unprotected_SLH_DSA_SHAKE_256f_via_PEM(void)
+{
+  return test_unprotected_via_PEM("SLH-DSA-SHAKE-256f", key_SLH_DSA_SHAKE_256f, 1);
+}
+
+private int test_protected_SLH_DSA_SHAKE_256f_via_DER(void)
+{
+  return test_protected_via_DER("SLH-DSA-SHAKE-256f", key_SLH_DSA_SHAKE_256f, 1);
+}
+
+private int test_protected_SLH_DSA_SHAKE_256f_via_PEM(void)
+{
+  return test_protected_via_PEM("SLH-DSA-SHAKE-256f", key_SLH_DSA_SHAKE_256f, 1);
+}
+
+private int test_public_SLH_DSA_SHAKE_256f_via_DER(void)
+{
+  return test_public_via_DER("SLH-DSA-SHAKE-256f", key_SLH_DSA_SHAKE_256f, 1);
+}
+
+private int test_public_SLH_DSA_SHAKE_256f_via_PEM(void)
+{
+  return test_public_via_PEM("SLH-DSA-SHAKE-256f", key_SLH_DSA_SHAKE_256f, 1);
+}
+
+private int test_dup_SLH_DSA_SHAKE_256f(void) { return test_dup("SLH-DSA-SHAKE-256f", key_SLH_DSA_SHAKE_256f); }
+private int test_fromdata_SLH_DSA_SHAKE_256f(void) { return test_fromdata("SLH-DSA-SHAKE-256f", key_SLH_DSA_SHAKE_256f); }
+private EVP_PKEY *key_RSA = nullptr;
+private int test_unprotected_RSA_via_DER(void) { return test_unprotected_via_DER("RSA", key_RSA, 1); }
+private int test_unprotected_RSA_via_PEM(void) { return test_unprotected_via_PEM("RSA", key_RSA, 1); }
+private int test_protected_RSA_via_DER(void) { return test_protected_via_DER("RSA", key_RSA, 1); }
+private int test_protected_RSA_via_PEM(void) { return test_protected_via_PEM("RSA", key_RSA, 1); }
+private int test_public_RSA_via_DER(void) { return test_public_via_DER("RSA", key_RSA, 1); }
+private int test_public_RSA_via_PEM(void) { return test_public_via_PEM("RSA", key_RSA, 1); }
+private int test_dup_RSA(void) { return test_dup("RSA", key_RSA); }
+private int test_fromdata_RSA(void) { return test_fromdata("RSA", key_RSA); }
+private int test_unprotected_RSA_via_legacy_PEM(void) { return test_unprotected_via_legacy_PEM("RSA", key_RSA); }
+private int test_protected_RSA_via_legacy_PEM(void) { return test_protected_via_legacy_PEM("RSA", key_RSA); }
+private EVP_PKEY *key_RSA_PSS = nullptr;
+private int test_unprotected_RSA_PSS_via_DER(void) { return test_unprotected_via_DER("RSA-PSS", key_RSA_PSS, 1); }
+private int test_unprotected_RSA_PSS_via_PEM(void) { return test_unprotected_via_PEM("RSA-PSS", key_RSA_PSS, 1); }
+private int test_protected_RSA_PSS_via_DER(void) { return test_protected_via_DER("RSA-PSS", key_RSA_PSS, 1); }
+private int test_protected_RSA_PSS_via_PEM(void) { return test_protected_via_PEM("RSA-PSS", key_RSA_PSS, 1); }
+private int test_public_RSA_PSS_via_DER(void) { return test_public_via_DER("RSA-PSS", key_RSA_PSS, 1); }
+private int test_public_RSA_PSS_via_PEM(void) { return test_public_via_PEM("RSA-PSS", key_RSA_PSS, 1); }
+private int test_dup_RSA_PSS(void) { return test_dup("RSA-PSS", key_RSA_PSS); }
+private int test_fromdata_RSA_PSS(void) { return test_fromdata("RSA-PSS", key_RSA_PSS); }
+/*
+ * RSA-PSS has no support for PEM_write_bio_PrivateKey_traditional(),
+ * so no legacy tests.
+ */
+private int test_unprotected_RSA_via_MSBLOB(void) { return test_unprotected_via_MSBLOB("RSA", key_RSA); }
+private int test_public_RSA_via_MSBLOB(void) { return test_public_via_MSBLOB("RSA", key_RSA); }
+private int test_unprotected_RSA_via_PVK(void) { return test_unprotected_via_PVK("RSA", key_RSA); }
+private int test_protected_RSA_via_PVK(void) { return test_protected_via_PVK("RSA", key_RSA); }
+
+private EVP_PKEY *key_ML_DSA_44 = nullptr;
+private EVP_PKEY *key_ML_DSA_65 = nullptr;
+private EVP_PKEY *key_ML_DSA_87 = nullptr;
+private int test_unprotected_ML_DSA_44_via_DER(void) { return test_unprotected_via_DER("ML-DSA-44", key_ML_DSA_44, 1); }
+private int test_unprotected_ML_DSA_44_via_PEM(void) { return test_unprotected_via_PEM("ML-DSA-44", key_ML_DSA_44, 1); }
+private int test_protected_ML_DSA_44_via_DER(void) { return test_protected_via_DER("ML-DSA-44", key_ML_DSA_44, 1); }
+private int test_protected_ML_DSA_44_via_PEM(void) { return test_protected_via_PEM("ML-DSA-44", key_ML_DSA_44, 1); }
+private int test_public_ML_DSA_44_via_DER(void) { return test_public_via_DER("ML-DSA-44", key_ML_DSA_44, 1); }
+private int test_public_ML_DSA_44_via_PEM(void) { return test_public_via_PEM("ML-DSA-44", key_ML_DSA_44, 1); }
+private int test_dup_ML_DSA_44(void) { return test_dup("ML-DSA-44", key_ML_DSA_44); }
+private int test_fromdata_ML_DSA_44(void) { return test_fromdata("ML-DSA-44", key_ML_DSA_44); }
+private int test_unprotected_ML_DSA_65_via_DER(void) { return test_unprotected_via_DER("ML-DSA-65", key_ML_DSA_65, 1); }
+private int test_unprotected_ML_DSA_65_via_PEM(void) { return test_unprotected_via_PEM("ML-DSA-65", key_ML_DSA_65, 1); }
+private int test_protected_ML_DSA_65_via_DER(void) { return test_protected_via_DER("ML-DSA-65", key_ML_DSA_65, 1); }
+private int test_protected_ML_DSA_65_via_PEM(void) { return test_protected_via_PEM("ML-DSA-65", key_ML_DSA_65, 1); }
+private int test_public_ML_DSA_65_via_DER(void) { return test_public_via_DER("ML-DSA-65", key_ML_DSA_65, 1); }
+private int test_public_ML_DSA_65_via_PEM(void) { return test_public_via_PEM("ML-DSA-65", key_ML_DSA_65, 1); }
+private int test_dup_ML_DSA_65(void) { return test_dup("ML-DSA-65", key_ML_DSA_65); }
+private int test_fromdata_ML_DSA_65(void) { return test_fromdata("ML-DSA-65", key_ML_DSA_65); }
+private int test_unprotected_ML_DSA_87_via_DER(void) { return test_unprotected_via_DER("ML-DSA-87", key_ML_DSA_87, 1); }
+private int test_unprotected_ML_DSA_87_via_PEM(void) { return test_unprotected_via_PEM("ML-DSA-87", key_ML_DSA_87, 1); }
+private int test_protected_ML_DSA_87_via_DER(void) { return test_protected_via_DER("ML-DSA-87", key_ML_DSA_87, 1); }
+private int test_protected_ML_DSA_87_via_PEM(void) { return test_protected_via_PEM("ML-DSA-87", key_ML_DSA_87, 1); }
+private int test_public_ML_DSA_87_via_DER(void) { return test_public_via_DER("ML-DSA-87", key_ML_DSA_87, 1); }
+private int test_public_ML_DSA_87_via_PEM(void) { return test_public_via_PEM("ML-DSA-87", key_ML_DSA_87, 1); }
+private int test_dup_ML_DSA_87(void) { return test_dup("ML-DSA-87", key_ML_DSA_87); }
+private int test_fromdata_ML_DSA_87(void) { return test_fromdata("ML-DSA-87", key_ML_DSA_87); }
+
+/* Explicit parameters that match a named curve */
+private int do_create_ec_explicit_prime_params(OSSL_PARAM_BLD *bld,
+    const unsigned char *gen,
+    size_t gen_len)
+{
+    BIGNUM *a, *b, *prime, *order;
+
+    /* Curve prime256v1 */
+    static const unsigned char prime_data[] = {
+        0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff
+    };
+    static const unsigned char a_data[] = {
+        0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xfc
+    };
+    static const unsigned char b_data[] = {
+        0x5a, 0xc6, 0x35, 0xd8, 0xaa, 0x3a, 0x93, 0xe7,
+        0xb3, 0xeb, 0xbd, 0x55, 0x76, 0x98, 0x86, 0xbc,
+        0x65, 0x1d, 0x06, 0xb0, 0xcc, 0x53, 0xb0, 0xf6,
+        0x3b, 0xce, 0x3c, 0x3e, 0x27, 0xd2, 0x60, 0x4b
+    };
+    static const unsigned char seed[] = {
+        0xc4, 0x9d, 0x36, 0x08, 0x86, 0xe7, 0x04, 0x93,
+        0x6a, 0x66, 0x78, 0xe1, 0x13, 0x9d, 0x26, 0xb7,
+        0x81, 0x9f, 0x7e, 0x90
+    };
+    static const unsigned char order_data[] = {
+        0x00, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00,
+        0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e,
+        0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51
+    };
+    return test_ptr("endecode_test.c", 1567, "a = BN_CTX_get(bnctx)", a = BN_CTX_get(bnctx))
+        && test_ptr("endecode_test.c", 1568, "b = BN_CTX_get(bnctx)", b = BN_CTX_get(bnctx))
+        && test_ptr("endecode_test.c", 1569, "prime = BN_CTX_get(bnctx)", prime = BN_CTX_get(bnctx))
+        && test_ptr("endecode_test.c", 1570, "order = BN_CTX_get(bnctx)", order = BN_CTX_get(bnctx))
+        && test_ptr("endecode_test.c", 1571, "BN_bin2bn(prime_data, sizeof(prime_data), prime)", BN_bin2bn(prime_data, sizeof(prime_data), prime))
+        && test_ptr("endecode_test.c", 1572, "BN_bin2bn(a_data, sizeof(a_data), a)", BN_bin2bn(a_data, sizeof(a_data), a))
+        && test_ptr("endecode_test.c", 1573, "BN_bin2bn(b_data, sizeof(b_data), b)", BN_bin2bn(b_data, sizeof(b_data), b))
+        && test_ptr("endecode_test.c", 1574, "BN_bin2bn(order_data, sizeof(order_data), order)", BN_bin2bn(order_data, sizeof(order_data), order))
+        && test_true("endecode_test.c", 1575, "OSSL_PARAM_BLD_push_utf8_string(bld, OSSL_PKEY_PARAM_EC_FIELD_TYPE, SN_X9_62_prime_field, 0)", (OSSL_PARAM_BLD_push_utf8_string(bld, "field-type", "prime-field", 0)) != 0)
+
+        && test_true("endecode_test.c", 1578, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_P, prime)", (OSSL_PARAM_BLD_push_BN(bld, "p", prime)) != 0)
+        && test_true("endecode_test.c", 1579, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_A, a)", (OSSL_PARAM_BLD_push_BN(bld, "a", a)) != 0)
+        && test_true("endecode_test.c", 1580, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_B, b)", (OSSL_PARAM_BLD_push_BN(bld, "b", b)) != 0)
+        && test_true("endecode_test.c", 1581, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_ORDER, order)", (OSSL_PARAM_BLD_push_BN(bld, "order", order)) != 0)
+
+        && test_true("endecode_test.c", 1583, "OSSL_PARAM_BLD_push_octet_string(bld, OSSL_PKEY_PARAM_EC_GENERATOR, gen, gen_len)", (OSSL_PARAM_BLD_push_octet_string(bld, "generator", gen, gen_len)) != 0)
+
+        && test_true("endecode_test.c", 1585, "OSSL_PARAM_BLD_push_octet_string(bld, OSSL_PKEY_PARAM_EC_SEED, seed, sizeof(seed))", (OSSL_PARAM_BLD_push_octet_string(bld, "seed", seed, sizeof(seed))) != 0)
+
+        && test_true("endecode_test.c", 1587, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_COFACTOR, BN_value_one())", (OSSL_PARAM_BLD_push_BN(bld, "cofactor", BN_value_one())) != 0)
+;
+}
+
+private int create_ec_explicit_prime_params_namedcurve(OSSL_PARAM_BLD *bld)
+{
+    static const unsigned char prime256v1_gen[] = {
+        0x04,
+        0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47,
+        0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4, 0x40, 0xf2,
+        0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0,
+        0xf4, 0xa1, 0x39, 0x45, 0xd8, 0x98, 0xc2, 0x96,
+        0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b,
+        0x8e, 0xe7, 0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16,
+        0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
+        0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5
+    };
+    return do_create_ec_explicit_prime_params(bld, prime256v1_gen,
+        sizeof(prime256v1_gen));
+}
+
+private int create_ec_explicit_prime_params(OSSL_PARAM_BLD *bld)
+{
+    /* 2G */
+    static const unsigned char prime256v1_gen2[] = {
+        0x04,
+        0xe4, 0x97, 0x08, 0xbe, 0x7d, 0xfa, 0xa2, 0x9a,
+        0xa3, 0x12, 0x6f, 0xe4, 0xe7, 0xd0, 0x25, 0xe3,
+        0x4a, 0xc1, 0x03, 0x15, 0x8c, 0xd9, 0x33, 0xc6,
+        0x97, 0x42, 0xf5, 0xdc, 0x97, 0xb9, 0xd7, 0x31,
+        0xe9, 0x7d, 0x74, 0x3d, 0x67, 0x6a, 0x3b, 0x21,
+        0x08, 0x9c, 0x31, 0x73, 0xf8, 0xc1, 0x27, 0xc9,
+        0xd2, 0xa0, 0xa0, 0x83, 0x66, 0xe0, 0xc9, 0xda,
+        0xa8, 0xc6, 0x56, 0x2b, 0x94, 0xb1, 0xae, 0x55
+    };
+    return do_create_ec_explicit_prime_params(bld, prime256v1_gen2,
+        sizeof(prime256v1_gen2));
+}
+
+private int do_create_ec_explicit_trinomial_params(OSSL_PARAM_BLD *bld,
+    const unsigned char *gen,
+    size_t gen_len)
+{
+    BIGNUM *a, *b, *poly, *order, *cofactor;
+    /* sect233k1 characteristic-two-field tpBasis */
+    static const unsigned char poly_data[] = {
+        0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+    };
+    static const unsigned char a_data[] = {
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+    };
+    static const unsigned char b_data[] = {
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01
+    };
+    static const unsigned char order_data[] = {
+        0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x06, 0x9D, 0x5B, 0xB9, 0x15, 0xBC, 0xD4, 0x6E, 0xFB,
+        0x1A, 0xD5, 0xF1, 0x73, 0xAB, 0xDF
+    };
+    static const unsigned char cofactor_data[] = {
+        0x4
+    };
+    return test_ptr("endecode_test.c", 1656, "a = BN_CTX_get(bnctx)", a = BN_CTX_get(bnctx))
+        && test_ptr("endecode_test.c", 1657, "b = BN_CTX_get(bnctx)", b = BN_CTX_get(bnctx))
+        && test_ptr("endecode_test.c", 1658, "poly = BN_CTX_get(bnctx)", poly = BN_CTX_get(bnctx))
+        && test_ptr("endecode_test.c", 1659, "order = BN_CTX_get(bnctx)", order = BN_CTX_get(bnctx))
+        && test_ptr("endecode_test.c", 1660, "cofactor = BN_CTX_get(bnctx)", cofactor = BN_CTX_get(bnctx))
+        && test_ptr("endecode_test.c", 1661, "BN_bin2bn(poly_data, sizeof(poly_data), poly)", BN_bin2bn(poly_data, sizeof(poly_data), poly))
+        && test_ptr("endecode_test.c", 1662, "BN_bin2bn(a_data, sizeof(a_data), a)", BN_bin2bn(a_data, sizeof(a_data), a))
+        && test_ptr("endecode_test.c", 1663, "BN_bin2bn(b_data, sizeof(b_data), b)", BN_bin2bn(b_data, sizeof(b_data), b))
+        && test_ptr("endecode_test.c", 1664, "BN_bin2bn(order_data, sizeof(order_data), order)", BN_bin2bn(order_data, sizeof(order_data), order))
+        && test_ptr("endecode_test.c", 1665, "BN_bin2bn(cofactor_data, sizeof(cofactor_data), cofactor)", BN_bin2bn(cofactor_data, sizeof(cofactor_data), cofactor))
+        && test_true("endecode_test.c", 1666, "OSSL_PARAM_BLD_push_utf8_string(bld, OSSL_PKEY_PARAM_EC_FIELD_TYPE, SN_X9_62_characteristic_two_field, 0)", (OSSL_PARAM_BLD_push_utf8_string(bld, "field-type", "characteristic-two-field", 0)) != 0)
+
+        && test_true("endecode_test.c", 1669, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_P, poly)", (OSSL_PARAM_BLD_push_BN(bld, "p", poly)) != 0)
+        && test_true("endecode_test.c", 1670, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_A, a)", (OSSL_PARAM_BLD_push_BN(bld, "a", a)) != 0)
+        && test_true("endecode_test.c", 1671, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_B, b)", (OSSL_PARAM_BLD_push_BN(bld, "b", b)) != 0)
+        && test_true("endecode_test.c", 1672, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_ORDER, order)", (OSSL_PARAM_BLD_push_BN(bld, "order", order)) != 0)
+
+        && test_true("endecode_test.c", 1674, "OSSL_PARAM_BLD_push_octet_string(bld, OSSL_PKEY_PARAM_EC_GENERATOR, gen, gen_len)", (OSSL_PARAM_BLD_push_octet_string(bld, "generator", gen, gen_len)) != 0)
+
+        && test_true("endecode_test.c", 1676, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_COFACTOR, cofactor)", (OSSL_PARAM_BLD_push_BN(bld, "cofactor", cofactor)) != 0)
+;
+}
+
+private int create_ec_explicit_trinomial_params_namedcurve(OSSL_PARAM_BLD *bld)
+{
+    static const unsigned char gen[] = {
+        0x04,
+        0x01, 0x72, 0x32, 0xBA, 0x85, 0x3A, 0x7E, 0x73, 0x1A, 0xF1, 0x29, 0xF2,
+        0x2F, 0xF4, 0x14, 0x95, 0x63, 0xA4, 0x19, 0xC2, 0x6B, 0xF5, 0x0A, 0x4C,
+        0x9D, 0x6E, 0xEF, 0xAD, 0x61, 0x26,
+        0x01, 0xDB, 0x53, 0x7D, 0xEC, 0xE8, 0x19, 0xB7, 0xF7, 0x0F, 0x55, 0x5A,
+        0x67, 0xC4, 0x27, 0xA8, 0xCD, 0x9B, 0xF1, 0x8A, 0xEB, 0x9B, 0x56, 0xE0,
+        0xC1, 0x10, 0x56, 0xFA, 0xE6, 0xA3
+    };
+    return do_create_ec_explicit_trinomial_params(bld, gen, sizeof(gen));
+}
+
+private int create_ec_explicit_trinomial_params(OSSL_PARAM_BLD *bld)
+{
+    static const unsigned char gen2[] = {
+        0x04,
+        0x00, 0xd7, 0xba, 0xd0, 0x26, 0x6c, 0x31, 0x6a, 0x78, 0x76, 0x01, 0xd1,
+        0x32, 0x4b, 0x8f, 0x30, 0x29, 0x2d, 0x78, 0x30, 0xca, 0x43, 0xaa, 0xf0,
+        0xa2, 0x5a, 0xd4, 0x0f, 0xb3, 0xf4,
+        0x00, 0x85, 0x4b, 0x1b, 0x8d, 0x50, 0x10, 0xa5, 0x1c, 0x80, 0xf7, 0x86,
+        0x40, 0x62, 0x4c, 0x87, 0xd1, 0x26, 0x7a, 0x9c, 0x5c, 0xe9, 0x82, 0x29,
+        0xd1, 0x67, 0x70, 0x41, 0xea, 0xcb
+    };
+    return do_create_ec_explicit_trinomial_params(bld, gen2, sizeof(gen2));
+}
+
+/*
+ * Test that multiple calls to OSSL_ENCODER_to_data() do not cause side effects
+ */
+private int ec_encode_to_data_multi(void)
+{
+    int ret;
+    OSSL_ENCODER_CTX *ectx = nullptr;
+    EVP_PKEY *key = nullptr;
+    uint8_t *enc = nullptr;
+    size_t enc_len = 0;
+
+    ret = test_ptr("endecode_test.c", 1721, "key = EVP_PKEY_Q_keygen(testctx, \"\", \"EC\", \"P-256\")", key = EVP_PKEY_Q_keygen(testctx, "", "EC", "P-256"))
+        && test_ptr("endecode_test.c", 1722, "ectx = OSSL_ENCODER_CTX_new_for_pkey(key, EVP_PKEY_KEYPAIR, \"DER\", NULL, NULL)", ectx = OSSL_ENCODER_CTX_new_for_pkey(key, ((((0x04          | 0x80)) | 0x02) | 0x01), "DER", nullptr, nullptr))
+
+        && test_int_eq("endecode_test.c", 1724, "OSSL_ENCODER_to_data(ectx, NULL, &enc_len)", "1", OSSL_ENCODER_to_data(ectx, nullptr, &enc_len), 1)
+        && test_int_eq("endecode_test.c", 1725, "OSSL_ENCODER_to_data(ectx, &enc, &enc_len)", "1", OSSL_ENCODER_to_data(ectx, &enc, &enc_len), 1);
+    CRYPTO_free(enc, "endecode_test.c", 1726);
+    EVP_PKEY_free(key);
+    OSSL_ENCODER_CTX_free(ectx);
+    return ret;
+}
+
+private typedef enum OPTION_choice {
+    OPT_ERR = -1,
+    OPT_EOF = 0,
+    OPT_CONTEXT,
+    OPT_RSA_FILE,
+    OPT_RSA_PSS_FILE,
+    OPT_CONFIG_FILE,
+    OPT_PROVIDER_NAME,
+    OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED
+} OPTION_CHOICEOfendecode_test;
+
+const OPTIONS *endecode_test_test_get_options(void)
+{
+    static const OPTIONS options[] = {
+        { OPT_HELP_STR, 1, '-', "Usage: %s [options]\n" },          { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" },
+        { "context", OPT_CONTEXT, '-',
+            "Explicitly use a non-default library context" },
+        { "rsa", OPT_RSA_FILE, '<',
+            "PEM format RSA key file to encode/decode" },
+        { "pss", OPT_RSA_PSS_FILE, '<',
+            "PEM format RSA-PSS key file to encode/decode" },
+        { "config", OPT_CONFIG_FILE, '<',
+            "The configuration file to use for the library context" },
+        { "provider", OPT_PROVIDER_NAME, 's',
+            "The provider to load (The default value is 'default')" },
+        { nullptr }
+    };
+    return options;
+}
+
+int endecode_test_setup_tests(void)
+{
+    const char *rsa_file = nullptr;
+    const char *rsa_pss_file = nullptr;
+    const char *prov_name = "default";
+    char *config_file = nullptr;
+    int ok = 1;
+
+    static size_t qbits = 160; /* PVK only tolerates 160 Q bits */
+    static size_t pbits = 1024; /* With 160 Q bits, we MUST use 1024 P bits */
+    OSSL_PARAM DSA_params[] = {
+        { (("pbits")), (2), ((&pbits)), (sizeof(size_t)), ((size_t)-1) },
+        { (("qbits")), (2), ((&qbits)), (sizeof(size_t)), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+
+    static char groupname[] = "prime256v1";
+    OSSL_PARAM EC_params[] = {
+        { (("group")), (4), ((groupname)), (sizeof(groupname) - 1), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+
+    OPTION_CHOICEOfendecode_test o;
+
+    while ((o = (OPTION_CHOICEOfendecode_test)opt_next()) != OPT_EOF) {
+        switch (o) {
+        case OPT_CONTEXT:
+            default_libctx = 0;
+        case OPT_PROVIDER_NAME:
+            prov_name = opt_arg();
+        case OPT_CONFIG_FILE:
+            config_file = opt_arg();
+        case OPT_RSA_FILE:
+            rsa_file = opt_arg();
+        case OPT_RSA_PSS_FILE:
+            rsa_pss_file = opt_arg();
+        case OPT_TEST_HELP:                case OPT_TEST_LIST:           case OPT_TEST_SINGLE:         case OPT_TEST_ITERATION:      case OPT_TEST_INDENT:         case OPT_TEST_SEED:
+        default:
+            return 0;
+        }
+    }
+
+    if (strcmp(prov_name, "fips") == 0)
+        is_fips = 1;
+
+    if (default_libctx) {
+        if (!test_get_libctx(nullptr, nullptr, config_file, &deflprov, prov_name))
+            return 0;
+    } else {
+        if (!test_get_libctx(&testctx, &nullprov, config_file, &deflprov, prov_name))
+            return 0;
+    }
+
+    /* FIPS(3.0.0): provider imports explicit params but they won't work #17998 */
+    is_fips_3_0_0 = is_fips && fips_provider_version_eq(testctx, 3, 0, 0);
+    /* FIPS(3.5.0) is the first to support ML-DSA, ML-KEM and SLH-DSA */
+    is_fips_lt_3_5 = is_fips && fips_provider_version_lt(testctx, 3, 5, 0);
+
+    /*
+     * This test is always statically linked against libcrypto. We must not
+     * attempt to load legacy.so that might be dynamically linked against
+     * libcrypto. Instead we use a built-in version of the legacy provider.
+     */
+    if (!OSSL_PROVIDER_add_builtin(testctx, "legacy", ossl_legacy_provider_init))
+        return 0;
+
+    /* Separate provider/ctx for generating the test data */
+    if (!test_ptr("endecode_test.c", 1842, "keyctx = OSSL_LIB_CTX_new()", keyctx = OSSL_LIB_CTX_new()))
+        return 0;
+    if (!test_ptr("endecode_test.c", 1844, "keyprov = OSSL_PROVIDER_load(keyctx, \"default\")", keyprov = OSSL_PROVIDER_load(keyctx, "default")))
+        return 0;
+
+    if (!test_ptr("endecode_test.c", 1848, "bnctx = BN_CTX_new_ex(testctx)", bnctx = BN_CTX_new_ex(testctx)))
+        return 0;
+    if (!test_ptr("endecode_test.c", 1851, "bld_prime_nc = OSSL_PARAM_BLD_new()", bld_prime_nc = OSSL_PARAM_BLD_new())
+        || !test_ptr("endecode_test.c", 1852, "bld_prime = OSSL_PARAM_BLD_new()", bld_prime = OSSL_PARAM_BLD_new())
+        || !create_ec_explicit_prime_params_namedcurve(bld_prime_nc)
+        || !create_ec_explicit_prime_params(bld_prime)
+        || !test_ptr("endecode_test.c", 1855, "ec_explicit_prime_params_nc = OSSL_PARAM_BLD_to_param(bld_prime_nc)", ec_explicit_prime_params_nc = OSSL_PARAM_BLD_to_param(bld_prime_nc))
+        || !test_ptr("endecode_test.c", 1856, "ec_explicit_prime_params_explicit = OSSL_PARAM_BLD_to_param(bld_prime)", ec_explicit_prime_params_explicit = OSSL_PARAM_BLD_to_param(bld_prime))
+        || !test_ptr("endecode_test.c", 1858, "bld_tri_nc = OSSL_PARAM_BLD_new()", bld_tri_nc = OSSL_PARAM_BLD_new())
+        || !test_ptr("endecode_test.c", 1859, "bld_tri = OSSL_PARAM_BLD_new()", bld_tri = OSSL_PARAM_BLD_new())
+        || !create_ec_explicit_trinomial_params_namedcurve(bld_tri_nc)
+        || !create_ec_explicit_trinomial_params(bld_tri)
+        || !test_ptr("endecode_test.c", 1862, "ec_explicit_tri_params_nc = OSSL_PARAM_BLD_to_param(bld_tri_nc)", ec_explicit_tri_params_nc = OSSL_PARAM_BLD_to_param(bld_tri_nc))
+        || !test_ptr("endecode_test.c", 1863, "ec_explicit_tri_params_explicit = OSSL_PARAM_BLD_to_param(bld_tri)", ec_explicit_tri_params_explicit = OSSL_PARAM_BLD_to_param(bld_tri))
+    )
+        return 0;
+
+    test_info("endecode_test.c", 1870, "Generating keys...");
+
+    test_info("endecode_test.c", 1873, "Generating DH keys...");
+    { ok &= test_ptr("endecode_test.c", 1874, "template_DH = make_template(\"DH\", ((void*)0))", template_DH = make_template("DH", nullptr)); ok &= test_ptr("endecode_test.c", 1874, "key_DH = make_key(\"DH\", template_DH, NULL)", key_DH = make_key("DH", template_DH, nullptr)); }
+    { ok &= test_ptr("endecode_test.c", 1875, "template_DHX = make_template(\"X9.42 DH\", ((void*)0))", template_DHX = make_template("X9.42 DH", nullptr)); ok &= test_ptr("endecode_test.c", 1875, "key_DHX = make_key(\"X9.42 DH\", template_DHX, NULL)", key_DHX = make_key("X9.42 DH", template_DHX, nullptr)); }
+    test_info("endecode_test.c", 1878, "Generating DSA keys...");
+    { ok &= test_ptr("endecode_test.c", 1879, "template_DSA = make_template(\"DSA\", DSA_params)", template_DSA = make_template("DSA", DSA_params)); ok &= test_ptr("endecode_test.c", 1879, "key_DSA = make_key(\"DSA\", template_DSA, NULL)", key_DSA = make_key("DSA", template_DSA, nullptr)); }
+    test_info("endecode_test.c", 1882, "Generating EC keys...");
+    { ok &= test_ptr("endecode_test.c", 1883, "template_EC = make_template(\"EC\", EC_params)", template_EC = make_template("EC", EC_params)); ok &= test_ptr("endecode_test.c", 1883, "key_EC = make_key(\"EC\", template_EC, NULL)", key_EC = make_key("EC", template_EC, nullptr)); }
+    { ok &= test_ptr("endecode_test.c", 1885, "template_ECExplicitPrimeNamedCurve = make_template(\"EC\", ec_explicit_prime_params_nc)", template_ECExplicitPrimeNamedCurve = make_template("EC", ec_explicit_prime_params_nc)); ok &= test_ptr("endecode_test.c", 1885, "key_ECExplicitPrimeNamedCurve = make_key(\"EC\", template_ECExplicitPrimeNamedCurve, NULL)", key_ECExplicitPrimeNamedCurve = make_key("EC", template_ECExplicitPrimeNamedCurve, nullptr)); }
+    { ok &= test_ptr("endecode_test.c", 1886, "template_ECExplicitPrime2G = make_template(\"EC\", ec_explicit_prime_params_explicit)", template_ECExplicitPrime2G = make_template("EC", ec_explicit_prime_params_explicit)); ok &= test_ptr("endecode_test.c", 1886, "key_ECExplicitPrime2G = make_key(\"EC\", template_ECExplicitPrime2G, NULL)", key_ECExplicitPrime2G = make_key("EC", template_ECExplicitPrime2G, nullptr)); }
+    { ok &= test_ptr("endecode_test.c", 1888, "template_ECExplicitTriNamedCurve = make_template(\"EC\", ec_explicit_tri_params_nc)", template_ECExplicitTriNamedCurve = make_template("EC", ec_explicit_tri_params_nc)); ok &= test_ptr("endecode_test.c", 1888, "key_ECExplicitTriNamedCurve = make_key(\"EC\", template_ECExplicitTriNamedCurve, NULL)", key_ECExplicitTriNamedCurve = make_key("EC", template_ECExplicitTriNamedCurve, nullptr)); }
+    { ok &= test_ptr("endecode_test.c", 1889, "template_ECExplicitTri2G = make_template(\"EC\", ec_explicit_tri_params_explicit)", template_ECExplicitTri2G = make_template("EC", ec_explicit_tri_params_explicit)); ok &= test_ptr("endecode_test.c", 1889, "key_ECExplicitTri2G = make_key(\"EC\", template_ECExplicitTri2G, NULL)", key_ECExplicitTri2G = make_key("EC", template_ECExplicitTri2G, nullptr)); }
+    ok &= test_ptr("endecode_test.c", 1893, "key_SM2 = make_key(\"SM2\", NULL, ((void*)0))", key_SM2 = make_key("SM2", nullptr, nullptr));
+    ok &= test_ptr("endecode_test.c", 1897, "key_ED25519 = make_key(\"ED25519\", NULL, ((void*)0))", key_ED25519 = make_key("ED25519", nullptr, nullptr));
+    ok &= test_ptr("endecode_test.c", 1898, "key_ED448 = make_key(\"ED448\", NULL, ((void*)0))", key_ED448 = make_key("ED448", nullptr, nullptr));
+    ok &= test_ptr("endecode_test.c", 1899, "key_X25519 = make_key(\"X25519\", NULL, ((void*)0))", key_X25519 = make_key("X25519", nullptr, nullptr));
+    ok &= test_ptr("endecode_test.c", 1900, "key_X448 = make_key(\"X448\", NULL, ((void*)0))", key_X448 = make_key("X448", nullptr, nullptr));
+    if (!is_fips_lt_3_5) {
+        ok &= test_ptr("endecode_test.c", 1904, "key_ML_DSA_44 = make_key(\"ML-DSA-44\", NULL, ((void*)0))", key_ML_DSA_44 = make_key("ML-DSA-44", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1905, "key_ML_DSA_65 = make_key(\"ML-DSA-65\", NULL, ((void*)0))", key_ML_DSA_65 = make_key("ML-DSA-65", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1906, "key_ML_DSA_87 = make_key(\"ML-DSA-87\", NULL, ((void*)0))", key_ML_DSA_87 = make_key("ML-DSA-87", nullptr, nullptr));
+    }
+    if (!is_fips_lt_3_5) {
+        ok &= test_ptr("endecode_test.c", 1911, "key_ML_KEM_512 = make_key(\"ML-KEM-512\", NULL, ((void*)0))", key_ML_KEM_512 = make_key("ML-KEM-512", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1912, "key_ML_KEM_768 = make_key(\"ML-KEM-768\", NULL, ((void*)0))", key_ML_KEM_768 = make_key("ML-KEM-768", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1913, "key_ML_KEM_1024 = make_key(\"ML-KEM-1024\", NULL, ((void*)0))", key_ML_KEM_1024 = make_key("ML-KEM-1024", nullptr, nullptr));
+    }
+    if (!is_fips_lt_3_5) {
+        ok &= test_ptr("endecode_test.c", 1918, "key_SLH_DSA_SHA2_128s = make_key(\"SLH-DSA-SHA2-128s\", NULL, ((void*)0))", key_SLH_DSA_SHA2_128s = make_key("SLH-DSA-SHA2-128s", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1919, "key_SLH_DSA_SHA2_128f = make_key(\"SLH-DSA-SHA2-128f\", NULL, ((void*)0))", key_SLH_DSA_SHA2_128f = make_key("SLH-DSA-SHA2-128f", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1920, "key_SLH_DSA_SHA2_192s = make_key(\"SLH-DSA-SHA2-192s\", NULL, ((void*)0))", key_SLH_DSA_SHA2_192s = make_key("SLH-DSA-SHA2-192s", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1921, "key_SLH_DSA_SHA2_192f = make_key(\"SLH-DSA-SHA2-192f\", NULL, ((void*)0))", key_SLH_DSA_SHA2_192f = make_key("SLH-DSA-SHA2-192f", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1922, "key_SLH_DSA_SHA2_256s = make_key(\"SLH-DSA-SHA2-256s\", NULL, ((void*)0))", key_SLH_DSA_SHA2_256s = make_key("SLH-DSA-SHA2-256s", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1923, "key_SLH_DSA_SHA2_256f = make_key(\"SLH-DSA-SHA2-256f\", NULL, ((void*)0))", key_SLH_DSA_SHA2_256f = make_key("SLH-DSA-SHA2-256f", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1924, "key_SLH_DSA_SHAKE_128s = make_key(\"SLH-DSA-SHAKE-128s\", NULL, ((void*)0))", key_SLH_DSA_SHAKE_128s = make_key("SLH-DSA-SHAKE-128s", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1925, "key_SLH_DSA_SHAKE_128f = make_key(\"SLH-DSA-SHAKE-128f\", NULL, ((void*)0))", key_SLH_DSA_SHAKE_128f = make_key("SLH-DSA-SHAKE-128f", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1926, "key_SLH_DSA_SHAKE_192s = make_key(\"SLH-DSA-SHAKE-192s\", NULL, ((void*)0))", key_SLH_DSA_SHAKE_192s = make_key("SLH-DSA-SHAKE-192s", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1927, "key_SLH_DSA_SHAKE_192f = make_key(\"SLH-DSA-SHAKE-192f\", NULL, ((void*)0))", key_SLH_DSA_SHAKE_192f = make_key("SLH-DSA-SHAKE-192f", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1928, "key_SLH_DSA_SHAKE_256s = make_key(\"SLH-DSA-SHAKE-256s\", NULL, ((void*)0))", key_SLH_DSA_SHAKE_256s = make_key("SLH-DSA-SHAKE-256s", nullptr, nullptr));
+        ok &= test_ptr("endecode_test.c", 1929, "key_SLH_DSA_SHAKE_256f = make_key(\"SLH-DSA-SHAKE-256f\", NULL, ((void*)0))", key_SLH_DSA_SHAKE_256f = make_key("SLH-DSA-SHAKE-256f", nullptr, nullptr));
+    }
+
+    test_info("endecode_test.c", 1933, "Loading RSA key...");
+    ok &= test_ptr("endecode_test.c", 1934, "key_RSA = load_pkey_pem(rsa_file, keyctx)", key_RSA = load_pkey_pem(rsa_file, keyctx));
+    test_info("endecode_test.c", 1935, "Loading RSA_PSS key...");
+    ok &= test_ptr("endecode_test.c", 1936, "key_RSA_PSS = load_pkey_pem(rsa_pss_file, keyctx)", key_RSA_PSS = load_pkey_pem(rsa_pss_file, keyctx));
+    test_info("endecode_test.c", 1937, "Generating keys done");
+
+    /*
+     * Register every test whose key was successfully generated.  The
+     * per-algorithm key_##KEYTYPE != NULL guard inside each
+     * ADD_TEST_SUITE* macro keeps us from referencing missing keys.
+     */
+    {
+        if (key_DH != nullptr) { add_test("test_unprotected_DH_via_DER", test_unprotected_DH_via_DER); add_test("test_unprotected_DH_via_PEM", test_unprotected_DH_via_PEM); add_test("test_protected_DH_via_DER", test_protected_DH_via_DER); add_test("test_protected_DH_via_PEM", test_protected_DH_via_PEM); add_test("test_public_DH_via_DER", test_public_DH_via_DER); add_test("test_public_DH_via_PEM", test_public_DH_via_PEM); add_test("test_dup_DH", test_dup_DH); add_test("test_fromdata_DH", test_fromdata_DH); }
+        if (key_DH != nullptr) { add_test("test_params_DH_via_DER", test_params_DH_via_DER); add_test("test_params_DH_via_PEM", test_params_DH_via_PEM); }
+        if (key_DHX != nullptr) { add_test("test_unprotected_DHX_via_DER", test_unprotected_DHX_via_DER); add_test("test_unprotected_DHX_via_PEM", test_unprotected_DHX_via_PEM); add_test("test_protected_DHX_via_DER", test_protected_DHX_via_DER); add_test("test_protected_DHX_via_PEM", test_protected_DHX_via_PEM); add_test("test_public_DHX_via_DER", test_public_DHX_via_DER); add_test("test_public_DHX_via_PEM", test_public_DHX_via_PEM); add_test("test_dup_DHX", test_dup_DHX); add_test("test_fromdata_DHX", test_fromdata_DHX); }
+        if (key_DHX != nullptr) { add_test("test_params_DHX_via_DER", test_params_DHX_via_DER); add_test("test_params_DHX_via_PEM", test_params_DHX_via_PEM); }
+        /*
+         * DH has no support for PEM_write_bio_PrivateKey_traditional(),
+         * so no legacy tests.
+         */
+        if (key_DSA != nullptr) { add_test("test_unprotected_DSA_via_DER", test_unprotected_DSA_via_DER); add_test("test_unprotected_DSA_via_PEM", test_unprotected_DSA_via_PEM); add_test("test_protected_DSA_via_DER", test_protected_DSA_via_DER); add_test("test_protected_DSA_via_PEM", test_protected_DSA_via_PEM); add_test("test_public_DSA_via_DER", test_public_DSA_via_DER); add_test("test_public_DSA_via_PEM", test_public_DSA_via_PEM); add_test("test_dup_DSA", test_dup_DSA); add_test("test_fromdata_DSA", test_fromdata_DSA); }
+        if (key_DSA != nullptr) { add_test("test_params_DSA_via_DER", test_params_DSA_via_DER); add_test("test_params_DSA_via_PEM", test_params_DSA_via_PEM); }
+        if (key_DSA != nullptr) { add_test("test_unprotected_DSA_via_legacy_PEM", test_unprotected_DSA_via_legacy_PEM); add_test("test_protected_DSA_via_legacy_PEM", test_protected_DSA_via_legacy_PEM); }
+        if (key_DSA != nullptr) { add_test("test_unprotected_DSA_via_MSBLOB", test_unprotected_DSA_via_MSBLOB); add_test("test_public_DSA_via_MSBLOB", test_public_DSA_via_MSBLOB); }
+        if (key_DSA != nullptr) add_test("test_unprotected_DSA_via_PVK", test_unprotected_DSA_via_PVK);
+        if (key_DSA != nullptr) add_test("test_protected_DSA_via_PVK", test_protected_DSA_via_PVK);
+        add_test("ec_encode_to_data_multi", ec_encode_to_data_multi);
+        if (key_EC != nullptr) { add_test("test_unprotected_EC_via_DER", test_unprotected_EC_via_DER); add_test("test_unprotected_EC_via_PEM", test_unprotected_EC_via_PEM); add_test("test_protected_EC_via_DER", test_protected_EC_via_DER); add_test("test_protected_EC_via_PEM", test_protected_EC_via_PEM); add_test("test_public_EC_via_DER", test_public_EC_via_DER); add_test("test_public_EC_via_PEM", test_public_EC_via_PEM); add_test("test_dup_EC", test_dup_EC); add_test("test_fromdata_EC", test_fromdata_EC); }
+        if (key_EC != nullptr) { add_test("test_params_EC_via_DER", test_params_EC_via_DER); add_test("test_params_EC_via_PEM", test_params_EC_via_PEM); }
+        if (key_EC != nullptr) { add_test("test_unprotected_EC_via_legacy_PEM", test_unprotected_EC_via_legacy_PEM); add_test("test_protected_EC_via_legacy_PEM", test_protected_EC_via_legacy_PEM); }
+        if (key_ECExplicitPrimeNamedCurve != nullptr) { add_test("test_unprotected_ECExplicitPrimeNamedCurve_via_DER", test_unprotected_ECExplicitPrimeNamedCurve_via_DER); add_test("test_unprotected_ECExplicitPrimeNamedCurve_via_PEM", test_unprotected_ECExplicitPrimeNamedCurve_via_PEM); add_test("test_protected_ECExplicitPrimeNamedCurve_via_DER", test_protected_ECExplicitPrimeNamedCurve_via_DER); add_test("test_protected_ECExplicitPrimeNamedCurve_via_PEM", test_protected_ECExplicitPrimeNamedCurve_via_PEM); add_test("test_public_ECExplicitPrimeNamedCurve_via_DER", test_public_ECExplicitPrimeNamedCurve_via_DER); add_test("test_public_ECExplicitPrimeNamedCurve_via_PEM", test_public_ECExplicitPrimeNamedCurve_via_PEM); add_test("test_dup_ECExplicitPrimeNamedCurve", test_dup_ECExplicitPrimeNamedCurve); add_test("test_fromdata_ECExplicitPrimeNamedCurve", test_fromdata_ECExplicitPrimeNamedCurve); }
+        if (key_ECExplicitPrimeNamedCurve != nullptr) { add_test("test_unprotected_ECExplicitPrimeNamedCurve_via_legacy_PEM", test_unprotected_ECExplicitPrimeNamedCurve_via_legacy_PEM); add_test("test_protected_ECExplicitPrimeNamedCurve_via_legacy_PEM", test_protected_ECExplicitPrimeNamedCurve_via_legacy_PEM); }
+        if (key_ECExplicitPrime2G != nullptr) { add_test("test_unprotected_ECExplicitPrime2G_via_DER", test_unprotected_ECExplicitPrime2G_via_DER); add_test("test_unprotected_ECExplicitPrime2G_via_PEM", test_unprotected_ECExplicitPrime2G_via_PEM); add_test("test_protected_ECExplicitPrime2G_via_DER", test_protected_ECExplicitPrime2G_via_DER); add_test("test_protected_ECExplicitPrime2G_via_PEM", test_protected_ECExplicitPrime2G_via_PEM); add_test("test_public_ECExplicitPrime2G_via_DER", test_public_ECExplicitPrime2G_via_DER); add_test("test_public_ECExplicitPrime2G_via_PEM", test_public_ECExplicitPrime2G_via_PEM); add_test("test_dup_ECExplicitPrime2G", test_dup_ECExplicitPrime2G); add_test("test_fromdata_ECExplicitPrime2G", test_fromdata_ECExplicitPrime2G); }
+        if (key_ECExplicitPrime2G != nullptr) { add_test("test_unprotected_ECExplicitPrime2G_via_legacy_PEM", test_unprotected_ECExplicitPrime2G_via_legacy_PEM); add_test("test_protected_ECExplicitPrime2G_via_legacy_PEM", test_protected_ECExplicitPrime2G_via_legacy_PEM); }
+        if (key_ECExplicitTriNamedCurve != nullptr) { add_test("test_unprotected_ECExplicitTriNamedCurve_via_DER", test_unprotected_ECExplicitTriNamedCurve_via_DER); add_test("test_unprotected_ECExplicitTriNamedCurve_via_PEM", test_unprotected_ECExplicitTriNamedCurve_via_PEM); add_test("test_protected_ECExplicitTriNamedCurve_via_DER", test_protected_ECExplicitTriNamedCurve_via_DER); add_test("test_protected_ECExplicitTriNamedCurve_via_PEM", test_protected_ECExplicitTriNamedCurve_via_PEM); add_test("test_public_ECExplicitTriNamedCurve_via_DER", test_public_ECExplicitTriNamedCurve_via_DER); add_test("test_public_ECExplicitTriNamedCurve_via_PEM", test_public_ECExplicitTriNamedCurve_via_PEM); add_test("test_dup_ECExplicitTriNamedCurve", test_dup_ECExplicitTriNamedCurve); add_test("test_fromdata_ECExplicitTriNamedCurve", test_fromdata_ECExplicitTriNamedCurve); }
+        if (key_ECExplicitTriNamedCurve != nullptr) { add_test("test_unprotected_ECExplicitTriNamedCurve_via_legacy_PEM", test_unprotected_ECExplicitTriNamedCurve_via_legacy_PEM); add_test("test_protected_ECExplicitTriNamedCurve_via_legacy_PEM", test_protected_ECExplicitTriNamedCurve_via_legacy_PEM); }
+        if (key_ECExplicitTri2G != nullptr) { add_test("test_unprotected_ECExplicitTri2G_via_DER", test_unprotected_ECExplicitTri2G_via_DER); add_test("test_unprotected_ECExplicitTri2G_via_PEM", test_unprotected_ECExplicitTri2G_via_PEM); add_test("test_protected_ECExplicitTri2G_via_DER", test_protected_ECExplicitTri2G_via_DER); add_test("test_protected_ECExplicitTri2G_via_PEM", test_protected_ECExplicitTri2G_via_PEM); add_test("test_public_ECExplicitTri2G_via_DER", test_public_ECExplicitTri2G_via_DER); add_test("test_public_ECExplicitTri2G_via_PEM", test_public_ECExplicitTri2G_via_PEM); add_test("test_dup_ECExplicitTri2G", test_dup_ECExplicitTri2G); add_test("test_fromdata_ECExplicitTri2G", test_fromdata_ECExplicitTri2G); }
+        if (key_ECExplicitTri2G != nullptr) { add_test("test_unprotected_ECExplicitTri2G_via_legacy_PEM", test_unprotected_ECExplicitTri2G_via_legacy_PEM); add_test("test_protected_ECExplicitTri2G_via_legacy_PEM", test_protected_ECExplicitTri2G_via_legacy_PEM); }
+        if (!is_fips_3_0_0) {
+            /* 3.0.0 FIPS provider imports explicit EC params and then fails. */
+            if (key_SM2 != nullptr) { add_test("test_unprotected_SM2_via_DER", test_unprotected_SM2_via_DER); add_test("test_unprotected_SM2_via_PEM", test_unprotected_SM2_via_PEM); add_test("test_protected_SM2_via_DER", test_protected_SM2_via_DER); add_test("test_protected_SM2_via_PEM", test_protected_SM2_via_PEM); add_test("test_public_SM2_via_DER", test_public_SM2_via_DER); add_test("test_public_SM2_via_PEM", test_public_SM2_via_PEM); add_test("test_dup_SM2", test_dup_SM2); add_test("test_fromdata_SM2", test_fromdata_SM2); }
+        }
+        if (key_ED25519 != nullptr) { add_test("test_unprotected_ED25519_via_DER", test_unprotected_ED25519_via_DER); add_test("test_unprotected_ED25519_via_PEM", test_unprotected_ED25519_via_PEM); add_test("test_protected_ED25519_via_DER", test_protected_ED25519_via_DER); add_test("test_protected_ED25519_via_PEM", test_protected_ED25519_via_PEM); add_test("test_public_ED25519_via_DER", test_public_ED25519_via_DER); add_test("test_public_ED25519_via_PEM", test_public_ED25519_via_PEM); add_test("test_dup_ED25519", test_dup_ED25519); add_test("test_fromdata_ED25519", test_fromdata_ED25519); }
+        if (key_ED448 != nullptr) { add_test("test_unprotected_ED448_via_DER", test_unprotected_ED448_via_DER); add_test("test_unprotected_ED448_via_PEM", test_unprotected_ED448_via_PEM); add_test("test_protected_ED448_via_DER", test_protected_ED448_via_DER); add_test("test_protected_ED448_via_PEM", test_protected_ED448_via_PEM); add_test("test_public_ED448_via_DER", test_public_ED448_via_DER); add_test("test_public_ED448_via_PEM", test_public_ED448_via_PEM); add_test("test_dup_ED448", test_dup_ED448); add_test("test_fromdata_ED448", test_fromdata_ED448); }
+        if (key_X25519 != nullptr) { add_test("test_unprotected_X25519_via_DER", test_unprotected_X25519_via_DER); add_test("test_unprotected_X25519_via_PEM", test_unprotected_X25519_via_PEM); add_test("test_protected_X25519_via_DER", test_protected_X25519_via_DER); add_test("test_protected_X25519_via_PEM", test_protected_X25519_via_PEM); add_test("test_public_X25519_via_DER", test_public_X25519_via_DER); add_test("test_public_X25519_via_PEM", test_public_X25519_via_PEM); add_test("test_dup_X25519", test_dup_X25519); add_test("test_fromdata_X25519", test_fromdata_X25519); }
+        if (key_X448 != nullptr) { add_test("test_unprotected_X448_via_DER", test_unprotected_X448_via_DER); add_test("test_unprotected_X448_via_PEM", test_unprotected_X448_via_PEM); add_test("test_protected_X448_via_DER", test_protected_X448_via_DER); add_test("test_protected_X448_via_PEM", test_protected_X448_via_PEM); add_test("test_public_X448_via_DER", test_public_X448_via_DER); add_test("test_public_X448_via_PEM", test_public_X448_via_PEM); add_test("test_dup_X448", test_dup_X448); add_test("test_fromdata_X448", test_fromdata_X448); }
+        /*
+         * ED25519, ED448, X25519 and X448 have no support for
+         * PEM_write_bio_PrivateKey_traditional(), so no legacy tests.
+         */
+        if (!is_fips_lt_3_5) {
+            if (key_ML_KEM_512 != nullptr) { add_test("test_unprotected_ML_KEM_512_via_DER", test_unprotected_ML_KEM_512_via_DER); add_test("test_unprotected_ML_KEM_512_via_PEM", test_unprotected_ML_KEM_512_via_PEM); add_test("test_protected_ML_KEM_512_via_DER", test_protected_ML_KEM_512_via_DER); add_test("test_protected_ML_KEM_512_via_PEM", test_protected_ML_KEM_512_via_PEM); add_test("test_public_ML_KEM_512_via_DER", test_public_ML_KEM_512_via_DER); add_test("test_public_ML_KEM_512_via_PEM", test_public_ML_KEM_512_via_PEM); add_test("test_dup_ML_KEM_512", test_dup_ML_KEM_512); add_test("test_fromdata_ML_KEM_512", test_fromdata_ML_KEM_512); }
+            if (key_ML_KEM_768 != nullptr) { add_test("test_unprotected_ML_KEM_768_via_DER", test_unprotected_ML_KEM_768_via_DER); add_test("test_unprotected_ML_KEM_768_via_PEM", test_unprotected_ML_KEM_768_via_PEM); add_test("test_protected_ML_KEM_768_via_DER", test_protected_ML_KEM_768_via_DER); add_test("test_protected_ML_KEM_768_via_PEM", test_protected_ML_KEM_768_via_PEM); add_test("test_public_ML_KEM_768_via_DER", test_public_ML_KEM_768_via_DER); add_test("test_public_ML_KEM_768_via_PEM", test_public_ML_KEM_768_via_PEM); add_test("test_dup_ML_KEM_768", test_dup_ML_KEM_768); add_test("test_fromdata_ML_KEM_768", test_fromdata_ML_KEM_768); }
+            if (key_ML_KEM_1024 != nullptr) { add_test("test_unprotected_ML_KEM_1024_via_DER", test_unprotected_ML_KEM_1024_via_DER); add_test("test_unprotected_ML_KEM_1024_via_PEM", test_unprotected_ML_KEM_1024_via_PEM); add_test("test_protected_ML_KEM_1024_via_DER", test_protected_ML_KEM_1024_via_DER); add_test("test_protected_ML_KEM_1024_via_PEM", test_protected_ML_KEM_1024_via_PEM); add_test("test_public_ML_KEM_1024_via_DER", test_public_ML_KEM_1024_via_DER); add_test("test_public_ML_KEM_1024_via_PEM", test_public_ML_KEM_1024_via_PEM); add_test("test_dup_ML_KEM_1024", test_dup_ML_KEM_1024); add_test("test_fromdata_ML_KEM_1024", test_fromdata_ML_KEM_1024); }
+        }
+        if (key_RSA != nullptr) { add_test("test_unprotected_RSA_via_DER", test_unprotected_RSA_via_DER); add_test("test_unprotected_RSA_via_PEM", test_unprotected_RSA_via_PEM); add_test("test_protected_RSA_via_DER", test_protected_RSA_via_DER); add_test("test_protected_RSA_via_PEM", test_protected_RSA_via_PEM); add_test("test_public_RSA_via_DER", test_public_RSA_via_DER); add_test("test_public_RSA_via_PEM", test_public_RSA_via_PEM); add_test("test_dup_RSA", test_dup_RSA); add_test("test_fromdata_RSA", test_fromdata_RSA); }
+        if (key_RSA != nullptr) { add_test("test_unprotected_RSA_via_legacy_PEM", test_unprotected_RSA_via_legacy_PEM); add_test("test_protected_RSA_via_legacy_PEM", test_protected_RSA_via_legacy_PEM); }
+        if (key_RSA_PSS != nullptr) { add_test("test_unprotected_RSA_PSS_via_DER", test_unprotected_RSA_PSS_via_DER); add_test("test_unprotected_RSA_PSS_via_PEM", test_unprotected_RSA_PSS_via_PEM); add_test("test_protected_RSA_PSS_via_DER", test_protected_RSA_PSS_via_DER); add_test("test_protected_RSA_PSS_via_PEM", test_protected_RSA_PSS_via_PEM); add_test("test_public_RSA_PSS_via_DER", test_public_RSA_PSS_via_DER); add_test("test_public_RSA_PSS_via_PEM", test_public_RSA_PSS_via_PEM); add_test("test_dup_RSA_PSS", test_dup_RSA_PSS); add_test("test_fromdata_RSA_PSS", test_fromdata_RSA_PSS); }
+        /*
+         * RSA-PSS has no support for PEM_write_bio_PrivateKey_traditional(),
+         * so no legacy tests.
+         */
+        if (key_RSA != nullptr) { add_test("test_unprotected_RSA_via_MSBLOB", test_unprotected_RSA_via_MSBLOB); add_test("test_public_RSA_via_MSBLOB", test_public_RSA_via_MSBLOB); }
+        if (key_RSA != nullptr) add_test("test_unprotected_RSA_via_PVK", test_unprotected_RSA_via_PVK);
+        if (key_RSA != nullptr) add_test("test_protected_RSA_via_PVK", test_protected_RSA_via_PVK);
+
+        if (!is_fips_lt_3_5) {
+            if (key_ML_DSA_44 != nullptr) { add_test("test_unprotected_ML_DSA_44_via_DER", test_unprotected_ML_DSA_44_via_DER); add_test("test_unprotected_ML_DSA_44_via_PEM", test_unprotected_ML_DSA_44_via_PEM); add_test("test_protected_ML_DSA_44_via_DER", test_protected_ML_DSA_44_via_DER); add_test("test_protected_ML_DSA_44_via_PEM", test_protected_ML_DSA_44_via_PEM); add_test("test_public_ML_DSA_44_via_DER", test_public_ML_DSA_44_via_DER); add_test("test_public_ML_DSA_44_via_PEM", test_public_ML_DSA_44_via_PEM); add_test("test_dup_ML_DSA_44", test_dup_ML_DSA_44); add_test("test_fromdata_ML_DSA_44", test_fromdata_ML_DSA_44); }
+            if (key_ML_DSA_65 != nullptr) { add_test("test_unprotected_ML_DSA_65_via_DER", test_unprotected_ML_DSA_65_via_DER); add_test("test_unprotected_ML_DSA_65_via_PEM", test_unprotected_ML_DSA_65_via_PEM); add_test("test_protected_ML_DSA_65_via_DER", test_protected_ML_DSA_65_via_DER); add_test("test_protected_ML_DSA_65_via_PEM", test_protected_ML_DSA_65_via_PEM); add_test("test_public_ML_DSA_65_via_DER", test_public_ML_DSA_65_via_DER); add_test("test_public_ML_DSA_65_via_PEM", test_public_ML_DSA_65_via_PEM); add_test("test_dup_ML_DSA_65", test_dup_ML_DSA_65); add_test("test_fromdata_ML_DSA_65", test_fromdata_ML_DSA_65); }
+            if (key_ML_DSA_87 != nullptr) { add_test("test_unprotected_ML_DSA_87_via_DER", test_unprotected_ML_DSA_87_via_DER); add_test("test_unprotected_ML_DSA_87_via_PEM", test_unprotected_ML_DSA_87_via_PEM); add_test("test_protected_ML_DSA_87_via_DER", test_protected_ML_DSA_87_via_DER); add_test("test_protected_ML_DSA_87_via_PEM", test_protected_ML_DSA_87_via_PEM); add_test("test_public_ML_DSA_87_via_DER", test_public_ML_DSA_87_via_DER); add_test("test_public_ML_DSA_87_via_PEM", test_public_ML_DSA_87_via_PEM); add_test("test_dup_ML_DSA_87", test_dup_ML_DSA_87); add_test("test_fromdata_ML_DSA_87", test_fromdata_ML_DSA_87); }
+        }
+
+        if (!is_fips_lt_3_5) {
+            if (key_SLH_DSA_SHA2_128s != nullptr) { add_test("test_unprotected_SLH_DSA_SHA2_128s_via_DER", test_unprotected_SLH_DSA_SHA2_128s_via_DER); add_test("test_unprotected_SLH_DSA_SHA2_128s_via_PEM", test_unprotected_SLH_DSA_SHA2_128s_via_PEM); add_test("test_protected_SLH_DSA_SHA2_128s_via_DER", test_protected_SLH_DSA_SHA2_128s_via_DER); add_test("test_protected_SLH_DSA_SHA2_128s_via_PEM", test_protected_SLH_DSA_SHA2_128s_via_PEM); add_test("test_public_SLH_DSA_SHA2_128s_via_DER", test_public_SLH_DSA_SHA2_128s_via_DER); add_test("test_public_SLH_DSA_SHA2_128s_via_PEM", test_public_SLH_DSA_SHA2_128s_via_PEM); add_test("test_dup_SLH_DSA_SHA2_128s", test_dup_SLH_DSA_SHA2_128s); add_test("test_fromdata_SLH_DSA_SHA2_128s", test_fromdata_SLH_DSA_SHA2_128s); }
+            if (key_SLH_DSA_SHA2_128f != nullptr) { add_test("test_unprotected_SLH_DSA_SHA2_128f_via_DER", test_unprotected_SLH_DSA_SHA2_128f_via_DER); add_test("test_unprotected_SLH_DSA_SHA2_128f_via_PEM", test_unprotected_SLH_DSA_SHA2_128f_via_PEM); add_test("test_protected_SLH_DSA_SHA2_128f_via_DER", test_protected_SLH_DSA_SHA2_128f_via_DER); add_test("test_protected_SLH_DSA_SHA2_128f_via_PEM", test_protected_SLH_DSA_SHA2_128f_via_PEM); add_test("test_public_SLH_DSA_SHA2_128f_via_DER", test_public_SLH_DSA_SHA2_128f_via_DER); add_test("test_public_SLH_DSA_SHA2_128f_via_PEM", test_public_SLH_DSA_SHA2_128f_via_PEM); add_test("test_dup_SLH_DSA_SHA2_128f", test_dup_SLH_DSA_SHA2_128f); add_test("test_fromdata_SLH_DSA_SHA2_128f", test_fromdata_SLH_DSA_SHA2_128f); }
+            if (key_SLH_DSA_SHA2_192s != nullptr) { add_test("test_unprotected_SLH_DSA_SHA2_192s_via_DER", test_unprotected_SLH_DSA_SHA2_192s_via_DER); add_test("test_unprotected_SLH_DSA_SHA2_192s_via_PEM", test_unprotected_SLH_DSA_SHA2_192s_via_PEM); add_test("test_protected_SLH_DSA_SHA2_192s_via_DER", test_protected_SLH_DSA_SHA2_192s_via_DER); add_test("test_protected_SLH_DSA_SHA2_192s_via_PEM", test_protected_SLH_DSA_SHA2_192s_via_PEM); add_test("test_public_SLH_DSA_SHA2_192s_via_DER", test_public_SLH_DSA_SHA2_192s_via_DER); add_test("test_public_SLH_DSA_SHA2_192s_via_PEM", test_public_SLH_DSA_SHA2_192s_via_PEM); add_test("test_dup_SLH_DSA_SHA2_192s", test_dup_SLH_DSA_SHA2_192s); add_test("test_fromdata_SLH_DSA_SHA2_192s", test_fromdata_SLH_DSA_SHA2_192s); }
+            if (key_SLH_DSA_SHA2_192f != nullptr) { add_test("test_unprotected_SLH_DSA_SHA2_192f_via_DER", test_unprotected_SLH_DSA_SHA2_192f_via_DER); add_test("test_unprotected_SLH_DSA_SHA2_192f_via_PEM", test_unprotected_SLH_DSA_SHA2_192f_via_PEM); add_test("test_protected_SLH_DSA_SHA2_192f_via_DER", test_protected_SLH_DSA_SHA2_192f_via_DER); add_test("test_protected_SLH_DSA_SHA2_192f_via_PEM", test_protected_SLH_DSA_SHA2_192f_via_PEM); add_test("test_public_SLH_DSA_SHA2_192f_via_DER", test_public_SLH_DSA_SHA2_192f_via_DER); add_test("test_public_SLH_DSA_SHA2_192f_via_PEM", test_public_SLH_DSA_SHA2_192f_via_PEM); add_test("test_dup_SLH_DSA_SHA2_192f", test_dup_SLH_DSA_SHA2_192f); add_test("test_fromdata_SLH_DSA_SHA2_192f", test_fromdata_SLH_DSA_SHA2_192f); }
+            if (key_SLH_DSA_SHA2_256s != nullptr) { add_test("test_unprotected_SLH_DSA_SHA2_256s_via_DER", test_unprotected_SLH_DSA_SHA2_256s_via_DER); add_test("test_unprotected_SLH_DSA_SHA2_256s_via_PEM", test_unprotected_SLH_DSA_SHA2_256s_via_PEM); add_test("test_protected_SLH_DSA_SHA2_256s_via_DER", test_protected_SLH_DSA_SHA2_256s_via_DER); add_test("test_protected_SLH_DSA_SHA2_256s_via_PEM", test_protected_SLH_DSA_SHA2_256s_via_PEM); add_test("test_public_SLH_DSA_SHA2_256s_via_DER", test_public_SLH_DSA_SHA2_256s_via_DER); add_test("test_public_SLH_DSA_SHA2_256s_via_PEM", test_public_SLH_DSA_SHA2_256s_via_PEM); add_test("test_dup_SLH_DSA_SHA2_256s", test_dup_SLH_DSA_SHA2_256s); add_test("test_fromdata_SLH_DSA_SHA2_256s", test_fromdata_SLH_DSA_SHA2_256s); }
+            if (key_SLH_DSA_SHA2_256f != nullptr) { add_test("test_unprotected_SLH_DSA_SHA2_256f_via_DER", test_unprotected_SLH_DSA_SHA2_256f_via_DER); add_test("test_unprotected_SLH_DSA_SHA2_256f_via_PEM", test_unprotected_SLH_DSA_SHA2_256f_via_PEM); add_test("test_protected_SLH_DSA_SHA2_256f_via_DER", test_protected_SLH_DSA_SHA2_256f_via_DER); add_test("test_protected_SLH_DSA_SHA2_256f_via_PEM", test_protected_SLH_DSA_SHA2_256f_via_PEM); add_test("test_public_SLH_DSA_SHA2_256f_via_DER", test_public_SLH_DSA_SHA2_256f_via_DER); add_test("test_public_SLH_DSA_SHA2_256f_via_PEM", test_public_SLH_DSA_SHA2_256f_via_PEM); add_test("test_dup_SLH_DSA_SHA2_256f", test_dup_SLH_DSA_SHA2_256f); add_test("test_fromdata_SLH_DSA_SHA2_256f", test_fromdata_SLH_DSA_SHA2_256f); }
+            if (key_SLH_DSA_SHAKE_128s != nullptr) { add_test("test_unprotected_SLH_DSA_SHAKE_128s_via_DER", test_unprotected_SLH_DSA_SHAKE_128s_via_DER); add_test("test_unprotected_SLH_DSA_SHAKE_128s_via_PEM", test_unprotected_SLH_DSA_SHAKE_128s_via_PEM); add_test("test_protected_SLH_DSA_SHAKE_128s_via_DER", test_protected_SLH_DSA_SHAKE_128s_via_DER); add_test("test_protected_SLH_DSA_SHAKE_128s_via_PEM", test_protected_SLH_DSA_SHAKE_128s_via_PEM); add_test("test_public_SLH_DSA_SHAKE_128s_via_DER", test_public_SLH_DSA_SHAKE_128s_via_DER); add_test("test_public_SLH_DSA_SHAKE_128s_via_PEM", test_public_SLH_DSA_SHAKE_128s_via_PEM); add_test("test_dup_SLH_DSA_SHAKE_128s", test_dup_SLH_DSA_SHAKE_128s); add_test("test_fromdata_SLH_DSA_SHAKE_128s", test_fromdata_SLH_DSA_SHAKE_128s); }
+            if (key_SLH_DSA_SHAKE_128f != nullptr) { add_test("test_unprotected_SLH_DSA_SHAKE_128f_via_DER", test_unprotected_SLH_DSA_SHAKE_128f_via_DER); add_test("test_unprotected_SLH_DSA_SHAKE_128f_via_PEM", test_unprotected_SLH_DSA_SHAKE_128f_via_PEM); add_test("test_protected_SLH_DSA_SHAKE_128f_via_DER", test_protected_SLH_DSA_SHAKE_128f_via_DER); add_test("test_protected_SLH_DSA_SHAKE_128f_via_PEM", test_protected_SLH_DSA_SHAKE_128f_via_PEM); add_test("test_public_SLH_DSA_SHAKE_128f_via_DER", test_public_SLH_DSA_SHAKE_128f_via_DER); add_test("test_public_SLH_DSA_SHAKE_128f_via_PEM", test_public_SLH_DSA_SHAKE_128f_via_PEM); add_test("test_dup_SLH_DSA_SHAKE_128f", test_dup_SLH_DSA_SHAKE_128f); add_test("test_fromdata_SLH_DSA_SHAKE_128f", test_fromdata_SLH_DSA_SHAKE_128f); }
+            if (key_SLH_DSA_SHAKE_192s != nullptr) { add_test("test_unprotected_SLH_DSA_SHAKE_192s_via_DER", test_unprotected_SLH_DSA_SHAKE_192s_via_DER); add_test("test_unprotected_SLH_DSA_SHAKE_192s_via_PEM", test_unprotected_SLH_DSA_SHAKE_192s_via_PEM); add_test("test_protected_SLH_DSA_SHAKE_192s_via_DER", test_protected_SLH_DSA_SHAKE_192s_via_DER); add_test("test_protected_SLH_DSA_SHAKE_192s_via_PEM", test_protected_SLH_DSA_SHAKE_192s_via_PEM); add_test("test_public_SLH_DSA_SHAKE_192s_via_DER", test_public_SLH_DSA_SHAKE_192s_via_DER); add_test("test_public_SLH_DSA_SHAKE_192s_via_PEM", test_public_SLH_DSA_SHAKE_192s_via_PEM); add_test("test_dup_SLH_DSA_SHAKE_192s", test_dup_SLH_DSA_SHAKE_192s); add_test("test_fromdata_SLH_DSA_SHAKE_192s", test_fromdata_SLH_DSA_SHAKE_192s); }
+            if (key_SLH_DSA_SHAKE_192f != nullptr) { add_test("test_unprotected_SLH_DSA_SHAKE_192f_via_DER", test_unprotected_SLH_DSA_SHAKE_192f_via_DER); add_test("test_unprotected_SLH_DSA_SHAKE_192f_via_PEM", test_unprotected_SLH_DSA_SHAKE_192f_via_PEM); add_test("test_protected_SLH_DSA_SHAKE_192f_via_DER", test_protected_SLH_DSA_SHAKE_192f_via_DER); add_test("test_protected_SLH_DSA_SHAKE_192f_via_PEM", test_protected_SLH_DSA_SHAKE_192f_via_PEM); add_test("test_public_SLH_DSA_SHAKE_192f_via_DER", test_public_SLH_DSA_SHAKE_192f_via_DER); add_test("test_public_SLH_DSA_SHAKE_192f_via_PEM", test_public_SLH_DSA_SHAKE_192f_via_PEM); add_test("test_dup_SLH_DSA_SHAKE_192f", test_dup_SLH_DSA_SHAKE_192f); add_test("test_fromdata_SLH_DSA_SHAKE_192f", test_fromdata_SLH_DSA_SHAKE_192f); }
+            if (key_SLH_DSA_SHAKE_256s != nullptr) { add_test("test_unprotected_SLH_DSA_SHAKE_256s_via_DER", test_unprotected_SLH_DSA_SHAKE_256s_via_DER); add_test("test_unprotected_SLH_DSA_SHAKE_256s_via_PEM", test_unprotected_SLH_DSA_SHAKE_256s_via_PEM); add_test("test_protected_SLH_DSA_SHAKE_256s_via_DER", test_protected_SLH_DSA_SHAKE_256s_via_DER); add_test("test_protected_SLH_DSA_SHAKE_256s_via_PEM", test_protected_SLH_DSA_SHAKE_256s_via_PEM); add_test("test_public_SLH_DSA_SHAKE_256s_via_DER", test_public_SLH_DSA_SHAKE_256s_via_DER); add_test("test_public_SLH_DSA_SHAKE_256s_via_PEM", test_public_SLH_DSA_SHAKE_256s_via_PEM); add_test("test_dup_SLH_DSA_SHAKE_256s", test_dup_SLH_DSA_SHAKE_256s); add_test("test_fromdata_SLH_DSA_SHAKE_256s", test_fromdata_SLH_DSA_SHAKE_256s); }
+            if (key_SLH_DSA_SHAKE_256f != nullptr) { add_test("test_unprotected_SLH_DSA_SHAKE_256f_via_DER", test_unprotected_SLH_DSA_SHAKE_256f_via_DER); add_test("test_unprotected_SLH_DSA_SHAKE_256f_via_PEM", test_unprotected_SLH_DSA_SHAKE_256f_via_PEM); add_test("test_protected_SLH_DSA_SHAKE_256f_via_DER", test_protected_SLH_DSA_SHAKE_256f_via_DER); add_test("test_protected_SLH_DSA_SHAKE_256f_via_PEM", test_protected_SLH_DSA_SHAKE_256f_via_PEM); add_test("test_public_SLH_DSA_SHAKE_256f_via_DER", test_public_SLH_DSA_SHAKE_256f_via_DER); add_test("test_public_SLH_DSA_SHAKE_256f_via_PEM", test_public_SLH_DSA_SHAKE_256f_via_PEM); add_test("test_dup_SLH_DSA_SHAKE_256f", test_dup_SLH_DSA_SHAKE_256f); add_test("test_fromdata_SLH_DSA_SHAKE_256f", test_fromdata_SLH_DSA_SHAKE_256f); }
+        }
+
+        /*
+         * Named-group-only partial shapes for DH and EC/SM2.  Each
+         * shape is silently skipped if the algorithm is not loadable.
+         */
+        add_test("test_fromdata_no_keygen", test_fromdata_no_keygen);
+    }
+
+    return ok;
+}
+
+void endecode_test_cleanup_tests(void)
+{
+    OSSL_PARAM_free(ec_explicit_prime_params_nc);
+    OSSL_PARAM_free(ec_explicit_prime_params_explicit);
+    OSSL_PARAM_BLD_free(bld_prime_nc);
+    OSSL_PARAM_BLD_free(bld_prime);
+    OSSL_PARAM_free(ec_explicit_tri_params_nc);
+    OSSL_PARAM_free(ec_explicit_tri_params_explicit);
+    OSSL_PARAM_BLD_free(bld_tri_nc);
+    OSSL_PARAM_BLD_free(bld_tri);
+    BN_CTX_free(bnctx);
+
+    EVP_PKEY_free(template_DH); EVP_PKEY_free(key_DH);
+    EVP_PKEY_free(template_DHX); EVP_PKEY_free(key_DHX);
+    EVP_PKEY_free(template_DSA); EVP_PKEY_free(key_DSA);
+    EVP_PKEY_free(template_EC); EVP_PKEY_free(key_EC);
+    EVP_PKEY_free(template_ECExplicitPrimeNamedCurve); EVP_PKEY_free(key_ECExplicitPrimeNamedCurve);
+    EVP_PKEY_free(template_ECExplicitPrime2G); EVP_PKEY_free(key_ECExplicitPrime2G);
+    EVP_PKEY_free(template_ECExplicitTriNamedCurve); EVP_PKEY_free(key_ECExplicitTriNamedCurve);
+    EVP_PKEY_free(template_ECExplicitTri2G); EVP_PKEY_free(key_ECExplicitTri2G);
+    EVP_PKEY_free(key_SM2);;
+    EVP_PKEY_free(key_ED25519);;
+    EVP_PKEY_free(key_ED448);;
+    EVP_PKEY_free(key_X25519);;
+    EVP_PKEY_free(key_X448);;
+    if (!is_fips_lt_3_5) {
+        EVP_PKEY_free(key_ML_KEM_512);;
+        EVP_PKEY_free(key_ML_KEM_768);;
+        EVP_PKEY_free(key_ML_KEM_1024);;
+    }
+    EVP_PKEY_free(key_RSA);;
+    EVP_PKEY_free(key_RSA_PSS);;
+
+    if (!is_fips_lt_3_5) {
+        EVP_PKEY_free(key_ML_DSA_44);;
+        EVP_PKEY_free(key_ML_DSA_65);;
+        EVP_PKEY_free(key_ML_DSA_87);;
+    }
+
+    if (!is_fips_lt_3_5) {
+        EVP_PKEY_free(key_SLH_DSA_SHA2_128s);;
+        EVP_PKEY_free(key_SLH_DSA_SHA2_128f);;
+        EVP_PKEY_free(key_SLH_DSA_SHA2_192s);;
+        EVP_PKEY_free(key_SLH_DSA_SHA2_192f);;
+        EVP_PKEY_free(key_SLH_DSA_SHA2_256s);;
+        EVP_PKEY_free(key_SLH_DSA_SHA2_256f);;
+        EVP_PKEY_free(key_SLH_DSA_SHAKE_128s);;
+        EVP_PKEY_free(key_SLH_DSA_SHAKE_128f);;
+        EVP_PKEY_free(key_SLH_DSA_SHAKE_192s);;
+        EVP_PKEY_free(key_SLH_DSA_SHAKE_192f);;
+        EVP_PKEY_free(key_SLH_DSA_SHAKE_256s);;
+        EVP_PKEY_free(key_SLH_DSA_SHAKE_256f);;
+    }
+
+    OSSL_PROVIDER_unload(nullprov);
+    OSSL_PROVIDER_unload(deflprov);
+    OSSL_PROVIDER_unload(keyprov);
+    OSSL_LIB_CTX_free(testctx);
+    OSSL_LIB_CTX_free(keyctx);
+}

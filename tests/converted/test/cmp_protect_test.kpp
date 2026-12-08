@@ -1,0 +1,686 @@
+/*
+ * Copyright 2007-2026 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright Nokia 2007-2019
+ * Copyright Siemens AG 2015-2019
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const char *ir_protected_f;
+private const char *genm_prot_Ed_f;
+private const char *ir_unprotected_f;
+private const char *ip_PBM_f;
+
+private typedef struct test_fixture {
+    const char *test_case_name;
+    OSSL_CMP_CTX *cmp_ctx;
+    /* for protection tests */
+    OSSL_CMP_MSG *msg;
+    OSSL_CMP_PKISI *si; /* for error and response messages */
+    EVP_PKEY *pubkey;
+    unsigned char *mem;
+    int memlen;
+    X509 *cert;
+    struct stack_st_X509 *certs;
+    struct stack_st_X509 *chain;
+    int with_ss;
+    int callback_arg;
+    int expected;
+} CMP_PROTECT_TEST_FIXTURE;
+
+private OSSL_LIB_CTX *libctx = nullptr;
+private OSSL_PROVIDER *default_null_provider = nullptr, *provider = nullptr;
+
+private void tear_down(CMP_PROTECT_TEST_FIXTURE *fixture)
+{
+    if (fixture != nullptr) {
+        OSSL_CMP_CTX_free(fixture->cmp_ctx);
+        OSSL_CMP_MSG_free(fixture->msg);
+        OSSL_CMP_PKISI_free(fixture->si);
+
+        CRYPTO_free(fixture->mem, "cmp_protect_test.c", 46);
+        OPENSSL_sk_free(ossl_check_X509_sk_type(fixture->certs));
+        OPENSSL_sk_free(ossl_check_X509_sk_type(fixture->chain));
+
+        CRYPTO_free(fixture, "cmp_protect_test.c", 50);
+    }
+}
+
+private CMP_PROTECT_TEST_FIXTURE *set_up(const char *const test_case_name)
+{
+    CMP_PROTECT_TEST_FIXTURE *fixture;
+
+    if (!test_ptr("cmp_protect_test.c", 58, "fixture = OPENSSL_zalloc(sizeof(*fixture))", fixture = (CMP_PROTECT_TEST_FIXTURE*)CRYPTO_zalloc(sizeof(*fixture), "cmp_protect_test.c", 58)))
+        return nullptr;
+    fixture->test_case_name = test_case_name;
+    if (!test_ptr("cmp_protect_test.c", 61, "fixture->cmp_ctx = OSSL_CMP_CTX_new(libctx, NULL)", fixture->cmp_ctx = OSSL_CMP_CTX_new(libctx, nullptr))) {
+        tear_down(fixture);
+        return nullptr;
+    }
+    return fixture;
+}
+
+private EVP_PKEY *prot_RSA_key = nullptr;
+private EVP_PKEY *prot_Ed_key = nullptr;
+private OSSL_CMP_MSG *genm_protected_Ed;
+private EVP_PKEY *server_key = nullptr;
+private X509 *server_cert = nullptr;
+private unsigned char rand_data[16];
+private OSSL_CMP_MSG *ir_unprotected, *ir_protected;
+private X509 *endentity1 = nullptr, *endentity2 = nullptr,
+            *root = nullptr, *intermediate = nullptr;
+
+private int execute_calc_protection_fails_test(CMP_PROTECT_TEST_FIXTURE *fixture)
+{
+    ASN1_BIT_STRING *protection = ossl_cmp_calc_protection(fixture->cmp_ctx, fixture->msg);
+    int res = test_ptr_null("cmp_protect_test.c", 83, "protection", protection);
+
+    ASN1_BIT_STRING_free(protection);
+    return res;
+}
+
+private int execute_calc_protection_pbmac_test(CMP_PROTECT_TEST_FIXTURE *fixture)
+{
+    ASN1_BIT_STRING *protection = ossl_cmp_calc_protection(fixture->cmp_ctx, fixture->msg);
+    int res = test_ptr("cmp_protect_test.c", 92, "protection", protection)
+        && test_true("cmp_protect_test.c", 93, "ASN1_STRING_cmp(protection, fixture->msg->protection) == 0", (ASN1_STRING_cmp(protection, fixture->msg->protection) == 0) != 0)
+
+;
+
+    ASN1_BIT_STRING_free(protection);
+    return res;
+}
+
+/*
+ * This function works similarly to parts of verify_signature in cmp_vfy.c,
+ * but without the need for an OSSL_CMP_CTX or an X509 certificate.
+ */
+private int verify_signature(OSSL_CMP_MSG *msg,
+    ASN1_BIT_STRING *protection,
+    EVP_PKEY *pkey, [[maybe_unused]] EVP_MD *digest)
+{
+    OSSL_CMP_PROTECTEDPART prot_part;
+
+    prot_part.header = OSSL_CMP_MSG_get0_header(msg);
+    prot_part.body = msg->body;
+    return ASN1_item_verify_ex((OSSL_CMP_PROTECTEDPART_it()),
+               msg->header->protectionAlg, protection,
+               &prot_part, nullptr, pkey, libctx, nullptr)
+        > 0;
+}
+
+/* Calls OSSL_CMP_calc_protection and compares and verifies signature */
+private int execute_calc_protection_signature_test(CMP_PROTECT_TEST_FIXTURE *
+        fixture)
+{
+    ASN1_BIT_STRING *protection = ossl_cmp_calc_protection(fixture->cmp_ctx, fixture->msg);
+    int ret = (test_ptr("cmp_protect_test.c", 124, "protection", protection)
+        && test_true("cmp_protect_test.c", 125, "verify_signature(fixture->msg, protection, fixture->pubkey, fixture->cmp_ctx->digest)", (verify_signature(fixture->msg, protection, fixture->pubkey, fixture->cmp_ctx->digest)) != 0)
+
+);
+
+    ASN1_BIT_STRING_free(protection);
+    return ret;
+}
+
+private int test_cmp_calc_protection_no_key_no_secret(void)
+{
+  CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_cmp_calc_protection_no_key_no_secret");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+    if (!test_ptr("cmp_protect_test.c", 136, "fixture->msg = load_pkimsg(ir_unprotected_f, libctx)", fixture->msg = load_pkimsg(ir_unprotected_f, libctx))
+        || !test_ptr("cmp_protect_test.c", 137, "fixture->msg->header->protectionAlg = X509_ALGOR_new()", fixture->msg->header->protectionAlg = X509_ALGOR_new())) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+
+    if (fixture != nullptr) { result = execute_calc_protection_fails_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_cmp_calc_protection_pkey(void)
+{
+    CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_cmp_calc_protection_pkey"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->pubkey = prot_RSA_key;
+    if (!test_true("cmp_protect_test.c", 150, "OSSL_CMP_CTX_set1_pkey(fixture->cmp_ctx, prot_RSA_key)", (OSSL_CMP_CTX_set1_pkey(fixture->cmp_ctx, prot_RSA_key)) != 0)
+        || !test_ptr("cmp_protect_test.c", 151, "fixture->msg = load_pkimsg(ir_protected_f, libctx)", fixture->msg = load_pkimsg(ir_protected_f, libctx))) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_calc_protection_signature_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_cmp_calc_protection_pkey_Ed(void)
+{
+  CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_cmp_calc_protection_pkey_Ed");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+    fixture->pubkey = prot_Ed_key;
+    if (!test_true("cmp_protect_test.c", 164, "OSSL_CMP_CTX_set1_pkey(fixture->cmp_ctx, prot_Ed_key)", (OSSL_CMP_CTX_set1_pkey(fixture->cmp_ctx, prot_Ed_key)) != 0)
+        || !test_ptr("cmp_protect_test.c", 165, "fixture->msg = load_pkimsg(genm_prot_Ed_f, libctx)", fixture->msg = load_pkimsg(genm_prot_Ed_f, libctx))) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_calc_protection_signature_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_cmp_calc_protection_pbmac(void)
+{
+    unsigned char sec_insta[] = { 'i', 'n', 's', 't', 'a' };
+
+    CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_cmp_calc_protection_pbmac");
+    int result = 0;
+    if (fixture == nullptr)
+      return 0;
+    if (!test_true("cmp_protect_test.c", 179, "OSSL_CMP_CTX_set1_secretValue(fixture->cmp_ctx, sec_insta, sizeof(sec_insta))", (OSSL_CMP_CTX_set1_secretValue(fixture->cmp_ctx, sec_insta, sizeof(sec_insta))) != 0)
+
+        || !test_ptr("cmp_protect_test.c", 181, "fixture->msg = load_pkimsg(ip_PBM_f, libctx)", fixture->msg = load_pkimsg(ip_PBM_f, libctx))) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_calc_protection_pbmac_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+/*
+ * Regression test for the ossl_cmp_calc_protection() protectionAlg
+ * type-confusion DoS: a PKIMessage whose protectionAlg has the
+ * id-PasswordBasedMAC OID but carries a BOOLEAN parameter instead of the
+ * expected PBMParameter SEQUENCE. X509_ALGOR_get0() then returns the boolean's
+ * union member (0xff) via ppval; the unpatched code took the non-NULL ppval as
+ * a valid ASN1_STRING * and dereferenced 0xff, crashing with a near-NULL
+ * access.  The fixed code must reject the malformed parameter and return NULL.
+ */
+private int test_cmp_calc_protection_pbmac_bad_alg_param(void)
+{
+    unsigned char sec_insta[] = { 'i', 'n', 's', 't', 'a' };
+    X509_ALGOR *alg = nullptr;
+
+    CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_cmp_calc_protection_pbmac_bad_alg_param");
+    int result = 0;
+    if (fixture == nullptr)
+      return 0;
+    if (!test_true("cmp_protect_test.c", 204, "OSSL_CMP_CTX_set1_secretValue(fixture->cmp_ctx, sec_insta, sizeof(sec_insta))", (OSSL_CMP_CTX_set1_secretValue(fixture->cmp_ctx, sec_insta, sizeof(sec_insta))) != 0)
+
+        || !test_ptr("cmp_protect_test.c", 206, "fixture->msg = load_pkimsg(ip_PBM_f, libctx)", fixture->msg = load_pkimsg(ip_PBM_f, libctx))
+        || !test_ptr("cmp_protect_test.c", 207, "alg = X509_ALGOR_new()", alg = X509_ALGOR_new())
+        || !test_true("cmp_protect_test.c", 208, "X509_ALGOR_set0(alg, OBJ_nid2obj(NID_id_PasswordBasedMAC), V_ASN1_BOOLEAN, (void *)1)", (X509_ALGOR_set0(alg, OBJ_nid2obj(782), 1, (void *)1)) != 0)
+) {
+        X509_ALGOR_free(alg);
+        tear_down(fixture);
+        fixture = nullptr;
+    } else {
+        X509_ALGOR_free(fixture->msg->header->protectionAlg);
+        fixture->msg->header->protectionAlg = alg;
+    }
+    if (fixture != nullptr) { result = execute_calc_protection_fails_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int execute_MSG_protect_test(CMP_PROTECT_TEST_FIXTURE *fixture)
+{
+    return test_int_eq("cmp_protect_test.c", 222, "fixture->expected", "ossl_cmp_msg_protect(fixture->cmp_ctx, fixture->msg)", fixture->expected, ossl_cmp_msg_protect(fixture->cmp_ctx, fixture->msg))
+;
+}
+
+private int test_MSG_protect_unprotected_request(void)
+{
+  CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_MSG_protect_unprotected_request");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+
+    fixture->expected = 1;
+    if (!test_ptr("cmp_protect_test.c", 233, "fixture->msg = OSSL_CMP_MSG_dup(ir_unprotected)", fixture->msg = OSSL_CMP_MSG_dup(ir_unprotected))
+        || !test_true("cmp_protect_test.c", 234, "SET_OPT_UNPROTECTED_SEND(fixture->cmp_ctx, 1)", (OSSL_CMP_CTX_set_option((fixture->cmp_ctx), 30, (1))) != 0)) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_MSG_protect_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_MSG_protect_with_msg_sig_alg_protection_plus_rsa_key(void)
+{
+    const size_t size = sizeof(rand_data) / 2;
+
+    CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_MSG_protect_with_msg_sig_alg_protection_plus_rsa_key");
+    int result = 0;
+    if (fixture == nullptr)
+      return 0;
+    fixture->expected = 1;
+
+    if (!test_ptr("cmp_protect_test.c", 249, "fixture->msg = OSSL_CMP_MSG_dup(ir_unprotected)", fixture->msg = OSSL_CMP_MSG_dup(ir_unprotected))
+        || !test_true("cmp_protect_test.c", 250, "SET_OPT_UNPROTECTED_SEND(fixture->cmp_ctx, 0)", (OSSL_CMP_CTX_set_option((fixture->cmp_ctx), 30, (0))) != 0)
+        /*
+         * Use half of the 16 bytes of random input
+         * for each reference and secret value
+         */
+        || !test_true("cmp_protect_test.c", 255, "OSSL_CMP_CTX_set1_referenceValue(fixture->cmp_ctx, rand_data, size)", (OSSL_CMP_CTX_set1_referenceValue(fixture->cmp_ctx, rand_data, size)) != 0)
+
+        || !test_true("cmp_protect_test.c", 257, "OSSL_CMP_CTX_set1_secretValue(fixture->cmp_ctx, rand_data + size, size)", (OSSL_CMP_CTX_set1_secretValue(fixture->cmp_ctx, rand_data + size, size)) != 0)
+
+) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_MSG_protect_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_MSG_protect_with_certificate_and_key(void)
+{
+  CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_MSG_protect_with_certificate_and_key");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+    fixture->expected = 1;
+
+    if (!test_ptr("cmp_protect_test.c", 272, "fixture->msg = OSSL_CMP_MSG_dup(ir_unprotected)", fixture->msg = OSSL_CMP_MSG_dup(ir_unprotected))
+        || !test_true("cmp_protect_test.c", 273, "SET_OPT_UNPROTECTED_SEND(fixture->cmp_ctx, 0)", (OSSL_CMP_CTX_set_option((fixture->cmp_ctx), 30, (0))) != 0)
+        || !test_true("cmp_protect_test.c", 274, "OSSL_CMP_CTX_set1_pkey(fixture->cmp_ctx, server_key)", (OSSL_CMP_CTX_set1_pkey(fixture->cmp_ctx, server_key)) != 0)
+        || !test_true("cmp_protect_test.c", 275, "OSSL_CMP_CTX_set1_cert(fixture->cmp_ctx, server_cert)", (OSSL_CMP_CTX_set1_cert(fixture->cmp_ctx, server_cert)) != 0)
+) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_MSG_protect_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_MSG_protect_certificate_based_without_cert(void)
+{
+    OSSL_CMP_CTX *ctx;
+
+    CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_MSG_protect_certificate_based_without_cert");
+    int result = 0;
+    if (fixture == nullptr)
+      return 0;
+    ctx = fixture->cmp_ctx;
+    fixture->expected = 0;
+    if (!test_ptr("cmp_protect_test.c", 291, "fixture->msg = OSSL_CMP_MSG_dup(ir_unprotected)", fixture->msg = OSSL_CMP_MSG_dup(ir_unprotected))
+        || !test_true("cmp_protect_test.c", 292, "SET_OPT_UNPROTECTED_SEND(ctx, 0)", (OSSL_CMP_CTX_set_option((ctx), 30, (0))) != 0)
+        || !test_true("cmp_protect_test.c", 293, "EVP_PKEY_up_ref(server_key)", (EVP_PKEY_up_ref(server_key)) != 0)
+        || !test_true("cmp_protect_test.c", 294, "OSSL_CMP_CTX_set0_newPkey(ctx, 1, server_key)", (OSSL_CMP_CTX_set0_newPkey(ctx, 1, server_key)) != 0)) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_MSG_protect_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_MSG_protect_no_key_no_secret(void)
+{
+  CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_MSG_protect_no_key_no_secret");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+    fixture->expected = 0;
+    if (!test_ptr("cmp_protect_test.c", 306, "fixture->msg = OSSL_CMP_MSG_dup(ir_unprotected)", fixture->msg = OSSL_CMP_MSG_dup(ir_unprotected))
+        || !test_true("cmp_protect_test.c", 307, "SET_OPT_UNPROTECTED_SEND(fixture->cmp_ctx, 0)", (OSSL_CMP_CTX_set_option((fixture->cmp_ctx), 30, (0))) != 0)) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_MSG_protect_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_MSG_protect_pbmac_no_sender(int with_ref)
+{
+    static unsigned char secret[] = { 47, 11, 8, 15 };
+    static unsigned char ref[] = { 0xca, 0xfe, 0xba, 0xbe };
+
+    CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_MSG_protect_pbmac_no_sender");
+    int result = 0;
+    if (fixture == nullptr)
+      return 0;
+    fixture->expected = with_ref;
+    if (!test_ptr("cmp_protect_test.c", 322, "fixture->msg = OSSL_CMP_MSG_dup(ir_unprotected)", fixture->msg = OSSL_CMP_MSG_dup(ir_unprotected))
+        || !OSSL_CMP_CTX_set_option((fixture->cmp_ctx), 30, (0))
+        || !ossl_cmp_hdr_set1_sender(fixture->msg->header, nullptr)
+        || !OSSL_CMP_CTX_set1_secretValue(fixture->cmp_ctx,
+            secret, sizeof(secret))
+        || (!OSSL_CMP_CTX_set1_referenceValue(fixture->cmp_ctx,
+            with_ref ? ref : nullptr,
+            sizeof(ref)))) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_MSG_protect_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_MSG_protect_pbmac_no_sender_with_ref(void) { return test_MSG_protect_pbmac_no_sender(1); }
+private int test_MSG_protect_pbmac_no_sender_no_ref(void) { return test_MSG_protect_pbmac_no_sender(0); }
+
+private int execute_MSG_add_extraCerts_test(CMP_PROTECT_TEST_FIXTURE *fixture)
+{
+    return test_true("cmp_protect_test.c", 349, "ossl_cmp_msg_add_extraCerts(fixture->cmp_ctx, fixture->msg)", (ossl_cmp_msg_add_extraCerts(fixture->cmp_ctx, fixture->msg)) != 0)
+;
+}
+
+private int test_MSG_add_extraCerts(void)
+{
+    CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_MSG_add_extraCerts"); int result = 0; if (fixture == nullptr) return 0;
+    if (!test_ptr("cmp_protect_test.c", 356, "fixture->msg = OSSL_CMP_MSG_dup(ir_protected)", fixture->msg = OSSL_CMP_MSG_dup(ir_protected))) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_MSG_add_extraCerts_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+/* The cert chain tests use EC certs so we skip them in no-ec builds */
+private int execute_cmp_build_cert_chain_test(CMP_PROTECT_TEST_FIXTURE *fixture)
+{
+    int ret = 0;
+    OSSL_CMP_CTX *ctx = fixture->cmp_ctx;
+    X509_STORE *store;
+    struct stack_st_X509 *chain = X509_build_chain(fixture->cert, fixture->certs, nullptr,
+        fixture->with_ss, ctx->libctx, ctx->propq);
+
+    if (test_ptr("cmp_protect_test.c", 374, "chain", chain)) {
+        /* Check whether chain built is equal to the expected one */
+        ret = test_int_eq("cmp_protect_test.c", 376, "0", "STACK_OF_X509_cmp(chain, fixture->chain)", 0, STACK_OF_X509_cmp(chain, fixture->chain));
+        OSSL_STACK_OF_X509_free(chain);
+    }
+    if (!ret)
+        return 0;
+
+    if (test_ptr("cmp_protect_test.c", 382, "store = X509_STORE_new()", store = X509_STORE_new())
+        && test_true("cmp_protect_test.c", 383, "X509_STORE_add_cert(store, root)", (X509_STORE_add_cert(store, root)) != 0)) {
+        X509_VERIFY_PARAM_set_flags(X509_STORE_get0_param(store),
+            0x200000);
+        chain = X509_build_chain(fixture->cert, fixture->certs, store,
+            fixture->with_ss, ctx->libctx, ctx->propq);
+        ret = test_int_eq("cmp_protect_test.c", 388, "fixture->expected", "chain != NULL", fixture->expected, chain != nullptr);
+        if (ret && chain != nullptr) {
+            /* Check whether chain built is equal to the expected one */
+            ret = test_int_eq("cmp_protect_test.c", 391, "0", "STACK_OF_X509_cmp(chain, fixture->chain)", 0, STACK_OF_X509_cmp(chain, fixture->chain));
+            OSSL_STACK_OF_X509_free(chain);
+        }
+    }
+    X509_STORE_free(store);
+    return ret;
+}
+
+private int test_cmp_build_cert_chain(void)
+{
+    CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_cmp_build_cert_chain"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->expected = 1;
+    fixture->with_ss = 0;
+    fixture->cert = endentity2;
+    if (!test_ptr("cmp_protect_test.c", 405, "fixture->certs = sk_X509_new_null()", fixture->certs = ((struct stack_st_X509 *)OPENSSL_sk_new_null()))
+        || !test_ptr("cmp_protect_test.c", 406, "fixture->chain = sk_X509_new_null()", fixture->chain = ((struct stack_st_X509 *)OPENSSL_sk_new_null()))
+        || !test_true("cmp_protect_test.c", 407, "sk_X509_push(fixture->certs, endentity1)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(endentity1))) != 0)
+        || !test_true("cmp_protect_test.c", 408, "sk_X509_push(fixture->certs, root)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(root))) != 0)
+        || !test_true("cmp_protect_test.c", 409, "sk_X509_push(fixture->certs, intermediate)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(intermediate))) != 0)
+        || !test_true("cmp_protect_test.c", 410, "sk_X509_push(fixture->chain, endentity2)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->chain), ossl_check_X509_type(endentity2))) != 0)
+        || !test_true("cmp_protect_test.c", 411, "sk_X509_push(fixture->chain, intermediate)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->chain), ossl_check_X509_type(intermediate))) != 0)) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) {
+        result = execute_cmp_build_cert_chain_test(fixture);
+        fixture->with_ss = 1;
+        if (result && test_true("cmp_protect_test.c", 418, "sk_X509_push(fixture->chain, root)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->chain), ossl_check_X509_type(root))) != 0))
+            result = execute_cmp_build_cert_chain_test(fixture);
+    }
+    tear_down(fixture);
+    return result;
+}
+
+private int test_cmp_build_cert_chain_missing_intermediate(void)
+{
+  CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_cmp_build_cert_chain_missing_intermediate");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+    fixture->expected = 0;
+    fixture->with_ss = 0;
+    fixture->cert = endentity2;
+    if (!test_ptr("cmp_protect_test.c", 431, "fixture->certs = sk_X509_new_null()", fixture->certs = ((struct stack_st_X509 *)OPENSSL_sk_new_null()))
+        || !test_ptr("cmp_protect_test.c", 432, "fixture->chain = sk_X509_new_null()", fixture->chain = ((struct stack_st_X509 *)OPENSSL_sk_new_null()))
+        || !test_true("cmp_protect_test.c", 433, "sk_X509_push(fixture->certs, endentity1)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(endentity1))) != 0)
+        || !test_true("cmp_protect_test.c", 434, "sk_X509_push(fixture->certs, root)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(root))) != 0)
+        || !test_true("cmp_protect_test.c", 435, "sk_X509_push(fixture->chain, endentity2)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->chain), ossl_check_X509_type(endentity2))) != 0)) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_cmp_build_cert_chain_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_cmp_build_cert_chain_no_root(void)
+{
+  CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_cmp_build_cert_chain_no_root");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+    fixture->expected = 1;
+    fixture->with_ss = 0;
+    fixture->cert = endentity2;
+    if (!test_ptr("cmp_protect_test.c", 449, "fixture->certs = sk_X509_new_null()", fixture->certs = ((struct stack_st_X509 *)OPENSSL_sk_new_null()))
+        || !test_ptr("cmp_protect_test.c", 450, "fixture->chain = sk_X509_new_null()", fixture->chain = ((struct stack_st_X509 *)OPENSSL_sk_new_null()))
+        || !test_true("cmp_protect_test.c", 451, "sk_X509_push(fixture->certs, endentity1)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(endentity1))) != 0)
+        || !test_true("cmp_protect_test.c", 452, "sk_X509_push(fixture->certs, intermediate)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(intermediate))) != 0)
+        || !test_true("cmp_protect_test.c", 453, "sk_X509_push(fixture->chain, endentity2)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->chain), ossl_check_X509_type(endentity2))) != 0)
+        || !test_true("cmp_protect_test.c", 454, "sk_X509_push(fixture->chain, intermediate)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->chain), ossl_check_X509_type(intermediate))) != 0)) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_cmp_build_cert_chain_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_cmp_build_cert_chain_only_root(void)
+{
+  CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_cmp_build_cert_chain_only_root");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+    fixture->expected = 1;
+    fixture->with_ss = 0; /* still chain must include the only cert (root) */
+    fixture->cert = root;
+    if (!test_ptr("cmp_protect_test.c", 468, "fixture->certs = sk_X509_new_null()", fixture->certs = ((struct stack_st_X509 *)OPENSSL_sk_new_null()))
+        || !test_ptr("cmp_protect_test.c", 469, "fixture->chain = sk_X509_new_null()", fixture->chain = ((struct stack_st_X509 *)OPENSSL_sk_new_null()))
+        || !test_true("cmp_protect_test.c", 470, "sk_X509_push(fixture->certs, root)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(root))) != 0)
+        || !test_true("cmp_protect_test.c", 471, "sk_X509_push(fixture->chain, root)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->chain), ossl_check_X509_type(root))) != 0)) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_cmp_build_cert_chain_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_cmp_build_cert_chain_no_certs(void)
+{
+  CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_cmp_build_cert_chain_no_certs");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+    fixture->expected = 0;
+    fixture->with_ss = 0;
+    fixture->cert = endentity2;
+    if (!test_ptr("cmp_protect_test.c", 485, "fixture->certs = sk_X509_new_null()", fixture->certs = ((struct stack_st_X509 *)OPENSSL_sk_new_null()))
+        || !test_ptr("cmp_protect_test.c", 486, "fixture->chain = sk_X509_new_null()", fixture->chain = ((struct stack_st_X509 *)OPENSSL_sk_new_null()))
+        || !test_true("cmp_protect_test.c", 487, "sk_X509_push(fixture->chain, endentity2)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->chain), ossl_check_X509_type(endentity2))) != 0)) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_cmp_build_cert_chain_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int execute_X509_STORE_test(CMP_PROTECT_TEST_FIXTURE *fixture)
+{
+    X509_STORE *store = X509_STORE_new();
+    struct stack_st_X509 *sk = nullptr;
+    int res = 0;
+
+    if (!test_true("cmp_protect_test.c", 502, "ossl_cmp_X509_STORE_add1_certs(store, fixture->certs, fixture->callback_arg)", (ossl_cmp_X509_STORE_add1_certs(store, fixture->certs, fixture->callback_arg)) != 0)
+
+)
+        goto err;
+    sk = X509_STORE_get1_all_certs(store);
+    if (!test_int_eq("cmp_protect_test.c", 507, "0", "STACK_OF_X509_cmp(sk, fixture->chain)", 0, STACK_OF_X509_cmp(sk, fixture->chain)))
+        goto err;
+    res = 1;
+err:
+    X509_STORE_free(store);
+    OSSL_STACK_OF_X509_free(sk);
+    return res;
+}
+
+private int test_X509_STORE(void)
+{
+    CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_X509_STORE"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->callback_arg = 0; /* self-issued allowed */
+    if (!test_ptr("cmp_protect_test.c", 520, "fixture->certs = sk_X509_new_null()", fixture->certs = ((struct stack_st_X509 *)OPENSSL_sk_new_null()))
+        || !OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(endentity1))
+        || !OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(endentity2))
+        || !OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(root))
+        || !OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(intermediate))
+        || !test_ptr("cmp_protect_test.c", 525, "fixture->chain = sk_X509_dup(fixture->certs)", fixture->chain = ((struct stack_st_X509 *)OPENSSL_sk_dup(ossl_check_const_X509_sk_type(fixture->certs))))) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_X509_STORE_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_X509_STORE_only_self_issued(void)
+{
+  CMP_PROTECT_TEST_FIXTURE *fixture = set_up("test_X509_STORE_only_self_issued");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+    fixture->certs = ((struct stack_st_X509 *)OPENSSL_sk_new_null());
+    fixture->chain = ((struct stack_st_X509 *)OPENSSL_sk_new_null());
+    fixture->callback_arg = 1; /* only self-issued */
+    if (!test_true("cmp_protect_test.c", 539, "sk_X509_push(fixture->certs, endentity1)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(endentity1))) != 0)
+        || !test_true("cmp_protect_test.c", 540, "sk_X509_push(fixture->certs, endentity2)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(endentity2))) != 0)
+        || !test_true("cmp_protect_test.c", 541, "sk_X509_push(fixture->certs, root)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(root))) != 0)
+        || !test_true("cmp_protect_test.c", 542, "sk_X509_push(fixture->certs, intermediate)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->certs), ossl_check_X509_type(intermediate))) != 0)
+        || !test_true("cmp_protect_test.c", 543, "sk_X509_push(fixture->chain, root)", (OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->chain), ossl_check_X509_type(root))) != 0)) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_X509_STORE_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+void cmp_protect_test_cleanup_tests(void)
+{
+    EVP_PKEY_free(prot_RSA_key);
+    EVP_PKEY_free(prot_Ed_key);
+    OSSL_CMP_MSG_free(genm_protected_Ed);
+    EVP_PKEY_free(server_key);
+    X509_free(server_cert);
+    X509_free(endentity1);
+    X509_free(endentity2);
+    X509_free(root);
+    X509_free(intermediate);
+    OSSL_CMP_MSG_free(ir_protected);
+    OSSL_CMP_MSG_free(ir_unprotected);
+    OSSL_PROVIDER_unload(default_null_provider);
+    OSSL_PROVIDER_unload(provider);
+    OSSL_LIB_CTX_free(libctx);
+}
+
+// TODO(kpp) macro: #define USAGE "prot_RSA.pem IR_protected.der prot_Ed.pem "                       \
+//               "GENM_protected_Ed.der IR_unprotected.der IP_PBM.der "             \
+//               "server.crt server.pem EndEntity1.crt EndEntity2.crt Root_CA.crt " \
+//               "Intermediate_CA.crt module_name [module_conf_file]\n"
+const OPTIONS *cmp_protect_test_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "prot_RSA.pem IR_protected.der prot_Ed.pem "                                      "GENM_protected_Ed.der IR_unprotected.der IP_PBM.der "                            "server.crt server.pem EndEntity1.crt EndEntity2.crt Root_CA.crt "                "Intermediate_CA.crt module_name [module_conf_file]\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int cmp_protect_test_setup_tests(void)
+{
+    char *prot_RSA_f;
+    char *prot_Ed_f;
+    char *server_key_f;
+    char *server_cert_f;
+    char *endentity1_f;
+    char *endentity2_f;
+    char *root_f;
+    char *intermediate_f;
+
+    if (!test_skip_common_options()) {
+        test_error("cmp_protect_test.c", 589, "Error parsing test options\n");
+        return 0;
+    }
+
+    RAND_bytes(rand_data, 16);
+    if (!test_ptr("cmp_protect_test.c", 594, "prot_RSA_f = test_get_argument(0)", prot_RSA_f = test_get_argument(0))
+        || !test_ptr("cmp_protect_test.c", 595, "ir_protected_f = test_get_argument(1)", ir_protected_f = test_get_argument(1))
+        || !test_ptr("cmp_protect_test.c", 596, "prot_Ed_f = test_get_argument(2)", prot_Ed_f = test_get_argument(2))
+        || !test_ptr("cmp_protect_test.c", 597, "genm_prot_Ed_f = test_get_argument(3)", genm_prot_Ed_f = test_get_argument(3))
+        || !test_ptr("cmp_protect_test.c", 598, "ir_unprotected_f = test_get_argument(4)", ir_unprotected_f = test_get_argument(4))
+        || !test_ptr("cmp_protect_test.c", 599, "ip_PBM_f = test_get_argument(5)", ip_PBM_f = test_get_argument(5))
+        || !test_ptr("cmp_protect_test.c", 600, "server_cert_f = test_get_argument(6)", server_cert_f = test_get_argument(6))
+        || !test_ptr("cmp_protect_test.c", 601, "server_key_f = test_get_argument(7)", server_key_f = test_get_argument(7))
+        || !test_ptr("cmp_protect_test.c", 602, "endentity1_f = test_get_argument(8)", endentity1_f = test_get_argument(8))
+        || !test_ptr("cmp_protect_test.c", 603, "endentity2_f = test_get_argument(9)", endentity2_f = test_get_argument(9))
+        || !test_ptr("cmp_protect_test.c", 604, "root_f = test_get_argument(10)", root_f = test_get_argument(10))
+        || !test_ptr("cmp_protect_test.c", 605, "intermediate_f = test_get_argument(11)", intermediate_f = test_get_argument(11))) {
+        test_error("cmp_protect_test.c", 606, "usage: cmp_protect_test %s", "prot_RSA.pem IR_protected.der prot_Ed.pem "                                      "GENM_protected_Ed.der IR_unprotected.der IP_PBM.der "                            "server.crt server.pem EndEntity1.crt EndEntity2.crt Root_CA.crt "                "Intermediate_CA.crt module_name [module_conf_file]\n");
+        return 0;
+    }
+
+    if (!test_arg_libctx(&libctx, &default_null_provider, &provider, 12, "prot_RSA.pem IR_protected.der prot_Ed.pem "                                      "GENM_protected_Ed.der IR_unprotected.der IP_PBM.der "                            "server.crt server.pem EndEntity1.crt EndEntity2.crt Root_CA.crt "                "Intermediate_CA.crt module_name [module_conf_file]\n"))
+        return 0;
+
+    if (!test_ptr("cmp_protect_test.c", 613, "server_key = load_pkey_pem(server_key_f, libctx)", server_key = load_pkey_pem(server_key_f, libctx))
+        || !test_ptr("cmp_protect_test.c", 614, "server_cert = load_cert_pem(server_cert_f, libctx)", server_cert = load_cert_pem(server_cert_f, libctx)))
+        return 0;
+
+    if (!test_ptr("cmp_protect_test.c", 617, "prot_RSA_key = load_pkey_pem(prot_RSA_f, libctx)", prot_RSA_key = load_pkey_pem(prot_RSA_f, libctx)))
+        return 0;
+    if (!test_ptr("cmp_protect_test.c", 620, "prot_Ed_key = load_pkey_pem(prot_Ed_f, libctx)", prot_Ed_key = load_pkey_pem(prot_Ed_f, libctx)))
+        return 0;
+    if (!test_ptr("cmp_protect_test.c", 623, "ir_protected = load_pkimsg(ir_protected_f, libctx)", ir_protected = load_pkimsg(ir_protected_f, libctx))
+        || !test_ptr("cmp_protect_test.c", 625, "genm_protected_Ed = load_pkimsg(genm_prot_Ed_f, libctx)", genm_protected_Ed = load_pkimsg(genm_prot_Ed_f, libctx))
+        || !test_ptr("cmp_protect_test.c", 627, "ir_unprotected = load_pkimsg(ir_unprotected_f, libctx)", ir_unprotected = load_pkimsg(ir_unprotected_f, libctx)))
+        return 0;
+    if (!test_ptr("cmp_protect_test.c", 629, "endentity1 = load_cert_pem(endentity1_f, libctx)", endentity1 = load_cert_pem(endentity1_f, libctx))
+        || !test_ptr("cmp_protect_test.c", 630, "endentity2 = load_cert_pem(endentity2_f, libctx)", endentity2 = load_cert_pem(endentity2_f, libctx))
+        || !test_ptr("cmp_protect_test.c", 631, "root = load_cert_pem(root_f, libctx)", root = load_cert_pem(root_f, libctx))
+        || !test_ptr("cmp_protect_test.c", 632, "intermediate = load_cert_pem(intermediate_f, libctx)", intermediate = load_cert_pem(intermediate_f, libctx)))
+        return 0;
+    if (!test_int_eq("cmp_protect_test.c", 634, "1", "RAND_bytes(rand_data, OSSL_CMP_TRANSACTIONID_LENGTH)", 1, RAND_bytes(rand_data, 16)))
+        return 0;
+
+    /* Message protection tests */
+    add_test("test_cmp_calc_protection_no_key_no_secret", test_cmp_calc_protection_no_key_no_secret);
+    add_test("test_cmp_calc_protection_pkey", test_cmp_calc_protection_pkey);
+    add_test("test_cmp_calc_protection_pkey_Ed", test_cmp_calc_protection_pkey_Ed);
+    add_test("test_cmp_calc_protection_pbmac", test_cmp_calc_protection_pbmac);
+    add_test("test_cmp_calc_protection_pbmac_bad_alg_param", test_cmp_calc_protection_pbmac_bad_alg_param);
+
+    add_test("test_MSG_protect_with_msg_sig_alg_protection_plus_rsa_key", test_MSG_protect_with_msg_sig_alg_protection_plus_rsa_key);
+    add_test("test_MSG_protect_with_certificate_and_key", test_MSG_protect_with_certificate_and_key);
+    add_test("test_MSG_protect_certificate_based_without_cert", test_MSG_protect_certificate_based_without_cert);
+    add_test("test_MSG_protect_unprotected_request", test_MSG_protect_unprotected_request);
+    add_test("test_MSG_protect_no_key_no_secret", test_MSG_protect_no_key_no_secret);
+    add_test("test_MSG_protect_pbmac_no_sender_with_ref", test_MSG_protect_pbmac_no_sender_with_ref);
+    add_test("test_MSG_protect_pbmac_no_sender_no_ref", test_MSG_protect_pbmac_no_sender_no_ref);
+    add_test("test_MSG_add_extraCerts", test_MSG_add_extraCerts);
+
+    add_test("test_cmp_build_cert_chain", test_cmp_build_cert_chain);
+    add_test("test_cmp_build_cert_chain_only_root", test_cmp_build_cert_chain_only_root);
+    add_test("test_cmp_build_cert_chain_no_root", test_cmp_build_cert_chain_no_root);
+    add_test("test_cmp_build_cert_chain_missing_intermediate", test_cmp_build_cert_chain_missing_intermediate);
+    add_test("test_cmp_build_cert_chain_no_certs", test_cmp_build_cert_chain_no_certs);
+
+    add_test("test_X509_STORE", test_X509_STORE);
+    add_test("test_X509_STORE_only_self_issued", test_X509_STORE_only_self_issued);
+
+    return 1;
+}

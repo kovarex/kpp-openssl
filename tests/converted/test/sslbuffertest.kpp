@@ -1,0 +1,339 @@
+/*
+ * Copyright 2016-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ * https://www.openssl.org/source/license.html
+ * or in the file LICENSE in the source distribution.
+ */
+
+/*
+ * We need access to the deprecated low level Engine APIs for legacy purposes
+ * when the deprecated calls are not hidden
+ */
+// macro written out at its uses: OPENSSL_SUPPRESS_DEPRECATED
+
+/* We include internal headers so we can check if the buffers are allocated */
+
+private struct async_ctrs {
+    unsigned int rctr;
+    unsigned int wctr;
+};
+
+private SSL_CTX *serverctx = nullptr;
+private SSL_CTX *clientctx = nullptr;
+
+private const auto MAX_ATTEMPTS = 100;
+
+private int checkbuffers(SSL *s, int isalloced)
+{
+    SSL_CONNECTION *sc = ((s) == nullptr ? nullptr : ((s)->type == 0 ? ( SSL_CONNECTION *)(s) : (((((s)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(s)) : nullptr)));
+    methods_ossl_record_layer_st *rrl = (methods_ossl_record_layer_st*)sc->rlayer.rrl;
+    methods_ossl_record_layer_st *wrl = (methods_ossl_record_layer_st*)sc->rlayer.wrl;
+
+    if (isalloced)
+        return rrl->rbuf.buf != nullptr && wrl->wbuf[0].buf != nullptr;
+
+    return rrl->rbuf.buf == nullptr && wrl->wbuf[0].buf == nullptr;
+}
+
+/*
+ * There are 9 passes in the tests
+ * 0 = control test
+ * tests during writes
+ * 1 = free buffers
+ * 2 = + allocate buffers after free
+ * 3 = + allocate buffers again
+ * 4 = + free buffers after allocation
+ * tests during reads
+ * 5 = + free buffers
+ * 6 = + free buffers again
+ * 7 = + allocate buffers after free
+ * 8 = + free buffers after allocation
+ */
+private int test_func(int test)
+{
+    int result = 0;
+    SSL *serverssl = nullptr, *clientssl = nullptr;
+    int ret;
+    size_t i, j;
+    const char testdata[] = "Test data";
+    char buf[sizeof(testdata)];
+
+    if (!test_true("sslbuffertest.c", 87, "create_ssl_objects(serverctx, clientctx, &serverssl, &clientssl, NULL, NULL)", (create_ssl_objects(serverctx, clientctx, &serverssl, &clientssl, nullptr, nullptr)) != 0)
+) {
+        test_error("sslbuffertest.c", 89, "Test %d failed: Create SSL objects failed\n", test);
+        goto end;
+    }
+
+    if (!test_true("sslbuffertest.c", 93, "create_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE)", (create_ssl_connection(serverssl, clientssl, 0)) != 0)) {
+        test_error("sslbuffertest.c", 94, "Test %d failed: Create SSL connection failed\n", test);
+        goto end;
+    }
+
+    /*
+     * Send and receive some test data. Do the whole thing twice to ensure
+     * we hit at least one async event in both reading and writing
+     */
+    for (j = 0; j < 2; j++) {
+        int len;
+
+        /*
+
+         * Write some test data. It should never take more than 2 attempts
+         * (the first one might be a retryable fail).
+         */
+        for (ret = -1, i = 0, len = 0; len != sizeof(testdata) && i < 2;
+            i++) {
+            /* test == 0 mean to free/allocate = control */
+            if (test >= 1 && (!test_true("sslbuffertest.c", 113, "SSL_free_buffers(clientssl)", (SSL_free_buffers(clientssl)) != 0) || !test_true("sslbuffertest.c", 113, "checkbuffers(clientssl, 0)", (checkbuffers(clientssl, 0)) != 0)))
+                goto end;
+            if (test >= 2 && (!test_true("sslbuffertest.c", 115, "SSL_alloc_buffers(clientssl)", (SSL_alloc_buffers(clientssl)) != 0) || !test_true("sslbuffertest.c", 115, "checkbuffers(clientssl, 1)", (checkbuffers(clientssl, 1)) != 0)))
+                goto end;
+            /* allocate a second time */
+            if (test >= 3 && (!test_true("sslbuffertest.c", 118, "SSL_alloc_buffers(clientssl)", (SSL_alloc_buffers(clientssl)) != 0) || !test_true("sslbuffertest.c", 118, "checkbuffers(clientssl, 1)", (checkbuffers(clientssl, 1)) != 0)))
+                goto end;
+            if (test >= 4 && (!test_true("sslbuffertest.c", 120, "SSL_free_buffers(clientssl)", (SSL_free_buffers(clientssl)) != 0) || !test_true("sslbuffertest.c", 120, "checkbuffers(clientssl, 0)", (checkbuffers(clientssl, 0)) != 0)))
+                goto end;
+
+            ret = SSL_write(clientssl, testdata + len,
+                sizeof(testdata) - len);
+            if (ret > 0) {
+                len += ret;
+            } else {
+                int ssl_error = SSL_get_error(clientssl, ret);
+
+                if (ssl_error == 5 || ssl_error == 1) {
+                    test_error("sslbuffertest.c", 131, "Test %d failed: Failed to write app data\n", test);
+                    goto end;
+                }
+            }
+        }
+        if (!test_size_t_eq("sslbuffertest.c", 136, "len", "sizeof(testdata)", len, sizeof(testdata)))
+            goto end;
+        /*
+         * Now read the test data. It may take more attempts here because
+         * it could fail once for each byte read, including all overhead
+         * bytes from the record header/padding etc.
+         */
+        for (ret = -1, i = 0, len = 0; len != sizeof(testdata) && i < MAX_ATTEMPTS; i++) {
+            if (test >= 5 && (!test_true("sslbuffertest.c", 144, "SSL_free_buffers(serverssl)", (SSL_free_buffers(serverssl)) != 0) || !test_true("sslbuffertest.c", 144, "checkbuffers(serverssl, 0)", (checkbuffers(serverssl, 0)) != 0)))
+                goto end;
+            /* free a second time */
+            if (test >= 6 && (!test_true("sslbuffertest.c", 147, "SSL_free_buffers(serverssl)", (SSL_free_buffers(serverssl)) != 0) || !test_true("sslbuffertest.c", 147, "checkbuffers(serverssl, 0)", (checkbuffers(serverssl, 0)) != 0)))
+                goto end;
+            if (test >= 7 && (!test_true("sslbuffertest.c", 149, "SSL_alloc_buffers(serverssl)", (SSL_alloc_buffers(serverssl)) != 0) || !test_true("sslbuffertest.c", 149, "checkbuffers(serverssl, 1)", (checkbuffers(serverssl, 1)) != 0)))
+                goto end;
+            if (test >= 8 && (!test_true("sslbuffertest.c", 151, "SSL_free_buffers(serverssl)", (SSL_free_buffers(serverssl)) != 0) || !test_true("sslbuffertest.c", 151, "checkbuffers(serverssl, 0)", (checkbuffers(serverssl, 0)) != 0)))
+                goto end;
+
+            ret = SSL_read(serverssl, buf + len, sizeof(buf) - len);
+            if (ret > 0) {
+                len += ret;
+            } else {
+                int ssl_error = SSL_get_error(serverssl, ret);
+
+                if (ssl_error == 5 || ssl_error == 1) {
+                    test_error("sslbuffertest.c", 161, "Test %d failed: Failed to read app data\n", test);
+                    goto end;
+                }
+            }
+        }
+        if (!test_mem_eq("sslbuffertest.c", 166, "buf", "testdata", buf, len, testdata, sizeof(testdata)))
+            goto end;
+    }
+
+    result = 1;
+end:
+    if (!result)
+        ERR_print_errors_fp(stderr);
+
+    SSL_free(clientssl);
+    SSL_free(serverssl);
+
+    return result;
+}
+
+/*
+ * Test that attempting to free the buffers at points where they cannot be freed
+ * works as expected
+ * Test 0: Attempt to free buffers after a full record has been processed, but
+ *         the application has only performed a partial read
+ * Test 1: Attempt to free buffers after only a partial record header has been
+ *         received
+ * Test 2: Attempt to free buffers after a full record header but no record body
+ * Test 3: Attempt to free buffers after a full record hedaer and partial record
+ *         body
+ * Test 4-7: We repeat tests 0-3 but including data from a second pipelined
+ *           record
+ */
+private int test_free_buffers(int test)
+{
+    int result = 0;
+    SSL *serverssl = nullptr, *clientssl = nullptr;
+    const char testdata[] = "Test data";
+    char buf[120];
+    size_t written, readbytes;
+    int i, pipeline = test > 3;
+    ENGINE *e = nullptr;
+
+    if (pipeline) {
+        e = load_dasync();
+        if (e == nullptr)
+            goto end;
+        test -= 4;
+    }
+
+    if (!test_true("sslbuffertest.c", 211, "create_ssl_objects(serverctx, clientctx, &serverssl, &clientssl, NULL, NULL)", (create_ssl_objects(serverctx, clientctx, &serverssl, &clientssl, nullptr, nullptr)) != 0)
+)
+        goto end;
+
+    if (pipeline) {
+        if (!test_true("sslbuffertest.c", 216, "SSL_set_cipher_list(serverssl, \"AES128-SHA\")", (SSL_set_cipher_list(serverssl, "AES128-SHA")) != 0)
+            || !test_true("sslbuffertest.c", 217, "SSL_set_max_proto_version(serverssl, TLS1_2_VERSION)", (SSL_ctrl(serverssl, 124, 0x0303, nullptr)) != 0)
+
+            || !test_true("sslbuffertest.c", 219, "SSL_set_max_pipelines(serverssl, 2)", (SSL_ctrl(serverssl, 126, 2, nullptr)) != 0))
+            goto end;
+    }
+
+    if (!test_true("sslbuffertest.c", 223, "create_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE)", (create_ssl_connection(serverssl, clientssl, 0)) != 0)
+)
+        goto end;
+
+    /*
+     * For the non-pipeline case we write one record. For pipelining we write
+     * two records.
+     */
+    for (i = 0; i <= pipeline; i++) {
+        if (!test_true("sslbuffertest.c", 232, "SSL_write_ex(clientssl, testdata, strlen(testdata), &written)", (SSL_write_ex(clientssl, testdata, strlen(testdata), &written)) != 0)
+)
+            goto end;
+    }
+
+    if (test == 0) {
+        size_t readlen = 1;
+
+        /*
+         * Deliberately only read the first byte - so the remaining bytes are
+         * still buffered. In the pipelining case we read as far as the first
+         * byte from the second record.
+         */
+        if (pipeline)
+            readlen += strlen(testdata);
+
+        if (!test_true("sslbuffertest.c", 248, "SSL_read_ex(serverssl, buf, readlen, &readbytes)", (SSL_read_ex(serverssl, buf, readlen, &readbytes)) != 0)
+            || !test_size_t_eq("sslbuffertest.c", 249, "readlen", "readbytes", readlen, readbytes))
+            goto end;
+    } else {
+        BIO *tmp;
+        size_t partial_len;
+
+        /* Remove all the data that is pending for read by the server */
+        tmp = SSL_get_rbio(serverssl);
+        if (!test_true("sslbuffertest.c", 257, "BIO_read_ex(tmp, buf, sizeof(buf), &readbytes)", (BIO_read_ex(tmp, buf, sizeof(buf), &readbytes)) != 0)
+            || !test_size_t_lt("sslbuffertest.c", 258, "readbytes", "sizeof(buf)", readbytes, sizeof(buf))
+            || !test_size_t_gt("sslbuffertest.c", 259, "readbytes", "SSL3_RT_HEADER_LENGTH", readbytes, 5))
+            goto end;
+
+        switch (test) {
+        case 1:
+            partial_len = 5 - 1;
+        case 2:
+            partial_len = 5;
+        case 3:
+            partial_len = readbytes - 1;
+        default:
+            test_error("sslbuffertest.c", 273, "Invalid test index");
+            goto end;
+        }
+
+        if (pipeline) {
+            /* We happen to know the first record is 57 bytes long */
+            const size_t first_rec_len = 57;
+
+            if (test != 3)
+                partial_len += first_rec_len;
+
+            /*
+             * Sanity check. If we got the record len right then this should
+             * never fail.
+             */
+            if (!test_int_eq("sslbuffertest.c", 288, "buf[first_rec_len]", "SSL3_RT_APPLICATION_DATA", buf[first_rec_len], 23))
+                goto end;
+        }
+
+        /*
+         * Put back just the partial record (plus the whole initial record in
+         * the pipelining case)
+         */
+        if (!test_true("sslbuffertest.c", 296, "BIO_write_ex(tmp, buf, partial_len, &written)", (BIO_write_ex(tmp, buf, partial_len, &written)) != 0))
+            goto end;
+
+        if (pipeline) {
+            /*
+             * Attempt a read. This should pass but only return data from the
+             * first record. Only a partial record is available for the second
+             * record.
+             */
+            if (!test_true("sslbuffertest.c", 305, "SSL_read_ex(serverssl, buf, sizeof(buf), &readbytes)", (SSL_read_ex(serverssl, buf, sizeof(buf), &readbytes)) != 0)
+
+                || !test_size_t_eq("sslbuffertest.c", 307, "readbytes", "strlen(testdata)", readbytes, strlen(testdata)))
+                goto end;
+        } else {
+            /*
+             * Attempt a read. This should fail because only a partial record is
+             * available.
+             */
+            if (!test_false("sslbuffertest.c", 314, "SSL_read_ex(serverssl, buf, sizeof(buf), &readbytes)", (SSL_read_ex(serverssl, buf, sizeof(buf), &readbytes)) != 0)
+)
+                goto end;
+        }
+    }
+
+    /*
+     * Attempting to free the buffers at this point should fail because they are
+     * still in use
+     */
+    if (!test_false("sslbuffertest.c", 324, "SSL_free_buffers(serverssl)", (SSL_free_buffers(serverssl)) != 0))
+        goto end;
+
+    result = 1;
+end:
+    SSL_free(clientssl);
+    SSL_free(serverssl);
+    return result;
+}
+
+const OPTIONS *sslbuffertest_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "certfile privkeyfile\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int sslbuffertest_setup_tests(void)
+{
+    char *cert, *pkey;
+
+    if (!test_skip_common_options()) {
+        test_error("sslbuffertest.c", 348, "Error parsing test options\n");
+        return 0;
+    }
+
+    if (!test_ptr("sslbuffertest.c", 352, "cert = test_get_argument(0)", cert = test_get_argument(0))
+        || !test_ptr("sslbuffertest.c", 353, "pkey = test_get_argument(1)", pkey = test_get_argument(1)))
+        return 0;
+
+    if (!create_ssl_ctx_pair(nullptr, TLS_server_method(), TLS_client_method(),
+            0x0301, 0,
+            &serverctx, &clientctx, cert, pkey)) {
+        test_error("sslbuffertest.c", 359, "Failed to create SSL_CTX pair\n");
+        return 0;
+    }
+
+    add_all_tests("test_func", test_func, 9, 1);
+    add_all_tests("test_free_buffers", test_free_buffers, 4, 1);
+    return 1;
+}
+
+void sslbuffertest_cleanup_tests(void)
+{
+    SSL_CTX_free(clientctx);
+    SSL_CTX_free(serverctx);
+}

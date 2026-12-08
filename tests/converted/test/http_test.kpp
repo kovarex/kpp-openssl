@@ -1,0 +1,713 @@
+/*
+ * Copyright 2020-2026 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright Siemens AG 2020
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const auto HTTP_STATUS_CODE_OK = 200;
+private const auto HTTP_STATUS_CODES_FATAL_ERROR = 399;
+private const auto HTTP_STATUS_CODES_NONFATAL_ERROR = 400;
+
+private const ASN1_ITEM *x509_it = nullptr;
+private X509 *x509 = nullptr;
+
+private typedef struct {
+    BIO *out;
+    const char *content_type;
+    const char *txt;
+    char version;
+    int keep_alive;
+} server_args;
+
+/*-
+ * Pretty trivial HTTP mock server:
+ * For POST, copy request headers+body from mem BIO |in| as response to |out|.
+ * For GET, redirect to RPATH unless already there, else use |content_type| and
+ * respond with |txt| if not NULL, else with |rsp| of ASN1 type |it|.
+ * Take the status code suggsted by the client via special prefix of the path.
+ * On fatal status, respond with empty content.
+ * Response hdr has HTTP version 1.|version| and |keep_alive| (unless implicit).
+ */
+private int mock_http_server(BIO *in, BIO *out, char version, int keep_alive,
+    const char *content_type, const char *txt,
+    ASN1_VALUE *rsp, const ASN1_ITEM *it)
+{
+    const char *req, *path;
+    long count = BIO_ctrl(in, 3, 0, (char *)((unsigned char **)&req));
+    const char *hdr = (char *)req, *suggested_status;
+    char status[4] = "200";
+    int len;
+    int is_get = count >= 4 && ((strncmp(hdr, "GET " "", sizeof("GET ") - 1) == 0) ? ((hdr) += sizeof("GET ") - 1, 1) : 0);
+
+    /* first line should contain "(GET|POST) (/<suggested status>)?/<path> HTTP/1.x" */
+    if (!is_get
+        && !(test_true("http_test.c", 58, "count >= 5 && CHECK_AND_SKIP_PREFIX(hdr, \"POST \")", (count >= 5 && ((strncmp(hdr, "POST " "", sizeof("POST ") - 1) == 0) ? ((hdr) += sizeof("POST ") - 1, 1) : 0)) != 0)))
+        return 0;
+
+    /* get any status code string to be returned suggested by test client */
+    if (*hdr == '/') {
+        suggested_status = ++hdr;
+        while (*hdr >= '0' && *hdr <= '9')
+            hdr++;
+        if (hdr == suggested_status + sizeof(status) - 1)
+            strncpy(status, suggested_status, sizeof(status) - 1);
+        else
+            hdr = suggested_status - 1;
+    }
+
+    path = hdr;
+    hdr = strchr(hdr, ' ');
+    if (hdr == nullptr)
+        return 0;
+    len = strlen("HTTP/1.");
+    if (!test_strn_eq("http_test.c", 77, "++hdr", "\"HTTP/1.\"", ++hdr, len, "HTTP/1.", len))
+        return 0;
+    hdr += len;
+    /* check for HTTP version 1.0 .. 1.1 */
+    if (!test_char_le("http_test.c", 81, "'0'", "*hdr", '0', *hdr) || !test_char_le("http_test.c", 81, "*hdr++", "'1'", *hdr++, '1'))
+        return 0;
+    if (!test_char_eq("http_test.c", 83, "*hdr++", "'\\r'", *hdr++, '\r') || !test_char_eq("http_test.c", 83, "*hdr++", "'\\n'", *hdr++, '\n'))
+        return 0;
+
+    count -= (hdr - req);
+    if (count < 0 || out == nullptr)
+        return 0;
+
+    if (!(strncmp(path, "/path" "", sizeof("/path") - 1) == 0)) {
+        if (!is_get)
+            return 0;
+        return BIO_printf(out, "HTTP/1.%c 301 Moved Permanently\r\n"
+                               "Location: %s\r\n\r\n",
+                   version, "/path")
+            > 0; /* same server */
+    }
+    if (BIO_printf(out, "HTTP/1.%c %s %s\r\n", version, status,
+            /* mock some reason string: */
+            strcmp(status, "200") == 0 ? "OK" : strcmp(status, "400") >= 0 ? "error"
+                                                                           : "fatal")
+        <= 0)
+        return 0;
+    if ((version == '0') == keep_alive) /* otherwise, default */
+        if (BIO_printf(out, "Connection: %s\r\n",
+                version == '0' ? "keep-alive" : "close")
+            <= 0)
+            return 0;
+
+    if (strcmp(status, "399") == 0) /* HTTP_STATUS_CODES_FATAL_ERROR */
+        return BIO_puts(out, "\r\n") == 2; /* empty content */
+
+    if (is_get) { /* construct new header and body */
+        if (txt != nullptr)
+            len = strlen(txt);
+        else if ((len = ASN1_item_i2d(rsp, nullptr, it)) <= 0)
+            return 0;
+        if (BIO_printf(out, "Content-Type: %s\r\n"
+                            "Content-Length: %d\r\n\r\n",
+                content_type, len)
+            <= 0)
+            return 0;
+        if (txt != nullptr)
+            return BIO_puts(out, txt);
+        return ASN1_item_i2d_bio(it, out, rsp);
+    } else { /* respond on POST request */
+        if (((strncmp(hdr, "Connection: " "", sizeof("Connection: ") - 1) == 0) ? ((hdr) += sizeof("Connection: ") - 1, 1) : 0)) {
+            /* skip req Connection header */
+            hdr = strstr(hdr, "\r\n");
+            if (hdr == nullptr)
+                return 0;
+            hdr += 2;
+        }
+        /* echo remaining request header and body */
+        return BIO_write(out, hdr, count) == count;
+    }
+}
+
+private long http_bio_cb_ex(BIO *bio, int oper, [[maybe_unused]] const char *argp, [[maybe_unused]] size_t len,
+    int cmd, [[maybe_unused]] long argl, int ret, [[maybe_unused]] size_t *processed)
+{
+    server_args *args = (server_args *)BIO_get_callback_arg(bio);
+
+    if (oper == (0x06 | 0x80) && cmd == 11)
+        ret = mock_http_server(bio, args->out, args->version, args->keep_alive,
+            args->content_type, args->txt,
+            (ASN1_VALUE *)x509, x509_it);
+    return ret;
+}
+
+// TODO(kpp) macro: #define REAL_SERVER_URL "http://httpbin.org/"
+
+/* do_get > 1 used for testing redirection */
+private int test_http_method(int do_get, int do_txt, int suggested_status)
+{
+    BIO *wbio = BIO_new(BIO_s_mem());
+    BIO *rbio = BIO_new(BIO_s_mem());
+    server_args mock_args = { nullptr, nullptr, nullptr, '0', 0 };
+    BIO *req, *rsp;
+    char path[80];
+    struct stack_st_CONF_VALUE *headers = nullptr;
+    const char *content_type;
+    int res = 0;
+    int real_server = do_txt && 0; /* remove "&& 0" for using real server */
+
+    BIO_snprintf(path, sizeof(path), "/%d%s", suggested_status,
+        do_get > 1 ? "/will-be-redirected" : "/path");
+    if (do_txt) {
+        content_type = "text/plain";
+        req = BIO_new(BIO_s_mem());
+        if (req == nullptr
+            || BIO_puts(req, "test\n") != sizeof("test\n") - 1
+            || BIO_puts(req, "more\n") != sizeof("more\n") - 1) {
+            BIO_free(req);
+            req = nullptr;
+        }
+        mock_args.txt = "test\n";
+    } else {
+        content_type = "application/x-x509-ca-cert";
+        req = ASN1_item_i2d_mem_bio(x509_it, (ASN1_VALUE *)x509);
+        mock_args.txt = nullptr;
+    }
+    if (wbio == nullptr || rbio == nullptr || req == nullptr)
+        goto err;
+
+    mock_args.out = rbio;
+    mock_args.content_type = content_type;
+    BIO_set_callback_ex(wbio, http_bio_cb_ex);
+    BIO_set_callback_arg(wbio, (char *)&mock_args);
+
+    rsp = do_get ? OSSL_HTTP_get(real_server ? "http://httpbin.org/" : path,
+                       nullptr /* proxy */, nullptr /* no_proxy */,
+                       real_server ? nullptr : wbio,
+                       real_server ? nullptr : rbio,
+                       nullptr /* bio_update_fn */, nullptr /* arg */,
+                       0 /* buf_size */, headers,
+                       real_server ? "text/html; charset=utf-8" : content_type,
+                       !do_txt /* expect_asn1 */,
+                       (100 * 1024), 0 /* timeout */)
+                 : OSSL_HTTP_transfer(nullptr, nullptr /* host */, nullptr /* port */, path,
+                       0 /* use_ssl */, nullptr /* proxy */, nullptr /* no_pr */,
+                       wbio, rbio, nullptr /* bio_fn */, nullptr /* arg */,
+                       0 /* buf_size */, headers, content_type,
+                       req, content_type, !do_txt /* expect_asn1 */,
+                       (100 * 1024), 0 /* timeout */,
+                       0 /* keep_alive */);
+    if (!test_int_eq("http_test.c", 210, "suggested_status == HTTP_STATUS_CODES_FATAL_ERROR", "rsp == NULL", suggested_status == HTTP_STATUS_CODES_FATAL_ERROR, rsp == nullptr))
+        goto err;
+    if (suggested_status == HTTP_STATUS_CODES_FATAL_ERROR)
+        res = 1;
+    if (rsp != nullptr) {
+        if (do_get && real_server) {
+            char rtext[sizeof("<!DOCTYPE html>\n")];
+
+            res = test_int_eq("http_test.c", 218, "BIO_gets(rsp, rtext, sizeof(rtext))", "sizeof(DOCTYPE_HTML) - 1", BIO_gets(rsp, rtext, sizeof(rtext)), sizeof("<!DOCTYPE html>\n") - 1)
+
+                && test_str_eq("http_test.c", 220, "rtext", "DOCTYPE_HTML", rtext, "<!DOCTYPE html>\n");
+        } else if (do_txt) {
+            char rtext[sizeof("test\n") + 1 /* more space than needed */];
+
+            res = test_int_eq("http_test.c", 224, "BIO_gets(rsp, rtext, sizeof(rtext))", "sizeof(text1) - 1", BIO_gets(rsp, rtext, sizeof(rtext)), sizeof("test\n") - 1)
+
+                && test_str_eq("http_test.c", 226, "rtext", "text1", rtext, "test\n");
+        } else {
+            X509 *rcert = d2i_X509_bio(rsp, nullptr);
+
+            res = test_ptr("http_test.c", 230, "rcert", rcert) && test_int_eq("http_test.c", 230, "X509_cmp(x509, rcert)", "0", X509_cmp(x509, rcert), 0);
+            X509_free(rcert);
+        }
+        BIO_free(rsp);
+    }
+
+err:
+    BIO_free(req);
+    BIO_free(wbio);
+    BIO_free(rbio);
+    OPENSSL_sk_pop_free(ossl_check_CONF_VALUE_sk_type(headers),ossl_check_CONF_VALUE_freefunc_type(X509V3_conf_free));
+    return res;
+}
+
+private const struct {
+    const char *url;
+    const char *redirects[4];
+    int success;
+} redirect_tests[] = {
+    { "https://server/start", { "http://server/end" }, 0 },
+    { "https://server/start", { "/relative", "http://server/end" }, 0 },
+    { "http://server/start",
+        { "https://server/secure", "/relative", "http://server/end" }, 0 },
+    { "http://server/start", { "/relative", "http://server/end" }, 1 },
+    { "https://server/start", { "/relative", "https://server/end" }, 1 },
+};
+
+/* Replace each flushed request with the next response, using a single mem BIO. */
+private long http_redirect_cb(BIO *bio, int oper, [[maybe_unused]] const char *argp, [[maybe_unused]] size_t len,
+    int cmd, [[maybe_unused]] long argl, int ret, [[maybe_unused]] size_t *processed)
+{
+    const char *const *redirect = (const char *const *)BIO_get_callback_arg(bio);
+
+    if (oper != (0x06 | 0x80))
+        return ret;
+    if (cmd == 101)
+        return 1; /* mock a successful connection */
+    if (cmd != 11)
+        return ret;
+    if (!test_int_eq("http_test.c", 269, "BIO_reset(bio)", "1", (int)BIO_ctrl(bio, 1, 0, nullptr), 1))
+        return 0;
+    if (*redirect != nullptr) {
+        BIO_set_callback_arg(bio, (char *)(redirect + 1));
+        return BIO_printf(bio, "HTTP/1.0 302 Found\r\nLocation: %s\r\n\r\n",
+                   *redirect)
+            > 0;
+    }
+    return BIO_puts(bio, "HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\n" "test\n") > 0;
+}
+
+/* The redirect policy uses the requested protocol; no actual TLS is needed. */
+private BIO *http_noop_update(BIO *bio, [[maybe_unused]] void *arg, [[maybe_unused]] int connect, [[maybe_unused]] int detail) { return bio; }
+
+private int test_http_redirect(int idx)
+{
+    BIO *bio = BIO_new(BIO_s_mem());
+    BIO *rsp = nullptr;
+    char buf[sizeof("test\n")];
+    unsigned long err;
+    int res = 0;
+
+    if (!test_ptr("http_test.c", 294, "bio", bio))
+        goto end;
+    BIO_set_callback_ex(bio, http_redirect_cb);
+    BIO_set_callback_arg(bio, (char *)redirect_tests[idx].redirects);
+    ERR_clear_error();
+    rsp = OSSL_HTTP_get(redirect_tests[idx].url, nullptr, nullptr, bio, nullptr,
+        http_noop_update, nullptr, 0, nullptr, nullptr, 0,
+        (100 * 1024), 0);
+    if (redirect_tests[idx].success) {
+        res = test_ptr("http_test.c", 303, "rsp", rsp)
+            && test_int_eq("http_test.c", 304, "BIO_read(rsp, buf, sizeof(buf))", "sizeof(text1) - 1", BIO_read(rsp, buf, sizeof(buf)), sizeof("test\n") - 1)
+            && test_mem_eq("http_test.c", 305, "buf", "text1", buf, sizeof("test\n") - 1, "test\n", sizeof("test\n") - 1);
+    } else {
+        err = ERR_peek_last_error();
+        res = test_ptr_null("http_test.c", 308, "rsp", rsp)
+            && test_int_eq("http_test.c", 309, "ERR_GET_LIB(err)", "ERR_LIB_HTTP", ERR_GET_LIB(err), 61)
+            && test_int_eq("http_test.c", 310, "ERR_GET_REASON(err)", "HTTP_R_REDIRECTION_FROM_HTTPS_TO_HTTP", ERR_GET_REASON(err), 112);
+    }
+
+end:
+    BIO_free(rsp);
+    BIO_free(bio);
+    ERR_clear_error();
+    return res;
+}
+
+private int test_http_keep_alive(char version, int keep_alive, int kept_alive)
+{
+    BIO *wbio = BIO_new(BIO_s_mem());
+    BIO *rbio = BIO_new(BIO_s_mem());
+    BIO *rsp;
+    const char *const content_type = "application/x-x509-ca-cert";
+    server_args mock_args = { nullptr, nullptr, nullptr, '0', 0 };
+    OSSL_HTTP_REQ_CTX *rctx = nullptr;
+    int i, res = 0;
+
+    if (wbio == nullptr || rbio == nullptr)
+        goto err;
+    mock_args.out = rbio;
+    mock_args.content_type = content_type;
+    mock_args.version = version;
+    mock_args.keep_alive = kept_alive;
+    BIO_set_callback_ex(wbio, http_bio_cb_ex);
+    BIO_set_callback_arg(wbio, (char *)&mock_args);
+
+    for (res = 1, i = 1; res && i <= 2; i++) {
+        rsp = OSSL_HTTP_transfer(&rctx, nullptr /* server */, nullptr /* port */,
+            "/path", 0 /* use_ssl */,
+            nullptr /* proxy */, nullptr /* no_proxy */,
+            wbio, rbio, nullptr /* bio_update_fn */, nullptr,
+            0 /* buf_size */, nullptr /* headers */,
+            nullptr /* content_type */, nullptr /* req => GET */,
+            content_type, 0 /* ASN.1 not expected */,
+            0 /* max_resp_len */, 0 /* timeout */,
+            keep_alive);
+        if (keep_alive == 2 && kept_alive == 0)
+            res = res && test_ptr_null("http_test.c", 350, "rsp", rsp)
+                && test_int_eq("http_test.c", 351, "OSSL_HTTP_is_alive(rctx)", "0", OSSL_HTTP_is_alive(rctx), 0);
+        else
+            res = res && test_ptr("http_test.c", 353, "rsp", rsp)
+                && test_int_eq("http_test.c", 354, "OSSL_HTTP_is_alive(rctx)", "keep_alive > 0", OSSL_HTTP_is_alive(rctx), keep_alive > 0);
+        BIO_free(rsp);
+        (void)(int)BIO_ctrl(rbio, 1, 0, nullptr); /* discard response contents */
+        keep_alive = 0;
+    }
+    OSSL_HTTP_close(rctx, res);
+
+err:
+    BIO_free(wbio);
+    BIO_free(rbio);
+    return res;
+}
+
+private int test_http_url_frag_ok(const char *url, int exp_ssl, const char *exp_host,
+    const char *exp_port, const char *exp_path, const char *exp_frag)
+{
+    char *user, *host, *port, *path, *query, *frag;
+    int exp_num, num, ssl;
+    int res;
+
+    if (!test_int_eq("http_test.c", 374, "sscanf(exp_port, \"%d\", &exp_num)", "1", sscanf(exp_port, "%d", &exp_num), 1))
+        return 0;
+    res = test_true("http_test.c", 376, "OSSL_HTTP_parse_url(url, &ssl, &user, &host, &port, &num, &path, &query, &frag)", (OSSL_HTTP_parse_url(url, &ssl, &user, &host, &port, &num, &path, &query, &frag)) != 0)
+
+        && test_str_eq("http_test.c", 378, "host", "exp_host", host, exp_host)
+        && test_str_eq("http_test.c", 379, "port", "exp_port", port, exp_port)
+        && test_int_eq("http_test.c", 380, "num", "exp_num", num, exp_num)
+        && test_str_eq("http_test.c", 381, "path", "exp_path", path, exp_path)
+        && test_int_eq("http_test.c", 382, "ssl", "exp_ssl", ssl, exp_ssl);
+    if (res && *user != '\0')
+        res = test_str_eq("http_test.c", 384, "user", "\"user:pass\"", user, "user:pass");
+    if (res)
+        res = test_str_eq("http_test.c", 386, "frag", "exp_frag", frag, exp_frag);
+    if (res && *query != '\0')
+        res = test_str_eq("http_test.c", 388, "query", "\"q\"", query, "q");
+    CRYPTO_free(user, "http_test.c", 389);
+    CRYPTO_free(host, "http_test.c", 390);
+    CRYPTO_free(port, "http_test.c", 391);
+    CRYPTO_free(path, "http_test.c", 392);
+    CRYPTO_free(query, "http_test.c", 393);
+    CRYPTO_free(frag, "http_test.c", 394);
+    return res;
+}
+
+private int test_http_url_ok(const char *url, int exp_ssl, const char *exp_host,
+    const char *exp_port, const char *exp_path) { return test_http_url_frag_ok(url, exp_ssl, exp_host, exp_port, exp_path, ""); }
+
+private int test_http_url_path_query_ok(const char *url, const char *exp_path_qu)
+{
+    char *host, *path;
+    int res;
+
+    res = test_true("http_test.c", 409, "OSSL_HTTP_parse_url(url, NULL, NULL, &host, NULL, NULL, &path, NULL, NULL)", (OSSL_HTTP_parse_url(url, nullptr, nullptr, &host, nullptr, nullptr, &path, nullptr, nullptr)) != 0)
+
+        && test_str_eq("http_test.c", 411, "host", "\"host\"", host, "host")
+        && test_str_eq("http_test.c", 412, "path", "exp_path_qu", path, exp_path_qu);
+    CRYPTO_free(host, "http_test.c", 413);
+    CRYPTO_free(path, "http_test.c", 414);
+    return res;
+}
+
+private int test_http_url_host_ok(const char *url, const char *exp_host)
+{
+    char *host;
+    int res;
+
+    res = test_true("http_test.c", 423, "OSSL_HTTP_parse_url(url, NULL, NULL, &host, NULL, NULL, NULL, NULL, NULL)", (OSSL_HTTP_parse_url(url, nullptr, nullptr, &host, nullptr, nullptr, nullptr, nullptr, nullptr)) != 0)
+
+        && test_str_eq("http_test.c", 425, "host", "exp_host", host, exp_host);
+    CRYPTO_free(host, "http_test.c", 426);
+    return res;
+}
+
+private int test_http_url_dns(void) { return test_http_url_ok("host:65535/path", 0, "host", "65535", "/path"); }
+
+private int test_http_url_ip(void)
+{
+    return test_http_url_ok("1.2.3.4:5678//blahblablah", 0, "1.2.3.4", "5678", "//blahblablah");
+}
+
+private int test_http_url_timestamp(void)
+{
+    return test_http_url_ok("host/p/2017-01-03T00:00:00", 0, "host", "80",
+               "/p/2017-01-03T00:00:00")
+        && test_http_url_ok("http://host/p/2017-01-03T00:00:00", 0, "host",
+            "80", "/p/2017-01-03T00:00:00")
+        && test_http_url_ok("https://host/p/2017-01-03T00:00:00", 1, "host",
+            "443", "/p/2017-01-03T00:00:00");
+}
+
+private int test_http_url_path_query(void)
+{
+    return test_http_url_path_query_ok("http://usr@host:1/p?q=x#frag", "/p?q=x")
+        && test_http_url_path_query_ok("http://host?query#frag", "/?query")
+        && test_http_url_path_query_ok("http://host:9999#frag", "/");
+}
+
+private int test_http_url_userinfo_query_fragment(void)
+{
+    return test_http_url_frag_ok("user:pass@host/p?q#fr", 0, "host", "80", "/p", "fr")
+        && test_http_url_frag_ok("host.example.org/some/path#://not-a-scheme/not.a.host:404", 0,
+            "host.example.org", "80", "/some/path", "://not-a-scheme/not.a.host:404");
+}
+
+private int test_http_url_at_sign_outside_authority(void)
+{
+    return test_http_url_host_ok("http://host/p@attacker.test", "host")
+        && test_http_url_host_ok("http://host/p?q=@attacker.test", "host")
+        && test_http_url_host_ok("http://host/p?q#fr@attacker.test", "host");
+}
+
+private int test_http_url_ipv4(void)
+{
+    return test_http_url_ok("https://1.2.3.4/p/q", 1, "1.2.3.4", "443", "/p/q");
+}
+
+private int test_http_url_ipv6(void)
+{
+    return test_http_url_ok("http://[FF01::101]:6", 0, "[FF01::101]", "6", "/");
+}
+
+private int test_http_url_invalid(const char *url)
+{
+    char *host = (char*)"1", *port = (char*)"1", *path = (char*)"1";
+    int num = 1, ssl = 1;
+    int res;
+
+    res = test_false("http_test.c", 487, "OSSL_HTTP_parse_url(url, &ssl, NULL, &host, &port, &num, &path, NULL, NULL)", (OSSL_HTTP_parse_url(url, &ssl, nullptr, &host, &port, &num, &path, nullptr, nullptr)) != 0)
+
+        && test_ptr_null("http_test.c", 489, "host", host)
+        && test_ptr_null("http_test.c", 490, "port", port)
+        && test_ptr_null("http_test.c", 491, "path", path);
+    if (!res) {
+        CRYPTO_free(host, "http_test.c", 493);
+        CRYPTO_free(port, "http_test.c", 494);
+        CRYPTO_free(path, "http_test.c", 495);
+    }
+    return res;
+}
+
+private int test_http_url_invalid_prefix(void)
+{
+    return test_http_url_invalid("htttps://1.2.3.4:65535/pkix");
+}
+
+private int test_http_url_invalid_port(void)
+{
+    return test_http_url_invalid("https://1.2.3.4:65536/pkix")
+        && test_http_url_invalid("https://1.2.3.4:");
+}
+
+private int test_http_url_invalid_path(void)
+{
+    return test_http_url_invalid("https://[FF01::101]pkix");
+}
+
+private int test_http_crlf_rejected(void)
+{
+    BIO *wbio = BIO_new(BIO_s_mem());
+    BIO *rbio = BIO_new(BIO_s_mem());
+    BIO *req = BIO_new(BIO_s_mem());
+    BIO *proxy_bio = BIO_new(BIO_s_mem());
+    OSSL_HTTP_REQ_CTX *rctx = nullptr;
+    int res = 0;
+
+    if (!test_ptr("http_test.c", 525, "wbio", wbio)
+        || !test_ptr("http_test.c", 526, "rbio", rbio)
+        || !test_ptr("http_test.c", 527, "req", req)
+        || !test_ptr("http_test.c", 528, "proxy_bio", proxy_bio)
+        || !test_int_eq("http_test.c", 529, "BIO_puts(req, \"x\")", "1", BIO_puts(req, "x"), 1)
+        || !test_ptr("http_test.c", 530, "rctx = OSSL_HTTP_REQ_CTX_new(wbio, rbio, 0)", rctx = OSSL_HTTP_REQ_CTX_new(wbio, rbio, 0)))
+        goto err;
+
+    ERR_clear_error();
+    res = test_false("http_test.c", 534, "OSSL_HTTP_REQ_CTX_set_request_line(rctx, 0 , NULL, NULL, \"/path\\r\\nInjected: value\")", (OSSL_HTTP_REQ_CTX_set_request_line(rctx, 0 , nullptr, nullptr, "/path\r\nInjected: value")) != 0)
+
+        && test_false("http_test.c", 536, "OSSL_HTTP_REQ_CTX_set_request_line(rctx, 0 , \"server\\r\\nInjected: value\", \"80\", RPATH)", (OSSL_HTTP_REQ_CTX_set_request_line(rctx, 0 , "server\r\nInjected: value", "80", "/path")) != 0)
+
+        && test_false("http_test.c", 538, "OSSL_HTTP_REQ_CTX_set_request_line(rctx, 0 , \"server\", \"80\\r\\nInjected: value\", RPATH)", (OSSL_HTTP_REQ_CTX_set_request_line(rctx, 0 , "server", "80\r\nInjected: value", "/path")) != 0)
+
+        && test_true("http_test.c", 540, "OSSL_HTTP_REQ_CTX_set_request_line(rctx, 0 , NULL, NULL, RPATH)", (OSSL_HTTP_REQ_CTX_set_request_line(rctx, 0 , nullptr, nullptr, "/path")) != 0)
+
+        && test_false("http_test.c", 542, "OSSL_HTTP_REQ_CTX_add1_header(rctx, \"X-Test\\r\\nInjected\", \"value\")", (OSSL_HTTP_REQ_CTX_add1_header(rctx, "X-Test\r\nInjected", "value")) != 0)
+
+        && test_false("http_test.c", 544, "OSSL_HTTP_REQ_CTX_add1_header(rctx, \"X-Test\", \"value\\r\\nInjected: value\")", (OSSL_HTTP_REQ_CTX_add1_header(rctx, "X-Test", "value\r\nInjected: value")) != 0)
+
+        && test_false("http_test.c", 546, "OSSL_HTTP_set1_request(rctx, RPATH, NULL, \"text/plain\\r\\nInjected: value\", req, NULL, 0 , 0 , 0 , 0 )", (OSSL_HTTP_set1_request(rctx, "/path", nullptr, "text/plain\r\nInjected: value", req, nullptr, 0 , 0 , 0 , 0 )) != 0)
+
+        && test_false("http_test.c", 550, "OSSL_HTTP_proxy_connect(proxy_bio, \"server\\r\\nInjected: value\", \"443\", NULL, NULL, 0 , NULL, NULL)", (OSSL_HTTP_proxy_connect(proxy_bio, "server\r\nInjected: value", "443", nullptr, nullptr, 0 , nullptr, nullptr)) != 0)
+
+        && test_false("http_test.c", 553, "OSSL_HTTP_proxy_connect(proxy_bio, \"server\", \"443\\r\\nInjected: value\", NULL, NULL, 0 , NULL, NULL)", (OSSL_HTTP_proxy_connect(proxy_bio, "server", "443\r\nInjected: value", nullptr, nullptr, 0 , nullptr, nullptr)) != 0)
+
+;
+
+err:
+    ERR_clear_error();
+    OSSL_HTTP_REQ_CTX_free(rctx);
+    BIO_free(wbio);
+    BIO_free(rbio);
+    BIO_free(req);
+    BIO_free(proxy_bio);
+    return res;
+}
+
+private int test_http_get_txt(void)
+{
+    return test_http_method(1 /* GET */, 1, HTTP_STATUS_CODE_OK);
+}
+
+private int test_http_get_txt_redirected(void)
+{
+    return test_http_method(2 /* GET with redirection */, 1, HTTP_STATUS_CODE_OK);
+}
+
+private int test_http_get_txt_fatal_status(void)
+{
+    return test_http_method(1 /* GET */, 1, HTTP_STATUS_CODES_FATAL_ERROR);
+}
+
+private int test_http_get_txt_error_status(void)
+{
+    return test_http_method(1 /* GET */, 1, HTTP_STATUS_CODES_NONFATAL_ERROR);
+}
+
+private int test_http_post_txt(void)
+{
+    return test_http_method(0 /* POST */, 1, HTTP_STATUS_CODE_OK);
+}
+
+private int test_http_get_x509(void)
+{
+    return test_http_method(1 /* GET */, 0, HTTP_STATUS_CODE_OK);
+}
+
+private int test_http_get_x509_redirected(void)
+{
+    return test_http_method(2 /* GET with redirection */, 0, HTTP_STATUS_CODE_OK);
+}
+
+private int test_http_post_x509(void)
+{
+    return test_http_method(0 /* POST */, 0, HTTP_STATUS_CODE_OK);
+}
+
+private int test_http_post_x509_fatal_status(void)
+{
+    return test_http_method(0 /* POST */, 0, HTTP_STATUS_CODES_FATAL_ERROR);
+}
+
+private int test_http_post_x509_error_status(void)
+{
+    return test_http_method(0 /* POST */, 0, HTTP_STATUS_CODES_NONFATAL_ERROR);
+}
+
+private int test_http_keep_alive_0_no_no(void) { return test_http_keep_alive('0', 0, 0); }
+private int test_http_keep_alive_1_no_no(void) { return test_http_keep_alive('1', 0, 0); }
+private int test_http_keep_alive_0_prefer_yes(void) { return test_http_keep_alive('0', 1, 1); }
+private int test_http_keep_alive_1_prefer_yes(void) { return test_http_keep_alive('1', 1, 1); }
+private int test_http_keep_alive_0_require_yes(void) { return test_http_keep_alive('0', 2, 1); }
+private int test_http_keep_alive_1_require_yes(void) { return test_http_keep_alive('1', 2, 1); }
+private int test_http_keep_alive_0_require_no(void) { return test_http_keep_alive('0', 2, 0); }
+private int test_http_keep_alive_1_require_no(void) { return test_http_keep_alive('1', 2, 0); }
+
+private int test_http_resp_hdr_limit(size_t limit)
+{
+    BIO *wbio = BIO_new(BIO_s_mem());
+    BIO *rbio = BIO_new(BIO_s_mem());
+    BIO *mem = nullptr;
+    server_args mock_args = { nullptr, nullptr, nullptr, '0', 0 };
+    int res = 0;
+    OSSL_HTTP_REQ_CTX *rctx = nullptr;
+
+    if (!test_ptr("http_test.c", 666, "wbio", wbio) || !test_ptr("http_test.c", 666, "rbio", rbio))
+        goto err;
+
+    mock_args.txt = "test\n";
+    mock_args.content_type = "text/plain";
+    mock_args.version = '1';
+    mock_args.out = rbio;
+
+    BIO_set_callback_ex(wbio, http_bio_cb_ex);
+    BIO_set_callback_arg(wbio, (char *)&mock_args);
+
+    rctx = OSSL_HTTP_REQ_CTX_new(wbio, rbio, 8192);
+    if (!test_ptr("http_test.c", 678, "rctx", rctx))
+        goto err;
+
+    if (!test_true("http_test.c", 681, "OSSL_HTTP_REQ_CTX_set_request_line(rctx, 0 , NULL, NULL, RPATH)", (OSSL_HTTP_REQ_CTX_set_request_line(rctx, 0 , nullptr, nullptr, "/path")) != 0)
+)
+        goto err;
+
+    OSSL_HTTP_REQ_CTX_set_max_response_hdr_lines(rctx, limit);
+    mem = OSSL_HTTP_REQ_CTX_exchange(rctx);
+
+    /*
+     * Note the server sends 4 http response headers, thus we expect to
+     * see failure here when we set header limit in http response to 1.
+     */
+    if (limit == 1)
+        res = test_ptr_null("http_test.c", 693, "mem", mem);
+    else
+        res = test_ptr("http_test.c", 695, "mem", mem);
+
+err:
+    BIO_free(wbio);
+    BIO_free(rbio);
+    OSSL_HTTP_REQ_CTX_free(rctx);
+
+    return res;
+}
+
+private int test_hdr_resp_hdr_limit_none(void) { return test_http_resp_hdr_limit(0); }
+private int test_hdr_resp_hdr_limit_short(void) { return (test_http_resp_hdr_limit(1)); }
+private int test_hdr_resp_hdr_limit_256(void) { return test_http_resp_hdr_limit(256); }
+
+private int test_http_adapt_proxy_empty_server(void)
+{
+    const char *proxy = "http://proxy.local:8080";
+
+    return test_str_eq("http_test.c", 724, "OSSL_HTTP_adapt_proxy(proxy, \"abc\", \"\", 0)", "proxy", OSSL_HTTP_adapt_proxy(proxy, "abc", "", 0), proxy)
+        && test_str_eq("http_test.c", 725, "OSSL_HTTP_adapt_proxy(proxy, \"abc\", \"[]\", 0)", "proxy", OSSL_HTTP_adapt_proxy(proxy, "abc", "[]", 0), proxy);
+}
+
+void http_test_cleanup_tests(void) { X509_free(x509); }
+
+const OPTIONS *http_test_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "cert.pem\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int http_test_setup_tests(void)
+{
+    if (!test_skip_common_options())
+        return 0;
+
+    x509_it = (X509_it());
+    if (!test_ptr("http_test.c", 741, "(x509 = load_cert_pem(test_get_argument(0), NULL))", (x509 = load_cert_pem(test_get_argument(0), nullptr))))
+        return 0;
+
+    add_test("test_http_url_dns", test_http_url_dns);
+    add_test("test_http_url_ip", test_http_url_ip);
+    add_test("test_http_url_timestamp", test_http_url_timestamp);
+    add_test("test_http_url_path_query", test_http_url_path_query);
+    add_test("test_http_url_userinfo_query_fragment", test_http_url_userinfo_query_fragment);
+    add_test("test_http_url_at_sign_outside_authority", test_http_url_at_sign_outside_authority);
+    add_test("test_http_url_ipv4", test_http_url_ipv4);
+    add_test("test_http_url_ipv6", test_http_url_ipv6);
+    add_test("test_http_url_invalid_prefix", test_http_url_invalid_prefix);
+    add_test("test_http_url_invalid_port", test_http_url_invalid_port);
+    add_test("test_http_url_invalid_path", test_http_url_invalid_path);
+    add_test("test_http_crlf_rejected", test_http_crlf_rejected);
+
+    add_test("test_http_get_txt", test_http_get_txt);
+    add_test("test_http_get_txt_redirected", test_http_get_txt_redirected);
+    add_all_tests("test_http_redirect", test_http_redirect, (sizeof(redirect_tests) / sizeof((redirect_tests)[0])), 1);
+    add_test("test_http_get_txt_fatal_status", test_http_get_txt_fatal_status);
+    add_test("test_http_get_txt_error_status", test_http_get_txt_error_status);
+    add_test("test_http_post_txt", test_http_post_txt);
+    add_test("test_http_get_x509", test_http_get_x509);
+    add_test("test_http_get_x509_redirected", test_http_get_x509_redirected);
+    add_test("test_http_post_x509", test_http_post_x509);
+    add_test("test_http_post_x509_fatal_status", test_http_post_x509_fatal_status);
+    add_test("test_http_post_x509_error_status", test_http_post_x509_error_status);
+
+    add_test("test_http_keep_alive_0_no_no", test_http_keep_alive_0_no_no);
+    add_test("test_http_keep_alive_1_no_no", test_http_keep_alive_1_no_no);
+    add_test("test_http_keep_alive_0_prefer_yes", test_http_keep_alive_0_prefer_yes);
+    add_test("test_http_keep_alive_1_prefer_yes", test_http_keep_alive_1_prefer_yes);
+    add_test("test_http_keep_alive_0_require_yes", test_http_keep_alive_0_require_yes);
+    add_test("test_http_keep_alive_1_require_yes", test_http_keep_alive_1_require_yes);
+    add_test("test_http_keep_alive_0_require_no", test_http_keep_alive_0_require_no);
+    add_test("test_http_keep_alive_1_require_no", test_http_keep_alive_1_require_no);
+
+    add_test("test_hdr_resp_hdr_limit_none", test_hdr_resp_hdr_limit_none);
+    add_test("test_hdr_resp_hdr_limit_short", test_hdr_resp_hdr_limit_short);
+    add_test("test_hdr_resp_hdr_limit_256", test_hdr_resp_hdr_limit_256);
+    add_test("test_http_adapt_proxy_empty_server", test_http_adapt_proxy_empty_server);
+    return 1;
+}

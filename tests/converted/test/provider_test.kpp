@@ -1,0 +1,237 @@
+/*
+ * Copyright 2019-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private char buf[256];
+private OSSL_PARAM greeting_request[] = {
+    { "greeting", 4, buf, sizeof(buf) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private unsigned int digestsuccess = 0;
+private OSSL_PARAM digest_check[] = {
+    { "digest-check", 2, &digestsuccess,
+        sizeof(digestsuccess) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private unsigned int stopsuccess = 0;
+private OSSL_PARAM stop_property_mirror[] = {
+    { "stop-property-mirror", 2, &stopsuccess,
+        sizeof(stopsuccess) },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private int test_provider(OSSL_LIB_CTX **libctx, const char *name,
+    OSSL_PROVIDER *legacy)
+{
+    OSSL_PROVIDER *prov = nullptr;
+    const char *greeting = nullptr;
+    char expected_greeting[256];
+    int ok = 0;
+    long err;
+    int dolegacycheck = (legacy != nullptr);
+    OSSL_PROVIDER *deflt = nullptr, *base = nullptr;
+
+    BIO_snprintf(expected_greeting, sizeof(expected_greeting),
+        "Hello OpenSSL %.20s, greetings from %s!",
+        "3.5.10", name);
+
+    /*
+     * We set properties that we know the providers we are using don't have.
+     * This should mean that the p_test provider will fail any fetches - which
+     * is something we test inside the provider.
+     */
+    EVP_set_default_properties(*libctx, "fips=yes");
+    /*
+     * Check that it is possible to have a built-in provider mirrored in
+     * a child lib ctx.
+     */
+    if (!test_ptr("provider_test.c", 62, "base = OSSL_PROVIDER_load(*libctx, \"base\")", base = OSSL_PROVIDER_load(*libctx, "base")))
+        goto err;
+    if (!test_ptr("provider_test.c", 64, "prov = OSSL_PROVIDER_load(*libctx, name)", prov = OSSL_PROVIDER_load(*libctx, name)))
+        goto err;
+
+    /*
+     * Once the provider is loaded we clear the default properties and fetches
+     * should start working again.
+     */
+    EVP_set_default_properties(*libctx, "");
+    if (dolegacycheck) {
+        if (!test_true("provider_test.c", 73, "OSSL_PROVIDER_get_params(prov, digest_check)", (OSSL_PROVIDER_get_params(prov, digest_check)) != 0)
+            || !test_true("provider_test.c", 74, "digestsuccess", (digestsuccess) != 0))
+            goto err;
+
+        /*
+         * Check that a provider can prevent property mirroring if it sets its
+         * own properties explicitly
+         */
+        if (!test_true("provider_test.c", 81, "OSSL_PROVIDER_get_params(prov, stop_property_mirror)", (OSSL_PROVIDER_get_params(prov, stop_property_mirror)) != 0)
+            || !test_true("provider_test.c", 82, "stopsuccess", (stopsuccess) != 0))
+            goto err;
+        EVP_set_default_properties(*libctx, "fips=yes");
+        if (!test_true("provider_test.c", 85, "OSSL_PROVIDER_get_params(prov, digest_check)", (OSSL_PROVIDER_get_params(prov, digest_check)) != 0)
+            || !test_true("provider_test.c", 86, "digestsuccess", (digestsuccess) != 0))
+            goto err;
+        EVP_set_default_properties(*libctx, "");
+    }
+    if (!test_true("provider_test.c", 90, "OSSL_PROVIDER_get_params(prov, greeting_request)", (OSSL_PROVIDER_get_params(prov, greeting_request)) != 0)
+        || !test_ptr("provider_test.c", 91, "greeting = greeting_request[0].data", greeting = (const char*)greeting_request[0].data)
+        || !test_size_t_gt("provider_test.c", 92, "greeting_request[0].data_size", "0", greeting_request[0].data_size, 0)
+        || !test_str_eq("provider_test.c", 93, "greeting", "expected_greeting", greeting, expected_greeting))
+        goto err;
+
+    /* Make sure we got the error we were expecting */
+    err = ERR_peek_last_error();
+    if (!test_int_gt("provider_test.c", 98, "err", "0", err, 0)
+        || !test_int_eq("provider_test.c", 99, "ERR_GET_REASON(err)", "1", ERR_GET_REASON(err), 1))
+        goto err;
+
+    OSSL_PROVIDER_unload(legacy);
+    legacy = nullptr;
+
+    if (dolegacycheck) {
+        /* Legacy provider should also be unloaded from child libctx */
+        if (!test_true("provider_test.c", 107, "OSSL_PROVIDER_get_params(prov, digest_check)", (OSSL_PROVIDER_get_params(prov, digest_check)) != 0)
+            || !test_false("provider_test.c", 108, "digestsuccess", (digestsuccess) != 0))
+            goto err;
+        /*
+         * Loading the legacy provider again should make it available again in
+         * the child libctx. Loading and unloading the default provider should
+         * have no impact on the child because the child loads it explicitly
+         * before this point.
+         */
+        legacy = OSSL_PROVIDER_load(*libctx, "legacy");
+        deflt = OSSL_PROVIDER_load(*libctx, "default");
+        if (!test_ptr("provider_test.c", 118, "deflt", deflt)
+            || !test_true("provider_test.c", 119, "OSSL_PROVIDER_available(*libctx, \"default\")", (OSSL_PROVIDER_available(*libctx, "default")) != 0))
+            goto err;
+        OSSL_PROVIDER_unload(deflt);
+        deflt = nullptr;
+        if (!test_ptr("provider_test.c", 123, "legacy", legacy)
+            || !test_false("provider_test.c", 124, "OSSL_PROVIDER_available(*libctx, \"default\")", (OSSL_PROVIDER_available(*libctx, "default")) != 0)
+            || !test_true("provider_test.c", 125, "OSSL_PROVIDER_get_params(prov, digest_check)", (OSSL_PROVIDER_get_params(prov, digest_check)) != 0)
+            || !test_true("provider_test.c", 126, "digestsuccess", (digestsuccess) != 0))
+            goto err;
+        OSSL_PROVIDER_unload(legacy);
+        legacy = nullptr;
+    }
+
+    if (!test_true("provider_test.c", 132, "OSSL_PROVIDER_unload(base)", (OSSL_PROVIDER_unload(base)) != 0))
+        goto err;
+    base = nullptr;
+    if (!test_true("provider_test.c", 135, "OSSL_PROVIDER_unload(prov)", (OSSL_PROVIDER_unload(prov)) != 0))
+        goto err;
+    prov = nullptr;
+
+    /*
+     * We must free the libctx to force the provider to really be unloaded from
+     * memory
+     */
+    OSSL_LIB_CTX_free(*libctx);
+    *libctx = nullptr;
+
+    /* We print out all the data to make sure it can still be accessed */
+    ERR_print_errors_fp(stderr);
+    ok = 1;
+err:
+    OSSL_PROVIDER_unload(base);
+    OSSL_PROVIDER_unload(deflt);
+    OSSL_PROVIDER_unload(legacy);
+    legacy = nullptr;
+    OSSL_PROVIDER_unload(prov);
+    OSSL_LIB_CTX_free(*libctx);
+    *libctx = nullptr;
+    return ok;
+}
+
+private int test_builtin_provider(void)
+{
+    OSSL_LIB_CTX *libctx = OSSL_LIB_CTX_new();
+    const char *name = "p_test_builtin";
+    int ok;
+
+    ok = test_ptr("provider_test.c", 223, "libctx", libctx)
+        && test_true("provider_test.c", 224, "OSSL_PROVIDER_add_builtin(libctx, name, PROVIDER_INIT_FUNCTION_NAME)", (OSSL_PROVIDER_add_builtin(libctx, name, p_test_init)) != 0)
+
+        && test_provider(&libctx, name, nullptr);
+
+    OSSL_LIB_CTX_free(libctx);
+
+    return ok;
+}
+
+/* Test relies on fetching the MD4 digest from the legacy provider */
+private int test_builtin_provider_with_child(void)
+{
+    OSSL_LIB_CTX *libctx = OSSL_LIB_CTX_new();
+    const char *name = "p_test";
+    OSSL_PROVIDER *legacy;
+
+    if (!test_ptr("provider_test.c", 241, "libctx", libctx))
+        return 0;
+
+    legacy = OSSL_PROVIDER_load(libctx, "legacy");
+    if (legacy == nullptr) {
+        /*
+         * In this case we assume we've been built with "no-legacy" and skip
+         * this test (there is no OPENSSL_NO_LEGACY)
+         */
+        OSSL_LIB_CTX_free(libctx);
+        return 1;
+    }
+
+    if (!test_true("provider_test.c", 254, "OSSL_PROVIDER_add_builtin(libctx, name, PROVIDER_INIT_FUNCTION_NAME)", (OSSL_PROVIDER_add_builtin(libctx, name, p_test_init)) != 0)
+) {
+        OSSL_PROVIDER_unload(legacy);
+        OSSL_LIB_CTX_free(libctx);
+        return 0;
+    }
+
+    /* test_provider will free libctx and unload legacy as part of the test */
+    return test_provider(&libctx, name, legacy);
+}
+
+private typedef enum OPTION_choice {
+    OPT_ERR = -1,
+    OPT_EOF = 0,
+    OPT_LOADED,
+    OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED
+} OPTION_CHOICEOfprovider_test;
+
+const OPTIONS *provider_test_test_get_options(void)
+{
+    static const OPTIONS test_options[] = {
+        { OPT_HELP_STR, 1, '-', "Usage: %s [options]\n" },          { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" },
+        { "loaded", OPT_LOADED, '-', "Run test with a loaded provider" },
+        { nullptr }
+    };
+    return test_options;
+}
+
+int provider_test_setup_tests(void)
+{
+    OPTION_CHOICEOfprovider_test o;
+    int loaded = 0;
+
+    while ((o = (OPTION_CHOICEOfprovider_test)opt_next()) != OPT_EOF) {
+        switch (o) {
+        case OPT_TEST_HELP:                case OPT_TEST_LIST:           case OPT_TEST_SINGLE:         case OPT_TEST_ITERATION:      case OPT_TEST_INDENT:         case OPT_TEST_SEED:
+        case OPT_LOADED:
+            loaded = 1;
+        default:
+            return 0;
+        }
+    }
+
+    if (!loaded) {
+        add_test("test_builtin_provider", test_builtin_provider);
+        add_test("test_builtin_provider_with_child", test_builtin_provider_with_child);
+    }
+    return 1;
+}

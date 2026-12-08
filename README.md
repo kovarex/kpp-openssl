@@ -29,8 +29,9 @@ A release (`kpp publish`) holds build.kpp, `src/` (the converted kpp), `include/
 headers as `make install` installs them: upstream's 114 and the 28 its build generates, unchanged), this README,
 LICENSE and LICENSE-kpp. The repository also keeps:
 
-- `upstream/`: the files of upstream's release that the conversion reads (the library's 1,588 and the tests' 189, and
-  its LICENSE.txt and README.md), unchanged, and `upstream.json`: the release's URL, its archive's SHA-256
+- `upstream/`: the files of upstream's release that the conversion and the tests read (the library's 1,588, the
+  tests' 906, their sources and the data files their runs name, and its LICENSE.txt and README.md), unchanged, and
+  `upstream.json`: the release's URL, its archive's SHA-256
   (`809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03`, as `upstream()` in build.kpp gives it) and
   each file's SHA-256.
 - `convert/`: the recipe of the conversion (kpp's converter reads it: its `--overrides`), `convert/generated/`, the
@@ -41,7 +42,7 @@ LICENSE and LICENSE-kpp. The repository also keeps:
 ## How src/ was made
 
 kpp's [tools/ports/convert.py](https://github.com/kovarex/kpp/blob/master/tools/ports/README.md) made it from
-`upstream/` and `convert/`, with kpp 0.2.2346 (the version build.kpp's `converter` names), run in kpp's repository:
+`upstream/` and `convert/`, with kpp 0.2.2351 (the version build.kpp's `converter` names), run in kpp's repository:
 
 ```
 python tools/ports/convert.py PORT --target linux
@@ -117,33 +118,40 @@ with `-DPEDANTIC -D__STDC_NO_ATOMICS__` added:
   C.1).
 - OpenSSL's own tests: its test programs (upstream's `test/*.c`) converted to kpp with testutil, its test framework,
   each test that a program's `setup_tests` registers a kpp test (`ADD_TEST`'s, and `ADD_ALL_TESTS`', whose kpp test
-  runs all its cases), in a suite for each run of a program. So far the runs that C's `make test` makes without
-  arguments and without an environment of their recipe's: 141 runs of 140 programs, 774 tests.
+  runs all its cases), in a suite for each run of a program. So far 398 runs of 214 programs, 2,416 tests: the runs
+  that C's `make test` makes whose arguments name upstream's files and directories, such as evp_test's
+  `test/recipes/30-test_evp_data/` files, with the environment their recipe gives them (`TEST_CERTS_DIR`, an
+  `OPENSSL_CONF` of their own).
 
-They pass on Linux, debug and release: 779 tests.
+They pass on Linux, debug and release: 2,421 tests.
 
 ### OpenSSL's tests
 
 - `convert/tests/`: the recipe of their conversion, which convert.py runs after the library's, with the library's
-  sources: `sources.txt`, its 183 files (the programs, testutil, `test/helpers/` and the headers they include, with
-  apps/lib's opt.c and apps_ui.c, which testutil uses); `private-names.txt`, the functions each program defines
-  (`setup_tests`, `cleanup_tests`, `global_init`, `test_get_options`), renamed with its file's name, so that the 140
-  programs are one kpp program; `written-out-macros.txt`, testutil's `TEST_` macros, which stringize their arguments;
-  `source-edits.txt`, 11 edits, each with its reason (testutil's driver.c gains the functions the kpp tests run one
-  program's tests with, GCC's format checks go, and a few lines that C never reads or reads otherwise); and
-  `undefined.txt`, `in-place-includes.txt` and `includes.txt`. The same passes follow: 494 literal `0`s written
-  `nullptr`, 222 names kept with `[[maybe_unused]]`; the tests build with `src/`, debug and release.
-- `tests/Programs.kpp`: the runs as C's `make test` makes them (from its log, `make test V=1`): each run's program, its
-  directory below the build tree and its arguments; then a suite for each run, a kpp test for each test of its
-  program, as the C build lists them (`PROGRAM -list`).
+  sources: `sources.txt`, its 272 files (the programs, testutil, `test/helpers/` and the headers they include, with
+  apps/lib's opt.c, apps_ui.c and cmp_mock_srv.c, which testutil and the CMP tests use); `private-names.txt`, the
+  functions each program defines (`setup_tests`, `cleanup_tests`, `global_init`, `test_get_options`), renamed with
+  its file's name, so that the 214 programs are one kpp program; `written-out-macros.txt`, testutil's `TEST_` macros,
+  which stringize their arguments, and the tests' macros whose expansions the conversion reads (tables' braces,
+  switches, functions' heads, and the strings radix's scripts give as a `void*`); `source-edits.txt`, 13 edits, each
+  with its reason (testutil's driver.c gains the functions the kpp tests run one program's tests with, GCC's format
+  checks go, and a few lines that C never reads or reads otherwise); `defines.txt`, the `-D` flags C's build gives
+  provider_test's files (its test provider built in); and `undefined.txt`, `in-place-includes.txt` and
+  `includes.txt`. The same passes follow: 554 literal `0`s written `nullptr`, 580 names kept with `[[maybe_unused]]`;
+  the tests build with `src/`, debug and release.
+- `tests/Programs.kpp`: the runs as C's `make test` makes them (from its log, `make test V=1`, and the environment
+  each run had): each run's program, its directory below the build tree, its arguments and its environment where it
+  is its own; then a suite for each run, a kpp test for each test of its program, as the C build lists them
+  (`PROGRAM -list`).
 - `tests/OpenSSLTests.kpp` runs them as C's harness does. Each run has a process of its own, as each C program does:
   OpenSSL keeps its default library context, its random generator and its providers for a process. A run's first test
   starts the test program again for the run, which sets up as testutil's main.c does, then runs each test it is sent
   as `PROGRAM -test N` runs it, and ends the run as main.c does after the run's last test, whose result that end is
   part of. A crash or a failed assertion fails the test it happens in, and the run's next test starts the run again.
   The runs read upstream's files as C's tests read their source tree: from a scratch tree in the temporary directory,
-  made as C's build tree is (`openssl-3.5.10`, a link to `upstream/openssl-3.5.10`, beside `build/`), with the
-  environment C's harness gives them (test/run_tests.pl's `OPENSSL_CONF`, `CTLOG_FILE` and the rest).
+  made as C's build tree is (`openssl-3.5.10`, a link to `upstream/openssl-3.5.10`, beside `build/`, which has the
+  two files of C's build tree that runs read, `tests/build-tree/`), with the environment C's harness gives them
+  (test/run_tests.pl's `OPENSSL_CONF`, `CTLOG_FILE` and the rest) and their own.
 - What OpenSSL's tests print, their TAP lines and diagnostics, shows for a test that fails;
   `kpp --test -- --openssl-output` prints all of it as it is printed. `kpp --test -- --openssl-program RUN` makes one
   of Programs.kpp's runs as its C program does: all its tests, its output, its exit code.
@@ -152,12 +160,16 @@ Where the runs differ from C's: `safe_math_test_no_builtin` is safe_math_test.c,
 the compiler's overflow builtins (`OPENSSL_NO_BUILTIN_OVERFLOW_CHECKING`, internal/safe_math.h's code without them);
 the conversion converts a file once, as the library uses it, so this run runs safe_math_test's code, with the builtins.
 
-Not yet here: the runs with arguments (most name upstream's data files in `test/`), those whose recipe sets the
-environment (`TEST_CERTS_DIR`, its own `OPENSSL_CONF`), the 9 whose C program fails (8 failures their recipes expect,
-and afalgtest, which needs Linux's AF_ALG sockets, which the C baseline's machine lacked), the 7 runs of programs with
-their own main (aborttest, asynctest, confdump, evp_pkey_ctx_new_from_name, versions), bioprinttest (which replaces
-testutil's output functions), the 95 recipes that run the `openssl` command; a harness that compares C's results and
-the port's; and plant.py's counts of planted bugs.
+Not yet here: the 215 runs whose arguments name files that their recipe makes in the run's directory first
+(ssl_old_test's 141, whose certificates the `openssl` command makes, ssl_test's 60, whose configurations a Perl script
+generates, and ca_internals_test's, pkcs12_api_test's and bio_readbuffer_test's), ossl_store_test's, whose argument
+names a file below its `-dir`, the 9 whose C program fails (8 failures their recipes expect, and afalgtest, which needs
+Linux's AF_ALG sockets, which the C baseline's machine lacked), the 10 that list no tests (`PROGRAM -list`: localetest,
+provider_test's `-loaded` and rdcpu_sanitytest register none in the C baseline, memleaktest's and ssl_old_test's lists
+fail), the 7 runs of programs with their own main (aborttest, asynctest, confdump, evp_pkey_ctx_new_from_name,
+versions), 3 that C's run log has none of, bioprinttest (which replaces testutil's output functions), the 95 recipes
+that run the `openssl` command; a harness that compares C's results and the port's; and plant.py's counts of planted
+bugs.
 
 ## Known gaps
 

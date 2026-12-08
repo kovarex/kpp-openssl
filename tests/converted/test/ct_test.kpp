@@ -1,0 +1,502 @@
+/*
+ * Copyright 2016-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Used when declaring buffers to read text files into */
+private const auto CT_TEST_MAX_FILE_SIZE = 8096;
+
+private char *certs_dir = nullptr;
+private char *ct_dir = nullptr;
+
+private typedef struct ct_test_fixture {
+    const char *test_case_name;
+    /* The current time in milliseconds */
+    uint64_t epoch_time_in_ms;
+    /* The CT log store to use during tests */
+    CTLOG_STORE *ctlog_store;
+    /* Set the following to test handling of SCTs in X509 certificates */
+    const char *certs_dir;
+    char *certificate_file;
+    char *issuer_file;
+    /* Expected number of SCTs */
+    int expected_sct_count;
+    /* Expected number of valid SCTS */
+    int expected_valid_sct_count;
+    /* Set the following to test handling of SCTs in TLS format */
+    const unsigned char *tls_sct_list;
+    size_t tls_sct_list_len;
+    struct stack_st_SCT *sct_list;
+    /*
+     * A file to load the expected SCT text from.
+     * This text will be compared to the actual text output during the test.
+     * A maximum of |CT_TEST_MAX_FILE_SIZE| bytes will be read of this file.
+     */
+    const char *sct_dir;
+    const char *sct_text_file;
+    /* Whether to test the validity of the SCT(s) */
+    int test_validity;
+} CT_TEST_FIXTURE;
+
+private CT_TEST_FIXTURE *set_up(const char *const test_case_name)
+{
+    CT_TEST_FIXTURE *fixture = nullptr;
+
+    if (!test_ptr("ct_test.c", 64, "fixture = OPENSSL_zalloc(sizeof(*fixture))", fixture = (CT_TEST_FIXTURE*)CRYPTO_zalloc(sizeof(*fixture), "ct_test.c", 64)))
+        goto end;
+    fixture->test_case_name = test_case_name;
+    fixture->epoch_time_in_ms = 1580335307000ULL; /* Wed 29 Jan 2020 10:01:47 PM UTC */
+    if (!test_ptr("ct_test.c", 68, "fixture->ctlog_store = CTLOG_STORE_new()", fixture->ctlog_store = CTLOG_STORE_new())
+        || !test_int_eq("ct_test.c", 69, "CTLOG_STORE_load_default_file(fixture->ctlog_store)", "1", CTLOG_STORE_load_default_file(fixture->ctlog_store), 1)
+)
+        goto end;
+    return fixture;
+
+end:
+    if (fixture != nullptr)
+        CTLOG_STORE_free(fixture->ctlog_store);
+    CRYPTO_free(fixture, "ct_test.c", 77);
+    test_error("ct_test.c", 78, "Failed to setup");
+    return nullptr;
+}
+
+private void tear_down(CT_TEST_FIXTURE *fixture)
+{
+    if (fixture != nullptr) {
+        CTLOG_STORE_free(fixture->ctlog_store);
+        SCT_LIST_free(fixture->sct_list);
+    }
+    CRYPTO_free(fixture, "ct_test.c", 88);
+}
+
+private X509 *load_pem_cert(const char *dir, const char *file)
+{
+    X509 *cert = nullptr;
+    char *file_path = test_mk_file_path(dir, file);
+
+    if (file_path != nullptr) {
+        BIO *cert_io = BIO_new_file(file_path, "r");
+
+        if (cert_io != nullptr)
+            cert = PEM_read_bio_X509(cert_io, nullptr, nullptr, nullptr);
+        BIO_free(cert_io);
+    }
+
+    CRYPTO_free(file_path, "ct_test.c", 104);
+    return cert;
+}
+
+private int read_text_file(const char *dir, const char *file,
+    char *buffer, int buffer_length)
+{
+    int len = -1;
+    char *file_path = test_mk_file_path(dir, file);
+
+    if (file_path != nullptr) {
+        BIO *file_io = BIO_new_file(file_path, "r");
+
+        if (file_io != nullptr)
+            len = BIO_read(file_io, buffer, buffer_length);
+        BIO_free(file_io);
+    }
+
+    CRYPTO_free(file_path, "ct_test.c", 122);
+    return len;
+}
+
+private int compare_sct_list_printout(struct stack_st_SCT *sct,
+    const char *expected_output)
+{
+    BIO *text_buffer = nullptr;
+    char *actual_output = nullptr;
+    int result = 0;
+
+    if (!test_ptr("ct_test.c", 133, "text_buffer = BIO_new(BIO_s_mem())", text_buffer = BIO_new(BIO_s_mem())))
+        goto end;
+
+    SCT_LIST_print(sct, text_buffer, 0, "\n", nullptr);
+
+    /* Append \0 because we're about to use the buffer contents as a string. */
+    if (!test_true("ct_test.c", 139, "BIO_write(text_buffer, \"\\0\", 1)", (BIO_write(text_buffer, "\0", 1)) != 0))
+        goto end;
+
+    BIO_ctrl(text_buffer, 3, 0, (char *)(&actual_output));
+    if (!test_str_eq("ct_test.c", 143, "actual_output", "expected_output", actual_output, expected_output))
+        goto end;
+    result = 1;
+
+end:
+    BIO_free(text_buffer);
+    return result;
+}
+
+private int compare_extension_printout(X509_EXTENSION *extension,
+    const char *expected_output)
+{
+    BIO *text_buffer = nullptr;
+    char *actual_output = nullptr;
+    int result = 0;
+
+    if (!test_ptr("ct_test.c", 159, "text_buffer = BIO_new(BIO_s_mem())", text_buffer = BIO_new(BIO_s_mem()))
+        || !test_true("ct_test.c", 160, "X509V3_EXT_print(text_buffer, extension, X509V3_EXT_DEFAULT, 0)", (X509V3_EXT_print(text_buffer, extension, 0, 0)) != 0)
+)
+        goto end;
+
+    /* Append \n because it's easier to create files that end with one. */
+    if (!test_true("ct_test.c", 165, "BIO_write(text_buffer, \"\\n\", 1)", (BIO_write(text_buffer, "\n", 1)) != 0))
+        goto end;
+
+    /* Append \0 because we're about to use the buffer contents as a string. */
+    if (!test_true("ct_test.c", 169, "BIO_write(text_buffer, \"\\0\", 1)", (BIO_write(text_buffer, "\0", 1)) != 0))
+        goto end;
+
+    BIO_ctrl(text_buffer, 3, 0, (char *)(&actual_output));
+    if (!test_str_eq("ct_test.c", 173, "actual_output", "expected_output", actual_output, expected_output))
+        goto end;
+
+    result = 1;
+
+end:
+    BIO_free(text_buffer);
+    return result;
+}
+
+private int assert_validity(CT_TEST_FIXTURE *fixture, struct stack_st_SCT *scts,
+    CT_POLICY_EVAL_CTX *policy_ctx)
+{
+    int invalid_sct_count = 0;
+    int valid_sct_count = 0;
+    int i;
+
+    if (!test_int_ge("ct_test.c", 190, "SCT_LIST_validate(scts, policy_ctx)", "0", SCT_LIST_validate(scts, policy_ctx), 0))
+        return 0;
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_SCT_sk_type(scts)); ++i) {
+        SCT *sct_i = ((SCT *)OPENSSL_sk_value(ossl_check_const_SCT_sk_type(scts), (i)));
+
+        switch (SCT_get_validation_status(sct_i)) {
+        case SCT_VALIDATION_STATUS_VALID:
+            ++valid_sct_count;
+        case SCT_VALIDATION_STATUS_INVALID:
+            ++invalid_sct_count;
+        case SCT_VALIDATION_STATUS_NOT_SET, SCT_VALIDATION_STATUS_UNKNOWN_LOG, SCT_VALIDATION_STATUS_UNVERIFIED,
+             SCT_VALIDATION_STATUS_UNKNOWN_VERSION:
+            /* Ignore other validation statuses. */
+        }
+    }
+
+    if (!test_int_eq("ct_test.c", 212, "valid_sct_count", "fixture->expected_valid_sct_count", valid_sct_count, fixture->expected_valid_sct_count)) {
+        int unverified_sct_count = OPENSSL_sk_num(ossl_check_const_SCT_sk_type(scts)) - invalid_sct_count - valid_sct_count;
+
+        test_info("ct_test.c", 215, "%d SCTs failed, %d SCTs unverified", invalid_sct_count, unverified_sct_count);
+        return 0;
+    }
+
+    return 1;
+}
+
+private int execute_cert_test(CT_TEST_FIXTURE *fixture)
+{
+    int success = 0;
+    X509 *cert = nullptr, *issuer = nullptr;
+    struct stack_st_SCT *scts = nullptr;
+    SCT *sct = nullptr;
+    char expected_sct_text[CT_TEST_MAX_FILE_SIZE];
+    int sct_text_len = 0;
+    unsigned char *tls_sct_list = nullptr;
+    size_t tls_sct_list_len = 0;
+    CT_POLICY_EVAL_CTX *ct_policy_ctx = CT_POLICY_EVAL_CTX_new();
+
+    if (fixture->sct_text_file != nullptr) {
+        sct_text_len = read_text_file(fixture->sct_dir, fixture->sct_text_file,
+            expected_sct_text,
+            CT_TEST_MAX_FILE_SIZE - 1);
+
+        if (!test_int_ge("ct_test.c", 240, "sct_text_len", "0", sct_text_len, 0))
+            goto end;
+        expected_sct_text[sct_text_len] = '\0';
+    }
+
+    CT_POLICY_EVAL_CTX_set_shared_CTLOG_STORE(
+        ct_policy_ctx, fixture->ctlog_store);
+
+    CT_POLICY_EVAL_CTX_set_time(ct_policy_ctx, fixture->epoch_time_in_ms);
+
+    if (fixture->certificate_file != nullptr) {
+        int sct_extension_index;
+        int i;
+        X509_EXTENSION *sct_extension = nullptr;
+
+        if (!test_ptr("ct_test.c", 255, "cert = load_pem_cert(fixture->certs_dir, fixture->certificate_file)", cert = load_pem_cert(fixture->certs_dir, fixture->certificate_file))
+)
+            goto end;
+
+        CT_POLICY_EVAL_CTX_set1_cert(ct_policy_ctx, cert);
+
+        if (fixture->issuer_file != nullptr) {
+            if (!test_ptr("ct_test.c", 262, "issuer = load_pem_cert(fixture->certs_dir, fixture->issuer_file)", issuer = load_pem_cert(fixture->certs_dir, fixture->issuer_file))
+)
+                goto end;
+            CT_POLICY_EVAL_CTX_set1_issuer(ct_policy_ctx, issuer);
+        }
+
+        sct_extension_index = X509_get_ext_by_NID(cert, 951, -1);
+        sct_extension = X509_get_ext(cert, sct_extension_index);
+        if (fixture->expected_sct_count > 0) {
+            if (!test_ptr("ct_test.c", 271, "sct_extension", sct_extension))
+                goto end;
+
+            if (fixture->sct_text_file
+                && !compare_extension_printout(sct_extension,
+                    expected_sct_text))
+                goto end;
+
+            scts = (stack_st_SCT*)X509V3_EXT_d2i(sct_extension);
+            for (i = 0; i < OPENSSL_sk_num(ossl_check_const_SCT_sk_type(scts)); ++i) {
+                SCT *sct_i = ((SCT *)OPENSSL_sk_value(ossl_check_const_SCT_sk_type(scts), (i)));
+
+                if (!test_int_eq("ct_test.c", 283, "SCT_get_source(sct_i)", "SCT_SOURCE_X509V3_EXTENSION", SCT_get_source(sct_i), SCT_SOURCE_X509V3_EXTENSION)
+) {
+                    goto end;
+                }
+            }
+
+            if (fixture->test_validity) {
+                if (!assert_validity(fixture, scts, ct_policy_ctx))
+                    goto end;
+            }
+        } else if (!test_ptr_null("ct_test.c", 293, "sct_extension", sct_extension)) {
+            goto end;
+        }
+    }
+
+    if (fixture->tls_sct_list != nullptr) {
+        const unsigned char *p = fixture->tls_sct_list;
+
+        if (!test_ptr("ct_test.c", 301, "o2i_SCT_LIST(&scts, &p, fixture->tls_sct_list_len)", o2i_SCT_LIST(&scts, &p, fixture->tls_sct_list_len)))
+            goto end;
+
+        if (fixture->test_validity && cert != nullptr) {
+            if (!assert_validity(fixture, scts, ct_policy_ctx))
+                goto end;
+        }
+
+        if (fixture->sct_text_file
+            && !compare_sct_list_printout(scts, expected_sct_text)) {
+            goto end;
+        }
+
+        tls_sct_list_len = i2o_SCT_LIST(scts, &tls_sct_list);
+        if (!test_mem_eq("ct_test.c", 315, "fixture->tls_sct_list", "tls_sct_list", fixture->tls_sct_list, fixture->tls_sct_list_len, tls_sct_list, tls_sct_list_len)
+)
+            goto end;
+    }
+    success = 1;
+
+end:
+    X509_free(cert);
+    X509_free(issuer);
+    SCT_LIST_free(scts);
+    SCT_free(sct);
+    CT_POLICY_EVAL_CTX_free(ct_policy_ctx);
+    CRYPTO_free(tls_sct_list, "ct_test.c", 327);
+    return success;
+}
+
+private int test_no_scts_in_certificate(void)
+{
+    CT_TEST_FIXTURE *fixture = set_up("test_no_scts_in_certificate"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->certs_dir = certs_dir;
+    fixture->certificate_file = (char*)"leaf.pem";
+    fixture->issuer_file = (char*)"subinterCA.pem";
+    fixture->expected_sct_count = 0;
+    if (fixture != nullptr) { result = execute_cert_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_one_sct_in_certificate(void)
+{
+    CT_TEST_FIXTURE *fixture = set_up("test_one_sct_in_certificate"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->certs_dir = certs_dir;
+    fixture->certificate_file = (char*)"embeddedSCTs1.pem";
+    fixture->issuer_file = (char*)"embeddedSCTs1_issuer.pem";
+    fixture->expected_sct_count = 1;
+    fixture->sct_dir = certs_dir;
+    fixture->sct_text_file = "embeddedSCTs1.sct";
+    if (fixture != nullptr) { result = execute_cert_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_multiple_scts_in_certificate(void)
+{
+    CT_TEST_FIXTURE *fixture = set_up("test_multiple_scts_in_certificate"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->certs_dir = certs_dir;
+    fixture->certificate_file = (char*)"embeddedSCTs3.pem";
+    fixture->issuer_file = (char*)"embeddedSCTs3_issuer.pem";
+    fixture->expected_sct_count = 3;
+    fixture->sct_dir = certs_dir;
+    fixture->sct_text_file = "embeddedSCTs3.sct";
+    if (fixture != nullptr) { result = execute_cert_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_verify_one_sct(void)
+{
+    CT_TEST_FIXTURE *fixture = set_up("test_verify_one_sct"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->certs_dir = certs_dir;
+    fixture->certificate_file = (char*)"embeddedSCTs1.pem";
+    fixture->issuer_file = (char*)"embeddedSCTs1_issuer.pem";
+    fixture->expected_sct_count = fixture->expected_valid_sct_count = 1;
+    fixture->test_validity = 1;
+    if (fixture != nullptr) { result = execute_cert_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_verify_multiple_scts(void)
+{
+    CT_TEST_FIXTURE *fixture = set_up("test_verify_multiple_scts"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->certs_dir = certs_dir;
+    fixture->certificate_file = (char*)"embeddedSCTs3.pem";
+    fixture->issuer_file = (char*)"embeddedSCTs3_issuer.pem";
+    fixture->expected_sct_count = fixture->expected_valid_sct_count = 3;
+    fixture->test_validity = 1;
+    if (fixture != nullptr) { result = execute_cert_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_verify_fails_for_future_sct(void)
+{
+    CT_TEST_FIXTURE *fixture = set_up("test_verify_fails_for_future_sct"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->epoch_time_in_ms = 1365094800000ULL; /* Apr 4 17:00:00 2013 GMT */
+    fixture->certs_dir = certs_dir;
+    fixture->certificate_file = (char*)"embeddedSCTs1.pem";
+    fixture->issuer_file = (char*)"embeddedSCTs1_issuer.pem";
+    fixture->expected_sct_count = 1;
+    fixture->expected_valid_sct_count = 0;
+    fixture->test_validity = 1;
+    if (fixture != nullptr) { result = execute_cert_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_decode_tls_sct(void)
+{
+    const unsigned char tls_sct_list[] = "\x00\x78" /* length of list */
+                                         "\x00\x76"
+                                         "\x00" /* version */
+                                         /* log ID */
+                                         "\xDF\x1C\x2E\xC1\x15\x00\x94\x52\x47\xA9\x61\x68\x32\x5D\xDC\x5C\x79"
+                                         "\x59\xE8\xF7\xC6\xD3\x88\xFC\x00\x2E\x0B\xBD\x3F\x74\xD7\x64"
+                                         "\x00\x00\x01\x3D\xDB\x27\xDF\x93" /* timestamp */
+                                         "\x00\x00" /* extensions length */
+                                         "" /* extensions */
+                                         "\x04\x03" /* hash and signature algorithms */
+                                         "\x00\x47" /* signature length */
+                                         /* signature */
+                                         "\x30\x45\x02\x20\x48\x2F\x67\x51\xAF\x35\xDB\xA6\x54\x36\xBE\x1F\xD6"
+                                         "\x64\x0F\x3D\xBF\x9A\x41\x42\x94\x95\x92\x45\x30\x28\x8F\xA3\xE5\xE2"
+                                         "\x3E\x06\x02\x21\x00\xE4\xED\xC0\xDB\x3A\xC5\x72\xB1\xE2\xF5\xE8\xAB"
+                                         "\x6A\x68\x06\x53\x98\x7D\xCF\x41\x02\x7D\xFE\xFF\xA1\x05\x51\x9D\x89"
+                                         "\xED\xBF\x08";
+
+    CT_TEST_FIXTURE *fixture = set_up("test_decode_tls_sct"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->tls_sct_list = tls_sct_list;
+    fixture->tls_sct_list_len = 0x7a;
+    fixture->sct_dir = ct_dir;
+    fixture->sct_text_file = "tls1.sct";
+    if (fixture != nullptr) { result = execute_cert_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_encode_tls_sct(void)
+{
+    const char log_id[] = "3xwuwRUAlFJHqWFoMl3cXHlZ6PfG04j8AC4LvT9012Q=";
+    const uint64_t timestamp = 1;
+    const char extensions[] = "";
+    const char signature[] = "BAMARzBAMiBIL2dRrzXbplQ2vh/WZA89v5pBQpSVkkUwKI+j5"
+                             "eI+BgIhAOTtwNs6xXKx4vXoq2poBlOYfc9BAn3+/6EFUZ2J7b8I";
+    SCT *sct = nullptr;
+
+    CT_TEST_FIXTURE *fixture = set_up("test_encode_tls_sct"); int result = 0; if (fixture == nullptr) return 0;
+
+    fixture->sct_list = ((struct stack_st_SCT *)OPENSSL_sk_new_null());
+    if (fixture->sct_list == nullptr) {
+        tear_down(fixture);
+        return 0;
+    }
+
+    if (!test_ptr("ct_test.c", 455, "sct = SCT_new_from_base64(SCT_VERSION_V1, log_id, CT_LOG_ENTRY_TYPE_X509, timestamp, extensions, signature)", sct = SCT_new_from_base64(SCT_VERSION_V1, log_id, CT_LOG_ENTRY_TYPE_X509, timestamp, extensions, signature))
+
+) {
+        tear_down(fixture);
+        return 0;
+    }
+
+    if (!OPENSSL_sk_push(ossl_check_SCT_sk_type(fixture->sct_list), ossl_check_SCT_type(sct))) {
+        tear_down(fixture);
+        return 0;
+    }
+
+    fixture->sct_dir = ct_dir;
+    fixture->sct_text_file = "tls1.sct";
+    if (fixture != nullptr) { result = execute_cert_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+/*
+ * Tests that the CT_POLICY_EVAL_CTX default time is approximately now.
+ * Allow +-10 minutes, as it may compensate for clock skew.
+ */
+private int test_default_ct_policy_eval_ctx_time_is_now(void)
+{
+    int success = 0;
+    CT_POLICY_EVAL_CTX *ct_policy_ctx = CT_POLICY_EVAL_CTX_new();
+    const time_t default_time = (time_t)(CT_POLICY_EVAL_CTX_get_time(ct_policy_ctx) / 1000);
+    const time_t time_tolerance = 600; /* 10 minutes */
+
+    if (!test_time_t_le("ct_test.c", 484, "abs((int)difftime(time(NULL), default_time))", "time_tolerance", abs((int)difftime(time(nullptr), default_time)), time_tolerance)
+)
+        goto end;
+
+    success = 1;
+end:
+    CT_POLICY_EVAL_CTX_free(ct_policy_ctx);
+    return success;
+}
+
+private int test_ctlog_from_base64(void)
+{
+    CTLOG *ctlogp = nullptr;
+    const char notb64[] = "\01\02\03\04";
+    const char pad[] = "====";
+    const char name[] = "name";
+
+    /* We expect these to both fail! */
+    if (!test_true("ct_test.c", 502, "!CTLOG_new_from_base64(&ctlogp, notb64, name)", (!CTLOG_new_from_base64(&ctlogp, notb64, name)) != 0)
+        || !test_true("ct_test.c", 503, "!CTLOG_new_from_base64(&ctlogp, pad, name)", (!CTLOG_new_from_base64(&ctlogp, pad, name)) != 0))
+        return 0;
+    return 1;
+}
+
+int ct_test_setup_tests(void)
+{
+    if ((ct_dir = getenv("CT_DIR")) == nullptr)
+        ct_dir = (char*)"ct";
+    if ((certs_dir = getenv("CERTS_DIR")) == nullptr)
+        certs_dir = (char*)"certs";
+
+    add_test("test_no_scts_in_certificate", test_no_scts_in_certificate);
+    add_test("test_one_sct_in_certificate", test_one_sct_in_certificate);
+    add_test("test_multiple_scts_in_certificate", test_multiple_scts_in_certificate);
+    add_test("test_verify_one_sct", test_verify_one_sct);
+    add_test("test_verify_multiple_scts", test_verify_multiple_scts);
+    add_test("test_verify_fails_for_future_sct", test_verify_fails_for_future_sct);
+    add_test("test_decode_tls_sct", test_decode_tls_sct);
+    add_test("test_encode_tls_sct", test_encode_tls_sct);
+    add_test("test_default_ct_policy_eval_ctx_time_is_now", test_default_ct_policy_eval_ctx_time_is_now);
+    add_test("test_ctlog_from_base64", test_ctlog_from_base64);
+    return 1;
+}

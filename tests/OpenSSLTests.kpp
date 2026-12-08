@@ -16,9 +16,11 @@
 //
 // The programs run as C's `make test` runs them (test/run_tests.pl, util/wrap.pl): each process of the tests makes a
 // scratch tree in the temporary directory as C's build tree is, ROOT/openssl-3.5.10 (a link to
-// upstream/openssl-3.5.10, which a run's arguments name as ../../../openssl-3.5.10/...) and ROOT/build, and a run
+// upstream/openssl-3.5.10, which a run's arguments name as ../../../openssl-3.5.10/...) and ROOT/build (with the files
+// of C's build tree that runs read: apps/openssl.cnf, and tests/build-tree/'s, which C's build generates), and a run
 // runs in its directory there, ROOT/build/test-runs/RECIPE, with the environment C's harness gives it (OPENSSL_CONF,
-// OPENSSL_CONF_INCLUDE, OPENSSL_MODULES, OPENSSL_ENGINES, CTLOG_FILE and OPENSSL_RUNNING_UNIT_TESTS).
+// OPENSSL_CONF_INCLUDE, OPENSSL_MODULES, OPENSSL_ENGINES, CTLOG_FILE, OPENSSL_RUNNING_UNIT_TESTS, and the Makefile's
+// LANG=C) and the run's own, as its recipe sets it.
 //
 // `--openssl-program RUN` runs one of Programs.kpp's runs as its C program runs: all its tests, printing what the C
 // program prints, its exit code the C program's (tests/harness/run.sh compares the two).
@@ -28,16 +30,19 @@ extern "C" import "stdlib.h";
 extern "C" import "sys/wait.h";
 
 // A run of one of OpenSSL's test programs: its name in Programs.kpp (its suite's), the program's name (its argv[0]),
-// the directory it runs in below the build tree (C's test-runs/RECIPE), its arguments, the count of tests its program
-// registers, and the program's own functions. Each program's are renamed with its file's name
-// (convert/tests/private-names.txt); a program that defines none of one has testutil's: testutil_init.c's
-// global_init, test_options.c's test_get_options, test_cleanup.c's cleanup_tests.
+// the directory it runs in below the build tree (C's test-runs/RECIPE), its arguments, its environment where it is not
+// what C's harness gives every run (`NAME=VALUE`, or `NAME` where the run has none), the count of tests its program
+// registers, and the program's own functions. An argument's or a value's {SRCTOP} and {BLDTOP} are the scratch tree's
+// openssl-3.5.10 and build, where C's run named its source and build trees whole, and {TMPDIR} its tmp. Each program's
+// functions are renamed with its file's name (convert/tests/private-names.txt); a program that defines none of one has
+// testutil's: testutil_init.c's global_init, test_options.c's test_get_options, test_cleanup.c's cleanup_tests.
 struct OpenSSLTestProgram
 {
   const char* run;
   const char* name;
   const char* directory;
   std::Vector<const char*> arguments;
+  std::Vector<const char*> environment;
   int tests;
   int (*globalInit)();
   const OPTIONS* (*options)();
@@ -73,7 +78,8 @@ private void setupFailed(const std::String& text)
 }
 
 // The scratch tree, as C's tests have their source and build trees side by side, and the environment C's harness gives
-// the programs (test/run_tests.pl's, util/wrap.pl's OPENSSL_RUNNING_UNIT_TESTS), which the runs' processes inherit.
+// the programs (test/run_tests.pl's, util/wrap.pl's OPENSSL_RUNNING_UNIT_TESTS, the Makefile's locale), which the runs'
+// processes inherit.
 private void makeScratchTree()
 {
   std::String upstream = portDirectory() + "/upstream/openssl-3.5.10";
@@ -85,13 +91,60 @@ private void makeScratchTree()
     setupFailed("no scratch directory " + pattern + " for OpenSSL's tests");
   scratchRoot = pattern;
   std::filesystem::create_directory_symlink(upstream, scratchRoot + "/openssl-3.5.10");
+  // (C's build tree's: the directories the runs' paths go through, OpenSSL's configuration file where the build links
+  // it, and the files its build generates that runs read, tests/build-tree/)
   std::filesystem::create_directories(scratchRoot + "/build/test");
+  std::filesystem::create_directories(scratchRoot + "/build/apps");
+  std::filesystem::create_directories(scratchRoot + "/build/util");
+  std::filesystem::create_directories(scratchRoot + "/build/providers");
+  std::filesystem::create_directories(scratchRoot + "/build/engines");
+  std::filesystem::create_directories(scratchRoot + "/tmp");
+  std::filesystem::create_symlink(std::filesystem::path("../../openssl-3.5.10/apps/openssl.cnf"),
+                                  std::filesystem::path(scratchRoot + "/build/apps/openssl.cnf"));
+  std::String buildTree = portDirectory() + "/tests/build-tree";
+  if (std::filesystem::is_directory(buildTree))
+    std::filesystem::copy(std::filesystem::path(buildTree), std::filesystem::path(scratchRoot + "/build"),
+                          std::filesystem::copy_options::recursive);
   setenv("OPENSSL_CONF", (upstream + "/apps/openssl.cnf").c_str(), 1);
   setenv("OPENSSL_CONF_INCLUDE", (scratchRoot + "/build/test").c_str(), 1);
   setenv("OPENSSL_MODULES", (scratchRoot + "/build/providers").c_str(), 1);
   setenv("OPENSSL_ENGINES", (scratchRoot + "/build/engines").c_str(), 1);
   setenv("CTLOG_FILE", (upstream + "/test/ct/log_list.cnf").c_str(), 1);
   setenv("OPENSSL_RUNNING_UNIT_TESTS", "yes", 1);
+  // (C's Makefile: LANG=C, and LC_ALL and LC_MESSAGES C where the environment has them)
+  setenv("LANG", "C", 1);
+  if (getenv("LC_ALL") != nullptr)
+    setenv("LC_ALL", "C", 1);
+  if (getenv("LC_MESSAGES") != nullptr)
+    setenv("LC_MESSAGES", "C", 1);
+}
+
+// A run's argument or environment value with its trees: {SRCTOP} the scratch tree's openssl-3.5.10, {BLDTOP} its build,
+// {TMPDIR} its tmp (where C's recipe made a directory for the run in the temporary directory: sslapitest's).
+private std::String inScratchTree(const char* value)
+{
+  std::String text = value;
+  for (size_t at = text.find("{SRCTOP}"); at != std::String::npos; at = text.find("{SRCTOP}"))
+    text.replace(at, 8, scratchRoot + "/openssl-3.5.10");
+  for (size_t at = text.find("{BLDTOP}"); at != std::String::npos; at = text.find("{BLDTOP}"))
+    text.replace(at, 8, scratchRoot + "/build");
+  for (size_t at = text.find("{TMPDIR}"); at != std::String::npos; at = text.find("{TMPDIR}"))
+    text.replace(at, 8, scratchRoot + "/tmp");
+  return text;
+}
+
+// A run's own environment, in its process.
+private void setRunEnvironment(const OpenSSLTestProgram& program)
+{
+  for (const char* change : program.environment)
+  {
+    std::String entry = change;
+    size_t equals = entry.find('=');
+    if (equals == std::String::npos)
+      unsetenv(entry.c_str());
+    else
+      setenv(entry.substr(0, equals).c_str(), inScratchTree(entry.c_str() + equals + 1).c_str(), 1);
+  }
 }
 
 private void removeScratchTree()
@@ -118,7 +171,7 @@ private char** runArgv(const OpenSSLTestProgram& program)
   runArguments.clear();
   runArguments.push_back(strdup(program.name));
   for (const char* argument : program.arguments)
-    runArguments.push_back(strdup(argument));
+    runArguments.push_back(strdup(inScratchTree(argument).c_str()));
   runArguments.push_back(nullptr);
   return runArguments.data();
 }
@@ -167,6 +220,7 @@ private void serveRun(const std::String& run, int commands, int answers)
     setupFailed(run + " is no run of Programs.kpp's");
   test_get_options_of_program = program->options;
   enterRunDirectory(*program);
+  setRunEnvironment(*program);
   char** argv = runArgv(*program);
   int setup = -1;
   int result = EXIT_FAILURE;
@@ -412,6 +466,7 @@ private int runAsC(const OpenSSLTestProgram& program)
   int result = EXIT_FAILURE;
   test_get_options_of_program = program.options;
   enterRunDirectory(program);
+  setRunEnvironment(program);
   if (!program.globalInit())
   {
     test_printf_stderr("Global init failed - aborting\n");

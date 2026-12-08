@@ -1,0 +1,269 @@
+/*
+ * Copyright 2016-2020 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private int docorrupt = 0;
+
+private void copy_flags(BIO *bio)
+{
+    int flags;
+    BIO *next = BIO_next(bio);
+
+    flags = BIO_test_flags(next, 0x08 | (0x01 | 0x02 | 0x04));
+    BIO_clear_flags(bio, 0x08 | (0x01 | 0x02 | 0x04));
+    BIO_set_flags(bio, flags);
+}
+
+private int tls_corrupt_read(BIO *bio, char *out, int outl)
+{
+    int ret;
+    BIO *next = BIO_next(bio);
+
+    ret = BIO_read(next, out, outl);
+    copy_flags(bio);
+
+    return ret;
+}
+
+private int tls_corrupt_write(BIO *bio, const char *in, int inl)
+{
+    int ret;
+    BIO *next = BIO_next(bio);
+    char *copy;
+
+    if (docorrupt) {
+        if (!test_ptr("sslcorrupttest.c", 44, "copy = OPENSSL_memdup(in, inl)", copy = (char*)CRYPTO_memdup((in), inl, "sslcorrupttest.c", 44)))
+            return 0;
+        /* corrupt last bit of application data */
+        copy[inl - 1] ^= 1;
+        ret = BIO_write(next, copy, inl);
+        CRYPTO_free(copy, "sslcorrupttest.c", 49);
+    } else {
+        ret = BIO_write(next, in, inl);
+    }
+    copy_flags(bio);
+
+    return ret;
+}
+
+private long tls_corrupt_ctrl(BIO *bio, int cmd, long num, void *ptr)
+{
+    long ret;
+    BIO *next = BIO_next(bio);
+
+    if (next == nullptr)
+        return 0;
+
+    switch (cmd) {
+    case 12:
+        ret = 0L;
+    default:
+        ret = BIO_ctrl(next, cmd, num, ptr);
+    }
+    return ret;
+}
+
+private int tls_corrupt_gets([[maybe_unused]] BIO *bio, [[maybe_unused]] char *buf, [[maybe_unused]] int size)
+{
+    /* We don't support this - not needed anyway */
+    return -1;
+}
+
+private int tls_corrupt_puts([[maybe_unused]] BIO *bio, [[maybe_unused]] const char *str)
+{
+    /* We don't support this - not needed anyway */
+    return -1;
+}
+
+private int tls_corrupt_new(BIO *bio)
+{
+    BIO_set_init(bio, 1);
+
+    return 1;
+}
+
+private int tls_corrupt_free(BIO *bio)
+{
+    BIO_set_init(bio, 0);
+
+    return 1;
+}
+
+private const auto BIO_TYPE_CUSTOM_FILTER = (0x80 | 0x0200);
+
+private BIO_METHOD *method_tls_corrupt = nullptr;
+
+/* Note: Not thread safe! */
+private const BIO_METHOD *bio_f_tls_corrupt_filter(void)
+{
+    if (method_tls_corrupt == nullptr) {
+        method_tls_corrupt = BIO_meth_new(BIO_TYPE_CUSTOM_FILTER,
+            "TLS corrupt filter");
+        if (method_tls_corrupt == nullptr
+            || !BIO_meth_set_write(method_tls_corrupt, tls_corrupt_write)
+            || !BIO_meth_set_read(method_tls_corrupt, tls_corrupt_read)
+            || !BIO_meth_set_puts(method_tls_corrupt, tls_corrupt_puts)
+            || !BIO_meth_set_gets(method_tls_corrupt, tls_corrupt_gets)
+            || !BIO_meth_set_ctrl(method_tls_corrupt, tls_corrupt_ctrl)
+            || !BIO_meth_set_create(method_tls_corrupt, tls_corrupt_new)
+            || !BIO_meth_set_destroy(method_tls_corrupt, tls_corrupt_free))
+            return nullptr;
+    }
+    return method_tls_corrupt;
+}
+
+private void bio_f_tls_corrupt_filter_free(void) { BIO_meth_free(method_tls_corrupt); }
+
+/*
+ * The test is supposed to be executed with RSA key, customarily
+ * with apps/server.pem used even in other tests. For this reason
+ * |cipher_list| is initialized with RSA ciphers' names. This
+ * naturally means that if test is to be re-purposed for other
+ * type of key, then NID_auth_* filter below would need adjustment.
+ */
+private const char **cipher_list = nullptr;
+
+private int setup_cipher_list(void)
+{
+    SSL_CTX *ctx = nullptr;
+    SSL *ssl = nullptr;
+    struct stack_st_SSL_CIPHER *sk_ciphers = nullptr;
+    int i, j, numciphers = 0;
+
+    if (!test_ptr("sslcorrupttest.c", 147, "ctx = SSL_CTX_new(TLS_server_method())", ctx = SSL_CTX_new(TLS_server_method()))
+        || !test_ptr("sslcorrupttest.c", 148, "ssl = SSL_new(ctx)", ssl = SSL_new(ctx))
+        || !test_ptr("sslcorrupttest.c", 149, "sk_ciphers = SSL_get1_supported_ciphers(ssl)", sk_ciphers = SSL_get1_supported_ciphers(ssl)))
+        goto err;
+
+    /*
+     * The |cipher_list| will be filled only with names of RSA ciphers,
+     * so that some of the allocated space will be wasted, but the loss
+     * is deemed acceptable...
+     */
+    cipher_list = (const char**)CRYPTO_malloc(OPENSSL_sk_num(ossl_check_const_SSL_CIPHER_sk_type(sk_ciphers)) * sizeof(cipher_list[0]), "sslcorrupttest.c", 157);
+    if (!test_ptr("sslcorrupttest.c", 158, "cipher_list", cipher_list))
+        goto err;
+
+    for (j = 0, i = 0; i < OPENSSL_sk_num(ossl_check_const_SSL_CIPHER_sk_type(sk_ciphers)); i++) {
+        const SSL_CIPHER *cipher = ((const SSL_CIPHER *)OPENSSL_sk_value(ossl_check_const_SSL_CIPHER_sk_type(sk_ciphers), (i)));
+
+        if (SSL_CIPHER_get_auth_nid(cipher) == 1046)
+            cipher_list[j++] = SSL_CIPHER_get_name(cipher);
+    }
+    if (test_int_ne("sslcorrupttest.c", 167, "j", "0", j, 0))
+        numciphers = j;
+
+err:
+    OPENSSL_sk_free(ossl_check_SSL_CIPHER_sk_type(sk_ciphers));
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+
+    return numciphers;
+}
+
+private char *cert = nullptr;
+private char *privkey = nullptr;
+
+private int test_ssl_corrupt(int testidx)
+{
+    static unsigned char junk[16000] = { 0 };
+    SSL_CTX *sctx = nullptr, *cctx = nullptr;
+    SSL *server = nullptr, *client = nullptr;
+    BIO *c_to_s_fbio;
+    int testresult = 0;
+    struct stack_st_SSL_CIPHER *ciphers;
+    const SSL_CIPHER *currcipher;
+    int err;
+
+    docorrupt = 0;
+
+    test_info("sslcorrupttest.c", 194, "Starting #%d, %s", testidx, cipher_list[testidx]);
+
+    if (!test_true("sslcorrupttest.c", 196, "create_ssl_ctx_pair(NULL, TLS_server_method(), TLS_client_method(), TLS1_VERSION, 0, &sctx, &cctx, cert, privkey)", (create_ssl_ctx_pair(nullptr, TLS_server_method(), TLS_client_method(), 0x0301, 0, &sctx, &cctx, cert, privkey)) != 0)
+
+)
+        return 0;
+
+    if (!test_true("sslcorrupttest.c", 202, "SSL_CTX_set_dh_auto(sctx, 1)", (SSL_CTX_ctrl(sctx, 118, 1, nullptr)) != 0)
+        || !test_true("sslcorrupttest.c", 203, "SSL_CTX_set_cipher_list(cctx, cipher_list[testidx])", (SSL_CTX_set_cipher_list(cctx, cipher_list[testidx])) != 0)
+        || !test_true("sslcorrupttest.c", 204, "SSL_CTX_set_ciphersuites(cctx, \"\")", (SSL_CTX_set_ciphersuites(cctx, "")) != 0)
+        || !test_ptr("sslcorrupttest.c", 205, "ciphers = SSL_CTX_get_ciphers(cctx)", ciphers = SSL_CTX_get_ciphers(cctx))
+        || !test_int_eq("sslcorrupttest.c", 206, "sk_SSL_CIPHER_num(ciphers)", "1", OPENSSL_sk_num(ossl_check_const_SSL_CIPHER_sk_type(ciphers)), 1)
+        || !test_ptr("sslcorrupttest.c", 207, "currcipher = sk_SSL_CIPHER_value(ciphers, 0)", currcipher = ((const SSL_CIPHER *)OPENSSL_sk_value(ossl_check_const_SSL_CIPHER_sk_type(ciphers), (0)))))
+        goto end;
+
+    /*
+     * No ciphers we are using are TLSv1.3 compatible so we should not attempt
+     * to negotiate TLSv1.3
+     */
+    if (!test_true("sslcorrupttest.c", 214, "SSL_CTX_set_max_proto_version(cctx, TLS1_2_VERSION)", (SSL_CTX_ctrl(cctx, 124, 0x0303, nullptr)) != 0))
+        goto end;
+
+    if (!test_ptr("sslcorrupttest.c", 217, "c_to_s_fbio = BIO_new(bio_f_tls_corrupt_filter())", c_to_s_fbio = BIO_new(bio_f_tls_corrupt_filter())))
+        goto end;
+
+    /* BIO is freed by create_ssl_connection on error */
+    if (!test_true("sslcorrupttest.c", 221, "create_ssl_objects(sctx, cctx, &server, &client, NULL, c_to_s_fbio)", (create_ssl_objects(sctx, cctx, &server, &client, nullptr, c_to_s_fbio)) != 0)
+)
+        goto end;
+
+    if (!test_true("sslcorrupttest.c", 225, "create_ssl_connection(server, client, SSL_ERROR_NONE)", (create_ssl_connection(server, client, 0)) != 0))
+        goto end;
+
+    docorrupt = 1;
+
+    if (!test_int_ge("sslcorrupttest.c", 230, "SSL_write(client, junk, sizeof(junk))", "0", SSL_write(client, junk, sizeof(junk)), 0))
+        goto end;
+
+    if (!test_int_lt("sslcorrupttest.c", 233, "SSL_read(server, junk, sizeof(junk))", "0", SSL_read(server, junk, sizeof(junk)), 0))
+        goto end;
+
+    do {
+        err = ERR_get_error();
+
+        if (err == 0) {
+            test_error("sslcorrupttest.c", 240, "Decryption failed or bad record MAC not seen");
+            goto end;
+        }
+    } while (ERR_GET_REASON(err) != 281);
+
+    testresult = 1;
+end:
+    SSL_free(server);
+    SSL_free(client);
+    SSL_CTX_free(sctx);
+    SSL_CTX_free(cctx);
+    return testresult;
+}
+
+const OPTIONS *sslcorrupttest_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "certfile privkeyfile\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int sslcorrupttest_setup_tests(void)
+{
+    int n;
+
+    if (!test_skip_common_options()) {
+        test_error("sslcorrupttest.c", 261, "Error parsing test options\n");
+        return 0;
+    }
+
+    if (!test_ptr("sslcorrupttest.c", 265, "cert = test_get_argument(0)", cert = test_get_argument(0))
+        || !test_ptr("sslcorrupttest.c", 266, "privkey = test_get_argument(1)", privkey = test_get_argument(1)))
+        return 0;
+
+    n = setup_cipher_list();
+    if (n > 0)
+        add_all_tests("test_ssl_corrupt", test_ssl_corrupt, n, 1);
+    return 1;
+}
+
+void sslcorrupttest_cleanup_tests(void)
+{
+    bio_f_tls_corrupt_filter_free();
+    CRYPTO_free(cipher_list, "sslcorrupttest.c", 278);
+}

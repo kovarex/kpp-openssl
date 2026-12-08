@@ -1,0 +1,107 @@
+/*
+ * Copyright 2019-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private char buf[256];
+private OSSL_PARAM greeting_request[] = {
+    { "greeting", 4, buf, sizeof(buf), 0 },
+    { nullptr, 0, nullptr, 0, 0 }
+};
+
+private int test_provider(OSSL_PROVIDER *prov, const char *expected_greeting)
+{
+    const char *greeting = "no greeting received";
+    int ret = 0;
+
+    ret = test_true("provider_internal_test.c", 28, "ossl_provider_activate(prov, 1, 0)", (ossl_provider_activate(prov, 1, 0)) != 0)
+        && test_true("provider_internal_test.c", 29, "ossl_provider_get_params(prov, greeting_request)", (ossl_provider_get_params(prov, greeting_request)) != 0)
+        && test_ptr("provider_internal_test.c", 30, "greeting = greeting_request[0].data", greeting = (const char*)greeting_request[0].data)
+        && test_size_t_gt("provider_internal_test.c", 31, "greeting_request[0].data_size", "0", greeting_request[0].data_size, 0)
+        && test_str_eq("provider_internal_test.c", 32, "greeting", "expected_greeting", greeting, expected_greeting)
+        && test_true("provider_internal_test.c", 33, "ossl_provider_deactivate(prov, 1)", (ossl_provider_deactivate(prov, 1)) != 0);
+
+    test_info("provider_internal_test.c", 35, "Got this greeting: %s\n", greeting);
+    ossl_provider_free(prov);
+    return ret;
+}
+
+private const char *expected_greeting1(const char *name)
+{
+    static char expected_greeting[256] = "";
+
+    BIO_snprintf(expected_greeting, sizeof(expected_greeting),
+        "Hello OpenSSL %.20s, greetings from %s!",
+        "3.5.10", name);
+
+    return expected_greeting;
+}
+
+private int test_builtin_provider(void)
+{
+    const char *name = "p_test_builtin";
+    OSSL_PROVIDER *prov = nullptr;
+    int ret;
+
+    /*
+     * We set properties that we know the providers we are using don't have.
+     * This should mean that the p_test provider will fail any fetches - which
+     * is something we test inside the provider.
+     */
+    EVP_set_default_properties(nullptr, "fips=yes");
+
+    ret = test_ptr("provider_internal_test.c", 64, "prov = ossl_provider_new(NULL, name, PROVIDER_INIT_FUNCTION_NAME, NULL, 0)", prov = ossl_provider_new(nullptr, name, p_test_init, nullptr, 0))
+        && test_provider(prov, expected_greeting1(name));
+
+    EVP_set_default_properties(nullptr, "");
+
+    return ret;
+}
+
+private int test_cache_flushes(void)
+{
+    OSSL_LIB_CTX *ctx;
+    OSSL_PROVIDER *prov = nullptr;
+    EVP_MD *md = nullptr;
+    int ret = 0;
+
+    if (!test_ptr("provider_internal_test.c", 103, "ctx = OSSL_LIB_CTX_new()", ctx = OSSL_LIB_CTX_new())
+        || !test_ptr("provider_internal_test.c", 104, "prov = OSSL_PROVIDER_load(ctx, \"default\")", prov = OSSL_PROVIDER_load(ctx, "default"))
+        || !test_true("provider_internal_test.c", 105, "OSSL_PROVIDER_available(ctx, \"default\")", (OSSL_PROVIDER_available(ctx, "default")) != 0)
+        || !test_ptr("provider_internal_test.c", 106, "md = EVP_MD_fetch(ctx, \"SHA256\", NULL)", md = EVP_MD_fetch(ctx, "SHA256", nullptr)))
+        goto err;
+    EVP_MD_free(md);
+    md = nullptr;
+    OSSL_PROVIDER_unload(prov);
+    prov = nullptr;
+
+    if (!test_false("provider_internal_test.c", 113, "OSSL_PROVIDER_available(ctx, \"default\")", (OSSL_PROVIDER_available(ctx, "default")) != 0))
+        goto err;
+
+    if (!test_ptr_null("provider_internal_test.c", 116, "md = EVP_MD_fetch(ctx, \"SHA256\", NULL)", md = EVP_MD_fetch(ctx, "SHA256", nullptr))) {
+        const char *provname = OSSL_PROVIDER_get0_name(EVP_MD_get0_provider(md));
+
+        if (OSSL_PROVIDER_available(nullptr, provname))
+            test_info("provider_internal_test.c", 120, "%s provider is available\n", provname);
+        else
+            test_info("provider_internal_test.c", 122, "%s provider is not available\n", provname);
+    }
+
+    ret = 1;
+err:
+    OSSL_PROVIDER_unload(prov);
+    EVP_MD_free(md);
+    OSSL_LIB_CTX_free(ctx);
+    return ret;
+}
+
+int provider_internal_test_setup_tests(void)
+{
+    add_test("test_builtin_provider", test_builtin_provider);
+    add_test("test_cache_flushes", test_cache_flushes);
+    return 1;
+}

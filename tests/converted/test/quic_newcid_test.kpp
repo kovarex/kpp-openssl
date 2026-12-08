@@ -1,0 +1,180 @@
+/*
+ * Copyright 2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private char *cert = nullptr;
+private char *privkey = nullptr;
+
+/*
+ * Inject NEW_CONNECTION_ID frame
+ */
+private size_t ncid_injected;
+
+private int add_ncid_frame_cb(QTEST_FAULT *fault, [[maybe_unused]] QUIC_PKT_HDR *hdr,
+    [[maybe_unused]] unsigned char *buf, [[maybe_unused]] size_t len, [[maybe_unused]] void *cbarg)
+{
+    /*
+     * We inject NEW_CONNECTION_ID frame to trigger change of the DCID.
+     * The connection id length must be 8, otherwise the tserver won't be
+     * able to receive packets with this new id.
+     */
+    static unsigned char new_conn_id_frame[] = {
+        0x18, /* Type */
+        0x01, /* Sequence Number */
+        0x01, /* Retire Prior To */
+        0x08, /* Connection ID Length */
+        0x33, 0x44, 0x55, 0x66, 0xde, 0xad, 0xbe, 0xef, /* Connection ID */
+        0xab, 0xcd, 0xef, 0x01, 0x12, 0x32, 0x23, 0x45, /* Stateless Reset Token */
+        0x56, 0x06, 0x08, 0x89, 0xa1, 0xb2, 0xc3, 0xd4
+    };
+
+    /* We only ever add the unknown frame to one packet */
+    if (ncid_injected++)
+        return 1;
+
+    return qtest_fault_prepend_frame(fault, new_conn_id_frame,
+        sizeof(new_conn_id_frame));
+}
+
+private int test_ncid_frame(int fail)
+{
+    int testresult = 0;
+    SSL_CTX *cctx = SSL_CTX_new(OSSL_QUIC_client_method());
+    QUIC_TSERVER *qtserv = nullptr;
+    SSL *cssl = nullptr;
+    char *msg = (char*)"Hello World!";
+    size_t msglen = strlen(msg);
+    unsigned char buf[80];
+    size_t byteswritten;
+    size_t bytesread;
+    QTEST_FAULT *fault = nullptr;
+    static const QUIC_CONN_ID conn_id = {
+        0x08,
+        { 0x33, 0x44, 0x55, 0x66, 0xde, 0xad, 0xbe, 0xef }
+    };
+
+    ncid_injected = 0;
+    if (!test_ptr("quic_newcid_test.c", 67, "cctx", cctx))
+        goto err;
+
+    if (!test_true("quic_newcid_test.c", 70, "qtest_create_quic_objects(NULL, cctx, NULL, cert, privkey, 0, &qtserv, &cssl, &fault, NULL)", (qtest_create_quic_objects(nullptr, cctx, nullptr, cert, privkey, 0, &qtserv, &cssl, &fault, nullptr)) != 0)
+)
+        goto err;
+
+    if (!test_true("quic_newcid_test.c", 74, "qtest_create_quic_connection(qtserv, cssl)", (qtest_create_quic_connection(qtserv, cssl)) != 0))
+        goto err;
+
+    if (!test_int_eq("quic_newcid_test.c", 77, "SSL_write(cssl, msg, msglen)", "msglen", SSL_write(cssl, msg, msglen), msglen))
+        goto err;
+
+    ossl_quic_tserver_tick(qtserv);
+    if (!test_true("quic_newcid_test.c", 81, "ossl_quic_tserver_read(qtserv, 0, buf, sizeof(buf), &bytesread)", (ossl_quic_tserver_read(qtserv, 0, buf, sizeof(buf), &bytesread)) != 0)
+)
+        goto err;
+
+    /*
+     * We assume the entire message is read from the server in one go. In
+     * theory this could get fragmented but its a small message so we assume
+     * not.
+     */
+    if (!test_mem_eq("quic_newcid_test.c", 90, "msg", "buf", msg, msglen, buf, bytesread))
+        goto err;
+
+    /*
+     * Write a message from the server to the client and add
+     * a NEW_CONNECTION_ID frame.
+     */
+    if (!test_true("quic_newcid_test.c", 97, "qtest_fault_set_packet_plain_listener(fault, add_ncid_frame_cb, NULL)", (qtest_fault_set_packet_plain_listener(fault, add_ncid_frame_cb, nullptr)) != 0)
+
+)
+        goto err;
+    if (!fail && !test_true("quic_newcid_test.c", 101, "ossl_quic_tserver_set_new_local_cid(qtserv, &conn_id)", (ossl_quic_tserver_set_new_local_cid(qtserv, &conn_id)) != 0))
+        goto err;
+    if (!test_true("quic_newcid_test.c", 103, "ossl_quic_tserver_write(qtserv, 0, (unsigned char *)msg, msglen, &byteswritten)", (ossl_quic_tserver_write(qtserv, 0, (unsigned char *)msg, msglen, &byteswritten)) != 0)
+
+)
+        goto err;
+
+    if (!test_true("quic_newcid_test.c", 108, "ncid_injected", (ncid_injected) != 0))
+        goto err;
+
+    if (!test_size_t_eq("quic_newcid_test.c", 111, "msglen", "byteswritten", msglen, byteswritten))
+        goto err;
+
+    ossl_quic_tserver_tick(qtserv);
+    if (!test_true("quic_newcid_test.c", 115, "SSL_handle_events(cssl)", (SSL_handle_events(cssl)) != 0))
+        goto err;
+
+    if (!test_int_eq("quic_newcid_test.c", 118, "SSL_read(cssl, buf, sizeof(buf))", "msglen", SSL_read(cssl, buf, sizeof(buf)), msglen))
+        goto err;
+
+    if (!test_mem_eq("quic_newcid_test.c", 121, "msg", "buf", msg, msglen, buf, bytesread))
+        goto err;
+
+    if (!test_int_eq("quic_newcid_test.c", 124, "SSL_write(cssl, msg, msglen)", "msglen", SSL_write(cssl, msg, msglen), msglen))
+        goto err;
+
+    ossl_quic_tserver_tick(qtserv);
+    if (!test_true("quic_newcid_test.c", 128, "ossl_quic_tserver_read(qtserv, 0, buf, sizeof(buf), &bytesread)", (ossl_quic_tserver_read(qtserv, 0, buf, sizeof(buf), &bytesread)) != 0)
+)
+        goto err;
+
+    if (fail) {
+        if (!test_size_t_eq("quic_newcid_test.c", 133, "bytesread", "0", bytesread, 0))
+            goto err;
+    } else {
+        if (!test_mem_eq("quic_newcid_test.c", 136, "msg", "buf", msg, msglen, buf, bytesread))
+            goto err;
+    }
+
+    testresult = 1;
+err:
+    qtest_fault_free(fault);
+    SSL_free(cssl);
+    ossl_quic_tserver_free(qtserv);
+    SSL_CTX_free(cctx);
+    return testresult;
+}
+
+const OPTIONS *quic_newcid_test_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "certsdir\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int quic_newcid_test_setup_tests(void)
+{
+    char *certsdir = nullptr;
+
+    if (!test_skip_common_options()) {
+        test_error("quic_newcid_test.c", 156, "Error parsing test options\n");
+        return 0;
+    }
+
+    if (!test_ptr("quic_newcid_test.c", 160, "certsdir = test_get_argument(0)", certsdir = test_get_argument(0)))
+        return 0;
+
+    cert = test_mk_file_path(certsdir, "servercert.pem");
+    if (cert == nullptr)
+        goto err;
+
+    privkey = test_mk_file_path(certsdir, "serverkey.pem");
+    if (privkey == nullptr)
+        goto err;
+
+    add_all_tests("test_ncid_frame", test_ncid_frame, 2, 1);
+
+    return 1;
+
+err:
+    CRYPTO_free(cert, "quic_newcid_test.c", 176);
+    CRYPTO_free(privkey, "quic_newcid_test.c", 177);
+    return 0;
+}
+
+void quic_newcid_test_cleanup_tests(void)
+{
+    CRYPTO_free(cert, "quic_newcid_test.c", 183);
+    CRYPTO_free(privkey, "quic_newcid_test.c", 184);
+}

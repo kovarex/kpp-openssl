@@ -1,0 +1,158 @@
+/*
+ * Copyright 2017-2023 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private typedef struct {
+    const char *raw;
+    const char *encoded;
+} TESTDATA;
+
+private TESTDATA b64_pem_data[] = {
+    { "hello world",
+        "aGVsbG8gd29ybGQ=" },
+    { "a very ooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooooong input",
+        "YSB2ZXJ5IG9vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29vb29uZyBpbnB1dA==" }
+};
+
+private const char *pemtype = "PEMTESTDATA";
+
+private char *pemfile;
+
+private int test_b64(int idx)
+{
+    BIO *b = BIO_new(BIO_s_mem());
+    char *name = nullptr, *header = nullptr;
+    unsigned char *data = nullptr;
+    long len;
+    int ret = 0;
+    const char *raw = b64_pem_data[idx].raw;
+    const char *encoded = b64_pem_data[idx].encoded;
+
+    if (!test_ptr("pemtest.c", 43, "b", b)
+        || !test_true("pemtest.c", 44, "BIO_printf(b, \"-----BEGIN %s-----\\n\", pemtype)", (BIO_printf(b, "-----BEGIN %s-----\n", pemtype)) != 0)
+        || !test_true("pemtest.c", 45, "BIO_printf(b, \"%s\\n\", encoded)", (BIO_printf(b, "%s\n", encoded)) != 0)
+        || !test_true("pemtest.c", 46, "BIO_printf(b, \"-----END %s-----\\n\", pemtype)", (BIO_printf(b, "-----END %s-----\n", pemtype)) != 0)
+        || !test_true("pemtest.c", 47, "PEM_read_bio_ex(b, &name, &header, &data, &len, PEM_FLAG_ONLY_B64)", (PEM_read_bio_ex(b, &name, &header, &data, &len, 0x4)) != 0)
+)
+        goto err;
+    if (!test_int_eq("pemtest.c", 50, "memcmp(pemtype, name, strlen(pemtype))", "0", memcmp(pemtype, name, strlen(pemtype)), 0)
+        || !test_int_eq("pemtest.c", 51, "len", "strlen(raw)", len, strlen(raw))
+        || !test_int_eq("pemtest.c", 52, "memcmp(data, raw, strlen(raw))", "0", memcmp(data, raw, strlen(raw)), 0))
+        goto err;
+    ret = 1;
+err:
+    BIO_free(b);
+    CRYPTO_free(name, "pemtest.c", 57);
+    CRYPTO_free(header, "pemtest.c", 58);
+    CRYPTO_free(data, "pemtest.c", 59);
+    return ret;
+}
+
+private int test_invalid(void)
+{
+    BIO *b = BIO_new(BIO_s_mem());
+    char *name = nullptr, *header = nullptr;
+    unsigned char *data = nullptr;
+    long len;
+    const char *encoded = b64_pem_data[0].encoded;
+
+    if (!test_ptr("pemtest.c", 71, "b", b)
+        || !test_true("pemtest.c", 72, "BIO_printf(b, \"-----BEGIN %s-----\\n\", pemtype)", (BIO_printf(b, "-----BEGIN %s-----\n", pemtype)) != 0)
+        || !test_true("pemtest.c", 73, "BIO_printf(b, \"%c%s\\n\", '\\t', encoded)", (BIO_printf(b, "%c%s\n", '\t', encoded)) != 0)
+        || !test_true("pemtest.c", 74, "BIO_printf(b, \"-----END %s-----\\n\", pemtype)", (BIO_printf(b, "-----END %s-----\n", pemtype)) != 0)
+        /* Expected to fail due to non-base64 character */
+        || test_true("pemtest.c", 76, "PEM_read_bio_ex(b, &name, &header, &data, &len, PEM_FLAG_ONLY_B64)", (PEM_read_bio_ex(b, &name, &header, &data, &len, 0x4)) != 0)
+) {
+        BIO_free(b);
+        return 0;
+    }
+    BIO_free(b);
+    CRYPTO_free(name, "pemtest.c", 82);
+    CRYPTO_free(header, "pemtest.c", 83);
+    CRYPTO_free(data, "pemtest.c", 84);
+    return 1;
+}
+
+private int test_cert_key_cert(void)
+{
+    EVP_PKEY *key;
+
+    if (!test_ptr("pemtest.c", 92, "key = load_pkey_pem(pemfile, NULL)", key = load_pkey_pem(pemfile, nullptr)))
+        return 0;
+
+    EVP_PKEY_free(key);
+    return 1;
+}
+
+private int test_empty_payload(void)
+{
+    BIO *b;
+    static char *emptypay = (char*)"-----BEGIN CERTIFICATE-----\n"
+                            "-\n" /* Base64 EOF character */
+                            "-----END CERTIFICATE-----";
+    char *name = nullptr, *header = nullptr;
+    unsigned char *data = nullptr;
+    long len;
+    int ret = 0;
+
+    b = BIO_new_mem_buf(emptypay, strlen(emptypay));
+    if (!test_ptr("pemtest.c", 111, "b", b))
+        return 0;
+
+    /* Expected to fail because the payload is empty */
+    if (!test_false("pemtest.c", 115, "PEM_read_bio_ex(b, &name, &header, &data, &len, 0)", (PEM_read_bio_ex(b, &name, &header, &data, &len, 0)) != 0))
+        goto err;
+
+    ret = 1;
+err:
+    CRYPTO_free(name, "pemtest.c", 120);
+    CRYPTO_free(header, "pemtest.c", 121);
+    CRYPTO_free(data, "pemtest.c", 122);
+    BIO_free(b);
+    return ret;
+}
+
+private int test_protected_params(void)
+{
+    BIO *b;
+    static char *protectedpay = (char*)"-----BEGIN RSA PRIVATE KEY-----\n"
+                                "Proc-Type: 4,ENCRYPTED\n"
+                                "DEK-Info: AES-256-CBC,4A44448ED28992710556549B35100CEA\n"
+                                "\n"
+                                "Xw3INxKeH+rUUF57mjATpvj6zknVhedwrlRmRvnwlLv5wqIy5Ae4UVLPh7SUswfC\n"
+                                "-----END RSA PRIVATE KEY-----\n";
+    EVP_PKEY *pkey = nullptr;
+    int ret = 0;
+
+    b = BIO_new_mem_buf(protectedpay, strlen(protectedpay));
+    if (!test_ptr("pemtest.c", 140, "b", b))
+        return 0;
+
+    /* Expected to fail because we cannot decrypt protected PEM files */
+    pkey = PEM_read_bio_Parameters(b, nullptr);
+    if (!test_ptr_null("pemtest.c", 145, "pkey", pkey))
+        goto err;
+
+    ret = 1;
+err:
+    EVP_PKEY_free(pkey);
+    BIO_free(b);
+    return ret;
+}
+
+int pemtest_setup_tests(void)
+{
+    if (!test_ptr("pemtest.c", 157, "pemfile = test_get_argument(0)", pemfile = test_get_argument(0)))
+        return 0;
+    add_all_tests("test_b64", test_b64, (sizeof(b64_pem_data) / sizeof((b64_pem_data)[0])), 1);
+    add_test("test_invalid", test_invalid);
+    add_test("test_cert_key_cert", test_cert_key_cert);
+    add_test("test_empty_payload", test_empty_payload);
+    add_test("test_protected_params", test_protected_params);
+    return 1;
+}

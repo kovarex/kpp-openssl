@@ -1,0 +1,809 @@
+/*
+ * Copyright 2020-2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* -------------------------------------------------------------------------
+ * PKCS#12 Test structures
+ */
+
+/* Holds a set of Attributes */
+typedef struct pkcs12_attr {
+    char *oid;
+    char *value;
+} PKCS12_ATTR;
+
+/* Holds encryption parameters */
+typedef struct pkcs12_enc {
+    int nid;
+    const char *pass;
+    int iter;
+} PKCS12_ENC;
+
+/* Set of variables required for constructing the PKCS#12 structure */
+typedef struct pkcs12_builder {
+    const char *filename;
+    int success;
+    BIO *p12bio;
+    struct stack_st_PKCS7 *safes;
+    int safe_idx;
+    struct stack_st_PKCS12_SAFEBAG *bags;
+    int bag_idx;
+} PKCS12_BUILDER;
+
+/* -------------------------------------------------------------------------
+ * PKCS#12 Test function declarations
+ */
+
+/* Global settings */
+
+/* Allocate and initialise a PKCS#12 builder object */
+
+/* Finalise and free the PKCS#12 builder object, returning the success/fail flag */
+
+/* Encode/build functions */
+
+void add_extra_attr(PKCS12_BUILDER *pb);
+
+/* Decode/check functions */
+
+/*
+ * Copyright 2020-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Set this to > 0 write test data to file */
+private int write_files = 0;
+
+private int legacy = 0;
+
+private OSSL_LIB_CTX *test_ctx = nullptr;
+private const char *test_propq = nullptr;
+
+/* -------------------------------------------------------------------------
+ * Local function declarations
+ */
+
+/* --------------------------------------------------------------------------
+ * Global settings
+ */
+
+extern "C" void PKCS12_helper_set_write_files(int enable)
+{
+    write_files = enable;
+}
+
+extern "C" void PKCS12_helper_set_legacy(int enable)
+{
+    legacy = enable;
+}
+
+extern "C" void PKCS12_helper_set_libctx(OSSL_LIB_CTX *libctx)
+{
+    test_ctx = libctx;
+}
+
+extern "C" void PKCS12_helper_set_propq(const char *propq)
+{
+    test_propq = propq;
+}
+
+/* --------------------------------------------------------------------------
+ * Test data load functions
+ */
+
+private X509 *load_cert_asn1(const unsigned char *bytes, int len)
+{
+    X509 *cert = nullptr;
+
+    cert = d2i_X509(nullptr, &bytes, len);
+    if (!test_ptr("pkcs12.c", 80, "cert", cert))
+        goto err;
+err:
+    return cert;
+}
+
+private EVP_PKEY *load_pkey_asn1(const unsigned char *bytes, int len)
+{
+    EVP_PKEY *pkey = nullptr;
+
+    pkey = d2i_AutoPrivateKey(nullptr, &bytes, len);
+    if (!test_ptr("pkcs12.c", 91, "pkey", pkey))
+        goto err;
+err:
+    return pkey;
+}
+
+/* -------------------------------------------------------------------------
+ * PKCS12 builder
+ */
+
+extern "C" PKCS12_BUILDER *new_pkcs12_builder(const char *filename)
+{
+    PKCS12_BUILDER *pb = (PKCS12_BUILDER*)CRYPTO_malloc(sizeof(PKCS12_BUILDER), "pkcs12.c", 103);
+    if (!test_ptr("pkcs12.c", 104, "pb", pb))
+        return nullptr;
+
+    pb->filename = filename;
+    pb->success = 1;
+    return pb;
+}
+
+extern "C" int end_pkcs12_builder(PKCS12_BUILDER *pb)
+{
+    int result = pb->success;
+
+    CRYPTO_free(pb, "pkcs12.c", 116);
+    return result;
+}
+
+extern "C" void start_pkcs12(PKCS12_BUILDER *pb)
+{
+    pb->safes = nullptr;
+}
+
+extern "C" void end_pkcs12(PKCS12_BUILDER *pb)
+{
+    if (!pb->success)
+        return;
+    generate_p12(pb, nullptr);
+}
+
+extern "C" void end_pkcs12_with_mac(PKCS12_BUILDER *pb, const PKCS12_ENC *mac)
+{
+    if (!pb->success)
+        return;
+    generate_p12(pb, mac);
+}
+
+/* Generate the PKCS12 encoding and write to memory bio */
+private void generate_p12(PKCS12_BUILDER *pb, const PKCS12_ENC *mac)
+{
+    PKCS12 *p12;
+    EVP_MD *md = nullptr;
+
+    if (!pb->success)
+        return;
+
+    pb->p12bio = BIO_new(BIO_s_mem());
+    if (!test_ptr("pkcs12.c", 149, "pb->p12bio", pb->p12bio)) {
+        pb->success = 0;
+        return;
+    }
+    if (legacy)
+        p12 = PKCS12_add_safes(pb->safes, 0);
+    else
+        p12 = PKCS12_add_safes_ex(pb->safes, 0, test_ctx, test_propq);
+    if (!test_ptr("pkcs12.c", 157, "p12", p12)) {
+        pb->success = 0;
+        goto err;
+    }
+    OPENSSL_sk_pop_free(ossl_check_PKCS7_sk_type(pb->safes),ossl_check_PKCS7_freefunc_type(PKCS7_free));
+
+    if (mac != nullptr) {
+        if (legacy)
+            md = (EVP_MD *)EVP_get_digestbyname(OBJ_nid2sn(mac->nid));
+        else
+            md = EVP_MD_fetch(test_ctx, OBJ_nid2sn(mac->nid), test_propq);
+
+        if (!test_true("pkcs12.c", 169, "PKCS12_set_mac(p12, mac->pass, strlen(mac->pass), NULL, 0, mac->iter, md)", (PKCS12_set_mac(p12, mac->pass, strlen(mac->pass), nullptr, 0, mac->iter, md)) != 0)
+) {
+            pb->success = 0;
+            goto err;
+        }
+    }
+    i2d_PKCS12_bio(pb->p12bio, p12);
+
+    /* Can write to file here for debug */
+    if (write_files)
+        write_p12(p12, pb->filename);
+err:
+    if (!legacy && md != nullptr)
+        EVP_MD_free(md);
+    PKCS12_free(p12);
+}
+
+private int write_p12(PKCS12 *p12, const char *outfile)
+{
+    int ret = 0;
+    BIO *out = BIO_new_file(outfile, "w");
+
+    if (out == nullptr)
+        goto err;
+
+    if (!test_int_eq("pkcs12.c", 194, "i2d_PKCS12_bio(out, p12)", "1", i2d_PKCS12_bio(out, p12), 1))
+        goto err;
+    ret = 1;
+err:
+    BIO_free(out);
+    return ret;
+}
+
+private PKCS12 *from_bio_p12(BIO *bio, const PKCS12_ENC *mac)
+{
+    PKCS12 *p12 = nullptr;
+
+    /* Supply a p12 with library context/propq to the d2i decoder*/
+    if (!legacy) {
+        p12 = PKCS12_init_ex(21, test_ctx, test_propq);
+        if (!test_ptr("pkcs12.c", 209, "p12", p12))
+            goto err;
+    }
+    p12 = d2i_PKCS12_bio(bio, &p12);
+    BIO_free(bio);
+    if (!test_ptr("pkcs12.c", 214, "p12", p12))
+        goto err;
+    if (mac == nullptr) {
+        if (!test_false("pkcs12.c", 217, "PKCS12_mac_present(p12)", (PKCS12_mac_present(p12)) != 0))
+            goto err;
+    } else {
+        if (!check_p12_mac(p12, mac))
+            goto err;
+    }
+    return p12;
+err:
+    PKCS12_free(p12);
+    return nullptr;
+}
+
+/* For use with existing files */
+private PKCS12 *read_p12(const char *infile, const PKCS12_ENC *mac)
+{
+    PKCS12 *p12 = nullptr;
+    BIO *in = BIO_new_file(infile, "r");
+
+    if (in == nullptr)
+        goto err;
+    p12 = d2i_PKCS12_bio(in, nullptr);
+    BIO_free(in);
+    if (!test_ptr("pkcs12.c", 239, "p12", p12))
+        goto err;
+    if (mac == nullptr) {
+        if (!test_false("pkcs12.c", 242, "PKCS12_mac_present(p12)", (PKCS12_mac_present(p12)) != 0))
+            goto err;
+    } else {
+        if (!check_p12_mac(p12, mac))
+            goto err;
+    }
+    return p12;
+err:
+    PKCS12_free(p12);
+    return nullptr;
+}
+
+private int check_p12_mac(PKCS12 *p12, const PKCS12_ENC *mac)
+{
+    return test_true("pkcs12.c", 256, "PKCS12_mac_present(p12)", (PKCS12_mac_present(p12)) != 0)
+        && test_true("pkcs12.c", 257, "PKCS12_verify_mac(p12, mac->pass, strlen(mac->pass))", (PKCS12_verify_mac(p12, mac->pass, strlen(mac->pass))) != 0);
+}
+
+/* -------------------------------------------------------------------------
+ * PKCS7 content info builder
+ */
+
+extern "C" void start_contentinfo(PKCS12_BUILDER *pb)
+{
+    pb->bags = nullptr;
+}
+
+extern "C" void end_contentinfo(PKCS12_BUILDER *pb)
+{
+    if (pb->success && pb->bags != nullptr) {
+        if (!test_true("pkcs12.c", 272, "PKCS12_add_safe(&pb->safes, pb->bags, -1, 0, NULL)", (PKCS12_add_safe(&pb->safes, pb->bags, -1, 0, nullptr)) != 0))
+            pb->success = 0;
+    }
+    OPENSSL_sk_pop_free(ossl_check_PKCS12_SAFEBAG_sk_type(pb->bags),ossl_check_PKCS12_SAFEBAG_freefunc_type(PKCS12_SAFEBAG_free));
+    pb->bags = nullptr;
+}
+
+extern "C" void end_contentinfo_encrypted(PKCS12_BUILDER *pb, const PKCS12_ENC *enc)
+{
+    if (pb->success && pb->bags != nullptr) {
+        if (legacy) {
+            if (!test_true("pkcs12.c", 283, "PKCS12_add_safe(&pb->safes, pb->bags, enc->nid, enc->iter, enc->pass)", (PKCS12_add_safe(&pb->safes, pb->bags, enc->nid, enc->iter, enc->pass)) != 0)
+)
+                pb->success = 0;
+        } else {
+            if (!test_true("pkcs12.c", 287, "PKCS12_add_safe_ex(&pb->safes, pb->bags, enc->nid, enc->iter, enc->pass, test_ctx, test_propq)", (PKCS12_add_safe_ex(&pb->safes, pb->bags, enc->nid, enc->iter, enc->pass, test_ctx, test_propq)) != 0)
+
+)
+                pb->success = 0;
+        }
+    }
+    OPENSSL_sk_pop_free(ossl_check_PKCS12_SAFEBAG_sk_type(pb->bags),ossl_check_PKCS12_SAFEBAG_freefunc_type(PKCS12_SAFEBAG_free));
+    pb->bags = nullptr;
+}
+
+private struct stack_st_PKCS12_SAFEBAG *decode_contentinfo(struct stack_st_PKCS7 *safes, int idx, const PKCS12_ENC *enc)
+{
+    struct stack_st_PKCS12_SAFEBAG *bags = nullptr;
+    int bagnid;
+    PKCS7 *p7 = ((PKCS7 *)OPENSSL_sk_value(ossl_check_const_PKCS7_sk_type(safes), (idx)));
+
+    if (!test_ptr("pkcs12.c", 303, "p7", p7))
+        goto err;
+
+    bagnid = OBJ_obj2nid(p7->type);
+    if (enc) {
+        if (!test_int_eq("pkcs12.c", 308, "bagnid", "NID_pkcs7_encrypted", bagnid, 26))
+            goto err;
+        bags = PKCS12_unpack_p7encdata(p7, enc->pass, strlen(enc->pass));
+    } else {
+        if (!test_int_eq("pkcs12.c", 312, "bagnid", "NID_pkcs7_data", bagnid, 21))
+            goto err;
+        bags = PKCS12_unpack_p7data(p7);
+    }
+    if (!test_ptr("pkcs12.c", 316, "bags", bags))
+        goto err;
+
+    return bags;
+err:
+    return nullptr;
+}
+
+/* -------------------------------------------------------------------------
+ * PKCS12 safeBag/attribute builder
+ */
+
+private int add_attributes(PKCS12_SAFEBAG *bag, const PKCS12_ATTR *attr)
+{
+    int ret = 0;
+    int attr_nid;
+    const PKCS12_ATTR *p_attr = attr;
+    struct stack_st_X509_ATTRIBUTE *attrs = nullptr;
+    X509_ATTRIBUTE *x509_attr = nullptr;
+
+    if (attr == nullptr)
+        return 1;
+
+    while (p_attr->oid != nullptr) {
+        test_info("pkcs12.c", 340, "Adding attribute %s = %s", p_attr->oid, p_attr->value);
+        attr_nid = OBJ_txt2nid(p_attr->oid);
+
+        if (attr_nid == 156) {
+            if (!test_true("pkcs12.c", 344, "PKCS12_add_friendlyname(bag, p_attr->value, -1)", (PKCS12_add_friendlyname_utf8(bag, p_attr->value, -1)) != 0))
+                goto err;
+        } else if (attr_nid == 157) {
+            if (!test_true("pkcs12.c", 347, "PKCS12_add_localkeyid(bag, (unsigned char *)p_attr->value, strlen(p_attr->value))", (PKCS12_add_localkeyid(bag, (unsigned char *)p_attr->value, strlen(p_attr->value))) != 0)
+)
+                goto err;
+        } else if (attr_nid == 1283) {
+            attrs = (struct stack_st_X509_ATTRIBUTE *)PKCS12_SAFEBAG_get0_attrs(bag);
+            x509_attr = X509_ATTRIBUTE_create(attr_nid, 6, OBJ_txt2obj(p_attr->value, 0));
+            X509at_add1_attr(&attrs, x509_attr);
+            PKCS12_SAFEBAG_set0_attrs(bag, attrs);
+            X509_ATTRIBUTE_free(x509_attr);
+        } else {
+            /* Custom attribute values limited to ASCII in these tests */
+            if (!test_true("pkcs12.c", 358, "PKCS12_add1_attr_by_txt(bag, p_attr->oid, MBSTRING_ASC, (unsigned char *)p_attr->value, strlen(p_attr->value))", (PKCS12_add1_attr_by_txt(bag, p_attr->oid, (0x1000 | 1), (unsigned char *)p_attr->value, strlen(p_attr->value))) != 0)
+
+)
+                goto err;
+        }
+        p_attr++;
+    }
+    ret = 1;
+err:
+    return ret;
+}
+
+extern "C" void add_certbag(PKCS12_BUILDER *pb, const unsigned char *bytes, int len,
+    const PKCS12_ATTR *attrs)
+{
+    PKCS12_SAFEBAG *bag = nullptr;
+    X509 *cert = nullptr;
+    char *name;
+
+    if (!pb->success)
+        return;
+
+    cert = load_cert_asn1(bytes, len);
+    if (!test_ptr("pkcs12.c", 381, "cert", cert)) {
+        pb->success = 0;
+        return;
+    }
+
+    name = X509_NAME_oneline(X509_get_subject_name(cert), nullptr, 0);
+    test_info("pkcs12.c", 387, "Adding certificate <%s>", name);
+    CRYPTO_free(name, "pkcs12.c", 388);
+
+    bag = PKCS12_add_cert(&pb->bags, cert);
+    if (!test_ptr("pkcs12.c", 391, "bag", bag)) {
+        pb->success = 0;
+        goto err;
+    }
+
+    if (!test_true("pkcs12.c", 396, "add_attributes(bag, attrs)", (add_attributes(bag, attrs)) != 0)) {
+        pb->success = 0;
+        goto err;
+    }
+err:
+    X509_free(cert);
+}
+
+extern "C" void add_keybag(PKCS12_BUILDER *pb, const unsigned char *bytes, int len,
+    const PKCS12_ATTR *attrs, const PKCS12_ENC *enc)
+{
+    PKCS12_SAFEBAG *bag = nullptr;
+    EVP_PKEY *pkey = nullptr;
+
+    if (!pb->success)
+        return;
+
+    test_info("pkcs12.c", 413, "Adding key");
+
+    pkey = load_pkey_asn1(bytes, len);
+    if (!test_ptr("pkcs12.c", 416, "pkey", pkey)) {
+        pb->success = 0;
+        return;
+    }
+
+    if (legacy)
+        bag = PKCS12_add_key(&pb->bags, pkey, 0 /*keytype*/, enc->iter, enc->nid, enc->pass);
+    else
+        bag = PKCS12_add_key_ex(&pb->bags, pkey, 0 /*keytype*/, enc->iter, enc->nid, enc->pass,
+            test_ctx, test_propq);
+    if (!test_ptr("pkcs12.c", 426, "bag", bag)) {
+        pb->success = 0;
+        goto err;
+    }
+    if (!add_attributes(bag, attrs))
+        pb->success = 0;
+err:
+    EVP_PKEY_free(pkey);
+}
+
+extern "C" void add_secretbag(PKCS12_BUILDER *pb, int secret_nid, const char *secret,
+    const PKCS12_ATTR *attrs)
+{
+    PKCS12_SAFEBAG *bag = nullptr;
+
+    if (!pb->success)
+        return;
+
+    test_info("pkcs12.c", 444, "Adding secret <%s>", secret);
+
+    bag = PKCS12_add_secret(&pb->bags, secret_nid, (const unsigned char *)secret, strlen(secret));
+    if (!test_ptr("pkcs12.c", 447, "bag", bag)) {
+        pb->success = 0;
+        return;
+    }
+    if (!add_attributes(bag, attrs))
+        pb->success = 0;
+}
+
+/* -------------------------------------------------------------------------
+ * PKCS12 structure checking
+ */
+
+private int check_asn1_string(const ASN1_TYPE *av, const char *txt)
+{
+    int ret = 0;
+    char *value = nullptr;
+
+    if (!test_ptr("pkcs12.c", 464, "av", av))
+        goto err;
+
+    switch (av->type) {
+    case 30:
+        value = OPENSSL_uni2asc(av->value.bmpstring->data,
+            av->value.bmpstring->length);
+        if (!test_str_eq("pkcs12.c", 471, "txt", "(char *)value", txt, (char *)value))
+            goto err;
+
+    case 12:
+        if (!test_mem_eq("pkcs12.c", 476, "txt", "(char *)av->value.utf8string->data", txt, strlen(txt), (char *)av->value.utf8string->data, av->value.utf8string->length)
+)
+            goto err;
+
+    case 4:
+        if (!test_mem_eq("pkcs12.c", 482, "txt", "(char *)av->value.octet_string->data", txt, strlen(txt), (char *)av->value.octet_string->data, av->value.octet_string->length)
+
+)
+            goto err;
+
+    default:
+        /* Tests do not support other attribute types currently */
+        goto err;
+    }
+    ret = 1;
+err:
+    CRYPTO_free(value, "pkcs12.c", 494);
+    return ret;
+}
+
+private int check_attrs(const struct stack_st_X509_ATTRIBUTE *bag_attrs, const PKCS12_ATTR *attrs)
+{
+    int ret = 0;
+    X509_ATTRIBUTE *attr;
+    ASN1_TYPE *av;
+    int i, j;
+    char attr_txt[100];
+
+    for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_ATTRIBUTE_sk_type(bag_attrs)); i++) {
+        const PKCS12_ATTR *p_attr = attrs;
+        ASN1_OBJECT *attr_obj;
+
+        attr = ((X509_ATTRIBUTE *)OPENSSL_sk_value(ossl_check_const_X509_ATTRIBUTE_sk_type(bag_attrs), (i)));
+        attr_obj = X509_ATTRIBUTE_get0_object(attr);
+        OBJ_obj2txt(attr_txt, 100, attr_obj, 0);
+
+        while (p_attr->oid != nullptr) {
+            /* Find a matching attribute type */
+            if (strcmp(p_attr->oid, attr_txt) == 0) {
+                if (!test_int_eq("pkcs12.c", 517, "X509_ATTRIBUTE_count(attr)", "1", X509_ATTRIBUTE_count(attr), 1))
+                    goto err;
+
+                for (j = 0; j < X509_ATTRIBUTE_count(attr); j++) {
+                    av = X509_ATTRIBUTE_get0_type(attr, j);
+                    if (!test_true("pkcs12.c", 522, "check_asn1_string(av, p_attr->value)", (check_asn1_string(av, p_attr->value)) != 0))
+                        goto err;
+                }
+                break;
+            }
+            p_attr++;
+        }
+    }
+    ret = 1;
+err:
+    return ret;
+}
+
+extern "C" void check_certbag(PKCS12_BUILDER *pb, const unsigned char *bytes, int len,
+    const PKCS12_ATTR *attrs)
+{
+    X509 *x509 = nullptr;
+    X509 *ref_x509 = nullptr;
+    const PKCS12_SAFEBAG *bag;
+
+    if (!pb->success)
+        return;
+
+    bag = ((PKCS12_SAFEBAG *)OPENSSL_sk_value(ossl_check_const_PKCS12_SAFEBAG_sk_type(pb->bags), (pb->bag_idx++)));
+    if (!test_ptr("pkcs12.c", 546, "bag", bag)) {
+        pb->success = 0;
+        return;
+    }
+    if (!check_attrs(PKCS12_SAFEBAG_get0_attrs(bag), attrs)
+        || !test_int_eq("pkcs12.c", 551, "PKCS12_SAFEBAG_get_nid(bag)", "NID_certBag", PKCS12_SAFEBAG_get_nid(bag), 152)
+        || !test_int_eq("pkcs12.c", 552, "PKCS12_SAFEBAG_get_bag_nid(bag)", "NID_x509Certificate", PKCS12_SAFEBAG_get_bag_nid(bag), 158)) {
+        pb->success = 0;
+        return;
+    }
+    x509 = PKCS12_SAFEBAG_get1_cert(bag);
+    if (!test_ptr("pkcs12.c", 557, "x509", x509)) {
+        pb->success = 0;
+        goto err;
+    }
+    if (!test_ptr_null("pkcs12.c", 561, "PKCS12_SAFEBAG_get0_bag_obj(bag)", PKCS12_SAFEBAG_get0_bag_obj(bag))) {
+        pb->success = 0;
+        goto err;
+    }
+
+    ref_x509 = load_cert_asn1(bytes, len);
+    if (!test_false("pkcs12.c", 567, "X509_cmp(x509, ref_x509)", (X509_cmp(x509, ref_x509)) != 0))
+        pb->success = 0;
+err:
+    X509_free(x509);
+    X509_free(ref_x509);
+}
+
+extern "C" void check_keybag(PKCS12_BUILDER *pb, const unsigned char *bytes, int len,
+    const PKCS12_ATTR *attrs, const PKCS12_ENC *enc)
+{
+    EVP_PKEY *pkey = nullptr;
+    EVP_PKEY *ref_pkey = nullptr;
+    PKCS8_PRIV_KEY_INFO *p8;
+    const PKCS8_PRIV_KEY_INFO *p8c;
+    const PKCS12_SAFEBAG *bag;
+
+    if (!pb->success)
+        return;
+
+    bag = ((PKCS12_SAFEBAG *)OPENSSL_sk_value(ossl_check_const_PKCS12_SAFEBAG_sk_type(pb->bags), (pb->bag_idx++)));
+    if (!test_ptr("pkcs12.c", 587, "bag", bag)) {
+        pb->success = 0;
+        return;
+    }
+
+    if (!check_attrs(PKCS12_SAFEBAG_get0_attrs(bag), attrs)) {
+        pb->success = 0;
+        return;
+    }
+
+    switch (PKCS12_SAFEBAG_get_nid(bag)) {
+    case 150:
+        p8c = PKCS12_SAFEBAG_get0_p8inf(bag);
+        if (!test_ptr("pkcs12.c", 600, "pkey = EVP_PKCS82PKEY(p8c)", pkey = EVP_PKCS82PKEY(p8c))) {
+            pb->success = 0;
+            goto err;
+        }
+
+    case 151:
+        if (legacy)
+            p8 = PKCS12_decrypt_skey(bag, enc->pass, strlen(enc->pass));
+        else
+            p8 = PKCS12_decrypt_skey_ex(bag, enc->pass, strlen(enc->pass), test_ctx, test_propq);
+        if (!test_ptr("pkcs12.c", 611, "p8", p8)) {
+            pb->success = 0;
+            goto err;
+        }
+        if (!test_ptr("pkcs12.c", 615, "pkey = EVP_PKCS82PKEY(p8)", pkey = EVP_PKCS82PKEY(p8))) {
+            PKCS8_PRIV_KEY_INFO_free(p8);
+            pb->success = 0;
+            goto err;
+        }
+        PKCS8_PRIV_KEY_INFO_free(p8);
+
+    default:
+        pb->success = 0;
+        goto err;
+    }
+    if (!test_ptr_null("pkcs12.c", 627, "PKCS12_SAFEBAG_get0_bag_type(bag)", PKCS12_SAFEBAG_get0_bag_type(bag))) {
+        pb->success = 0;
+        goto err;
+    }
+
+    /* PKEY compare returns 1 for match */
+    ref_pkey = load_pkey_asn1(bytes, len);
+    if (!test_true("pkcs12.c", 634, "EVP_PKEY_eq(pkey, ref_pkey)", (EVP_PKEY_eq(pkey, ref_pkey)) != 0))
+        pb->success = 0;
+err:
+    EVP_PKEY_free(pkey);
+    EVP_PKEY_free(ref_pkey);
+}
+
+extern "C" void check_secretbag(PKCS12_BUILDER *pb, int secret_nid, const char *secret, const PKCS12_ATTR *attrs)
+{
+    const PKCS12_SAFEBAG *bag;
+
+    if (!pb->success)
+        return;
+
+    bag = ((PKCS12_SAFEBAG *)OPENSSL_sk_value(ossl_check_const_PKCS12_SAFEBAG_sk_type(pb->bags), (pb->bag_idx++)));
+    if (!test_ptr("pkcs12.c", 649, "bag", bag)) {
+        pb->success = 0;
+        return;
+    }
+
+    if (!check_attrs(PKCS12_SAFEBAG_get0_attrs(bag), attrs)
+        || !test_int_eq("pkcs12.c", 655, "PKCS12_SAFEBAG_get_nid(bag)", "NID_secretBag", PKCS12_SAFEBAG_get_nid(bag), 154)
+        || !test_int_eq("pkcs12.c", 656, "PKCS12_SAFEBAG_get_bag_nid(bag)", "secret_nid", PKCS12_SAFEBAG_get_bag_nid(bag), secret_nid)
+        || !test_true("pkcs12.c", 657, "check_asn1_string(PKCS12_SAFEBAG_get0_bag_obj(bag), secret)", (check_asn1_string(PKCS12_SAFEBAG_get0_bag_obj(bag), secret)) != 0))
+        pb->success = 0;
+}
+
+extern "C" void start_check_pkcs12(PKCS12_BUILDER *pb)
+{
+    PKCS12 *p12;
+
+    if (!pb->success)
+        return;
+
+    p12 = from_bio_p12(pb->p12bio, nullptr);
+    if (!test_ptr("pkcs12.c", 669, "p12", p12)) {
+        pb->success = 0;
+        return;
+    }
+    pb->safes = PKCS12_unpack_authsafes(p12);
+    if (!test_ptr("pkcs12.c", 674, "pb->safes", pb->safes))
+        pb->success = 0;
+
+    pb->safe_idx = 0;
+    PKCS12_free(p12);
+}
+
+extern "C" void start_check_pkcs12_with_mac(PKCS12_BUILDER *pb, const PKCS12_ENC *mac)
+{
+    PKCS12 *p12;
+
+    if (!pb->success)
+        return;
+
+    p12 = from_bio_p12(pb->p12bio, mac);
+    if (!test_ptr("pkcs12.c", 689, "p12", p12)) {
+        pb->success = 0;
+        return;
+    }
+    pb->safes = PKCS12_unpack_authsafes(p12);
+    if (!test_ptr("pkcs12.c", 694, "pb->safes", pb->safes))
+        pb->success = 0;
+
+    pb->safe_idx = 0;
+    PKCS12_free(p12);
+}
+
+extern "C" void start_check_pkcs12_file(PKCS12_BUILDER *pb)
+{
+    PKCS12 *p12;
+
+    if (!pb->success)
+        return;
+
+    p12 = read_p12(pb->filename, nullptr);
+    if (!test_ptr("pkcs12.c", 709, "p12", p12)) {
+        pb->success = 0;
+        return;
+    }
+    pb->safes = PKCS12_unpack_authsafes(p12);
+    if (!test_ptr("pkcs12.c", 714, "pb->safes", pb->safes))
+        pb->success = 0;
+
+    pb->safe_idx = 0;
+    PKCS12_free(p12);
+}
+
+extern "C" void start_check_pkcs12_file_with_mac(PKCS12_BUILDER *pb, const PKCS12_ENC *mac)
+{
+    PKCS12 *p12;
+
+    if (!pb->success)
+        return;
+
+    p12 = read_p12(pb->filename, mac);
+    if (!test_ptr("pkcs12.c", 729, "p12", p12)) {
+        pb->success = 0;
+        return;
+    }
+    pb->safes = PKCS12_unpack_authsafes(p12);
+    if (!test_ptr("pkcs12.c", 734, "pb->safes", pb->safes))
+        pb->success = 0;
+
+    pb->safe_idx = 0;
+    PKCS12_free(p12);
+}
+
+extern "C" void end_check_pkcs12(PKCS12_BUILDER *pb)
+{
+    if (!pb->success)
+        return;
+
+    OPENSSL_sk_pop_free(ossl_check_PKCS7_sk_type(pb->safes),ossl_check_PKCS7_freefunc_type(PKCS7_free));
+}
+
+extern "C" void start_check_contentinfo(PKCS12_BUILDER *pb)
+{
+    if (!pb->success)
+        return;
+
+    pb->bag_idx = 0;
+    pb->bags = decode_contentinfo(pb->safes, pb->safe_idx++, nullptr);
+    if (!test_ptr("pkcs12.c", 756, "pb->bags", pb->bags)) {
+        pb->success = 0;
+        return;
+    }
+    test_info("pkcs12.c", 760, "Decoding %d bags", OPENSSL_sk_num(ossl_check_const_PKCS12_SAFEBAG_sk_type(pb->bags)));
+}
+
+extern "C" void start_check_contentinfo_encrypted(PKCS12_BUILDER *pb, const PKCS12_ENC *enc)
+{
+    if (!pb->success)
+        return;
+
+    pb->bag_idx = 0;
+    pb->bags = decode_contentinfo(pb->safes, pb->safe_idx++, enc);
+    if (!test_ptr("pkcs12.c", 770, "pb->bags", pb->bags)) {
+        pb->success = 0;
+        return;
+    }
+    test_info("pkcs12.c", 774, "Decoding %d bags", OPENSSL_sk_num(ossl_check_const_PKCS12_SAFEBAG_sk_type(pb->bags)));
+}
+
+extern "C" void end_check_contentinfo(PKCS12_BUILDER *pb)
+{
+    if (!pb->success)
+        return;
+
+    if (!test_int_eq("pkcs12.c", 782, "sk_PKCS12_SAFEBAG_num(pb->bags)", "pb->bag_idx", OPENSSL_sk_num(ossl_check_const_PKCS12_SAFEBAG_sk_type(pb->bags)), pb->bag_idx))
+        pb->success = 0;
+    OPENSSL_sk_pop_free(ossl_check_PKCS12_SAFEBAG_sk_type(pb->bags),ossl_check_PKCS12_SAFEBAG_freefunc_type(PKCS12_SAFEBAG_free));
+    pb->bags = nullptr;
+}

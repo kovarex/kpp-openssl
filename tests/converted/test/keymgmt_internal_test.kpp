@@ -1,0 +1,348 @@
+/*
+ * Copyright 2019-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * RSA low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+private typedef struct {
+    OSSL_LIB_CTX *ctx1;
+    OSSL_PROVIDER *prov1;
+    OSSL_LIB_CTX *ctx2;
+    OSSL_PROVIDER *prov2;
+} FIXTURE;
+
+/* Collected arguments */
+private const char *cert_filename = nullptr;
+
+private void tear_down(FIXTURE *fixture)
+{
+    if (fixture != nullptr) {
+        OSSL_PROVIDER_unload(fixture->prov1);
+        OSSL_PROVIDER_unload(fixture->prov2);
+        OSSL_LIB_CTX_free(fixture->ctx1);
+        OSSL_LIB_CTX_free(fixture->ctx2);
+        CRYPTO_free(fixture, "keymgmt_internal_test.c", 47);
+    }
+}
+
+private FIXTURE *set_up([[maybe_unused]] const char *testcase_name)
+{
+    FIXTURE *fixture;
+
+    if (!test_ptr("keymgmt_internal_test.c", 55, "fixture = OPENSSL_zalloc(sizeof(*fixture))", fixture = (FIXTURE*)CRYPTO_zalloc(sizeof(*fixture), "keymgmt_internal_test.c", 55))
+        || !test_ptr("keymgmt_internal_test.c", 56, "fixture->ctx1 = OSSL_LIB_CTX_new()", fixture->ctx1 = OSSL_LIB_CTX_new())
+        || !test_ptr("keymgmt_internal_test.c", 57, "fixture->prov1 = OSSL_PROVIDER_load(fixture->ctx1, \"default\")", fixture->prov1 = OSSL_PROVIDER_load(fixture->ctx1, "default"))
+
+        || !test_ptr("keymgmt_internal_test.c", 59, "fixture->ctx2 = OSSL_LIB_CTX_new()", fixture->ctx2 = OSSL_LIB_CTX_new())
+        || !test_ptr("keymgmt_internal_test.c", 60, "fixture->prov2 = OSSL_PROVIDER_load(fixture->ctx2, \"default\")", fixture->prov2 = OSSL_PROVIDER_load(fixture->ctx2, "default"))
+) {
+        tear_down(fixture);
+        return nullptr;
+    }
+    return fixture;
+}
+
+/* Array indexes */
+private const auto N = 0;
+private const auto E = 1;
+private const auto D = 2;
+private const auto P = 3;
+private const auto Q = 4;
+private const auto F3 = 5;
+private const auto DP = 6;
+private const auto DQ = 7;
+private const auto E3 = 8;
+private const auto QINV = 9;
+private const auto C2 = 10;
+
+/*
+ * We have to do this because OSSL_PARAM_get_ulong() can't handle params
+ * holding data that isn't exactly sizeof(uint32_t) or sizeof(uint64_t),
+ * and because the other end deals with BIGNUM, the resulting param might
+ * be any size.  In this particular test, we know that the expected data
+ * fits within an unsigned long, and we want to get the data in that form
+ * to make testing of values easier.
+ */
+private int get_ulong_via_BN(const OSSL_PARAM *p, unsigned long *goal)
+{
+    BIGNUM *n = nullptr;
+    int ret = 1; /* Ever so hopeful */
+
+    if (!test_true("keymgmt_internal_test.c", 94, "OSSL_PARAM_get_BN(p, &n)", (OSSL_PARAM_get_BN(p, &n)) != 0)
+        || !test_int_ge("keymgmt_internal_test.c", 95, "BN_bn2nativepad(n, (unsigned char *)goal, sizeof(*goal))", "0", BN_bn2nativepad(n, (unsigned char *)goal, sizeof(*goal)), 0))
+        ret = 0;
+    BN_free(n);
+    return ret;
+}
+
+private int export_cb(const OSSL_PARAM *params, void *arg)
+{
+    unsigned long *keydata = (unsigned long*)arg;
+    const OSSL_PARAM *p = nullptr;
+
+    if (keydata == nullptr)
+        return 0;
+
+    if (!test_ptr("keymgmt_internal_test.c", 109, "p = OSSL_PARAM_locate_const(params, OSSL_PKEY_PARAM_RSA_N)", p = OSSL_PARAM_locate_const(params, "n"))
+        || !test_true("keymgmt_internal_test.c", 110, "get_ulong_via_BN(p, &keydata[N])", (get_ulong_via_BN(p, &keydata[N])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 111, "p = OSSL_PARAM_locate_const(params, OSSL_PKEY_PARAM_RSA_E)", p = OSSL_PARAM_locate_const(params, "e"))
+        || !test_true("keymgmt_internal_test.c", 112, "get_ulong_via_BN(p, &keydata[E])", (get_ulong_via_BN(p, &keydata[E])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 113, "p = OSSL_PARAM_locate_const(params, OSSL_PKEY_PARAM_RSA_D)", p = OSSL_PARAM_locate_const(params, "d"))
+        || !test_true("keymgmt_internal_test.c", 114, "get_ulong_via_BN(p, &keydata[D])", (get_ulong_via_BN(p, &keydata[D])) != 0))
+        return 0;
+
+    if (!test_ptr("keymgmt_internal_test.c", 117, "p = OSSL_PARAM_locate_const(params, OSSL_PKEY_PARAM_RSA_FACTOR1)", p = OSSL_PARAM_locate_const(params, "rsa-factor1"))
+        || !test_true("keymgmt_internal_test.c", 118, "get_ulong_via_BN(p, &keydata[P])", (get_ulong_via_BN(p, &keydata[P])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 119, "p = OSSL_PARAM_locate_const(params, OSSL_PKEY_PARAM_RSA_FACTOR2)", p = OSSL_PARAM_locate_const(params, "rsa-factor2"))
+        || !test_true("keymgmt_internal_test.c", 120, "get_ulong_via_BN(p, &keydata[Q])", (get_ulong_via_BN(p, &keydata[Q])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 121, "p = OSSL_PARAM_locate_const(params, OSSL_PKEY_PARAM_RSA_FACTOR3)", p = OSSL_PARAM_locate_const(params, "rsa-factor3"))
+        || !test_true("keymgmt_internal_test.c", 122, "get_ulong_via_BN(p, &keydata[F3])", (get_ulong_via_BN(p, &keydata[F3])) != 0))
+        return 0;
+
+    if (!test_ptr("keymgmt_internal_test.c", 125, "p = OSSL_PARAM_locate_const(params, OSSL_PKEY_PARAM_RSA_EXPONENT1)", p = OSSL_PARAM_locate_const(params, "rsa-exponent1"))
+        || !test_true("keymgmt_internal_test.c", 126, "get_ulong_via_BN(p, &keydata[DP])", (get_ulong_via_BN(p, &keydata[DP])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 127, "p = OSSL_PARAM_locate_const(params, OSSL_PKEY_PARAM_RSA_EXPONENT2)", p = OSSL_PARAM_locate_const(params, "rsa-exponent2"))
+        || !test_true("keymgmt_internal_test.c", 128, "get_ulong_via_BN(p, &keydata[DQ])", (get_ulong_via_BN(p, &keydata[DQ])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 129, "p = OSSL_PARAM_locate_const(params, OSSL_PKEY_PARAM_RSA_EXPONENT3)", p = OSSL_PARAM_locate_const(params, "rsa-exponent3"))
+        || !test_true("keymgmt_internal_test.c", 130, "get_ulong_via_BN(p, &keydata[E3])", (get_ulong_via_BN(p, &keydata[E3])) != 0))
+        return 0;
+
+    if (!test_ptr("keymgmt_internal_test.c", 133, "p = OSSL_PARAM_locate_const(params, OSSL_PKEY_PARAM_RSA_COEFFICIENT1)", p = OSSL_PARAM_locate_const(params, "rsa-coefficient1"))
+        || !test_true("keymgmt_internal_test.c", 134, "get_ulong_via_BN(p, &keydata[QINV])", (get_ulong_via_BN(p, &keydata[QINV])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 135, "p = OSSL_PARAM_locate_const(params, OSSL_PKEY_PARAM_RSA_COEFFICIENT2)", p = OSSL_PARAM_locate_const(params, "rsa-coefficient2"))
+        || !test_true("keymgmt_internal_test.c", 136, "get_ulong_via_BN(p, &keydata[C2])", (get_ulong_via_BN(p, &keydata[C2])) != 0))
+        return 0;
+
+    return 1;
+}
+
+private int test_pass_rsa(FIXTURE *fixture)
+{
+    size_t i;
+    int ret = 0;
+    RSA *rsa = nullptr;
+    BIGNUM *bn1 = nullptr, *bn2 = nullptr, *bn3 = nullptr;
+    EVP_PKEY *pk = nullptr, *dup_pk = nullptr;
+    EVP_KEYMGMT *km = nullptr, *km1 = nullptr, *km2 = nullptr, *km3 = nullptr;
+    void *provkey = nullptr, *provkey2 = nullptr;
+    BIGNUM *bn_primes[1] = { nullptr };
+    BIGNUM *bn_exps[1] = { nullptr };
+    BIGNUM *bn_coeffs[1] = { nullptr };
+    /*
+     * 32-bit RSA key, extracted from this command,
+     * executed with OpenSSL 1.0.2:
+     * An extra factor was added just for testing purposes.
+     *
+     * openssl genrsa 32 | openssl rsa -text
+     */
+    static unsigned long expected[] = {
+        0xbc747fc5, /* N */
+        0x10001, /* E */
+        0x7b133399, /* D */
+        0xe963, /* P */
+        0xceb7, /* Q */
+        1, /* F3 */
+        0x8599, /* DP */
+        0xbd87, /* DQ */
+        2, /* E3 */
+        0xcc3b, /* QINV */
+        3, /* C3 */
+        0 /* Extra, should remain zero */
+    };
+    static unsigned long keydata[(sizeof(expected) / sizeof((expected)[0]))] = {
+        0,
+    };
+
+    if (!test_ptr("keymgmt_internal_test.c", 179, "rsa = RSA_new()", rsa = RSA_new()))
+        goto err;
+
+    if (!test_ptr("keymgmt_internal_test.c", 182, "bn1 = BN_new()", bn1 = BN_new())
+        || !test_true("keymgmt_internal_test.c", 183, "BN_set_word(bn1, expected[N])", (BN_set_word(bn1, expected[N])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 184, "bn2 = BN_new()", bn2 = BN_new())
+        || !test_true("keymgmt_internal_test.c", 185, "BN_set_word(bn2, expected[E])", (BN_set_word(bn2, expected[E])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 186, "bn3 = BN_new()", bn3 = BN_new())
+        || !test_true("keymgmt_internal_test.c", 187, "BN_set_word(bn3, expected[D])", (BN_set_word(bn3, expected[D])) != 0)
+        || !test_true("keymgmt_internal_test.c", 188, "RSA_set0_key(rsa, bn1, bn2, bn3)", (RSA_set0_key(rsa, bn1, bn2, bn3)) != 0))
+        goto err;
+
+    if (!test_ptr("keymgmt_internal_test.c", 191, "bn1 = BN_new()", bn1 = BN_new())
+        || !test_true("keymgmt_internal_test.c", 192, "BN_set_word(bn1, expected[P])", (BN_set_word(bn1, expected[P])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 193, "bn2 = BN_new()", bn2 = BN_new())
+        || !test_true("keymgmt_internal_test.c", 194, "BN_set_word(bn2, expected[Q])", (BN_set_word(bn2, expected[Q])) != 0)
+        || !test_true("keymgmt_internal_test.c", 195, "RSA_set0_factors(rsa, bn1, bn2)", (RSA_set0_factors(rsa, bn1, bn2)) != 0))
+        goto err;
+
+    if (!test_ptr("keymgmt_internal_test.c", 198, "bn1 = BN_new()", bn1 = BN_new())
+        || !test_true("keymgmt_internal_test.c", 199, "BN_set_word(bn1, expected[DP])", (BN_set_word(bn1, expected[DP])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 200, "bn2 = BN_new()", bn2 = BN_new())
+        || !test_true("keymgmt_internal_test.c", 201, "BN_set_word(bn2, expected[DQ])", (BN_set_word(bn2, expected[DQ])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 202, "bn3 = BN_new()", bn3 = BN_new())
+        || !test_true("keymgmt_internal_test.c", 203, "BN_set_word(bn3, expected[QINV])", (BN_set_word(bn3, expected[QINV])) != 0)
+        || !test_true("keymgmt_internal_test.c", 204, "RSA_set0_crt_params(rsa, bn1, bn2, bn3)", (RSA_set0_crt_params(rsa, bn1, bn2, bn3)) != 0))
+        goto err;
+    bn1 = bn2 = bn3 = nullptr;
+
+    if (!test_ptr("keymgmt_internal_test.c", 208, "bn_primes[0] = BN_new()", bn_primes[0] = BN_new())
+        || !test_true("keymgmt_internal_test.c", 209, "BN_set_word(bn_primes[0], expected[F3])", (BN_set_word(bn_primes[0], expected[F3])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 210, "bn_exps[0] = BN_new()", bn_exps[0] = BN_new())
+        || !test_true("keymgmt_internal_test.c", 211, "BN_set_word(bn_exps[0], expected[E3])", (BN_set_word(bn_exps[0], expected[E3])) != 0)
+        || !test_ptr("keymgmt_internal_test.c", 212, "bn_coeffs[0] = BN_new()", bn_coeffs[0] = BN_new())
+        || !test_true("keymgmt_internal_test.c", 213, "BN_set_word(bn_coeffs[0], expected[C2])", (BN_set_word(bn_coeffs[0], expected[C2])) != 0)
+        || !test_true("keymgmt_internal_test.c", 214, "RSA_set0_multi_prime_params(rsa, bn_primes, bn_exps, bn_coeffs, 1)", (RSA_set0_multi_prime_params(rsa, bn_primes, bn_exps, bn_coeffs, 1)) != 0)
+)
+        goto err;
+
+    if (!test_ptr("keymgmt_internal_test.c", 218, "pk = EVP_PKEY_new()", pk = EVP_PKEY_new())
+        || !test_true("keymgmt_internal_test.c", 219, "EVP_PKEY_assign_RSA(pk, rsa)", (EVP_PKEY_assign((pk), 6, (rsa))) != 0))
+        goto err;
+    rsa = nullptr;
+
+    if (!test_ptr("keymgmt_internal_test.c", 223, "km1 = EVP_KEYMGMT_fetch(fixture->ctx1, \"RSA\", NULL)", km1 = EVP_KEYMGMT_fetch(fixture->ctx1, "RSA", nullptr))
+        || !test_ptr("keymgmt_internal_test.c", 224, "km2 = EVP_KEYMGMT_fetch(fixture->ctx2, \"RSA\", NULL)", km2 = EVP_KEYMGMT_fetch(fixture->ctx2, "RSA", nullptr))
+        || !test_ptr("keymgmt_internal_test.c", 225, "km3 = EVP_KEYMGMT_fetch(fixture->ctx1, \"RSA-PSS\", NULL)", km3 = EVP_KEYMGMT_fetch(fixture->ctx1, "RSA-PSS", nullptr))
+        || !test_ptr_ne("keymgmt_internal_test.c", 226, "km1", "km2", km1, km2))
+        goto err;
+
+    for (;;) {
+        ret = 0;
+        km = km3;
+        /* Check that we can't export an RSA key into an RSA-PSS keymanager */
+        if (!test_ptr_null("keymgmt_internal_test.c", 233, "provkey2 = evp_pkey_export_to_provider(pk, NULL, &km, NULL)", provkey2 = evp_pkey_export_to_provider(pk, nullptr, &km, nullptr))
+
+)
+            goto err;
+
+        if (!test_ptr("keymgmt_internal_test.c", 238, "provkey = evp_pkey_export_to_provider(pk, NULL, &km1, NULL)", provkey = evp_pkey_export_to_provider(pk, nullptr, &km1, nullptr))
+
+            || !test_true("keymgmt_internal_test.c", 240, "evp_keymgmt_export(km2, provkey, OSSL_KEYMGMT_SELECT_KEYPAIR, &export_cb, keydata)", (evp_keymgmt_export(km2, provkey, (0x01 | 0x02), &export_cb, keydata)) != 0)
+
+)
+            goto err;
+
+        /*
+         * At this point, the hope is that keydata will have all the numbers
+         * from the key.
+         */
+
+        for (i = 0; i < (sizeof(expected) / sizeof((expected)[0])); i++) {
+            int rv = test_int_eq("keymgmt_internal_test.c", 251, "expected[i]", "keydata[i]", expected[i], keydata[i]);
+
+            if (!rv)
+                test_info("keymgmt_internal_test.c", 254, "i = %zu", i);
+            else
+                ret++;
+        }
+
+        ret = (ret == (sizeof(expected) / sizeof((expected)[0])));
+
+        if (!ret || dup_pk != nullptr)
+            break;
+
+        if (!test_ptr("keymgmt_internal_test.c", 264, "dup_pk = EVP_PKEY_dup(pk)", dup_pk = EVP_PKEY_dup(pk)))
+            goto err;
+
+        ret = test_int_eq("keymgmt_internal_test.c", 267, "EVP_PKEY_eq(pk, dup_pk)", "1", EVP_PKEY_eq(pk, dup_pk), 1);
+        EVP_PKEY_free(pk);
+        pk = dup_pk;
+        if (!ret)
+            goto err;
+    }
+
+err:
+    RSA_free(rsa);
+    BN_free(bn1);
+    BN_free(bn2);
+    BN_free(bn3);
+    EVP_PKEY_free(pk);
+    EVP_KEYMGMT_free(km1);
+    EVP_KEYMGMT_free(km2);
+    EVP_KEYMGMT_free(km3);
+
+    return ret;
+}
+
+private int (*tests[])(FIXTURE *) = {
+    test_pass_rsa
+};
+
+private int test_pass_key(int n)
+{
+    FIXTURE *fixture = set_up("test_pass_key"); int result = 0; if (fixture == nullptr) return 0;
+    if (fixture != nullptr) { result = tests[n](fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_evp_pkey_export_to_provider(int n)
+{
+    OSSL_LIB_CTX *libctx = nullptr;
+    OSSL_PROVIDER *prov = nullptr;
+    X509 *cert = nullptr;
+    BIO *bio = nullptr;
+    X509_PUBKEY *pubkey = nullptr;
+    EVP_KEYMGMT *keymgmt = nullptr;
+    EVP_PKEY *pkey = nullptr;
+    void *keydata = nullptr;
+    int ret = 0;
+
+    if (!test_ptr("keymgmt_internal_test.c", 310, "libctx = OSSL_LIB_CTX_new()", libctx = OSSL_LIB_CTX_new())
+        || !test_ptr("keymgmt_internal_test.c", 311, "prov = OSSL_PROVIDER_load(libctx, \"default\")", prov = OSSL_PROVIDER_load(libctx, "default")))
+        goto end;
+
+    if ((bio = BIO_new_file(cert_filename, "r")) == nullptr) {
+        test_error("keymgmt_internal_test.c", 315, "Couldn't open '%s' for reading\n", cert_filename);
+        test_openssl_errors();
+        goto end;
+    }
+
+    if ((cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr)) == nullptr) {
+        test_error("keymgmt_internal_test.c", 321, "'%s' doesn't appear to be a X.509 certificate in PEM format\n", cert_filename);
+        test_openssl_errors();
+        goto end;
+    }
+
+    pubkey = X509_get_X509_PUBKEY(cert);
+    pkey = X509_PUBKEY_get0(pubkey);
+
+    if (n == 0) {
+        if (!test_ptr("keymgmt_internal_test.c", 331, "keydata = evp_pkey_export_to_provider(pkey, NULL, NULL, NULL)", keydata = evp_pkey_export_to_provider(pkey, nullptr, nullptr, nullptr))
+)
+            goto end;
+    } else if (n == 1) {
+        if (!test_ptr("keymgmt_internal_test.c", 335, "keydata = evp_pkey_export_to_provider(pkey, NULL, &keymgmt, NULL)", keydata = evp_pkey_export_to_provider(pkey, nullptr, &keymgmt, nullptr))
+)
+            goto end;
+    } else {
+        keymgmt = EVP_KEYMGMT_fetch(libctx, "RSA", nullptr);
+
+        if (!test_ptr("keymgmt_internal_test.c", 341, "keydata = evp_pkey_export_to_provider(pkey, NULL, &keymgmt, NULL)", keydata = evp_pkey_export_to_provider(pkey, nullptr, &keymgmt, nullptr))
+)
+            goto end;
+    }
+
+    ret = 1;
+end:
+    BIO_free(bio);
+    X509_free(cert);
+    EVP_KEYMGMT_free(keymgmt);
+    OSSL_PROVIDER_unload(prov);
+    OSSL_LIB_CTX_free(libctx);
+    return ret;
+}
+
+int keymgmt_internal_test_setup_tests(void)
+{
+    if (!test_ptr("keymgmt_internal_test.c", 358, "cert_filename = test_get_argument(0)", cert_filename = test_get_argument(0)))
+        return 0;
+
+    add_all_tests("test_pass_key", test_pass_key, 1, 1);
+    add_all_tests("test_evp_pkey_export_to_provider", test_evp_pkey_export_to_provider, 3, 1);
+    return 1;
+}

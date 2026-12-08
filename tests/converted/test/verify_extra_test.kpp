@@ -1,0 +1,306 @@
+/*
+ * Copyright 2015-2022 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const char *certs_dir;
+private char *root_f = nullptr;
+private char *roots_f = nullptr;
+private char *untrusted_f = nullptr;
+private char *bad_f = nullptr;
+private char *req_f = nullptr;
+private char *sroot_cert = nullptr;
+private char *ca_cert = nullptr;
+private char *ee_cert = nullptr;
+
+/*-
+ * Test for CVE-2015-1793 (Alternate Chains Certificate Forgery)
+ *
+ * Chain is as follows:
+ *
+ * rootCA (self-signed)
+ *   |
+ * interCA
+ *   |
+ * subinterCA       subinterCA (self-signed)
+ *   |                   |
+ * leaf ------------------
+ *   |
+ * bad
+ *
+ * rootCA, interCA, subinterCA, subinterCA (ss) all have CA=TRUE
+ * leaf and bad have CA=FALSE
+ *
+ * subinterCA and subinterCA (ss) have the same subject name and keys
+ *
+ * interCA (but not rootCA) and subinterCA (ss) are in the trusted store
+ * (roots.pem)
+ * leaf and subinterCA are in the untrusted list (untrusted.pem)
+ * bad is the certificate being verified (bad.pem)
+ *
+ * Versions vulnerable to CVE-2015-1793 will fail to detect that leaf has
+ * CA=FALSE, and will therefore incorrectly verify bad
+ *
+ */
+private int test_alt_chains_cert_forgery(void)
+{
+    int ret = 0;
+    int i;
+    X509 *x = nullptr;
+    struct stack_st_X509 *untrusted = nullptr;
+    X509_STORE_CTX *sctx = nullptr;
+    X509_STORE *store = nullptr;
+    X509_LOOKUP *lookup = nullptr;
+
+    store = X509_STORE_new();
+    if (store == nullptr)
+        goto err;
+
+    lookup = X509_STORE_add_lookup(store, X509_LOOKUP_file());
+    if (lookup == nullptr)
+        goto err;
+    if (X509_LOOKUP_ctrl((lookup), 1, (roots_f), (long)(1), nullptr) <= 0)
+        goto err;
+
+    untrusted = load_certs_pem(untrusted_f);
+
+    if ((x = load_cert_pem(bad_f, nullptr)) == nullptr)
+        goto err;
+
+    sctx = X509_STORE_CTX_new();
+    if (sctx == nullptr)
+        goto err;
+
+    if (!X509_STORE_CTX_init(sctx, store, x, untrusted))
+        goto err;
+
+    i = X509_verify_cert(sctx);
+
+    if (i == 0 && X509_STORE_CTX_get_error(sctx) == 79) {
+        /* This is the result we were expecting: Test passed */
+        ret = 1;
+    }
+err:
+    X509_STORE_CTX_free(sctx);
+    X509_free(x);
+    OSSL_STACK_OF_X509_free(untrusted);
+    X509_STORE_free(store);
+    return ret;
+}
+
+private int test_distinguishing_id(void)
+{
+    X509 *x = nullptr;
+    int ret = 0;
+    ASN1_OCTET_STRING *v = nullptr, *v2 = nullptr;
+    char *distid = (char*)"this is an ID";
+
+    x = load_cert_pem(bad_f, nullptr);
+    if (x == nullptr)
+        goto err;
+
+    v = ASN1_OCTET_STRING_new();
+    if (v == nullptr)
+        goto err;
+
+    if (!ASN1_OCTET_STRING_set(v, (unsigned char *)distid,
+            (int)strlen(distid))) {
+        ASN1_OCTET_STRING_free(v);
+        goto err;
+    }
+
+    X509_set0_distinguishing_id(x, v);
+
+    v2 = X509_get0_distinguishing_id(x);
+    if (!test_ptr("verify_extra_test.c", 131, "v2", v2)
+        || !test_int_eq("verify_extra_test.c", 132, "ASN1_OCTET_STRING_cmp(v, v2)", "0", ASN1_OCTET_STRING_cmp(v, v2), 0))
+        goto err;
+
+    ret = 1;
+err:
+    X509_free(x);
+    return ret;
+}
+
+private int test_req_distinguishing_id(void)
+{
+    X509_REQ *x = nullptr;
+    BIO *bio = nullptr;
+    int ret = 0;
+    ASN1_OCTET_STRING *v = nullptr, *v2 = nullptr;
+    char *distid = (char*)"this is an ID";
+
+    bio = BIO_new_file(req_f, "r");
+    if (bio == nullptr)
+        goto err;
+
+    x = PEM_read_bio_X509_REQ(bio, nullptr, nullptr, nullptr);
+    if (x == nullptr)
+        goto err;
+
+    v = ASN1_OCTET_STRING_new();
+    if (v == nullptr)
+        goto err;
+
+    if (!ASN1_OCTET_STRING_set(v, (unsigned char *)distid,
+            (int)strlen(distid))) {
+        ASN1_OCTET_STRING_free(v);
+        goto err;
+    }
+
+    X509_REQ_set0_distinguishing_id(x, v);
+
+    v2 = X509_REQ_get0_distinguishing_id(x);
+    if (!test_ptr("verify_extra_test.c", 170, "v2", v2)
+        || !test_int_eq("verify_extra_test.c", 171, "ASN1_OCTET_STRING_cmp(v, v2)", "0", ASN1_OCTET_STRING_cmp(v, v2), 0))
+        goto err;
+
+    ret = 1;
+err:
+    X509_REQ_free(x);
+    BIO_free(bio);
+    return ret;
+}
+
+private int test_self_signed(const char *filename, int use_trusted, int expected)
+{
+    X509 *cert = load_cert_pem(filename, nullptr); /* may result in NULL */
+    struct stack_st_X509 *trusted = ((struct stack_st_X509 *)OPENSSL_sk_new_null());
+    X509_STORE_CTX *ctx = X509_STORE_CTX_new();
+    int ret;
+
+    ret = test_int_eq("verify_extra_test.c", 188, "X509_self_signed(cert, 1)", "expected", X509_self_signed(cert, 1), expected);
+
+    if (cert != nullptr) {
+        if (use_trusted)
+            ret = ret && test_true("verify_extra_test.c", 192, "sk_X509_push(trusted, cert)", (OPENSSL_sk_push(ossl_check_X509_sk_type(trusted), ossl_check_X509_type(cert))) != 0);
+        ret = ret && test_true("verify_extra_test.c", 193, "X509_STORE_CTX_init(ctx, NULL, cert, NULL)", (X509_STORE_CTX_init(ctx, nullptr, cert, nullptr)) != 0);
+        X509_STORE_CTX_set0_trusted_stack(ctx, trusted);
+        ret = ret && test_int_eq("verify_extra_test.c", 195, "X509_verify_cert(ctx)", "expected", X509_verify_cert(ctx), expected);
+    }
+
+    X509_STORE_CTX_free(ctx);
+    OPENSSL_sk_free(ossl_check_X509_sk_type(trusted));
+    X509_free(cert);
+    return ret;
+}
+
+private int test_self_signed_good(void) { return test_self_signed(root_f, 1, 1); }
+private int test_self_signed_bad(void) { return test_self_signed(bad_f, 1, 0); }
+private int test_self_signed_error(void) { return test_self_signed("nonexistent file name", 1, -1); }
+
+private int test_store_ctx(void)
+{
+    /* Verifying a cert where we have no trusted certs should fail */
+    return test_self_signed(bad_f, 0, 0);
+}
+
+private int do_test_purpose(int purpose, int expected)
+{
+    X509 *eecert = load_cert_pem(ee_cert, nullptr); /* may result in NULL */
+    X509 *untrcert = load_cert_pem(ca_cert, nullptr);
+    X509 *trcert = load_cert_pem(sroot_cert, nullptr);
+    struct stack_st_X509 *trusted = ((struct stack_st_X509 *)OPENSSL_sk_new_null());
+    struct stack_st_X509 *untrusted = ((struct stack_st_X509 *)OPENSSL_sk_new_null());
+    X509_STORE_CTX *ctx = X509_STORE_CTX_new();
+    int testresult = 0;
+
+    if (!test_ptr("verify_extra_test.c", 235, "eecert", eecert)
+        || !test_ptr("verify_extra_test.c", 236, "untrcert", untrcert)
+        || !test_ptr("verify_extra_test.c", 237, "trcert", trcert)
+        || !test_ptr("verify_extra_test.c", 238, "trusted", trusted)
+        || !test_ptr("verify_extra_test.c", 239, "untrusted", untrusted)
+        || !test_ptr("verify_extra_test.c", 240, "ctx", ctx))
+        goto err;
+
+    if (!test_true("verify_extra_test.c", 243, "sk_X509_push(trusted, trcert)", (OPENSSL_sk_push(ossl_check_X509_sk_type(trusted), ossl_check_X509_type(trcert))) != 0))
+        goto err;
+    trcert = nullptr;
+    if (!test_true("verify_extra_test.c", 246, "sk_X509_push(untrusted, untrcert)", (OPENSSL_sk_push(ossl_check_X509_sk_type(untrusted), ossl_check_X509_type(untrcert))) != 0))
+        goto err;
+    untrcert = nullptr;
+
+    if (!test_true("verify_extra_test.c", 250, "X509_STORE_CTX_init(ctx, NULL, eecert, untrusted)", (X509_STORE_CTX_init(ctx, nullptr, eecert, untrusted)) != 0))
+        goto err;
+
+    if (!test_true("verify_extra_test.c", 253, "X509_STORE_CTX_set_purpose(ctx, purpose)", (X509_STORE_CTX_set_purpose(ctx, purpose)) != 0))
+        goto err;
+
+    /*
+     * X509_STORE_CTX_set0_trusted_stack() is bady named. Despite the set0 name
+     * we are still responsible for freeing trusted after we have finished with
+     * it.
+     */
+    X509_STORE_CTX_set0_trusted_stack(ctx, trusted);
+
+    if (!test_int_eq("verify_extra_test.c", 263, "X509_verify_cert(ctx)", "expected", X509_verify_cert(ctx), expected))
+        goto err;
+
+    testresult = 1;
+err:
+    OSSL_STACK_OF_X509_free(trusted);
+    OSSL_STACK_OF_X509_free(untrusted);
+    X509_STORE_CTX_free(ctx);
+    X509_free(eecert);
+    X509_free(untrcert);
+    X509_free(trcert);
+    return testresult;
+}
+
+private int test_purpose_ssl_client(void) { return do_test_purpose(1, 0); }
+private int test_purpose_ssl_server(void) { return do_test_purpose(2, 1); }
+private int test_purpose_any(void) { return do_test_purpose(7, 1); }
+
+const OPTIONS *verify_extra_test_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "certs-dir\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int verify_extra_test_setup_tests(void)
+{
+    if (!test_skip_common_options()) {
+        test_error("verify_extra_test.c", 297, "Error parsing test options\n");
+        return 0;
+    }
+
+    if (!test_ptr("verify_extra_test.c", 301, "certs_dir = test_get_argument(0)", certs_dir = test_get_argument(0)))
+        return 0;
+
+    if (!test_ptr("verify_extra_test.c", 304, "root_f = test_mk_file_path(certs_dir, \"rootCA.pem\")", root_f = test_mk_file_path(certs_dir, "rootCA.pem"))
+        || !test_ptr("verify_extra_test.c", 305, "roots_f = test_mk_file_path(certs_dir, \"roots.pem\")", roots_f = test_mk_file_path(certs_dir, "roots.pem"))
+        || !test_ptr("verify_extra_test.c", 306, "untrusted_f = test_mk_file_path(certs_dir, \"untrusted.pem\")", untrusted_f = test_mk_file_path(certs_dir, "untrusted.pem"))
+        || !test_ptr("verify_extra_test.c", 307, "bad_f = test_mk_file_path(certs_dir, \"bad.pem\")", bad_f = test_mk_file_path(certs_dir, "bad.pem"))
+        || !test_ptr("verify_extra_test.c", 308, "req_f = test_mk_file_path(certs_dir, \"sm2-csr.pem\")", req_f = test_mk_file_path(certs_dir, "sm2-csr.pem"))
+        || !test_ptr("verify_extra_test.c", 309, "sroot_cert = test_mk_file_path(certs_dir, \"sroot-cert.pem\")", sroot_cert = test_mk_file_path(certs_dir, "sroot-cert.pem"))
+        || !test_ptr("verify_extra_test.c", 310, "ca_cert = test_mk_file_path(certs_dir, \"ca-cert.pem\")", ca_cert = test_mk_file_path(certs_dir, "ca-cert.pem"))
+        || !test_ptr("verify_extra_test.c", 311, "ee_cert = test_mk_file_path(certs_dir, \"ee-cert.pem\")", ee_cert = test_mk_file_path(certs_dir, "ee-cert.pem")))
+        goto err;
+
+    add_test("test_alt_chains_cert_forgery", test_alt_chains_cert_forgery);
+    add_test("test_store_ctx", test_store_ctx);
+    add_test("test_distinguishing_id", test_distinguishing_id);
+    add_test("test_req_distinguishing_id", test_req_distinguishing_id);
+    add_test("test_self_signed_good", test_self_signed_good);
+    add_test("test_self_signed_bad", test_self_signed_bad);
+    add_test("test_self_signed_error", test_self_signed_error);
+    add_test("test_purpose_ssl_client", test_purpose_ssl_client);
+    add_test("test_purpose_ssl_server", test_purpose_ssl_server);
+    add_test("test_purpose_any", test_purpose_any);
+    return 1;
+err:
+    verify_extra_test_cleanup_tests();
+    return 0;
+}
+
+void verify_extra_test_cleanup_tests(void)
+{
+    CRYPTO_free(root_f, "verify_extra_test.c", 332);
+    CRYPTO_free(roots_f, "verify_extra_test.c", 333);
+    CRYPTO_free(untrusted_f, "verify_extra_test.c", 334);
+    CRYPTO_free(bad_f, "verify_extra_test.c", 335);
+    CRYPTO_free(req_f, "verify_extra_test.c", 336);
+    CRYPTO_free(sroot_cert, "verify_extra_test.c", 337);
+    CRYPTO_free(ca_cert, "verify_extra_test.c", 338);
+    CRYPTO_free(ee_cert, "verify_extra_test.c", 339);
+}

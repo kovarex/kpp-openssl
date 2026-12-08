@@ -1,0 +1,156 @@
+/*
+ * Copyright 2016-2020 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Regression tests for ASN.1 parsing bugs. */
+
+private const ASN1_ITEM *item_type;
+private const char *test_file;
+
+private typedef enum {
+    ASN1_UNKNOWN,
+    ASN1_OK,
+    ASN1_BIO,
+    ASN1_DECODE,
+    ASN1_ENCODE,
+    ASN1_COMPARE
+} expected_error_t;
+
+private typedef struct {
+    const char *str;
+    expected_error_t code;
+} error_enum;
+
+private expected_error_t expected_error = ASN1_UNKNOWN;
+
+private int test_bad_asn1(void)
+{
+    BIO *bio = nullptr;
+    ASN1_VALUE *value = nullptr;
+    int ret = 0;
+    unsigned char buf[2048];
+    const unsigned char *buf_ptr = buf;
+    unsigned char *der = nullptr;
+    int derlen;
+    int len;
+
+    bio = BIO_new_file(test_file, "r");
+    if (!test_ptr("d2i_test.c", 56, "bio", bio))
+        return 0;
+
+    if (expected_error == ASN1_BIO) {
+        if (test_ptr_null("d2i_test.c", 60, "ASN1_item_d2i_bio(item_type, bio, NULL)", ASN1_item_d2i_bio(item_type, bio, nullptr)))
+            ret = 1;
+        goto err;
+    }
+
+    /*
+     * Unless we are testing it we don't use ASN1_item_d2i_bio because it
+     * performs sanity checks on the input and can reject it before the
+     * decoder is called.
+     */
+    len = BIO_read(bio, buf, sizeof(buf));
+    if (!test_int_ge("d2i_test.c", 71, "len", "0", len, 0))
+        goto err;
+
+    value = ASN1_item_d2i(nullptr, &buf_ptr, len, item_type);
+    if (value == nullptr) {
+        if (test_int_eq("d2i_test.c", 76, "expected_error", "ASN1_DECODE", expected_error, ASN1_DECODE))
+            ret = 1;
+        goto err;
+    }
+
+    derlen = ASN1_item_i2d(value, &der, item_type);
+
+    if (der == nullptr || derlen < 0) {
+        if (test_int_eq("d2i_test.c", 84, "expected_error", "ASN1_ENCODE", expected_error, ASN1_ENCODE))
+            ret = 1;
+        goto err;
+    }
+
+    if (derlen != len || memcmp(der, buf, derlen) != 0) {
+        if (test_int_eq("d2i_test.c", 90, "expected_error", "ASN1_COMPARE", expected_error, ASN1_COMPARE))
+            ret = 1;
+        goto err;
+    }
+
+    if (test_int_eq("d2i_test.c", 95, "expected_error", "ASN1_OK", expected_error, ASN1_OK))
+        ret = 1;
+
+err:
+    /* Don't indicate success for memory allocation errors */
+    if (ret == 1
+        && !test_false("d2i_test.c", 101, "ERR_GET_REASON(ERR_peek_error()) == ERR_R_MALLOC_FAILURE", (ERR_GET_REASON(ERR_peek_error()) == (256 | ((0x1 << 18L) | (0x2 << 18L)))) != 0))
+        ret = 0;
+    BIO_free(bio);
+    CRYPTO_free(der, "d2i_test.c", 104);
+    ASN1_item_free(value, item_type);
+    return ret;
+}
+
+const OPTIONS *d2i_test_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "item_name expected_error test_file.der\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+/*
+ * Usage: d2i_test <name> <type> <file>, e.g.
+ * d2i_test generalname bad_generalname.der
+ */
+int d2i_test_setup_tests(void)
+{
+    const char *test_type_name;
+    const char *expected_error_string;
+
+    size_t i;
+
+    static error_enum expected_errors[] = {
+        { "OK", ASN1_OK },
+        { "BIO", ASN1_BIO },
+        { "decode", ASN1_DECODE },
+        { "encode", ASN1_ENCODE },
+        { "compare", ASN1_COMPARE }
+    };
+
+    if (!test_skip_common_options()) {
+        test_error("d2i_test.c", 131, "Error parsing test options\n");
+        return 0;
+    }
+
+    if (!test_ptr("d2i_test.c", 135, "test_type_name = test_get_argument(0)", test_type_name = test_get_argument(0))
+        || !test_ptr("d2i_test.c", 136, "expected_error_string = test_get_argument(1)", expected_error_string = test_get_argument(1))
+        || !test_ptr("d2i_test.c", 137, "test_file = test_get_argument(2)", test_file = test_get_argument(2)))
+        return 0;
+
+    item_type = ASN1_ITEM_lookup(test_type_name);
+
+    if (item_type == nullptr) {
+        test_error("d2i_test.c", 143, "Unknown type %s", test_type_name);
+        test_note("Supported types:");
+        for (i = 0;; i++) {
+            const ASN1_ITEM *it = ASN1_ITEM_get(i);
+
+            if (it == nullptr)
+                break;
+            test_note("\t%s", it->sname);
+        }
+        return 0;
+    }
+
+    for (i = 0; i < (sizeof(expected_errors) / sizeof((expected_errors)[0])); i++) {
+        if (strcmp(expected_errors[i].str, expected_error_string) == 0) {
+            expected_error = expected_errors[i].code;
+            break;
+        }
+    }
+
+    if (expected_error == ASN1_UNKNOWN) {
+        test_error("d2i_test.c", 163, "Unknown expected error %s\n", expected_error_string);
+        return 0;
+    }
+
+    add_test("test_bad_asn1", test_bad_asn1);
+    return 1;
+}

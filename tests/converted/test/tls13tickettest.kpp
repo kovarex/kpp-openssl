@@ -1,0 +1,151 @@
+/*
+ * Copyright 2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+struct stats {
+    unsigned int tickets;
+};
+
+private char *cert = nullptr;
+private char *pkey = nullptr;
+private int stats_idx = -1;
+
+private int stats_init(struct stats *stats)
+{
+    memset(stats, 0, sizeof(*stats));
+    return 1;
+}
+
+private int sess_new_cb(SSL *ssl, [[maybe_unused]] SSL_SESSION *session)
+{
+    struct stats *stats = (struct stats*)SSL_get_ex_data(ssl, stats_idx);
+    if (stats == nullptr)
+        return 0;
+    if (SSL_is_init_finished(ssl) == 0)
+        stats->tickets++;
+    return 0;
+}
+
+private void handshake_finished(const SSL *ssl)
+{
+    const char *endpoint = SSL_is_server(ssl) ? "server" : "client";
+    if (SSL_session_reused(ssl))
+        test_info("tls13tickettest.c", 42, "%s: Abbreviated handshake finished", endpoint);
+    else
+        test_info("tls13tickettest.c", 44, "%s: Full handshake finished", endpoint);
+}
+
+private void info_cb(const SSL *ssl, int type, int val)
+{
+    const char *endpoint = SSL_is_server(ssl) ? "server" : "client";
+
+    if (type & 0x4000) {
+        const char *dir = (type & 0x04) ? "read" : "write";
+
+        test_info("tls13tickettest.c", 54, "%s: alert %s: %s : %s", endpoint, dir, SSL_alert_type_string_long(val), SSL_alert_desc_string_long(val));
+    }
+    if (type & 0x20)
+        handshake_finished(ssl);
+}
+
+private int set_callbacks(SSL *ssl)
+{
+    SSL_set_info_callback(ssl, info_cb);
+    return 1;
+}
+
+private int set_shutdown(SSL *c, SSL *s)
+{
+    SSL_set_shutdown(c, 1 | 2);
+    SSL_set_shutdown(s, 1 | 2);
+    return 1;
+}
+
+private int enable_tickets(SSL_CTX *s, SSL_CTX *c)
+{
+    unsigned int cf = 0x0001 | 0x0200;
+    unsigned int sf = 0x0002 | 0x0200;
+
+    SSL_CTX_ctrl(s, 44, sf, nullptr);
+    SSL_CTX_ctrl(c, 44, cf, nullptr);
+    SSL_CTX_set_verify(c, 0x00, nullptr);
+
+    SSL_CTX_sess_set_new_cb(s, sess_new_cb);
+    SSL_CTX_sess_set_new_cb(c, sess_new_cb);
+
+    return 1;
+}
+
+/*
+ * Verify ticket regeneration after fallback to a full handshake. If session
+ * resumption fails due to a ciphersuite mismatch, it falls back to a full
+ * handshake. In that case, ensure a new session ticket is issued reflecting the
+ * negotiated ciphersuite.
+ */
+private int test_tls13_ticket_ciphersuite_mismatch(void)
+{
+    struct stats stats1, stats2;
+    SSL_CTX *s_ctx = nullptr, *c_ctx = nullptr;
+    SSL *s_ssl = nullptr, *c_ssl = nullptr, *s = nullptr, *c = nullptr;
+    SSL_SESSION *sess = nullptr;
+    int test;
+
+    test = create_ssl_ctx_pair(nullptr, TLS_server_method(), TLS_client_method(),
+               0x0304, 0x0304, &s_ctx, &c_ctx, cert, pkey)
+        && test_true("tls13tickettest.c", 106, "SSL_CTX_set_ciphersuites(s_ctx, \"TLS_AES_128_GCM_SHA256\")", (SSL_CTX_set_ciphersuites(s_ctx, "TLS_AES_128_GCM_SHA256")) != 0)
+        && test_true("tls13tickettest.c", 107, "SSL_CTX_set_ciphersuites(c_ctx, \"TLS_AES_128_GCM_SHA256\")", (SSL_CTX_set_ciphersuites(c_ctx, "TLS_AES_128_GCM_SHA256")) != 0)
+        && test_true("tls13tickettest.c", 108, "enable_tickets(s_ctx, c_ctx)", (enable_tickets(s_ctx, c_ctx)) != 0)
+        && test_true("tls13tickettest.c", 109, "create_ssl_objects(s_ctx, c_ctx, &s, &c, NULL, NULL)", (create_ssl_objects(s_ctx, c_ctx, &s, &c, nullptr, nullptr)) != 0)
+        && test_true("tls13tickettest.c", 110, "set_callbacks(c)", (set_callbacks(c)) != 0)
+        && test_true("tls13tickettest.c", 111, "set_callbacks(s)", (set_callbacks(s)) != 0)
+        && test_true("tls13tickettest.c", 112, "stats_init(&stats1)", (stats_init(&stats1)) != 0)
+        && test_true("tls13tickettest.c", 113, "SSL_set_ex_data(c, stats_idx, &stats1)", (SSL_set_ex_data(c, stats_idx, &stats1)) != 0)
+        && test_true("tls13tickettest.c", 114, "create_ssl_connection(s, c, SSL_ERROR_NONE)", (create_ssl_connection(s, c, 0)) != 0)
+        && test_uint_eq("tls13tickettest.c", 115, "stats1.tickets", "2", stats1.tickets, 2)
+        && test_true("tls13tickettest.c", 116, "set_shutdown(c, s)", (set_shutdown(c, s)) != 0)
+        && test_ptr("tls13tickettest.c", 117, "sess = SSL_get1_session(c)", sess = SSL_get1_session(c))
+        && test_true("tls13tickettest.c", 118, "SSL_CTX_set_ciphersuites(s_ctx, \"TLS_AES_256_GCM_SHA384\")", (SSL_CTX_set_ciphersuites(s_ctx, "TLS_AES_256_GCM_SHA384")) != 0)
+        && test_true("tls13tickettest.c", 119, "SSL_CTX_set_ciphersuites(c_ctx, \"TLS_AES_256_GCM_SHA384\")", (SSL_CTX_set_ciphersuites(c_ctx, "TLS_AES_256_GCM_SHA384")) != 0)
+        && test_true("tls13tickettest.c", 120, "create_ssl_objects(s_ctx, c_ctx, &s_ssl, &c_ssl, NULL, NULL)", (create_ssl_objects(s_ctx, c_ctx, &s_ssl, &c_ssl, nullptr, nullptr)) != 0)
+        && test_true("tls13tickettest.c", 121, "SSL_set_session(c_ssl, sess)", (SSL_set_session(c_ssl, sess)) != 0)
+        && test_true("tls13tickettest.c", 122, "set_callbacks(c_ssl)", (set_callbacks(c_ssl)) != 0)
+        && test_true("tls13tickettest.c", 123, "set_callbacks(s_ssl)", (set_callbacks(s_ssl)) != 0)
+        && test_true("tls13tickettest.c", 124, "stats_init(&stats2)", (stats_init(&stats2)) != 0)
+        && test_true("tls13tickettest.c", 125, "SSL_set_ex_data(c_ssl, stats_idx, &stats2)", (SSL_set_ex_data(c_ssl, stats_idx, &stats2)) != 0)
+        && test_true("tls13tickettest.c", 126, "create_ssl_connection(s_ssl, c_ssl, SSL_ERROR_NONE)", (create_ssl_connection(s_ssl, c_ssl, 0)) != 0)
+        && test_false("tls13tickettest.c", 127, "SSL_session_reused(c_ssl)", (SSL_session_reused(c_ssl)) != 0)
+        && test_uint_eq("tls13tickettest.c", 128, "stats2.tickets", "2", stats2.tickets, 2);
+
+    SSL_SESSION_free(sess);
+    SSL_free(s_ssl);
+    SSL_free(c_ssl);
+    SSL_free(s);
+    SSL_free(c);
+    SSL_CTX_free(s_ctx);
+    SSL_CTX_free(c_ctx);
+    return test;
+}
+
+const OPTIONS *tls13tickettest_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int tls13tickettest_setup_tests(void)
+{
+    if (!test_skip_common_options()) {
+        test_error("tls13tickettest.c", 145, "Error parsing test options\n");
+        return 0;
+    }
+
+    if (!test_ptr("tls13tickettest.c", 149, "cert = test_get_argument(0)", cert = test_get_argument(0))
+        || !test_ptr("tls13tickettest.c", 150, "pkey = test_get_argument(1)", pkey = test_get_argument(1)))
+        return 0;
+
+    stats_idx = CRYPTO_get_ex_new_index(0, 0, nullptr, nullptr, nullptr, nullptr);
+    add_test("test_tls13_ticket_ciphersuite_mismatch", test_tls13_ticket_ciphersuite_mismatch);
+
+    return 1;
+}

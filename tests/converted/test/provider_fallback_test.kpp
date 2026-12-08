@@ -1,0 +1,240 @@
+/*
+ * Copyright 2020-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private int test_provider(OSSL_LIB_CTX *ctx)
+{
+    EVP_KEYMGMT *rsameth = nullptr;
+    const OSSL_PROVIDER *prov = nullptr;
+    int ok;
+
+    ok = test_true("provider_fallback_test.c", 22, "OSSL_PROVIDER_available(ctx, \"default\")", (OSSL_PROVIDER_available(ctx, "default")) != 0)
+        && test_ptr("provider_fallback_test.c", 23, "rsameth = EVP_KEYMGMT_fetch(ctx, \"RSA\", NULL)", rsameth = EVP_KEYMGMT_fetch(ctx, "RSA", nullptr))
+        && test_ptr("provider_fallback_test.c", 24, "prov = EVP_KEYMGMT_get0_provider(rsameth)", prov = EVP_KEYMGMT_get0_provider(rsameth))
+        && test_str_eq("provider_fallback_test.c", 25, "OSSL_PROVIDER_get0_name(prov)", "\"default\"", OSSL_PROVIDER_get0_name(prov), "default");
+
+    EVP_KEYMGMT_free(rsameth);
+    return ok;
+}
+
+private int test_fallback_provider(void) { return test_provider(nullptr); }
+
+private int test_explicit_provider(void)
+{
+    OSSL_LIB_CTX *ctx = nullptr;
+    OSSL_PROVIDER *prov = nullptr;
+    int ok;
+
+    ok = test_ptr("provider_fallback_test.c", 42, "ctx = OSSL_LIB_CTX_new()", ctx = OSSL_LIB_CTX_new())
+        && test_ptr("provider_fallback_test.c", 43, "prov = OSSL_PROVIDER_load(ctx, \"default\")", prov = OSSL_PROVIDER_load(ctx, "default"));
+
+    if (ok) {
+        ok = test_provider(ctx);
+        if (ok)
+            ok = test_true("provider_fallback_test.c", 48, "OSSL_PROVIDER_unload(prov)", (OSSL_PROVIDER_unload(prov)) != 0);
+        else
+            OSSL_PROVIDER_unload(prov);
+    }
+
+    OSSL_LIB_CTX_free(ctx);
+    return ok;
+}
+
+/* Count active default providers. */
+private int count_default_provider(OSSL_PROVIDER *prov, void *cbdata)
+{
+    int *count = (int*)cbdata;
+
+    if (strcmp(OSSL_PROVIDER_get0_name(prov), "default") == 0)
+        (*count)++;
+    return 1;
+}
+
+/* Reproduce fallback duplication with child-provider synchronization. */
+private int test_fallback_duplication(void)
+{
+    OSSL_LIB_CTX *ctx = nullptr;
+    OSSL_PROVIDER *legacy = nullptr, *deflt = nullptr;
+    EVP_MD *md = nullptr;
+    int default_count;
+    int ok = 0;
+    const char *trigger_algo = "MD4";
+
+    if (!test_ptr("provider_fallback_test.c", 81, "ctx = OSSL_LIB_CTX_new()", ctx = OSSL_LIB_CTX_new()))
+        return 0;
+
+    /* Load legacy first so the child-provider path is exercised. */
+    legacy = OSSL_PROVIDER_try_load(ctx, "legacy", 1);
+    if (legacy == nullptr) {
+        int skip = test_skip("provider_fallback_test.c", 87, "Legacy provider not available");
+
+        OSSL_LIB_CTX_free(ctx);
+        return skip;
+    }
+
+    /* Load default while retaining automatic fallback activation. */
+    if (!test_ptr("provider_fallback_test.c", 94, "deflt = OSSL_PROVIDER_try_load(ctx, \"default\", 1)", deflt = OSSL_PROVIDER_try_load(ctx, "default", 1)))
+        goto err;
+
+    /* Trigger fallback activation; MD4 also exercises legacy. */
+    if (!test_ptr("provider_fallback_test.c", 98, "md = EVP_MD_fetch(ctx, trigger_algo, \"-fips\")", md = EVP_MD_fetch(ctx, trigger_algo, "-fips")))
+        goto err;
+    EVP_MD_free(md);
+    md = nullptr;
+
+    default_count = 0;
+    if (!test_true("provider_fallback_test.c", 104, "OSSL_PROVIDER_do_all(ctx, count_default_provider, &default_count)", (OSSL_PROVIDER_do_all(ctx, count_default_provider, &default_count)) != 0)
+
+        || !test_int_eq("provider_fallback_test.c", 106, "default_count", "1", default_count, 1))
+        goto err;
+
+    /* The fallback reference must keep default active. */
+    if (!test_true("provider_fallback_test.c", 110, "OSSL_PROVIDER_unload(deflt)", (OSSL_PROVIDER_unload(deflt)) != 0))
+        goto err;
+    deflt = nullptr;
+    if (!test_true("provider_fallback_test.c", 113, "OSSL_PROVIDER_unload(legacy)", (OSSL_PROVIDER_unload(legacy)) != 0))
+        goto err;
+    legacy = nullptr;
+
+    if (!test_ptr("provider_fallback_test.c", 117, "md = EVP_MD_fetch(ctx, \"SHA256\", \"-fips\")", md = EVP_MD_fetch(ctx, "SHA256", "-fips")))
+        goto err;
+    EVP_MD_free(md);
+    md = nullptr;
+
+    /* Repeat the issue's load/fetch/unload cycle. */
+    if (!test_ptr("provider_fallback_test.c", 123, "deflt = OSSL_PROVIDER_try_load(ctx, \"default\", 1)", deflt = OSSL_PROVIDER_try_load(ctx, "default", 1)))
+        goto err;
+    if (!test_ptr("provider_fallback_test.c", 125, "md = EVP_MD_fetch(ctx, \"SHA256\", \"-fips\")", md = EVP_MD_fetch(ctx, "SHA256", "-fips")))
+        goto err;
+    EVP_MD_free(md);
+    md = nullptr;
+    if (!test_true("provider_fallback_test.c", 129, "OSSL_PROVIDER_unload(deflt)", (OSSL_PROVIDER_unload(deflt)) != 0))
+        goto err;
+    deflt = nullptr;
+
+    ok = 1;
+
+err:
+    EVP_MD_free(md);
+    OSSL_PROVIDER_unload(deflt);
+    OSSL_PROVIDER_unload(legacy);
+    /* This teardown previously double-freed the duplicate. */
+    OSSL_LIB_CTX_free(ctx);
+    return ok;
+}
+
+/* Reproduce the duplication without relying on the legacy module. */
+private int test_fallback_default_only(void)
+{
+    OSSL_LIB_CTX *ctx = nullptr;
+    OSSL_PROVIDER *deflt = nullptr;
+    EVP_MD *md = nullptr;
+    int default_count;
+    int ok = 0;
+
+    if (!test_ptr("provider_fallback_test.c", 153, "ctx = OSSL_LIB_CTX_new()", ctx = OSSL_LIB_CTX_new()))
+        return 0;
+
+    if (!test_ptr("provider_fallback_test.c", 156, "deflt = OSSL_PROVIDER_try_load(ctx, \"default\", 1)", deflt = OSSL_PROVIDER_try_load(ctx, "default", 1)))
+        goto err;
+
+    /* Fallback activation must reuse the explicit default. */
+    if (!test_ptr("provider_fallback_test.c", 160, "md = EVP_MD_fetch(ctx, \"SHA256\", \"-fips\")", md = EVP_MD_fetch(ctx, "SHA256", "-fips")))
+        goto err;
+    EVP_MD_free(md);
+    md = nullptr;
+
+    default_count = 0;
+    if (!test_true("provider_fallback_test.c", 166, "OSSL_PROVIDER_do_all(ctx, count_default_provider, &default_count)", (OSSL_PROVIDER_do_all(ctx, count_default_provider, &default_count)) != 0)
+
+        || !test_int_eq("provider_fallback_test.c", 168, "default_count", "1", default_count, 1))
+        goto err;
+
+    /* Unloading the explicit handle must not deactivate the fallback. */
+    if (!test_true("provider_fallback_test.c", 172, "OSSL_PROVIDER_unload(deflt)", (OSSL_PROVIDER_unload(deflt)) != 0))
+        goto err;
+    deflt = nullptr;
+
+    if (!test_ptr("provider_fallback_test.c", 176, "md = EVP_MD_fetch(ctx, \"SHA256\", \"-fips\")", md = EVP_MD_fetch(ctx, "SHA256", "-fips")))
+        goto err;
+    EVP_MD_free(md);
+    md = nullptr;
+
+    ok = 1;
+
+err:
+    EVP_MD_free(md);
+    OSSL_PROVIDER_unload(deflt);
+    OSSL_LIB_CTX_free(ctx);
+    return ok;
+}
+
+/* Exercise fallback reuse with an inactive in-store provider. */
+private int test_fallback_reactivate_inactive(void)
+{
+    OSSL_LIB_CTX *ctx = nullptr;
+    OSSL_PROVIDER *legacy = nullptr, *deflt = nullptr;
+    EVP_MD *md = nullptr;
+    int default_count;
+    int ok = 0;
+
+    if (!test_ptr("provider_fallback_test.c", 199, "ctx = OSSL_LIB_CTX_new()", ctx = OSSL_LIB_CTX_new()))
+        return 0;
+
+    /* Register child-provider callbacks before loading default. */
+    legacy = OSSL_PROVIDER_try_load(ctx, "legacy", 1);
+    if (legacy == nullptr) {
+        int skip = test_skip("provider_fallback_test.c", 205, "Legacy provider not available");
+
+        OSSL_LIB_CTX_free(ctx);
+        return skip;
+    }
+
+    if (!test_ptr("provider_fallback_test.c", 211, "deflt = OSSL_PROVIDER_try_load(ctx, \"default\", 1)", deflt = OSSL_PROVIDER_try_load(ctx, "default", 1)))
+        goto err;
+
+    /* Leave the in-store object inactive with fallbacks enabled. */
+    if (!test_true("provider_fallback_test.c", 215, "OSSL_PROVIDER_unload(deflt)", (OSSL_PROVIDER_unload(deflt)) != 0))
+        goto err;
+    deflt = nullptr;
+
+    /* Reactivate the object through fallback loading. */
+    if (!test_ptr("provider_fallback_test.c", 220, "md = EVP_MD_fetch(ctx, \"SHA256\", \"-fips\")", md = EVP_MD_fetch(ctx, "SHA256", "-fips")))
+        goto err;
+    EVP_MD_free(md);
+    md = nullptr;
+
+    default_count = 0;
+    if (!test_true("provider_fallback_test.c", 226, "OSSL_PROVIDER_do_all(ctx, count_default_provider, &default_count)", (OSSL_PROVIDER_do_all(ctx, count_default_provider, &default_count)) != 0)
+
+        || !test_int_eq("provider_fallback_test.c", 228, "default_count", "1", default_count, 1))
+        goto err;
+
+    if (!test_true("provider_fallback_test.c", 231, "OSSL_PROVIDER_unload(legacy)", (OSSL_PROVIDER_unload(legacy)) != 0))
+        goto err;
+    legacy = nullptr;
+
+    ok = 1;
+
+err:
+    EVP_MD_free(md);
+    OSSL_PROVIDER_unload(deflt);
+    OSSL_PROVIDER_unload(legacy);
+    OSSL_LIB_CTX_free(ctx);
+    return ok;
+}
+
+int provider_fallback_test_setup_tests(void)
+{
+    add_test("test_fallback_provider", test_fallback_provider);
+    add_test("test_explicit_provider", test_explicit_provider);
+    add_test("test_fallback_duplication", test_fallback_duplication);
+    add_test("test_fallback_default_only", test_fallback_default_only);
+    add_test("test_fallback_reactivate_inactive", test_fallback_reactivate_inactive);
+    return 1;
+}

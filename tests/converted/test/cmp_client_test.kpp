@@ -1,0 +1,721 @@
+/*
+ * Copyright 2007-2026 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright Nokia 2007-2019
+ * Copyright Siemens AG 2015-2019
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const char *server_key_f;
+private const char *server_cert_f;
+private const char *client_key_f;
+private const char *client_cert_f;
+private const char *pkcs10_f;
+
+private typedef struct test_fixture {
+    const char *test_case_name;
+    OSSL_CMP_CTX *cmp_ctx;
+    OSSL_CMP_SRV_CTX *srv_ctx;
+    int req_type;
+    int expected;
+    struct stack_st_X509 *caPubs;
+} CMP_SES_TEST_FIXTURE;
+
+private OSSL_LIB_CTX *libctx = nullptr;
+private OSSL_PROVIDER *default_null_provider = nullptr, *provider = nullptr;
+
+private EVP_PKEY *server_key = nullptr;
+private X509 *server_cert = nullptr;
+private EVP_PKEY *client_key = nullptr;
+private X509 *client_cert = nullptr;
+private unsigned char ref[15]; /* not actually used */
+
+/*
+ * For these unit tests, the client abandons message protection, and for
+ * error messages the mock server does so as well.
+ * Message protection and verification is tested in cmp_lib_test.c
+ */
+
+private void tear_down(CMP_SES_TEST_FIXTURE *fixture)
+{
+    OSSL_CMP_CTX_free(fixture->cmp_ctx);
+    ossl_cmp_mock_srv_free(fixture->srv_ctx);
+    OPENSSL_sk_free(ossl_check_X509_sk_type(fixture->caPubs));
+    CRYPTO_free(fixture, "cmp_client_test.c", 52);
+}
+
+private int set_simple_trust(OSSL_CMP_CTX *ctx, X509 *trusted)
+{
+    X509_STORE *ts = X509_STORE_new();
+    X509_VERIFY_PARAM *vpm;
+
+    /*
+     * not simply using OSSL_CMP_CTX_set1_srvCert() (to pin the server cert)
+     * in order to make sure that validated server cert gets cached,
+     * which is needed for the negative test case test_exec_KUR_bad_pkiConf_protection
+     */
+    if (ts == nullptr || !X509_STORE_add_cert(ts, trusted))
+        goto err;
+
+    vpm = X509_STORE_get0_param(ts);
+    if (!X509_VERIFY_PARAM_set_flags(vpm, 0x200000 | 0x80000)
+        || !OSSL_CMP_CTX_set0_trustedStore(ctx, ts))
+        goto err;
+
+    return 1;
+err:
+    X509_STORE_free(ts);
+    return 0;
+}
+
+private CMP_SES_TEST_FIXTURE *set_up(const char *const test_case_name)
+{
+    CMP_SES_TEST_FIXTURE *fixture;
+    OSSL_CMP_CTX *srv_cmp_ctx = nullptr;
+    OSSL_CMP_CTX *ctx = nullptr; /* for client */
+
+    if (!test_ptr("cmp_client_test.c", 85, "fixture = OPENSSL_zalloc(sizeof(*fixture))", fixture = (CMP_SES_TEST_FIXTURE*)CRYPTO_zalloc(sizeof(*fixture), "cmp_client_test.c", 85)))
+        return nullptr;
+    fixture->test_case_name = test_case_name;
+    if (!test_ptr("cmp_client_test.c", 88, "fixture->srv_ctx = ossl_cmp_mock_srv_new(libctx, NULL)", fixture->srv_ctx = ossl_cmp_mock_srv_new(libctx, nullptr))
+        || !OSSL_CMP_SRV_CTX_set_accept_unprotected(fixture->srv_ctx, 1)
+        || !ossl_cmp_mock_srv_set1_refCert(fixture->srv_ctx, client_cert)
+        || !ossl_cmp_mock_srv_set1_certOut(fixture->srv_ctx, client_cert)
+        || (srv_cmp_ctx = OSSL_CMP_SRV_CTX_get0_cmp_ctx(fixture->srv_ctx)) == nullptr
+        || !OSSL_CMP_CTX_set1_cert(srv_cmp_ctx, server_cert)
+        || !OSSL_CMP_CTX_set1_pkey(srv_cmp_ctx, server_key))
+        goto err;
+    if (!test_ptr("cmp_client_test.c", 96, "fixture->cmp_ctx = ctx = OSSL_CMP_CTX_new(libctx, NULL)", fixture->cmp_ctx = ctx = OSSL_CMP_CTX_new(libctx, nullptr))
+        || !OSSL_CMP_CTX_set_log_cb(fixture->cmp_ctx, print_to_bio_out)
+        /* using default verbosity: OSSL_CMP_LOG_INFO */
+        || !OSSL_CMP_CTX_set_transfer_cb(ctx, ossl_cmp_mock_server_perform)
+        || !OSSL_CMP_CTX_set_transfer_cb_arg(ctx, fixture->srv_ctx)
+        || !OSSL_CMP_CTX_set_option(ctx, 30, 1)
+        || !OSSL_CMP_CTX_set1_oldCert(ctx, client_cert)
+        || !OSSL_CMP_CTX_set1_pkey(ctx, client_key)
+        /* client_key is by default used also for newPkey */
+        || !set_simple_trust(ctx, server_cert)
+        || !OSSL_CMP_CTX_set1_referenceValue(ctx, ref, sizeof(ref))) /* not actually needed */
+        goto err;
+    fixture->req_type = -1;
+    return fixture;
+
+err:
+    tear_down(fixture);
+    return nullptr;
+}
+
+private int execute_exec_RR_ses_test(CMP_SES_TEST_FIXTURE *fixt)
+{
+    return test_int_eq("cmp_client_test.c", 118, "OSSL_CMP_CTX_get_status(fixt->cmp_ctx)", "OSSL_CMP_PKISTATUS_unspecified", OSSL_CMP_CTX_get_status(fixt->cmp_ctx), -1)
+
+        && test_int_eq("cmp_client_test.c", 120, "OSSL_CMP_exec_RR_ses(fixt->cmp_ctx)", "fixt->expected == OSSL_CMP_PKISTATUS_accepted", OSSL_CMP_exec_RR_ses(fixt->cmp_ctx), fixt->expected == 0)
+
+        && test_int_eq("cmp_client_test.c", 122, "OSSL_CMP_CTX_get_status(fixt->cmp_ctx)", "fixt->expected", OSSL_CMP_CTX_get_status(fixt->cmp_ctx), fixt->expected);
+}
+
+private int execute_exec_GENM_ses_test_single(CMP_SES_TEST_FIXTURE *fixture)
+{
+    OSSL_CMP_CTX *ctx = fixture->cmp_ctx;
+    ASN1_OBJECT *type = OBJ_txt2obj("1.3.6.1.5.5.7.4.2", 1);
+    OSSL_CMP_ITAV *itav = OSSL_CMP_ITAV_create(type, nullptr);
+    struct stack_st_OSSL_CMP_ITAV *itavs;
+    int ret;
+
+    OSSL_CMP_CTX_push0_genm_ITAV(ctx, itav);
+    itavs = OSSL_CMP_exec_GENM_ses(ctx);
+
+    ret = test_int_eq("cmp_client_test.c", 136, "OSSL_CMP_CTX_get_status(ctx)", "fixture->expected", OSSL_CMP_CTX_get_status(ctx), fixture->expected)
+        && (fixture->expected == 0
+                ? test_ptr("cmp_client_test.c", 138, "itavs", itavs)
+                : test_ptr_null("cmp_client_test.c", 139, "itavs", itavs));
+    OPENSSL_sk_pop_free(ossl_check_OSSL_CMP_ITAV_sk_type(itavs),ossl_check_OSSL_CMP_ITAV_freefunc_type(OSSL_CMP_ITAV_free));
+    return ret;
+}
+
+private int execute_exec_GENM_ses_test(CMP_SES_TEST_FIXTURE *fixture)
+{
+    return execute_exec_GENM_ses_test_single(fixture)
+        && OSSL_CMP_CTX_reinit(fixture->cmp_ctx)
+        && execute_exec_GENM_ses_test_single(fixture);
+}
+
+private int execute_exec_certrequest_ses_test(CMP_SES_TEST_FIXTURE *fixture)
+{
+    OSSL_CMP_CTX *ctx = fixture->cmp_ctx;
+    X509 *res = OSSL_CMP_exec_certreq(ctx, fixture->req_type, nullptr);
+    int status = OSSL_CMP_CTX_get_status(ctx);
+
+    OSSL_CMP_CTX_print_errors(ctx);
+    if (!test_int_eq("cmp_client_test.c", 158, "status", "fixture->expected", status, fixture->expected))
+        return 0;
+    if (fixture->expected != 0)
+        return test_ptr_null("cmp_client_test.c", 161, "res", res);
+
+    if (!test_ptr("cmp_client_test.c", 163, "res", res) || !test_int_eq("cmp_client_test.c", 163, "X509_cmp(res, client_cert)", "0", X509_cmp(res, client_cert), 0))
+        return 0;
+    if (fixture->caPubs != nullptr) {
+        struct stack_st_X509 *caPubs = OSSL_CMP_CTX_get1_caPubs(fixture->cmp_ctx);
+        int ret = test_int_eq("cmp_client_test.c", 167, "STACK_OF_X509_cmp(fixture->caPubs, caPubs)", "0", STACK_OF_X509_cmp(fixture->caPubs, caPubs), 0);
+
+        OSSL_STACK_OF_X509_free(caPubs);
+        return ret;
+    }
+    return 1;
+}
+
+private int test_exec_RR_ses(int request_error)
+{
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_exec_RR_ses"); int result = 0; if (fixture == nullptr) return 0;
+    if (request_error)
+        OSSL_CMP_CTX_set1_oldCert(fixture->cmp_ctx, nullptr);
+    fixture->expected = request_error ? -3
+                                      : 0;
+    if (fixture != nullptr) { result = execute_exec_RR_ses_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_exec_RR_ses_ok(void) { return test_exec_RR_ses(0); }
+private int test_exec_RR_ses_request_error(void) { return test_exec_RR_ses(1); }
+
+private int test_exec_RR_ses_receive_error(void)
+{
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_exec_RR_ses_receive_error"); int result = 0; if (fixture == nullptr) return 0;
+    ossl_cmp_mock_srv_set_statusInfo(fixture->srv_ctx,
+        2,
+        (1 << 20),
+        "test string");
+    ossl_cmp_mock_srv_set_sendError(fixture->srv_ctx, 11);
+    fixture->expected = 2;
+    if (fixture != nullptr) { result = execute_exec_RR_ses_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+/*
+ * Create a CertId the issuer of which is not a directoryName, such that
+ * OSSL_CRMF_CERTID_get0_issuer() yields NULL for it, while
+ * OSSL_CRMF_CERTID_get0_serialNumber() yields the serial number as usual.
+ */
+private OSSL_CRMF_CERTID *certid_new_non_dirName_issuer(void)
+{
+    OSSL_CRMF_CERTID *cid = OSSL_CRMF_CERTID_new();
+    ASN1_IA5STRING *dns = ASN1_IA5STRING_new();
+
+    if (cid == nullptr || dns == nullptr)
+        goto err;
+    if (!ASN1_STRING_set(dns, "server.example", -1))
+        goto err;
+    GENERAL_NAME_set0_value(cid->issuer, 2, dns);
+    dns = nullptr; /* ownership transferred to cid->issuer */
+    if (!ASN1_INTEGER_set(cid->serialNumber, 1))
+        goto err;
+    return cid;
+
+err:
+    ASN1_IA5STRING_free(dns);
+    OSSL_CRMF_CERTID_free(cid);
+    return nullptr;
+}
+
+/*
+ * Transfer callback wrapping the mock server: add a CertId to the revCerts
+ * field of the RP, which the server side omits for an RR request derived from
+ * a PKCS#10 CSR because such a request contains no issuer and serial number.
+ */
+private OSSL_CMP_MSG *transfer_add_revCerts(OSSL_CMP_CTX *ctx,
+    const OSSL_CMP_MSG *req)
+{
+    OSSL_CMP_SRV_CTX *srv_ctx = (OSSL_CMP_SRV_CTX*)OSSL_CMP_CTX_get_transfer_cb_arg(ctx);
+    OSSL_CMP_MSG *rp = ossl_cmp_mock_server_perform(ctx, req);
+    OSSL_CRMF_CERTID *cid;
+
+    if (rp == nullptr || OSSL_CMP_MSG_get_bodytype(rp) != 12)
+        return rp;
+
+    if ((cid = certid_new_non_dirName_issuer()) == nullptr)
+        goto err;
+    if (!OPENSSL_sk_push(ossl_check_OSSL_CRMF_CERTID_sk_type(rp->body->value.rp->revCerts), ossl_check_OSSL_CRMF_CERTID_type(cid))) {
+        OSSL_CRMF_CERTID_free(cid);
+        goto err;
+    }
+    /* the body has been modified after the server protected the message */
+    if (!ossl_cmp_msg_protect(OSSL_CMP_SRV_CTX_get0_cmp_ctx(srv_ctx), rp))
+        goto err;
+    return rp;
+
+err:
+    OSSL_CMP_MSG_free(rp);
+    return nullptr;
+}
+
+/*
+ * The certificate to be revoked is given by a PKCS#10 CSR, so the RR contains
+ * neither issuer nor serial number, yet the RP contains a CertId in revCerts.
+ * The client cannot compare the CertId with what it did not send and thus
+ * must not reject the response.
+ * The CertId issuer is not a directoryName, such that the issuer comparison
+ * compares NULL with NULL and succeeds, which makes the client go on
+ * comparing the serial numbers with the one it did not send being NULL.
+ */
+private int test_exec_RR_ses_p10CSR_revCerts(void)
+{
+    OSSL_CMP_CTX *ctx;
+    X509_REQ *csr = nullptr;
+
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_exec_RR_ses_p10CSR_revCerts"); int result = 0; if (fixture == nullptr) return 0;
+    ctx = fixture->cmp_ctx;
+    fixture->expected = 0;
+    if (!test_ptr("cmp_client_test.c", 283, "csr = load_csr_der(pkcs10_f, libctx)", csr = load_csr_der(pkcs10_f, libctx))
+        /* drop the reference cert such that the CSR is used instead */
+        || !test_true("cmp_client_test.c", 285, "OSSL_CMP_CTX_set1_oldCert(ctx, NULL)", (OSSL_CMP_CTX_set1_oldCert(ctx, nullptr)) != 0)
+        || !test_true("cmp_client_test.c", 286, "OSSL_CMP_CTX_set1_p10CSR(ctx, csr)", (OSSL_CMP_CTX_set1_p10CSR(ctx, csr)) != 0)
+        /* no recipient can be derived from just a CSR */
+        || !test_true("cmp_client_test.c", 288, "OSSL_CMP_CTX_set1_recipient(ctx, X509_get_subject_name(server_cert))", (OSSL_CMP_CTX_set1_recipient(ctx, X509_get_subject_name(server_cert))) != 0)
+
+        || !test_true("cmp_client_test.c", 290, "OSSL_CMP_CTX_set_transfer_cb(ctx, transfer_add_revCerts)", (OSSL_CMP_CTX_set_transfer_cb(ctx, transfer_add_revCerts)) != 0)
+) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    X509_REQ_free(csr);
+    if (fixture != nullptr) { result = execute_exec_RR_ses_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private OSSL_CMP_MSG *transfer_rr_partial_certDetails(OSSL_CMP_CTX *ctx,
+    const OSSL_CMP_MSG *req, int drop_serial)
+{
+    OSSL_CMP_MSG *copy;
+    OSSL_CMP_MSG *rsp;
+    OSSL_CMP_REVDETAILS *rd;
+    OSSL_CRMF_CERTTEMPLATE *tmpl;
+
+    if (OSSL_CMP_MSG_get_bodytype(req) != 11)
+        return ossl_cmp_mock_server_perform(ctx, req);
+    if ((copy = OSSL_CMP_MSG_dup(req)) == nullptr)
+        return nullptr;
+    if ((rd = sk_OSSL_CMP_REVDETAILS_value(copy->body->value.rr, 0)) == nullptr
+        || (tmpl = rd->certDetails) == nullptr) {
+        OSSL_CMP_MSG_free(copy);
+        return nullptr;
+    }
+    if (drop_serial != 0) {
+        ASN1_INTEGER_free(tmpl->serialNumber);
+        tmpl->serialNumber = nullptr;
+    } else {
+        X509_NAME_free((X509_NAME *)tmpl->issuer);
+        tmpl->issuer = nullptr;
+    }
+    /* the client sends the request unprotected, so no need to re-protect it */
+    rsp = ossl_cmp_mock_server_perform(ctx, copy);
+    OSSL_CMP_MSG_free(copy);
+    return rsp;
+}
+
+private OSSL_CMP_MSG *transfer_rr_no_serial(OSSL_CMP_CTX *ctx,
+    const OSSL_CMP_MSG *req) { return transfer_rr_partial_certDetails(ctx, req, 1); }
+
+private OSSL_CMP_MSG *transfer_rr_no_issuer(OSSL_CMP_CTX *ctx,
+    const OSSL_CMP_MSG *req) { return transfer_rr_partial_certDetails(ctx, req, 0); }
+
+/*
+ * The RR identifies the cert to be revoked only partially, by just its issuer
+ * or just its serial number. The mock server has a reference cert, so it must
+ * reject the request, and in particular it must not dereference the absent
+ * component when comparing the request with the reference cert.
+ */
+private int test_exec_RR_ses_partial_certDetails(OSSL_CMP_transfer_cb_t cb)
+{
+  CMP_SES_TEST_FIXTURE *fixture = set_up("test_exec_RR_ses_partial_certDetails");
+  int result = 0;
+  if (fixture == nullptr)
+    return 0;
+    fixture->expected = 2;
+    if (!test_true("cmp_client_test.c", 352, "OSSL_CMP_CTX_set_transfer_cb(fixture->cmp_ctx, cb)", (OSSL_CMP_CTX_set_transfer_cb(fixture->cmp_ctx, cb)) != 0)) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_exec_RR_ses_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_exec_RR_ses_no_serial(void) { return test_exec_RR_ses_partial_certDetails(transfer_rr_no_serial); }
+private int test_exec_RR_ses_no_issuer(void) { return test_exec_RR_ses_partial_certDetails(transfer_rr_no_issuer); }
+
+private int test_exec_IR_ses(void)
+{
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_exec_IR_ses"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->req_type = 0;
+    fixture->expected = 0;
+    fixture->caPubs = ((struct stack_st_X509 *)OPENSSL_sk_new_null());
+    if (!OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->caPubs), ossl_check_X509_type(server_cert))
+        || !OPENSSL_sk_push(ossl_check_X509_sk_type(fixture->caPubs), ossl_check_X509_type(server_cert))) {
+        tear_down(fixture);
+        return 0;
+    }
+    ossl_cmp_mock_srv_set1_caPubsOut(fixture->srv_ctx, fixture->caPubs);
+    if (fixture != nullptr) { result = execute_exec_certrequest_ses_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_exec_REQ_ses_poll(int req_type, int check_after,
+    int poll_count, int total_timeout,
+    int expect)
+{
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_exec_REQ_ses_poll"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->req_type = req_type;
+    fixture->expected = expect;
+    ossl_cmp_mock_srv_set_checkAfterTime(fixture->srv_ctx, check_after);
+    ossl_cmp_mock_srv_set_pollCount(fixture->srv_ctx, poll_count);
+    OSSL_CMP_CTX_set_option(fixture->cmp_ctx,
+        12, total_timeout);
+
+    if (req_type == 0) {
+        if (fixture != nullptr) { result = execute_exec_certrequest_ses_test(fixture); tear_down(fixture); };
+    } else if (req_type == 21) {
+        if (fixture != nullptr) { result = execute_exec_GENM_ses_test(fixture); tear_down(fixture); };
+    }
+    return result;
+}
+
+private const int checkAfter = 1;
+private const int pollCount = 3;
+
+private int test_exec_IR_ses_poll_ok(void)
+{
+    return test_exec_REQ_ses_poll(0, checkAfter, 2, 0,
+        0);
+}
+
+private int test_exec_IR_ses_poll_no_timeout(void)
+{
+    return test_exec_REQ_ses_poll(0, checkAfter,
+        2 /* pollCount */,
+        checkAfter + 14, /* usually 4 is sufficient */
+        0);
+}
+
+private int test_exec_IR_ses_poll_total_timeout(void)
+{
+    return test_exec_REQ_ses_poll(0, checkAfter,
+        pollCount, (pollCount - 1) * checkAfter,
+        -2);
+}
+
+private int test_exec_CR_ses(int implicit_confirm, int granted, int reject)
+{
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_exec_CR_ses"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->req_type = 2;
+    OSSL_CMP_CTX_set_option(fixture->cmp_ctx,
+        25, implicit_confirm);
+    OSSL_CMP_SRV_CTX_set_grant_implicit_confirm(fixture->srv_ctx, granted);
+    ossl_cmp_mock_srv_set_sendError(fixture->srv_ctx,
+        reject ? 24 : -1);
+    fixture->expected = reject ? 2
+                               : 0;
+    if (fixture != nullptr) { result = execute_exec_certrequest_ses_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_exec_CR_ses_explicit_confirm(void)
+{
+    return test_exec_CR_ses(0, 0, 0)
+        && test_exec_CR_ses(0, 0, 1 /* reject */);
+}
+
+private int test_exec_CR_ses_implicit_confirm(void)
+{
+    return test_exec_CR_ses(1, 0, 0)
+        && test_exec_CR_ses(1, 1 /* granted */, 0);
+}
+
+/* the KUR transactions include certConf/pkiConf */
+private int test_exec_KUR_ses(int transfer_error, int server_use_bad_protection,
+    int pubkey, int raverified)
+{
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_exec_KUR_ses"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->req_type = 7;
+    /* ctx->oldCert has already been set */
+
+    if (transfer_error)
+        OSSL_CMP_CTX_set_transfer_cb_arg(fixture->cmp_ctx, nullptr);
+    (void)ossl_cmp_mock_srv_set_useBadProtection(fixture->srv_ctx, server_use_bad_protection);
+
+    if (pubkey) {
+        EVP_PKEY *key = raverified /* wrong key */ ? server_key : client_key;
+
+        if (!EVP_PKEY_up_ref(key))
+            return 0;
+
+        OSSL_CMP_CTX_set0_newPkey(fixture->cmp_ctx, 0 /* not priv */, key);
+        OSSL_CMP_SRV_CTX_set_accept_raverified(fixture->srv_ctx, 1);
+    }
+    if (pubkey || raverified)
+        OSSL_CMP_CTX_set_option(fixture->cmp_ctx, 24,
+            0);
+    fixture->expected = transfer_error ? -2 : raverified ? (pubkey ? -5 : 2)
+        : server_use_bad_protection != -1                                      ? -4
+                                                                               : 0;
+    if (fixture != nullptr) { result = execute_exec_certrequest_ses_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_exec_KUR_ses_ok(void) { return test_exec_KUR_ses(0, -1, 0, 0); }
+private int test_exec_KUR_ses_transfer_error(void) { return test_exec_KUR_ses(1, -1, 0, 0); }
+
+private int test_exec_KUR_bad_pkiConf_protection(void)
+{
+    return test_exec_KUR_ses(0, -1 /* disabled: OSSL_CMP_PKIBODY_PKICONF */, 0, 0);
+}
+
+private int test_exec_KUR_ses_wrong_popo(void) { return test_exec_KUR_ses(0, -1, 0, 1); }
+private int test_exec_KUR_ses_pub(void) { return test_exec_KUR_ses(0, -1, 1, 0); }
+private int test_exec_KUR_ses_wrong_pub(void) { return test_exec_KUR_ses(0, -1, 1, 1); }
+
+private int test_certConf_cb(OSSL_CMP_CTX *ctx, [[maybe_unused]] X509 *cert, int fail_info,
+    const char **txt)
+{
+    int *reject = (int*)OSSL_CMP_CTX_get_certConf_cb_arg(ctx);
+
+    if (*reject) {
+        *txt = "not to my taste";
+        fail_info = 19;
+    }
+    return fail_info;
+}
+
+private int test_exec_P10CR_ses(int reject)
+{
+    OSSL_CMP_CTX *ctx;
+    X509_REQ *csr = nullptr;
+
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_exec_P10CR_ses"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->req_type = 4;
+    fixture->expected = reject ? -5
+                               : 0;
+    ctx = fixture->cmp_ctx;
+    if (!test_ptr("cmp_client_test.c", 544, "csr = load_csr_der(pkcs10_f, libctx)", csr = load_csr_der(pkcs10_f, libctx))
+        || !test_true("cmp_client_test.c", 545, "OSSL_CMP_CTX_set1_p10CSR(ctx, csr)", (OSSL_CMP_CTX_set1_p10CSR(ctx, csr)) != 0)
+        || !test_true("cmp_client_test.c", 546, "OSSL_CMP_CTX_set_certConf_cb(ctx, test_certConf_cb)", (OSSL_CMP_CTX_set_certConf_cb(ctx, test_certConf_cb)) != 0)
+        || !test_true("cmp_client_test.c", 547, "OSSL_CMP_CTX_set_certConf_cb_arg(ctx, &reject)", (OSSL_CMP_CTX_set_certConf_cb_arg(ctx, &reject)) != 0)) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    X509_REQ_free(csr);
+    if (fixture != nullptr) { result = execute_exec_certrequest_ses_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_exec_P10CR_ses_ok(void) { return test_exec_P10CR_ses(0); }
+private int test_exec_P10CR_ses_reject(void) { return test_exec_P10CR_ses(1); }
+
+private int execute_try_certreq_poll_test(CMP_SES_TEST_FIXTURE *fixture)
+{
+    OSSL_CMP_CTX *ctx = fixture->cmp_ctx;
+    int check_after;
+    const int CHECK_AFTER = 0;
+    const int TYPE = 7;
+
+    ossl_cmp_mock_srv_set_pollCount(fixture->srv_ctx, 3);
+    ossl_cmp_mock_srv_set_checkAfterTime(fixture->srv_ctx, CHECK_AFTER);
+    return test_int_eq("cmp_client_test.c", 575, "-1", "OSSL_CMP_try_certreq(ctx, TYPE, NULL, &check_after)", -1, OSSL_CMP_try_certreq(ctx, TYPE, nullptr, &check_after))
+        && check_after == CHECK_AFTER
+        && test_ptr_eq("cmp_client_test.c", 577, "OSSL_CMP_CTX_get0_newCert(ctx)", "NULL", OSSL_CMP_CTX_get0_newCert(ctx), nullptr)
+        && test_int_eq("cmp_client_test.c", 578, "-1", "OSSL_CMP_try_certreq(ctx, TYPE, NULL, &check_after)", -1, OSSL_CMP_try_certreq(ctx, TYPE, nullptr, &check_after))
+        && check_after == CHECK_AFTER
+        && test_ptr_eq("cmp_client_test.c", 580, "OSSL_CMP_CTX_get0_newCert(ctx)", "NULL", OSSL_CMP_CTX_get0_newCert(ctx), nullptr)
+        && test_int_eq("cmp_client_test.c", 581, "fixture->expected", "OSSL_CMP_try_certreq(ctx, TYPE, NULL, NULL)", fixture->expected, OSSL_CMP_try_certreq(ctx, TYPE, nullptr, nullptr))
+
+        && test_int_eq("cmp_client_test.c", 583, "0", "X509_cmp(OSSL_CMP_CTX_get0_newCert(ctx), client_cert)", 0, X509_cmp(OSSL_CMP_CTX_get0_newCert(ctx), client_cert))
+;
+}
+
+private int test_try_certreq_poll(void)
+{
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_try_certreq_poll"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->expected = 1;
+    if (fixture != nullptr) { result = execute_try_certreq_poll_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int execute_try_certreq_poll_abort_test(CMP_SES_TEST_FIXTURE *fixture)
+{
+    OSSL_CMP_CTX *ctx = fixture->cmp_ctx;
+    int check_after;
+    const int CHECK_AFTER = 99;
+    const int TYPE = 2;
+
+    ossl_cmp_mock_srv_set_pollCount(fixture->srv_ctx, 3);
+    ossl_cmp_mock_srv_set_checkAfterTime(fixture->srv_ctx, CHECK_AFTER);
+    return test_int_eq("cmp_client_test.c", 604, "-1", "OSSL_CMP_try_certreq(ctx, TYPE, NULL, &check_after)", -1, OSSL_CMP_try_certreq(ctx, TYPE, nullptr, &check_after))
+        && check_after == CHECK_AFTER
+        && test_ptr_eq("cmp_client_test.c", 606, "OSSL_CMP_CTX_get0_newCert(ctx)", "NULL", OSSL_CMP_CTX_get0_newCert(ctx), nullptr)
+        && test_int_eq("cmp_client_test.c", 607, "fixture->expected", "OSSL_CMP_try_certreq(ctx, -1 , NULL, NULL)", fixture->expected, OSSL_CMP_try_certreq(ctx, -1 , nullptr, nullptr))
+
+        && test_ptr_eq("cmp_client_test.c", 609, "OSSL_CMP_CTX_get0_newCert(fixture->cmp_ctx)", "NULL", OSSL_CMP_CTX_get0_newCert(fixture->cmp_ctx), nullptr);
+}
+
+private int test_try_certreq_poll_abort(void)
+{
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_try_certreq_poll_abort"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->expected = 1;
+    if (fixture != nullptr) { result = execute_try_certreq_poll_abort_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_exec_GENM_ses_poll_ok(void)
+{
+    return test_exec_REQ_ses_poll(21, checkAfter, 2, 0,
+        0);
+}
+
+private int test_exec_GENM_ses_poll_no_timeout(void)
+{
+    return test_exec_REQ_ses_poll(21, checkAfter,
+        1 /* pollCount */, checkAfter + 1,
+        0);
+}
+
+private int test_exec_GENM_ses_poll_total_timeout(void)
+{
+    return test_exec_REQ_ses_poll(21, checkAfter,
+        pollCount, (pollCount - 1) * checkAfter,
+        -2);
+}
+
+private int test_exec_GENM_ses(int transfer_error, int total_timeout, int expect)
+{
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_exec_GENM_ses"); int result = 0; if (fixture == nullptr) return 0;
+    if (transfer_error)
+        OSSL_CMP_CTX_set_transfer_cb_arg(fixture->cmp_ctx, nullptr);
+    /*
+     * cannot use OSSL_CMP_CTX_set_option(... OSSL_CMP_OPT_TOTAL_TIMEOUT)
+     * here because this will correct total_timeout to be >= 0
+     */
+    fixture->cmp_ctx->total_timeout = total_timeout;
+    fixture->expected = expect;
+    if (fixture != nullptr) { result = execute_exec_GENM_ses_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_exec_GENM_ses_ok(void) { return test_exec_GENM_ses(0, 0, 0); }
+private int test_exec_GENM_ses_transfer_error(void) { return test_exec_GENM_ses(1, 0, -2); }
+private int test_exec_GENM_ses_total_timeout(void) { return test_exec_GENM_ses(0, -1, -2); }
+
+private int execute_exchange_certConf_test(CMP_SES_TEST_FIXTURE *fixture)
+{
+    int res = ossl_cmp_exchange_certConf(fixture->cmp_ctx, 0,
+        17,
+        "abcdefg");
+
+    return test_int_eq("cmp_client_test.c", 676, "fixture->expected", "res", fixture->expected, res);
+}
+
+private int execute_exchange_error_test(CMP_SES_TEST_FIXTURE *fixture)
+{
+    int res = ossl_cmp_exchange_error(fixture->cmp_ctx,
+        2,
+        1 << 22,
+        "foo_status", 999, "foo_details");
+
+    return test_int_eq("cmp_client_test.c", 686, "fixture->expected", "res", fixture->expected, res);
+}
+
+private int test_exchange_certConf(void)
+{
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_exchange_certConf"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->expected = 0; /* client should not send certConf immediately */
+    if (!ossl_cmp_ctx_set0_newCert(fixture->cmp_ctx, X509_dup(client_cert))) {
+        tear_down(fixture);
+        fixture = nullptr;
+    }
+    if (fixture != nullptr) { result = execute_exchange_certConf_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+private int test_exchange_error(void)
+{
+    CMP_SES_TEST_FIXTURE *fixture = set_up("test_exchange_error"); int result = 0; if (fixture == nullptr) return 0;
+    fixture->expected = 1; /* client may send error any time */
+    if (fixture != nullptr) { result = execute_exchange_error_test(fixture); tear_down(fixture); };
+    return result;
+}
+
+void cmp_client_test_cleanup_tests(void)
+{
+    X509_free(server_cert);
+    EVP_PKEY_free(server_key);
+    X509_free(client_cert);
+    EVP_PKEY_free(client_key);
+    OSSL_PROVIDER_unload(default_null_provider);
+    OSSL_PROVIDER_unload(provider);
+    OSSL_LIB_CTX_free(libctx);
+    return;
+}
+
+// TODO(kpp) macro: #define USAGE "server.key server.crt client.key client.crt client.csr module_name [module_conf_file]\n"
+const OPTIONS *cmp_client_test_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "server.key server.crt client.key client.crt client.csr module_name [module_conf_file]\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int cmp_client_test_setup_tests(void)
+{
+    if (!test_skip_common_options()) {
+        test_error("cmp_client_test.c", 727, "Error parsing test options\n");
+        return 0;
+    }
+
+    if (!test_ptr("cmp_client_test.c", 731, "server_key_f = test_get_argument(0)", server_key_f = test_get_argument(0))
+        || !test_ptr("cmp_client_test.c", 732, "server_cert_f = test_get_argument(1)", server_cert_f = test_get_argument(1))
+        || !test_ptr("cmp_client_test.c", 733, "client_key_f = test_get_argument(2)", client_key_f = test_get_argument(2))
+        || !test_ptr("cmp_client_test.c", 734, "client_cert_f = test_get_argument(3)", client_cert_f = test_get_argument(3))
+        || !test_ptr("cmp_client_test.c", 735, "pkcs10_f = test_get_argument(4)", pkcs10_f = test_get_argument(4))) {
+        test_error("cmp_client_test.c", 736, "usage: cmp_client_test %s", "server.key server.crt client.key client.crt client.csr module_name [module_conf_file]\n");
+        return 0;
+    }
+
+    if (!test_arg_libctx(&libctx, &default_null_provider, &provider, 5, "server.key server.crt client.key client.crt client.csr module_name [module_conf_file]\n"))
+        return 0;
+
+    if (!test_ptr("cmp_client_test.c", 743, "server_key = load_pkey_pem(server_key_f, libctx)", server_key = load_pkey_pem(server_key_f, libctx))
+        || !test_ptr("cmp_client_test.c", 744, "server_cert = load_cert_pem(server_cert_f, libctx)", server_cert = load_cert_pem(server_cert_f, libctx))
+        || !test_ptr("cmp_client_test.c", 745, "client_key = load_pkey_pem(client_key_f, libctx)", client_key = load_pkey_pem(client_key_f, libctx))
+        || !test_ptr("cmp_client_test.c", 746, "client_cert = load_cert_pem(client_cert_f, libctx)", client_cert = load_cert_pem(client_cert_f, libctx))
+        || !test_int_eq("cmp_client_test.c", 747, "1", "RAND_bytes_ex(libctx, ref, sizeof(ref), 0)", 1, RAND_bytes_ex(libctx, ref, sizeof(ref), 0))) { /* not actually used */
+        cmp_client_test_cleanup_tests();
+        return 0;
+    }
+
+    add_test("test_exec_RR_ses_ok", test_exec_RR_ses_ok);
+    add_test("test_exec_RR_ses_request_error", test_exec_RR_ses_request_error);
+    add_test("test_exec_RR_ses_receive_error", test_exec_RR_ses_receive_error);
+    add_test("test_exec_RR_ses_p10CSR_revCerts", test_exec_RR_ses_p10CSR_revCerts);
+    add_test("test_exec_RR_ses_no_serial", test_exec_RR_ses_no_serial);
+    add_test("test_exec_RR_ses_no_issuer", test_exec_RR_ses_no_issuer);
+    add_test("test_exec_CR_ses_explicit_confirm", test_exec_CR_ses_explicit_confirm);
+    add_test("test_exec_CR_ses_implicit_confirm", test_exec_CR_ses_implicit_confirm);
+    add_test("test_exec_IR_ses", test_exec_IR_ses);
+    add_test("test_exec_IR_ses_poll_ok", test_exec_IR_ses_poll_ok);
+    add_test("test_exec_IR_ses_poll_no_timeout", test_exec_IR_ses_poll_no_timeout);
+    add_test("test_exec_IR_ses_poll_total_timeout", test_exec_IR_ses_poll_total_timeout);
+    add_test("test_exec_KUR_ses_ok", test_exec_KUR_ses_ok);
+    add_test("test_exec_KUR_ses_transfer_error", test_exec_KUR_ses_transfer_error);
+    add_test("test_exec_KUR_bad_pkiConf_protection", test_exec_KUR_bad_pkiConf_protection);
+    add_test("test_exec_KUR_ses_wrong_popo", test_exec_KUR_ses_wrong_popo);
+    add_test("test_exec_KUR_ses_pub", test_exec_KUR_ses_pub);
+    add_test("test_exec_KUR_ses_wrong_pub", test_exec_KUR_ses_wrong_pub);
+    add_test("test_exec_P10CR_ses_ok", test_exec_P10CR_ses_ok);
+    add_test("test_exec_P10CR_ses_reject", test_exec_P10CR_ses_reject);
+    add_test("test_try_certreq_poll", test_try_certreq_poll);
+    add_test("test_try_certreq_poll_abort", test_try_certreq_poll_abort);
+    add_test("test_exec_GENM_ses_ok", test_exec_GENM_ses_ok);
+    add_test("test_exec_GENM_ses_transfer_error", test_exec_GENM_ses_transfer_error);
+    add_test("test_exec_GENM_ses_total_timeout", test_exec_GENM_ses_total_timeout);
+    add_test("test_exec_GENM_ses_poll_ok", test_exec_GENM_ses_poll_ok);
+    add_test("test_exec_GENM_ses_poll_no_timeout", test_exec_GENM_ses_poll_no_timeout);
+    add_test("test_exec_GENM_ses_poll_total_timeout", test_exec_GENM_ses_poll_total_timeout);
+    add_test("test_exchange_certConf", test_exchange_certConf);
+    add_test("test_exchange_error", test_exchange_error);
+    return 1;
+}

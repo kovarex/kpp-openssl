@@ -1,0 +1,307 @@
+/*
+ * Copyright 2021 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/* Collected arguments */
+private const char *eecert_filename = nullptr; /* For test_x509_file() */
+private const char *cacert_filename = nullptr; /* For test_x509_file() */
+private const char *pubkey_filename = nullptr; /* For test_spki_file() */
+
+private int test_spki_aid(X509_PUBKEY *pubkey, const char *filename)
+{
+    const ASN1_OBJECT *oid;
+    X509_ALGOR *alg = nullptr;
+    EVP_PKEY *pkey = nullptr;
+    EVP_KEYMGMT *keymgmt = nullptr;
+    void *keydata = nullptr;
+    char name[50] = "";
+    unsigned char *algid_legacy = nullptr;
+    int algid_legacy_len = 0;
+    static unsigned char algid_prov[256];
+    size_t algid_prov_len = 0;
+    const OSSL_PARAM *gettable_params = nullptr;
+    OSSL_PARAM params[] = {
+        { (("algorithm-id")), (5), ((&algid_prov)), (sizeof(algid_prov)), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+    int ret = 0;
+
+    if (!test_true("algorithmid_test.c", 43, "X509_PUBKEY_get0_param(NULL, NULL, NULL, &alg, pubkey)", (X509_PUBKEY_get0_param(nullptr, nullptr, nullptr, &alg, pubkey)) != 0)
+        || !test_ptr("algorithmid_test.c", 44, "pkey = X509_PUBKEY_get0(pubkey)", pkey = X509_PUBKEY_get0(pubkey)))
+        goto end;
+
+    if (!test_int_ge("algorithmid_test.c", 47, "algid_legacy_len = i2d_X509_ALGOR(alg, &algid_legacy)", "0", algid_legacy_len = i2d_X509_ALGOR(alg, &algid_legacy), 0))
+        goto end;
+
+    X509_ALGOR_get0(&oid, nullptr, nullptr, alg);
+    if (!test_int_gt("algorithmid_test.c", 51, "OBJ_obj2txt(name, sizeof(name), oid, 0)", "0", OBJ_obj2txt(name, sizeof(name), oid, 0), 0))
+        goto end;
+
+    /*
+     * We use an internal functions to ensure we have a provided key.
+     * Note that |keydata| should not be freed, as it's cached in |pkey|.
+     * The |keymgmt|, however, should, as its reference count is incremented
+     * in this function.
+     */
+    if ((keydata = evp_pkey_export_to_provider(pkey, nullptr,
+             &keymgmt, nullptr))
+        == nullptr) {
+        test_info("algorithmid_test.c", 63, "The public key found in '%s' doesn't have provider support."
+                  "  Skipping...", filename);
+        ret = 1;
+        goto end;
+    }
+
+    if (!test_true("algorithmid_test.c", 70, "EVP_KEYMGMT_is_a(keymgmt, name)", (EVP_KEYMGMT_is_a(keymgmt, name)) != 0)) {
+        test_info("algorithmid_test.c", 71, "The AlgorithmID key type (%s) for the public key found in"
+                  " '%s' doesn't match the key type of the extracted public"
+                  " key.", name, filename);
+        ret = 1;
+        goto end;
+    }
+
+    if (!test_ptr("algorithmid_test.c", 79, "gettable_params = EVP_KEYMGMT_gettable_params(keymgmt)", gettable_params = EVP_KEYMGMT_gettable_params(keymgmt))
+        || !test_ptr("algorithmid_test.c", 80, "OSSL_PARAM_locate_const(gettable_params, ALGORITHMID_NAME)", OSSL_PARAM_locate_const(gettable_params, "algorithm-id"))) {
+        test_info("algorithmid_test.c", 81, "The %s provider keymgmt appears to lack support for algorithm-id."
+                  "  Skipping...", name);
+        ret = 1;
+        goto end;
+    }
+
+    algid_prov[0] = '\0';
+    if (!test_true("algorithmid_test.c", 89, "evp_keymgmt_get_params(keymgmt, keydata, params)", (evp_keymgmt_get_params(keymgmt, keydata, params)) != 0))
+        goto end;
+    algid_prov_len = params[0].return_size;
+
+    /* We now have all the algorithm IDs we need, let's compare them */
+    if (test_mem_eq("algorithmid_test.c", 94, "algid_legacy", "algid_prov", algid_legacy, algid_legacy_len, algid_prov, algid_prov_len)
+)
+        ret = 1;
+
+end:
+    EVP_KEYMGMT_free(keymgmt);
+    CRYPTO_free(algid_legacy, "algorithmid_test.c", 100);
+    return ret;
+}
+
+private int test_x509_spki_aid(X509 *cert, const char *filename)
+{
+    X509_PUBKEY *pubkey = X509_get_X509_PUBKEY(cert);
+
+    return test_spki_aid(pubkey, filename);
+}
+
+private int test_x509_sig_aid(X509 *eecert, const char *ee_filename,
+    X509 *cacert, const char *ca_filename)
+{
+    const ASN1_OBJECT *sig_oid = nullptr;
+    const X509_ALGOR *alg = nullptr;
+    int sig_nid = 0, dig_nid = 0, pkey_nid = 0;
+    EVP_MD_CTX *mdctx = nullptr;
+    EVP_PKEY_CTX *pctx = nullptr;
+    EVP_PKEY *pkey = nullptr;
+    unsigned char *algid_legacy = nullptr;
+    int algid_legacy_len = 0;
+    static unsigned char algid_prov[256];
+    size_t algid_prov_len = 0;
+    const OSSL_PARAM *gettable_params = nullptr;
+    OSSL_PARAM params[] = {
+        { (("algorithm-id")), (5), ((&algid_prov)), (sizeof(algid_prov)), ((size_t)-1) },
+        { nullptr, 0, nullptr, 0, 0 }
+    };
+    int ret = 0;
+
+    X509_get0_signature(nullptr, &alg, eecert);
+    X509_ALGOR_get0(&sig_oid, nullptr, nullptr, alg);
+    if (!test_int_eq("algorithmid_test.c", 134, "X509_ALGOR_cmp(alg, X509_get0_tbs_sigalg(eecert))", "0", X509_ALGOR_cmp(alg, X509_get0_tbs_sigalg(eecert)), 0))
+        goto end;
+    if (!test_int_ne("algorithmid_test.c", 136, "sig_nid = OBJ_obj2nid(sig_oid)", "NID_undef", sig_nid = OBJ_obj2nid(sig_oid), 0)
+        || !test_true("algorithmid_test.c", 137, "OBJ_find_sigid_algs(sig_nid, &dig_nid, &pkey_nid)", (OBJ_find_sigid_algs(sig_nid, &dig_nid, &pkey_nid)) != 0)
+        || !test_ptr("algorithmid_test.c", 138, "pkey = X509_get0_pubkey(cacert)", pkey = X509_get0_pubkey(cacert)))
+        goto end;
+
+    if (!test_true("algorithmid_test.c", 141, "EVP_PKEY_is_a(pkey, OBJ_nid2sn(pkey_nid))", (EVP_PKEY_is_a(pkey, OBJ_nid2sn(pkey_nid))) != 0)) {
+        test_info("algorithmid_test.c", 142, "The '%s' pubkey can't be used to verify the '%s' signature", ca_filename, ee_filename);
+        test_info("algorithmid_test.c", 144, "Signature algorithm is %s (pkey type %s, hash type %s)", OBJ_nid2sn(sig_nid), OBJ_nid2sn(pkey_nid), OBJ_nid2sn(dig_nid));
+        test_info("algorithmid_test.c", 146, "Pkey key type is %s", EVP_PKEY_get0_type_name(pkey));
+        goto end;
+    }
+
+    if (!test_int_ge("algorithmid_test.c", 150, "algid_legacy_len = i2d_X509_ALGOR(alg, &algid_legacy)", "0", algid_legacy_len = i2d_X509_ALGOR(alg, &algid_legacy), 0))
+        goto end;
+
+    if (!test_ptr("algorithmid_test.c", 153, "mdctx = EVP_MD_CTX_new()", mdctx = EVP_MD_CTX_new())
+        || !test_true("algorithmid_test.c", 154, "EVP_DigestVerifyInit_ex(mdctx, &pctx, OBJ_nid2sn(dig_nid), NULL, NULL, pkey, NULL)", (EVP_DigestVerifyInit_ex(mdctx, &pctx, OBJ_nid2sn(dig_nid), nullptr, nullptr, pkey, nullptr)) != 0)
+
+) {
+        test_info("algorithmid_test.c", 157, "Couldn't initialize a DigestVerify operation with "
+                  "pkey type %s and hash type %s", OBJ_nid2sn(pkey_nid), OBJ_nid2sn(dig_nid));
+        goto end;
+    }
+
+    if (!test_ptr("algorithmid_test.c", 163, "gettable_params = EVP_PKEY_CTX_gettable_params(pctx)", gettable_params = EVP_PKEY_CTX_gettable_params(pctx))
+        || !test_ptr("algorithmid_test.c", 164, "OSSL_PARAM_locate_const(gettable_params, ALGORITHMID_NAME)", OSSL_PARAM_locate_const(gettable_params, "algorithm-id"))) {
+        test_info("algorithmid_test.c", 165, "The %s provider keymgmt appears to lack support for algorithm-id"
+                  "  Skipping...", OBJ_nid2sn(pkey_nid));
+        ret = 1;
+        goto end;
+    }
+
+    algid_prov[0] = '\0';
+    if (!test_true("algorithmid_test.c", 173, "EVP_PKEY_CTX_get_params(pctx, params)", (EVP_PKEY_CTX_get_params(pctx, params)) != 0))
+        goto end;
+    algid_prov_len = params[0].return_size;
+
+    /* We now have all the algorithm IDs we need, let's compare them */
+    if (test_mem_eq("algorithmid_test.c", 178, "algid_legacy", "algid_prov", algid_legacy, algid_legacy_len, algid_prov, algid_prov_len)
+)
+        ret = 1;
+
+end:
+    EVP_MD_CTX_free(mdctx);
+    /* pctx is free by EVP_MD_CTX_free() */
+    CRYPTO_free(algid_legacy, "algorithmid_test.c", 185);
+    return ret;
+}
+
+private int test_spki_file(void)
+{
+    X509_PUBKEY *pubkey = nullptr;
+    BIO *b = BIO_new_file(pubkey_filename, "r");
+    int ret = 0;
+
+    if (b == nullptr) {
+        test_error("algorithmid_test.c", 196, "Couldn't open '%s' for reading\n", pubkey_filename);
+        test_openssl_errors();
+        goto end;
+    }
+
+    if ((pubkey = PEM_read_bio_X509_PUBKEY(b, nullptr, nullptr, nullptr)) == nullptr) {
+        test_error("algorithmid_test.c", 202, "'%s' doesn't appear to be a SubjectPublicKeyInfo in PEM format\n", pubkey_filename);
+        test_openssl_errors();
+        goto end;
+    }
+
+    ret = test_spki_aid(pubkey, pubkey_filename);
+end:
+    BIO_free(b);
+    X509_PUBKEY_free(pubkey);
+    return ret;
+}
+
+private int test_x509_files(void)
+{
+    X509 *eecert = nullptr, *cacert = nullptr;
+    BIO *bee = nullptr, *bca = nullptr;
+    int ret = 0;
+
+    if ((bee = BIO_new_file(eecert_filename, "r")) == nullptr) {
+        test_error("algorithmid_test.c", 222, "Couldn't open '%s' for reading\n", eecert_filename);
+        test_openssl_errors();
+        goto end;
+    }
+    if ((bca = BIO_new_file(cacert_filename, "r")) == nullptr) {
+        test_error("algorithmid_test.c", 227, "Couldn't open '%s' for reading\n", cacert_filename);
+        test_openssl_errors();
+        goto end;
+    }
+
+    if ((eecert = PEM_read_bio_X509(bee, nullptr, nullptr, nullptr)) == nullptr) {
+        test_error("algorithmid_test.c", 233, "'%s' doesn't appear to be a X.509 certificate in PEM format\n", eecert_filename);
+        test_openssl_errors();
+        goto end;
+    }
+    if ((cacert = PEM_read_bio_X509(bca, nullptr, nullptr, nullptr)) == nullptr) {
+        test_error("algorithmid_test.c", 239, "'%s' doesn't appear to be a X.509 certificate in PEM format\n", cacert_filename);
+        test_openssl_errors();
+        goto end;
+    }
+
+    ret = test_x509_sig_aid(eecert, eecert_filename, cacert, cacert_filename)
+        & test_x509_spki_aid(eecert, eecert_filename)
+        & test_x509_spki_aid(cacert, cacert_filename);
+end:
+    BIO_free(bee);
+    BIO_free(bca);
+    X509_free(eecert);
+    X509_free(cacert);
+    return ret;
+}
+
+private typedef enum OPTION_choice {
+    OPT_ERR = -1,
+    OPT_EOF = 0,
+    OPT_X509,
+    OPT_SPKI,
+    OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED
+} OPTION_CHOICEOfalgorithmid_test;
+
+const OPTIONS *algorithmid_test_test_get_options(void)
+{
+    static const OPTIONS test_options[] = {
+        { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "file...\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" },
+        { "x509", OPT_X509, '-', "Test X.509 certificates.  Requires two files" },
+        { "spki", OPT_SPKI, '-', "Test public keys in SubjectPublicKeyInfo form.  Requires one file" },
+        { OPT_HELP_STR, 1, '-',
+            "file...\tFile(s) to run tests on.  All files must be PEM encoded.\n" },
+        { nullptr }
+    };
+    return test_options;
+}
+
+int algorithmid_test_setup_tests(void)
+{
+    OPTION_CHOICEOfalgorithmid_test o;
+    int n, x509 = 0, spki = 0, testcount = 0;
+
+    while ((o = (OPTION_CHOICEOfalgorithmid_test)opt_next()) != OPT_EOF) {
+        switch (o) {
+        case OPT_X509:
+            x509 = 1;
+        case OPT_SPKI:
+            spki = 1;
+        case OPT_TEST_HELP:                case OPT_TEST_LIST:           case OPT_TEST_SINGLE:         case OPT_TEST_ITERATION:      case OPT_TEST_INDENT:         case OPT_TEST_SEED:
+        default:
+            fallthrough;
+        case OPT_ERR:
+            return 0;
+        }
+    }
+
+    /* |testcount| adds all the given test types together */
+    testcount = x509 + spki;
+
+    if (testcount < 1)
+        BIO_printf(bio_err, "No test type given\n");
+    else if (testcount > 1)
+        BIO_printf(bio_err, "Only one test type may be given\n");
+    if (testcount != 1)
+        return 0;
+
+    n = test_get_argument_count();
+    if (spki && n == 1) {
+        pubkey_filename = test_get_argument(0);
+    } else if (x509 && n == 2) {
+        eecert_filename = test_get_argument(0);
+        cacert_filename = test_get_argument(1);
+    }
+
+    if (spki && pubkey_filename == nullptr) {
+        BIO_printf(bio_err, "Missing -spki argument\n");
+        return 0;
+    } else if (x509 && (eecert_filename == nullptr || cacert_filename == nullptr)) {
+        BIO_printf(bio_err, "Missing -x509 argument(s)\n");
+        return 0;
+    }
+
+    if (x509)
+        add_test("test_x509_files", test_x509_files);
+    if (spki)
+        add_test("test_spki_file", test_spki_file);
+    return 1;
+}

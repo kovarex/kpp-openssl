@@ -1,0 +1,274 @@
+/*
+ * Copyright 2022-2024 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private int test_thread_reported_flags(void)
+{
+    uint32_t flags = OSSL_get_thread_support_flags();
+
+    if (!test_int_eq("threadpool_test.c", 30, "flags & OSSL_THREAD_SUPPORT_FLAG_THREAD_POOL", "OSSL_THREAD_SUPPORT_FLAG_THREAD_POOL", flags & (1U << 0), (1U << 0))
+)
+        return 0;
+
+    if (!test_int_eq("threadpool_test.c", 39, "flags & OSSL_THREAD_SUPPORT_FLAG_DEFAULT_SPAWN", "OSSL_THREAD_SUPPORT_FLAG_DEFAULT_SPAWN", flags & (1U << 1), (1U << 1))
+)
+        return 0;
+
+    return 1;
+}
+
+private const auto TEST_THREAD_NATIVE_FN_SET_VALUE = 1;
+
+private uint32_t test_thread_native_fn(void *data)
+{
+    uint32_t *ldata = (uint32_t *)data;
+    *ldata = *ldata + 1;
+    return *ldata - 1;
+}
+
+/* Tests of native threads */
+
+private int test_thread_native(void)
+{
+    uint32_t retval;
+    uint32_t local;
+    CRYPTO_THREAD *t;
+
+    /* thread spawn, join */
+
+    local = 1;
+    t = ossl_crypto_thread_native_start(test_thread_native_fn, &local, 1);
+    if (!test_ptr("threadpool_test.c", 68, "t", t))
+        return 0;
+
+    /*
+     * pthread_join results in undefined behaviour if called on a joined
+     * thread. We do not impose such restrictions, so it's up to us to
+     * ensure that this does not happen (thread sanitizer will warn us
+     * if we do).
+     */
+    if (!test_int_eq("threadpool_test.c", 77, "ossl_crypto_thread_native_join(t, &retval)", "1", ossl_crypto_thread_native_join(t, &retval), 1))
+        return 0;
+    if (!test_int_eq("threadpool_test.c", 79, "ossl_crypto_thread_native_join(t, &retval)", "1", ossl_crypto_thread_native_join(t, &retval), 1))
+        return 0;
+
+    if (!test_int_eq("threadpool_test.c", 82, "retval", "1", retval, 1) || !test_int_eq("threadpool_test.c", 82, "local", "2", local, 2))
+        return 0;
+
+    if (!test_int_eq("threadpool_test.c", 85, "ossl_crypto_thread_native_clean(t)", "1", ossl_crypto_thread_native_clean(t), 1))
+        return 0;
+    t = nullptr;
+
+    if (!test_int_eq("threadpool_test.c", 89, "ossl_crypto_thread_native_clean(t)", "0", ossl_crypto_thread_native_clean(t), 0))
+        return 0;
+
+    return 1;
+}
+
+private int test_thread_internal(void)
+{
+    uint32_t retval[3];
+    uint32_t local[3] = { 0 };
+    uint32_t threads_supported;
+    size_t i;
+    void *t[3];
+    int status = 0;
+    OSSL_LIB_CTX *cust_ctx = OSSL_LIB_CTX_new();
+
+    threads_supported = OSSL_get_thread_support_flags();
+    threads_supported &= (1U << 1);
+
+    if (threads_supported == 0) {
+        if (!test_uint64_t_eq("threadpool_test.c", 110, "OSSL_get_max_threads(NULL)", "0", OSSL_get_max_threads(nullptr), 0))
+            goto cleanup;
+        if (!test_uint64_t_eq("threadpool_test.c", 112, "OSSL_get_max_threads(cust_ctx)", "0", OSSL_get_max_threads(cust_ctx), 0))
+            goto cleanup;
+
+        if (!test_int_eq("threadpool_test.c", 115, "OSSL_set_max_threads(NULL, 1)", "0", OSSL_set_max_threads(nullptr, 1), 0))
+            goto cleanup;
+        if (!test_int_eq("threadpool_test.c", 117, "OSSL_set_max_threads(cust_ctx, 1)", "0", OSSL_set_max_threads(cust_ctx, 1), 0))
+            goto cleanup;
+
+        if (!test_uint64_t_eq("threadpool_test.c", 120, "OSSL_get_max_threads(NULL)", "0", OSSL_get_max_threads(nullptr), 0))
+            goto cleanup;
+        if (!test_uint64_t_eq("threadpool_test.c", 122, "OSSL_get_max_threads(cust_ctx)", "0", OSSL_get_max_threads(cust_ctx), 0))
+            goto cleanup;
+
+        t[0] = ossl_crypto_thread_start(nullptr, test_thread_native_fn, &local[0]);
+        if (!test_ptr_null("threadpool_test.c", 126, "t[0]", t[0]))
+            goto cleanup;
+
+        status = 1;
+        goto cleanup;
+    }
+
+    /* fail when not allowed to use threads */
+
+    if (!test_uint64_t_eq("threadpool_test.c", 135, "OSSL_get_max_threads(NULL)", "0", OSSL_get_max_threads(nullptr), 0))
+        goto cleanup;
+    t[0] = ossl_crypto_thread_start(nullptr, test_thread_native_fn, &local[0]);
+    if (!test_ptr_null("threadpool_test.c", 138, "t[0]", t[0]))
+        goto cleanup;
+
+    /* fail when enabled on a different context */
+    if (!test_uint64_t_eq("threadpool_test.c", 142, "OSSL_get_max_threads(cust_ctx)", "0", OSSL_get_max_threads(cust_ctx), 0))
+        goto cleanup;
+    if (!test_int_eq("threadpool_test.c", 144, "OSSL_set_max_threads(cust_ctx, 1)", "1", OSSL_set_max_threads(cust_ctx, 1), 1))
+        goto cleanup;
+    if (!test_uint64_t_eq("threadpool_test.c", 146, "OSSL_get_max_threads(NULL)", "0", OSSL_get_max_threads(nullptr), 0))
+        goto cleanup;
+    if (!test_uint64_t_eq("threadpool_test.c", 148, "OSSL_get_max_threads(cust_ctx)", "1", OSSL_get_max_threads(cust_ctx), 1))
+        goto cleanup;
+    t[0] = ossl_crypto_thread_start(nullptr, test_thread_native_fn, &local[0]);
+    if (!test_ptr_null("threadpool_test.c", 151, "t[0]", t[0]))
+        goto cleanup;
+    if (!test_int_eq("threadpool_test.c", 153, "OSSL_set_max_threads(cust_ctx, 0)", "1", OSSL_set_max_threads(cust_ctx, 0), 1))
+        goto cleanup;
+
+    /* sequential startup */
+
+    if (!test_int_eq("threadpool_test.c", 158, "OSSL_set_max_threads(NULL, 1)", "1", OSSL_set_max_threads(nullptr, 1), 1))
+        goto cleanup;
+    if (!test_uint64_t_eq("threadpool_test.c", 160, "OSSL_get_max_threads(NULL)", "1", OSSL_get_max_threads(nullptr), 1))
+        goto cleanup;
+    if (!test_uint64_t_eq("threadpool_test.c", 162, "OSSL_get_max_threads(cust_ctx)", "0", OSSL_get_max_threads(cust_ctx), 0))
+        goto cleanup;
+
+    for (i = 0; i < (sizeof(t) / sizeof((t)[0])); ++i) {
+        local[0] = i + 1;
+
+        t[i] = ossl_crypto_thread_start(nullptr, test_thread_native_fn, &local[0]);
+        if (!test_ptr("threadpool_test.c", 169, "t[i]", t[i]))
+            goto cleanup;
+
+        /*
+         * pthread_join results in undefined behaviour if called on a joined
+         * thread. We do not impose such restrictions, so it's up to us to
+         * ensure that this does not happen (thread sanitizer will warn us
+         * if we do).
+         */
+        if (!test_int_eq("threadpool_test.c", 178, "ossl_crypto_thread_join(t[i], &retval[0])", "1", ossl_crypto_thread_join(t[i], &retval[0]), 1))
+            goto cleanup;
+        if (!test_int_eq("threadpool_test.c", 180, "ossl_crypto_thread_join(t[i], &retval[0])", "1", ossl_crypto_thread_join(t[i], &retval[0]), 1))
+            goto cleanup;
+
+        if (!test_int_eq("threadpool_test.c", 183, "retval[0]", "i + 1", retval[0], i + 1) || !test_int_eq("threadpool_test.c", 183, "local[0]", "i + 2", local[0], i + 2))
+            goto cleanup;
+
+        if (!test_int_eq("threadpool_test.c", 186, "ossl_crypto_thread_clean(t[i])", "1", ossl_crypto_thread_clean(t[i]), 1))
+            goto cleanup;
+        t[i] = nullptr;
+
+        if (!test_int_eq("threadpool_test.c", 190, "ossl_crypto_thread_clean(t[i])", "0", ossl_crypto_thread_clean(t[i]), 0))
+            goto cleanup;
+    }
+
+    /* parallel startup */
+
+    if (!test_int_eq("threadpool_test.c", 196, "OSSL_set_max_threads(NULL, OSSL_NELEM(t))", "1", OSSL_set_max_threads(nullptr, (sizeof(t) / sizeof((t)[0]))), 1))
+        goto cleanup;
+
+    for (i = 0; i < (sizeof(t) / sizeof((t)[0])); ++i) {
+        local[i] = i + 1;
+        t[i] = ossl_crypto_thread_start(nullptr, test_thread_native_fn, &local[i]);
+        if (!test_ptr("threadpool_test.c", 202, "t[i]", t[i]))
+            goto cleanup;
+    }
+    for (i = 0; i < (sizeof(t) / sizeof((t)[0])); ++i) {
+        if (!test_int_eq("threadpool_test.c", 206, "ossl_crypto_thread_join(t[i], &retval[i])", "1", ossl_crypto_thread_join(t[i], &retval[i]), 1))
+            goto cleanup;
+    }
+    for (i = 0; i < (sizeof(t) / sizeof((t)[0])); ++i) {
+        if (!test_int_eq("threadpool_test.c", 210, "retval[i]", "i + 1", retval[i], i + 1) || !test_int_eq("threadpool_test.c", 210, "local[i]", "i + 2", local[i], i + 2))
+            goto cleanup;
+        if (!test_int_eq("threadpool_test.c", 212, "ossl_crypto_thread_clean(t[i])", "1", ossl_crypto_thread_clean(t[i]), 1))
+            goto cleanup;
+    }
+
+    /* parallel startup, bottleneck */
+
+    if (!test_int_eq("threadpool_test.c", 218, "OSSL_set_max_threads(NULL, OSSL_NELEM(t) - 1)", "1", OSSL_set_max_threads(nullptr, (sizeof(t) / sizeof((t)[0])) - 1), 1))
+        goto cleanup;
+
+    for (i = 0; i < (sizeof(t) / sizeof((t)[0])); ++i) {
+        local[i] = i + 1;
+        t[i] = ossl_crypto_thread_start(nullptr, test_thread_native_fn, &local[i]);
+        if (!test_ptr("threadpool_test.c", 224, "t[i]", t[i]))
+            goto cleanup;
+    }
+    for (i = 0; i < (sizeof(t) / sizeof((t)[0])); ++i) {
+        if (!test_int_eq("threadpool_test.c", 228, "ossl_crypto_thread_join(t[i], &retval[i])", "1", ossl_crypto_thread_join(t[i], &retval[i]), 1))
+            goto cleanup;
+    }
+    for (i = 0; i < (sizeof(t) / sizeof((t)[0])); ++i) {
+        if (!test_int_eq("threadpool_test.c", 232, "retval[i]", "i + 1", retval[i], i + 1) || !test_int_eq("threadpool_test.c", 232, "local[i]", "i + 2", local[i], i + 2))
+            goto cleanup;
+        if (!test_int_eq("threadpool_test.c", 234, "ossl_crypto_thread_clean(t[i])", "1", ossl_crypto_thread_clean(t[i]), 1))
+            goto cleanup;
+    }
+
+    if (!test_int_eq("threadpool_test.c", 238, "OSSL_set_max_threads(NULL, 0)", "1", OSSL_set_max_threads(nullptr, 0), 1))
+        goto cleanup;
+
+    status = 1;
+cleanup:
+    OSSL_LIB_CTX_free(cust_ctx);
+    return status;
+}
+
+private uint32_t test_thread_native_multiple_joins_fn1([[maybe_unused]] void *data) { return 0; }
+
+private uint32_t test_thread_native_multiple_joins_fn2(void *data)
+{
+    ossl_crypto_thread_native_join((CRYPTO_THREAD *)data, nullptr);
+    return 0;
+}
+
+private uint32_t test_thread_native_multiple_joins_fn3(void *data)
+{
+    ossl_crypto_thread_native_join((CRYPTO_THREAD *)data, nullptr);
+    return 0;
+}
+
+private int test_thread_native_multiple_joins(void)
+{
+    CRYPTO_THREAD *t, *t1, *t2;
+
+    t = ossl_crypto_thread_native_start(test_thread_native_multiple_joins_fn1, nullptr, 1);
+    t1 = ossl_crypto_thread_native_start(test_thread_native_multiple_joins_fn2, t, 1);
+    t2 = ossl_crypto_thread_native_start(test_thread_native_multiple_joins_fn3, t, 1);
+
+    if (!test_ptr("threadpool_test.c", 273, "t", t) || !test_ptr("threadpool_test.c", 273, "t1", t1) || !test_ptr("threadpool_test.c", 273, "t2", t2))
+        return 0;
+
+    if (!test_int_eq("threadpool_test.c", 276, "ossl_crypto_thread_native_join(t2, NULL)", "1", ossl_crypto_thread_native_join(t2, nullptr), 1))
+        return 0;
+    if (!test_int_eq("threadpool_test.c", 278, "ossl_crypto_thread_native_join(t1, NULL)", "1", ossl_crypto_thread_native_join(t1, nullptr), 1))
+        return 0;
+
+    if (!test_int_eq("threadpool_test.c", 281, "ossl_crypto_thread_native_clean(t2)", "1", ossl_crypto_thread_native_clean(t2), 1))
+        return 0;
+
+    if (!test_int_eq("threadpool_test.c", 284, "ossl_crypto_thread_native_clean(t1)", "1", ossl_crypto_thread_native_clean(t1), 1))
+        return 0;
+
+    if (!test_int_eq("threadpool_test.c", 287, "ossl_crypto_thread_native_clean(t)", "1", ossl_crypto_thread_native_clean(t), 1))
+        return 0;
+
+    return 1;
+}
+
+int threadpool_test_setup_tests(void)
+{
+    add_test("test_thread_reported_flags", test_thread_reported_flags);
+    add_test("test_thread_native", test_thread_native);
+    add_test("test_thread_native_multiple_joins", test_thread_native_multiple_joins);
+    add_test("test_thread_internal", test_thread_internal);
+
+    return 1;
+}

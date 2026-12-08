@@ -1,0 +1,268 @@
+/*
+ * Copyright 2017-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const char *certstr;
+private const char *privkeystr;
+
+private int get_cert_and_key(X509 **cert_out, EVP_PKEY **key_out)
+{
+    BIO *certbio, *keybio;
+    X509 *cert = nullptr;
+    EVP_PKEY *key = nullptr;
+
+    if (!test_ptr("ocspapitest.c", 33, "certbio = BIO_new_file(certstr, \"r\")", certbio = BIO_new_file(certstr, "r")))
+        return 0;
+    cert = PEM_read_bio_X509(certbio, nullptr, nullptr, nullptr);
+    BIO_free(certbio);
+    if (!test_ptr("ocspapitest.c", 37, "keybio = BIO_new_file(privkeystr, \"r\")", keybio = BIO_new_file(privkeystr, "r")))
+        goto end;
+    key = PEM_read_bio_PrivateKey(keybio, nullptr, nullptr, nullptr);
+    BIO_free(keybio);
+    if (!test_ptr("ocspapitest.c", 41, "cert", cert) || !test_ptr("ocspapitest.c", 41, "key", key))
+        goto end;
+    *cert_out = cert;
+    *key_out = key;
+    return 1;
+end:
+    X509_free(cert);
+    EVP_PKEY_free(key);
+    return 0;
+}
+
+private int get_cert(X509 **cert_out)
+{
+    BIO *certbio;
+    X509 *cert = nullptr;
+
+    if (!test_ptr("ocspapitest.c", 57, "certbio = BIO_new_file(certstr, \"r\")", certbio = BIO_new_file(certstr, "r")))
+        return 0;
+    cert = PEM_read_bio_X509(certbio, nullptr, nullptr, nullptr);
+    BIO_free(certbio);
+    if (!test_ptr("ocspapitest.c", 61, "cert", cert))
+        goto end;
+    *cert_out = cert;
+    return 1;
+end:
+    X509_free(cert);
+    return 0;
+}
+
+private OCSP_BASICRESP *make_dummy_resp(void)
+{
+    const unsigned char namestr[] = "openssl.example.com";
+    unsigned char keybytes[128] = { 7 };
+    OCSP_BASICRESP *bs = OCSP_BASICRESP_new();
+    OCSP_BASICRESP *bs_out = nullptr;
+    OCSP_CERTID *cid = nullptr;
+    ASN1_TIME *thisupd = ASN1_TIME_set(nullptr, time(nullptr));
+    ASN1_TIME *nextupd = ASN1_TIME_set(nullptr, time(nullptr) + 200);
+    X509_NAME *name = X509_NAME_new();
+    ASN1_BIT_STRING *key = ASN1_BIT_STRING_new();
+    ASN1_INTEGER *serial = ASN1_INTEGER_new();
+
+    if (!test_ptr("ocspapitest.c", 83, "name", name)
+        || !test_ptr("ocspapitest.c", 84, "key", key)
+        || !test_ptr("ocspapitest.c", 85, "serial", serial)
+        || !test_true("ocspapitest.c", 86, "X509_NAME_add_entry_by_NID(name, NID_commonName, MBSTRING_ASC, namestr, -1, -1, 1)", (X509_NAME_add_entry_by_NID(name, 13, (0x1000 | 1), namestr, -1, -1, 1)) != 0)
+
+        || !test_true("ocspapitest.c", 89, "ASN1_BIT_STRING_set(key, keybytes, sizeof(keybytes))", (ASN1_BIT_STRING_set(key, keybytes, sizeof(keybytes))) != 0)
+        || !test_true("ocspapitest.c", 90, "ASN1_INTEGER_set_uint64(serial, (uint64_t)1)", (ASN1_INTEGER_set_uint64(serial, (uint64_t)1)) != 0))
+        goto err;
+    cid = OCSP_cert_id_new(EVP_sha256(), name, key, serial);
+    if (!test_ptr("ocspapitest.c", 93, "bs", bs)
+        || !test_ptr("ocspapitest.c", 94, "thisupd", thisupd)
+        || !test_ptr("ocspapitest.c", 95, "nextupd", nextupd)
+        || !test_ptr("ocspapitest.c", 96, "cid", cid)
+        || !test_true("ocspapitest.c", 97, "OCSP_basic_add1_status(bs, cid, V_OCSP_CERTSTATUS_UNKNOWN, 0, NULL, thisupd, nextupd)", (OCSP_basic_add1_status(bs, cid, 2, 0, nullptr, thisupd, nextupd)) != nullptr)
+
+)
+        goto err;
+    bs_out = bs;
+    bs = nullptr;
+err:
+    ASN1_TIME_free(thisupd);
+    ASN1_TIME_free(nextupd);
+    ASN1_BIT_STRING_free(key);
+    ASN1_INTEGER_free(serial);
+    OCSP_CERTID_free(cid);
+    OCSP_BASICRESP_free(bs);
+    X509_NAME_free(name);
+    return bs_out;
+}
+
+private int test_resp_signer(void)
+{
+    OCSP_BASICRESP *bs = nullptr;
+    X509 *signer = nullptr, *tmp;
+    EVP_PKEY *key = nullptr;
+    struct stack_st_X509 *extra_certs = nullptr;
+    int ret = 0;
+
+    /*
+     * Test a response with no certs at all; get the signer from the
+     * extra certs given to OCSP_resp_get0_signer().
+     */
+    bs = make_dummy_resp();
+    extra_certs = ((struct stack_st_X509 *)OPENSSL_sk_new_null());
+    if (!test_ptr("ocspapitest.c", 128, "bs", bs)
+        || !test_ptr("ocspapitest.c", 129, "extra_certs", extra_certs)
+        || !test_true("ocspapitest.c", 130, "get_cert_and_key(&signer, &key)", (get_cert_and_key(&signer, &key)) != 0)
+        || !test_true("ocspapitest.c", 131, "sk_X509_push(extra_certs, signer)", (OPENSSL_sk_push(ossl_check_X509_sk_type(extra_certs), ossl_check_X509_type(signer))) != 0)
+        || !test_true("ocspapitest.c", 132, "OCSP_basic_sign(bs, signer, key, EVP_sha1(), NULL, OCSP_NOCERTS)", (OCSP_basic_sign(bs, signer, key, EVP_sha1(), nullptr, 0x1)) != 0)
+)
+        goto err;
+    if (!test_true("ocspapitest.c", 135, "OCSP_resp_get0_signer(bs, &tmp, extra_certs)", (OCSP_resp_get0_signer(bs, &tmp, extra_certs)) != 0)
+        || !test_int_eq("ocspapitest.c", 136, "X509_cmp(tmp, signer)", "0", X509_cmp(tmp, signer), 0))
+        goto err;
+    OCSP_BASICRESP_free(bs);
+
+    /* Do it again but include the signer cert */
+    bs = make_dummy_resp();
+    tmp = nullptr;
+    if (!test_ptr("ocspapitest.c", 143, "bs", bs)
+        || !test_true("ocspapitest.c", 144, "OCSP_basic_sign(bs, signer, key, EVP_sha1(), NULL, 0)", (OCSP_basic_sign(bs, signer, key, EVP_sha1(), nullptr, 0)) != 0)
+)
+        goto err;
+    if (!test_true("ocspapitest.c", 147, "OCSP_resp_get0_signer(bs, &tmp, NULL)", (OCSP_resp_get0_signer(bs, &tmp, nullptr)) != 0)
+        || !test_int_eq("ocspapitest.c", 148, "X509_cmp(tmp, signer)", "0", X509_cmp(tmp, signer), 0))
+        goto err;
+    ret = 1;
+err:
+    OCSP_BASICRESP_free(bs);
+    OPENSSL_sk_free(ossl_check_X509_sk_type(extra_certs));
+    X509_free(signer);
+    EVP_PKEY_free(key);
+    return ret;
+}
+
+private int test_access_description(int testcase)
+{
+    ACCESS_DESCRIPTION *ad = ACCESS_DESCRIPTION_new();
+    int ret = 0;
+
+    if (!test_ptr("ocspapitest.c", 164, "ad", ad))
+        goto err;
+
+    switch (testcase) {
+    case 0: /* no change */
+    case 1: /* check and release current location */
+        if (!test_ptr("ocspapitest.c", 171, "ad->location", ad->location))
+            goto err;
+        GENERAL_NAME_free(ad->location);
+        ad->location = nullptr;
+    case 2: /* replace current location */
+        GENERAL_NAME_free(ad->location);
+        ad->location = GENERAL_NAME_new();
+        if (!test_ptr("ocspapitest.c", 179, "ad->location", ad->location))
+            goto err;
+    }
+    ACCESS_DESCRIPTION_free(ad);
+    ret = 1;
+err:
+    return ret;
+}
+
+private int test_ocsp_url_svcloc_new(void)
+{
+    static const char *urls[] = {
+        "www.openssl.org",
+        "www.openssl.net",
+        nullptr
+    };
+
+    X509 *issuer = nullptr;
+    X509_EXTENSION *ext = nullptr;
+    int ret = 0;
+
+    if (!test_true("ocspapitest.c", 201, "get_cert(&issuer)", (get_cert(&issuer)) != 0))
+        goto err;
+
+    /*
+     * Test calling this ocsp method to catch any memory leak
+     */
+    ext = OCSP_url_svcloc_new(X509_get_issuer_name(issuer), urls);
+    if (!test_ptr("ocspapitest.c", 208, "ext", ext))
+        goto err;
+
+    X509_EXTENSION_free(ext);
+    ret = 1;
+err:
+    X509_free(issuer);
+    return ret;
+}
+
+private const struct {
+    const char *thisupd;
+    const char *nextupd;
+    long maxsec;
+    int reason;
+} invalid_update_tests[] = {
+    { "99991231235959+0100", nullptr, 60,
+        123 },
+    { "20000101000000Z", "20000102000000.5Z", -1,
+        122 },
+    /* Canonical forms must keep their existing, specific reasons */
+    { "20000101000000Z", nullptr, 60, 127 },
+    { "20000101000000Z", "20000102000000Z", -1,
+        125 },
+};
+
+private int test_invalid_update_time(int idx)
+{
+    ASN1_GENERALIZEDTIME *thisupd = nullptr, *nextupd = nullptr;
+    unsigned long errcode;
+    int ret = 0;
+
+    if (!test_ptr("ocspapitest.c", 240, "thisupd = ASN1_GENERALIZEDTIME_new()", thisupd = ASN1_GENERALIZEDTIME_new())
+        || !test_true("ocspapitest.c", 241, "ASN1_GENERALIZEDTIME_set_string( thisupd, invalid_update_tests[idx].thisupd)", (ASN1_GENERALIZEDTIME_set_string( thisupd, invalid_update_tests[idx].thisupd)) != 0)
+)
+        goto err;
+    if (invalid_update_tests[idx].nextupd != nullptr
+        && (!test_ptr("ocspapitest.c", 245, "nextupd = ASN1_GENERALIZEDTIME_new()", nextupd = ASN1_GENERALIZEDTIME_new())
+            || !test_true("ocspapitest.c", 246, "ASN1_GENERALIZEDTIME_set_string( nextupd, invalid_update_tests[idx].nextupd)", (ASN1_GENERALIZEDTIME_set_string( nextupd, invalid_update_tests[idx].nextupd)) != 0)
+))
+        goto err;
+
+    ERR_clear_error();
+    if (!test_false("ocspapitest.c", 251, "OCSP_check_validity( thisupd, nextupd, 0, invalid_update_tests[idx].maxsec)", (OCSP_check_validity( thisupd, nextupd, 0, invalid_update_tests[idx].maxsec)) != 0)
+)
+        goto err;
+    errcode = ERR_get_error();
+    if (!test_int_eq("ocspapitest.c", 255, "ERR_GET_LIB(errcode)", "ERR_LIB_OCSP", ERR_GET_LIB(errcode), 39)
+        || !test_int_eq("ocspapitest.c", 256, "ERR_GET_REASON(errcode)", "invalid_update_tests[idx].reason", ERR_GET_REASON(errcode), invalid_update_tests[idx].reason)
+
+        || !test_ulong_eq("ocspapitest.c", 258, "ERR_peek_error()", "0", ERR_peek_error(), 0))
+        goto err;
+    ret = 1;
+
+err:
+    ERR_clear_error();
+    ASN1_GENERALIZEDTIME_free(thisupd);
+    ASN1_GENERALIZEDTIME_free(nextupd);
+    return ret;
+}
+
+const OPTIONS *ocspapitest_test_get_options(void) { enum { OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED }; static const OPTIONS options[] = { { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "certfile privkeyfile\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" }, { nullptr } }; return options; }
+
+int ocspapitest_setup_tests(void)
+{
+    if (!test_skip_common_options()) {
+        test_error("ocspapitest.c", 276, "Error parsing test options\n");
+        return 0;
+    }
+
+    if (!test_ptr("ocspapitest.c", 280, "certstr = test_get_argument(0)", certstr = test_get_argument(0))
+        || !test_ptr("ocspapitest.c", 281, "privkeystr = test_get_argument(1)", privkeystr = test_get_argument(1)))
+        return 0;
+    add_test("test_resp_signer", test_resp_signer);
+    add_all_tests("test_access_description", test_access_description, 3, 1);
+    add_test("test_ocsp_url_svcloc_new", test_ocsp_url_svcloc_new);
+    add_all_tests("test_invalid_update_time", test_invalid_update_time, (sizeof(invalid_update_tests) / sizeof((invalid_update_tests)[0])), 1);
+    return 1;
+}

@@ -1,0 +1,160 @@
+/*
+ * Copyright 2021-2026 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const char *filename = nullptr;
+
+/*
+ * Test that a BIO_f_readbuffer() with a BIO_new_file() behaves nicely if
+ * BIO_gets() and BIO_read_ex() are both called.
+ * Since the BIO_gets() calls buffer the reads, the BIO_read_ex() should
+ * still be able to read the buffered data if we seek back to the start.
+ *
+ * The following cases are tested using tstid:
+ * 0 : Just use BIO_read_ex().
+ * 1 : Try a few reads using BIO_gets() before using BIO_read_ex()
+ * 2 : Read the entire file using BIO_gets() before using BIO_read_ex().
+ */
+private int test_readbuffer_file_bio(int tstid)
+{
+    int ret = 0, len, partial;
+    BIO *in = nullptr, *in_bio = nullptr, *readbuf_bio = nullptr;
+    char buf[255];
+    char expected[4096];
+    size_t readbytes = 0, bytes = 0, count = 0;
+
+    /* Open a file BIO and read all the data */
+    if (!test_ptr("bio_readbuffer_test.c", 37, "in = BIO_new_file(filename, \"r\")", in = BIO_new_file(filename, "r"))
+        || !test_int_eq("bio_readbuffer_test.c", 38, "BIO_read_ex(in, expected, sizeof(expected), &readbytes)", "1", BIO_read_ex(in, expected, sizeof(expected), &readbytes), 1)
+
+        || !test_int_lt("bio_readbuffer_test.c", 41, "readbytes", "sizeof(expected)", readbytes, sizeof(expected)))
+        goto err;
+    BIO_free(in);
+    in = nullptr;
+
+    /* Create a new file bio that sits under a readbuffer BIO */
+    if (!test_ptr("bio_readbuffer_test.c", 47, "readbuf_bio = BIO_new(BIO_f_readbuffer())", readbuf_bio = BIO_new(BIO_f_readbuffer()))
+        || !test_ptr("bio_readbuffer_test.c", 48, "in_bio = BIO_new_file(filename, \"r\")", in_bio = BIO_new_file(filename, "r")))
+        goto err;
+
+    in_bio = BIO_push(readbuf_bio, in_bio);
+    readbuf_bio = nullptr;
+
+    if (!test_int_eq("bio_readbuffer_test.c", 54, "BIO_tell(in_bio)", "0", (int)BIO_ctrl(in_bio, 133, 0, nullptr), 0))
+        goto err;
+
+    if (tstid != 0) {
+        partial = 4;
+        while (!(int)BIO_ctrl(in_bio, 2, 0, nullptr)) {
+            len = BIO_gets(in_bio, buf, sizeof(buf));
+            if (len == 0) {
+                if (!test_true("bio_readbuffer_test.c", 62, "BIO_eof(in_bio)", ((int)BIO_ctrl(in_bio, 2, 0, nullptr)) != 0))
+                    goto err;
+            } else {
+                if (!test_int_gt("bio_readbuffer_test.c", 65, "len", "0", len, 0)
+                    || !test_int_le("bio_readbuffer_test.c", 66, "len", "(int)sizeof(buf) - 1", len, (int)sizeof(buf) - 1))
+                    goto err;
+                if (!test_true("bio_readbuffer_test.c", 68, "buf[len] == 0", (buf[len] == 0) != 0))
+                    goto err;
+                if (len > 1
+                    && !(int)BIO_ctrl(in_bio, 2, 0, nullptr)
+                    && len != ((int)sizeof(buf) - 1)
+                    && !test_true("bio_readbuffer_test.c", 73, "buf[len - 1] == '\\n'", (buf[len - 1] == '\n') != 0))
+                    goto err;
+            }
+            if (tstid == 1 && --partial == 0)
+                break;
+        }
+    }
+    if (!test_int_eq("bio_readbuffer_test.c", 80, "BIO_seek(in_bio, 0)", "1", (int)BIO_ctrl(in_bio, 128, 0, nullptr), 1))
+        goto err;
+
+    len = 8; /* Do a small partial read to start with */
+    while (!(int)BIO_ctrl(in_bio, 2, 0, nullptr)) {
+        if (!test_int_eq("bio_readbuffer_test.c", 85, "BIO_read_ex(in_bio, buf, len, &bytes)", "1", BIO_read_ex(in_bio, buf, len, &bytes), 1))
+            break;
+        if (!test_mem_eq("bio_readbuffer_test.c", 87, "buf", "expected + count", buf, bytes, expected + count, bytes))
+            goto err;
+        count += bytes;
+        len = sizeof(buf); /* fill the buffer on subsequent reads */
+    }
+    if (!test_int_eq("bio_readbuffer_test.c", 92, "count", "readbytes", count, readbytes))
+        goto err;
+    ret = 1;
+err:
+    BIO_free(in);
+    BIO_free_all(in_bio);
+    BIO_free(readbuf_bio);
+    return ret;
+}
+
+/*
+ * A read that asks for more than the buffer size/offset fields can
+ * hold must fail, not overflow the size calculation in
+ * readbuffer_resize() and write past the end of the cache buffer.
+ */
+private int test_readbuffer_huge_read(void)
+{
+    int ret = 0;
+    BIO *mem = nullptr, *readbuf = nullptr, *chain = nullptr;
+    char data[8192];
+    char out[sizeof(data)];
+
+    memset(data, 'A', sizeof(data));
+    if (!test_ptr("bio_readbuffer_test.c", 115, "mem = BIO_new_mem_buf(data, (int)sizeof(data))", mem = BIO_new_mem_buf(data, (int)sizeof(data)))
+        || !test_ptr("bio_readbuffer_test.c", 116, "readbuf = BIO_new(BIO_f_readbuffer())", readbuf = BIO_new(BIO_f_readbuffer())))
+        goto err;
+
+    chain = BIO_push(readbuf, mem);
+    readbuf = nullptr;
+    mem = nullptr;
+
+    if (!test_int_le("bio_readbuffer_test.c", 123, "BIO_read(chain, out, INT_MAX)", "0", BIO_read(chain, out, INT_MAX), 0))
+        goto err;
+
+    ret = 1;
+err:
+    BIO_free_all(chain);
+    BIO_free_all(mem);
+    BIO_free(readbuf);
+    return ret;
+}
+
+private typedef enum OPTION_choice {
+    OPT_ERR = -1,
+    OPT_EOF = 0,
+    OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED
+} OPTION_CHOICEOfbio_readbuffer_test;
+
+const OPTIONS *bio_readbuffer_test_test_get_options(void)
+{
+    static const OPTIONS test_options[] = {
+        { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "file\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" },
+        { OPT_HELP_STR, 1, '-', "file\tFile to run tests on.\n" },
+        { nullptr }
+    };
+    return test_options;
+}
+
+int bio_readbuffer_test_setup_tests(void)
+{
+    OPTION_CHOICEOfbio_readbuffer_test o;
+
+    while ((o = (OPTION_CHOICEOfbio_readbuffer_test)opt_next()) != OPT_EOF) {
+        switch (o) {
+        case OPT_TEST_HELP:                case OPT_TEST_LIST:           case OPT_TEST_SINGLE:         case OPT_TEST_ITERATION:      case OPT_TEST_INDENT:         case OPT_TEST_SEED:
+        default:
+            return 0;
+        }
+    }
+    filename = test_get_argument(0);
+
+    add_all_tests("test_readbuffer_file_bio", test_readbuffer_file_bio, 3, 1);
+    add_test("test_readbuffer_huge_read", test_readbuffer_huge_read);
+    return 1;
+}

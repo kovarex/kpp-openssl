@@ -1,0 +1,265 @@
+/*
+ * Copyright 2016-2025 The OpenSSL Project Authors. All Rights Reserved.
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+private const auto DIRSEP_PRESERVE = 0;
+
+/* changes path to that of the filename */
+private char *change_path(const char *file)
+{
+    char *s = CRYPTO_strdup(file, "conf_include_test.c", 42);
+    char *p = s;
+    char *last = nullptr;
+    int ret = 0;
+    char *new_config_name = nullptr;
+
+    if (s == nullptr)
+        return nullptr;
+
+    while ((p = strpbrk(p, "/")) != nullptr) {
+        last = p++;
+    }
+    if (last == nullptr)
+        goto err;
+
+    last[DIRSEP_PRESERVE] = 0;
+    test_note("changing path to %s", s);
+
+    ret = chdir(s);
+    if (ret == 0)
+        new_config_name = CRYPTO_strdup(last + DIRSEP_PRESERVE + 1, "conf_include_test.c", 62);
+err:
+    CRYPTO_free(s, "conf_include_test.c", 64);
+    return new_config_name;
+}
+
+/*
+ * This test program checks the operation of the .include directive.
+ */
+
+private CONF *conf;
+private BIO *in;
+private int expect_failure = 0;
+private int test_providers = 0;
+private OSSL_LIB_CTX *libctx = nullptr;
+private char *rel_conf_file = nullptr;
+
+private int test_load_config(void)
+{
+    long errline;
+    long val;
+    char *str;
+    long err;
+
+    if (!test_int_gt("conf_include_test.c", 86, "NCONF_load_bio(conf, in, &errline)", "0", NCONF_load_bio(conf, in, &errline), 0)
+        || !test_int_eq("conf_include_test.c", 87, "err = ERR_peek_error()", "0", err = ERR_peek_error(), 0)) {
+        if (expect_failure)
+            return 1;
+        test_note("Failure loading the configuration at line %ld", errline);
+        return 0;
+    }
+    if (expect_failure) {
+        test_note("Failure expected but did not happen");
+        return 0;
+    }
+
+    if (!test_int_gt("conf_include_test.c", 98, "CONF_modules_load(conf, NULL, 0)", "0", CONF_modules_load(conf, nullptr, 0), 0)) {
+        test_note("Failed in CONF_modules_load");
+        return 0;
+    }
+
+    /* verify whether CA_default/default_days is set */
+    val = 0;
+    if (!test_int_eq("conf_include_test.c", 105, "NCONF_get_number(conf, \"CA_default\", \"default_days\", &val)", "1", NCONF_get_number_e(conf, "CA_default", "default_days", &val), 1)
+        || !test_int_eq("conf_include_test.c", 106, "val", "365", val, 365)) {
+        test_note("default_days incorrect");
+        return 0;
+    }
+
+    /* verify whether req/default_bits is set */
+    val = 0;
+    if (!test_int_eq("conf_include_test.c", 113, "NCONF_get_number(conf, \"req\", \"default_bits\", &val)", "1", NCONF_get_number_e(conf, "req", "default_bits", &val), 1)
+        || !test_int_eq("conf_include_test.c", 114, "val", "2048", val, 2048)) {
+        test_note("default_bits incorrect");
+        return 0;
+    }
+
+    /* verify whether countryName_default is set correctly */
+    str = NCONF_get_string(conf, "req_distinguished_name", "countryName_default");
+    if (!test_ptr("conf_include_test.c", 121, "str", str) || !test_str_eq("conf_include_test.c", 121, "str", "\"AU\"", str, "AU")) {
+        test_note("countryName_default incorrect");
+        return 0;
+    }
+
+    if (test_providers != 0) {
+        /* test for `active` directive in configuration file */
+        val = 0;
+        if (!test_int_eq("conf_include_test.c", 129, "NCONF_get_number(conf, \"null_sect\", \"activate\", &val)", "1", NCONF_get_number_e(conf, "null_sect", "activate", &val), 1)
+            || !test_int_eq("conf_include_test.c", 130, "val", "1", val, 1)) {
+            test_note("null provider not activated");
+            return 0;
+        }
+        val = 0;
+        if (!test_int_eq("conf_include_test.c", 135, "NCONF_get_number(conf, \"default_sect\", \"activate\", &val)", "1", NCONF_get_number_e(conf, "default_sect", "activate", &val), 1)
+            || !test_int_eq("conf_include_test.c", 136, "val", "1", val, 1)) {
+            test_note("default provider not activated");
+            return 0;
+        }
+        val = 0;
+        if (!test_int_eq("conf_include_test.c", 141, "NCONF_get_number(conf, \"legacy_sect\", \"activate\", &val)", "1", NCONF_get_number_e(conf, "legacy_sect", "activate", &val), 1)
+            || !test_int_eq("conf_include_test.c", 142, "val", "1", val, 1)) {
+            test_note("legacy provider not activated");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+private int test_check_null_numbers(void)
+{
+    long val = 0;
+
+    /* Verify that a NULL config with a present environment variable returns
+     * success and the value.
+     */
+    if (!test_int_eq("conf_include_test.c", 160, "setenv(\"FNORD\", \"123\", 1)", "0", setenv("FNORD", "123", 1), 0)
+        || !test_true("conf_include_test.c", 161, "NCONF_get_number(NULL, \"missing\", \"FNORD\", &val)", (NCONF_get_number_e(nullptr, "missing", "FNORD", &val)) != 0)
+        || !test_long_eq("conf_include_test.c", 162, "val", "123", val, 123)) {
+        test_note("environment variable with NULL conf failed");
+        return 0;
+    }
+
+    /*
+     * Verify that a NULL config with a missing environment variable returns
+     * a failure code.
+     */
+    if (!test_int_eq("conf_include_test.c", 171, "unsetenv(\"FNORD\")", "0", unsetenv("FNORD"), 0)
+        || !test_false("conf_include_test.c", 172, "NCONF_get_number(NULL, \"missing\", \"FNORD\", &val)", (NCONF_get_number_e(nullptr, "missing", "FNORD", &val)) != 0)) {
+        test_note("missing environment variable with NULL conf failed");
+        return 0;
+    }
+    return 1;
+}
+
+private int test_check_overflow(void)
+{
+    long val = 0;
+    char max[(sizeof(long) * 8) / 3 + 3];
+    char *p;
+
+    p = max + BIO_snprintf(max, sizeof(max), "0%ld", LONG_MAX) - 1;
+    setenv("FNORD", max, 1);
+    if (!test_true("conf_include_test.c", 191, "NCONF_get_number(NULL, \"missing\", \"FNORD\", &val)", (NCONF_get_number_e(nullptr, "missing", "FNORD", &val)) != 0)
+        || !test_long_eq("conf_include_test.c", 192, "val", "LONG_MAX", val, LONG_MAX))
+        return 0;
+
+    while (++*p > '9')
+        *p-- = '0';
+
+    setenv("FNORD", max, 1);
+    if (!test_false("conf_include_test.c", 199, "NCONF_get_number(NULL, \"missing\", \"FNORD\", &val)", (NCONF_get_number_e(nullptr, "missing", "FNORD", &val)) != 0))
+        return 0;
+    return 1;
+}
+
+private int test_available_providers(void)
+{
+    libctx = OSSL_LIB_CTX_new();
+    if (!test_ptr("conf_include_test.c", 208, "libctx", libctx))
+        return 0;
+
+    if (!test_ptr("conf_include_test.c", 211, "rel_conf_file", rel_conf_file) || !OSSL_LIB_CTX_load_config(libctx, rel_conf_file)) {
+        test_note("Failed to load config");
+        return 0;
+    }
+
+    if (OSSL_PROVIDER_available(libctx, "default") != 1) {
+        test_note("Default provider is missing");
+        return 0;
+    }
+    if (OSSL_PROVIDER_available(libctx, "legacy") != 1) {
+        test_note("Legacy provider is missing");
+        return 0;
+    }
+    return 1;
+}
+
+private typedef enum OPTION_choice {
+    OPT_ERR = -1,
+    OPT_EOF = 0,
+    OPT_FAIL,
+    OPT_TEST_PROV,
+    OPT_TEST_HELP = 500,      OPT_TEST_LIST,            OPT_TEST_SINGLE,          OPT_TEST_ITERATION,       OPT_TEST_INDENT,          OPT_TEST_SEED
+} OPTION_CHOICEOfconf_include_test;
+
+const OPTIONS *conf_include_test_test_get_options(void)
+{
+    static const OPTIONS test_options[] = {
+        { OPT_HELP_STR, 1, '-', "Usage: %s [options] " "conf_file\n" }, { OPT_HELP_STR, 1, '-', "Valid options are:\n" },                                     { "help", OPT_TEST_HELP, '-', "Display this summary" },                           { "list", OPT_TEST_LIST, '-', "Display the list of tests available" },            { "test", OPT_TEST_SINGLE, 's', "Run a single test by id or name" },              { "iter", OPT_TEST_ITERATION, 'n', "Run a single iteration of a test" },          { "indent", OPT_TEST_INDENT, 'p', "Number of tabs added to output" },             { "seed", OPT_TEST_SEED, 'n', "Seed value to randomize tests with" },
+        { "f", OPT_FAIL, '-', "A failure is expected" },
+        { "providers", OPT_TEST_PROV, '-',
+            "Test for activated default and legacy providers" },
+        { nullptr }
+    };
+    return test_options;
+}
+
+int conf_include_test_setup_tests(void)
+{
+    char *conf_file = nullptr;
+    OPTION_CHOICEOfconf_include_test o;
+
+    if (!test_ptr("conf_include_test.c", 252, "conf = NCONF_new(NULL)", conf = NCONF_new(nullptr)))
+        return 0;
+
+    while ((o = (OPTION_CHOICEOfconf_include_test)opt_next()) != OPT_EOF) {
+        switch (o) {
+        case OPT_FAIL:
+            expect_failure = 1;
+        case OPT_TEST_PROV:
+            test_providers = 1;
+            fallthrough;
+        case OPT_TEST_HELP:                case OPT_TEST_LIST:           case OPT_TEST_SINGLE:         case OPT_TEST_ITERATION:      case OPT_TEST_INDENT:         case OPT_TEST_SEED:
+        default:
+            return 0;
+        }
+    }
+
+    conf_file = test_get_argument(0);
+    if (!test_ptr("conf_include_test.c", 270, "conf_file", conf_file)
+        || !test_ptr("conf_include_test.c", 271, "in = BIO_new_file(conf_file, \"r\")", in = BIO_new_file(conf_file, "r"))) {
+        test_note("Unable to open the file argument");
+        return 0;
+    }
+
+    /*
+     * For this test we need to chdir as we use relative
+     * path names in the config files.
+     */
+    rel_conf_file = change_path(conf_file);
+    if (!test_ptr("conf_include_test.c", 281, "rel_conf_file", rel_conf_file)) {
+        test_note("Unable to change path");
+        return 0;
+    }
+
+    add_test("test_load_config", test_load_config);
+    add_test("test_check_null_numbers", test_check_null_numbers);
+    add_test("test_check_overflow", test_check_overflow);
+    if (test_providers != 0)
+        add_test("test_available_providers", test_available_providers);
+
+    return 1;
+}
+
+void conf_include_test_cleanup_tests(void)
+{
+    CRYPTO_free(rel_conf_file, "conf_include_test.c", 297);
+    BIO_vfree(in);
+    NCONF_free(conf);
+    CONF_modules_unload(1);
+}

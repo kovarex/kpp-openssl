@@ -1,0 +1,3003 @@
+/*
+ * Copyright 2001-2026 The OpenSSL Project Authors. All Rights Reserved.
+ * Copyright (c) 2002, Oracle and/or its affiliates. All rights reserved
+ *
+ * Licensed under the Apache License 2.0 (the "License").  You may not use
+ * this file except in compliance with the License.  You can obtain a copy
+ * in the file LICENSE in the source distribution or at
+ * https://www.openssl.org/source/license.html
+ */
+
+/*
+ * EC_KEY low level APIs are deprecated for public use, but still ok for
+ * internal use.
+ */
+
+private size_t crv_len = 0;
+private EC_builtin_curve *curves = nullptr;
+
+/* test multiplication with group order, long and negative scalars */
+private int group_order_tests(EC_GROUP *group)
+{
+    BIGNUM *n1 = nullptr, *n2 = nullptr, *order = nullptr;
+    EC_POINT *P = nullptr, *Q = nullptr, *R = nullptr, *S = nullptr;
+    const EC_POINT *G = nullptr;
+    BN_CTX *ctx = nullptr;
+    int i = 0, r = 0;
+
+    if (!test_ptr("ectest.c", 47, "n1 = BN_new()", n1 = BN_new())
+        || !test_ptr("ectest.c", 48, "n2 = BN_new()", n2 = BN_new())
+        || !test_ptr("ectest.c", 49, "order = BN_new()", order = BN_new())
+        || !test_ptr("ectest.c", 50, "ctx = BN_CTX_new()", ctx = BN_CTX_new())
+        || !test_ptr("ectest.c", 51, "G = EC_GROUP_get0_generator(group)", G = EC_GROUP_get0_generator(group))
+        || !test_ptr("ectest.c", 52, "P = EC_POINT_new(group)", P = EC_POINT_new(group))
+        || !test_ptr("ectest.c", 53, "Q = EC_POINT_new(group)", Q = EC_POINT_new(group))
+        || !test_ptr("ectest.c", 54, "R = EC_POINT_new(group)", R = EC_POINT_new(group))
+        || !test_ptr("ectest.c", 55, "S = EC_POINT_new(group)", S = EC_POINT_new(group)))
+        goto err;
+
+    if (!test_true("ectest.c", 58, "EC_GROUP_get_order(group, order, ctx)", (EC_GROUP_get_order(group, order, ctx)) != 0)
+        || !test_true("ectest.c", 59, "EC_POINT_mul(group, Q, order, NULL, NULL, ctx)", (EC_POINT_mul(group, Q, order, nullptr, nullptr, ctx)) != 0)
+        || !test_true("ectest.c", 60, "EC_POINT_is_at_infinity(group, Q)", (EC_POINT_is_at_infinity(group, Q)) != 0)
+        || !test_true("ectest.c", 62, "EC_GROUP_precompute_mult(group, ctx)", (EC_GROUP_precompute_mult(group, ctx)) != 0)
+        || !test_true("ectest.c", 64, "EC_POINT_mul(group, Q, order, NULL, NULL, ctx)", (EC_POINT_mul(group, Q, order, nullptr, nullptr, ctx)) != 0)
+        || !test_true("ectest.c", 65, "EC_POINT_is_at_infinity(group, Q)", (EC_POINT_is_at_infinity(group, Q)) != 0)
+        || !test_true("ectest.c", 66, "EC_POINT_copy(P, G)", (EC_POINT_copy(P, G)) != 0)
+        || !test_true("ectest.c", 67, "BN_one(n1)", ((BN_set_word((n1), 1))) != 0)
+        || !test_true("ectest.c", 68, "EC_POINT_mul(group, Q, n1, NULL, NULL, ctx)", (EC_POINT_mul(group, Q, n1, nullptr, nullptr, ctx)) != 0)
+        || !test_int_eq("ectest.c", 69, "0", "EC_POINT_cmp(group, Q, P, ctx)", 0, EC_POINT_cmp(group, Q, P, ctx))
+        || !test_true("ectest.c", 70, "BN_sub(n1, order, n1)", (BN_sub(n1, order, n1)) != 0)
+        || !test_true("ectest.c", 71, "EC_POINT_mul(group, Q, n1, NULL, NULL, ctx)", (EC_POINT_mul(group, Q, n1, nullptr, nullptr, ctx)) != 0)
+        || !test_true("ectest.c", 72, "EC_POINT_invert(group, Q, ctx)", (EC_POINT_invert(group, Q, ctx)) != 0)
+        || !test_int_eq("ectest.c", 73, "0", "EC_POINT_cmp(group, Q, P, ctx)", 0, EC_POINT_cmp(group, Q, P, ctx)))
+        goto err;
+
+    for (i = 1; i <= 2; i++) {
+        const BIGNUM *scalars[6];
+        const EC_POINT *points[6];
+
+        if (!test_true("ectest.c", 82, "BN_set_word(n1, i)", (BN_set_word(n1, i)) != 0)
+            /*
+             * If i == 1, P will be the predefined generator for which
+             * EC_GROUP_precompute_mult has set up precomputation.
+             */
+            || !test_true("ectest.c", 87, "EC_POINT_mul(group, P, n1, NULL, NULL, ctx)", (EC_POINT_mul(group, P, n1, nullptr, nullptr, ctx)) != 0)
+            || (i == 1 && !test_int_eq("ectest.c", 88, "0", "EC_POINT_cmp(group, P, G, ctx)", 0, EC_POINT_cmp(group, P, G, ctx)))
+            || !test_true("ectest.c", 89, "BN_one(n1)", ((BN_set_word((n1), 1))) != 0)
+            /* n1 = 1 - order */
+            || !test_true("ectest.c", 91, "BN_sub(n1, n1, order)", (BN_sub(n1, n1, order)) != 0)
+            || !test_true("ectest.c", 92, "EC_POINT_mul(group, Q, NULL, P, n1, ctx)", (EC_POINT_mul(group, Q, nullptr, P, n1, ctx)) != 0)
+            || !test_int_eq("ectest.c", 93, "0", "EC_POINT_cmp(group, Q, P, ctx)", 0, EC_POINT_cmp(group, Q, P, ctx))
+
+            /* n2 = 1 + order */
+            || !test_true("ectest.c", 96, "BN_add(n2, order, BN_value_one())", (BN_add(n2, order, BN_value_one())) != 0)
+            || !test_true("ectest.c", 97, "EC_POINT_mul(group, Q, NULL, P, n2, ctx)", (EC_POINT_mul(group, Q, nullptr, P, n2, ctx)) != 0)
+            || !test_int_eq("ectest.c", 98, "0", "EC_POINT_cmp(group, Q, P, ctx)", 0, EC_POINT_cmp(group, Q, P, ctx))
+
+            /* n2 = (1 - order) * (1 + order) = 1 - order^2 */
+            || !test_true("ectest.c", 101, "BN_mul(n2, n1, n2, ctx)", (BN_mul(n2, n1, n2, ctx)) != 0)
+            || !test_true("ectest.c", 102, "EC_POINT_mul(group, Q, NULL, P, n2, ctx)", (EC_POINT_mul(group, Q, nullptr, P, n2, ctx)) != 0)
+            || !test_int_eq("ectest.c", 103, "0", "EC_POINT_cmp(group, Q, P, ctx)", 0, EC_POINT_cmp(group, Q, P, ctx)))
+            goto err;
+
+        /* n2 = order^2 - 1 */
+        BN_set_negative(n2, 0);
+        if (!test_true("ectest.c", 108, "EC_POINT_mul(group, Q, NULL, P, n2, ctx)", (EC_POINT_mul(group, Q, nullptr, P, n2, ctx)) != 0)
+            /* Add P to verify the result. */
+            || !test_true("ectest.c", 110, "EC_POINT_add(group, Q, Q, P, ctx)", (EC_POINT_add(group, Q, Q, P, ctx)) != 0)
+            || !test_true("ectest.c", 111, "EC_POINT_is_at_infinity(group, Q)", (EC_POINT_is_at_infinity(group, Q)) != 0)
+            || !test_false("ectest.c", 112, "EC_POINT_is_at_infinity(group, P)", (EC_POINT_is_at_infinity(group, P)) != 0))
+            goto err;
+
+        /* Exercise EC_POINTs_mul, including corner cases. */
+        scalars[0] = scalars[1] = BN_value_one();
+        points[0] = points[1] = P;
+
+        if (!test_true("ectest.c", 120, "EC_POINTs_mul(group, R, NULL, 2, points, scalars, ctx)", (EC_POINTs_mul(group, R, nullptr, 2, points, scalars, ctx)) != 0)
+            || !test_true("ectest.c", 121, "EC_POINT_dbl(group, S, points[0], ctx)", (EC_POINT_dbl(group, S, points[0], ctx)) != 0)
+            || !test_int_eq("ectest.c", 122, "0", "EC_POINT_cmp(group, R, S, ctx)", 0, EC_POINT_cmp(group, R, S, ctx)))
+            goto err;
+
+        scalars[0] = n1;
+        points[0] = Q; /* => infinity */
+        scalars[1] = n2;
+        points[1] = P; /* => -P */
+        scalars[2] = n1;
+        points[2] = Q; /* => infinity */
+        scalars[3] = n2;
+        points[3] = Q; /* => infinity */
+        scalars[4] = n1;
+        points[4] = P; /* => P */
+        scalars[5] = n2;
+        points[5] = Q; /* => infinity */
+        if (!test_true("ectest.c", 137, "EC_POINTs_mul(group, P, NULL, 6, points, scalars, ctx)", (EC_POINTs_mul(group, P, nullptr, 6, points, scalars, ctx)) != 0)
+            || !test_true("ectest.c", 138, "EC_POINT_is_at_infinity(group, P)", (EC_POINT_is_at_infinity(group, P)) != 0))
+            goto err;
+    }
+
+    r = 1;
+err:
+    if (r == 0 && i != 0)
+        test_info("ectest.c", 146, i == 1 ? "allowing precomputation" : "without precomputation");
+    EC_POINT_free(P);
+    EC_POINT_free(Q);
+    EC_POINT_free(R);
+    EC_POINT_free(S);
+    BN_free(n1);
+    BN_free(n2);
+    BN_free(order);
+    BN_CTX_free(ctx);
+    return r;
+}
+
+private int prime_field_tests(void)
+{
+    BN_CTX *ctx = nullptr;
+    BIGNUM *p = nullptr, *a = nullptr, *b = nullptr, *scalar3 = nullptr;
+    EC_GROUP *group = nullptr;
+    EC_POINT *P = nullptr, *Q = nullptr, *R = nullptr;
+    BIGNUM *x = nullptr, *y = nullptr, *z = nullptr, *yplusone = nullptr;
+    const EC_POINT *points[4];
+    const BIGNUM *scalars[4];
+    unsigned char buf[100];
+    size_t len, r = 0;
+    int k;
+
+    if (!test_ptr("ectest.c", 173, "ctx = BN_CTX_new()", ctx = BN_CTX_new())
+        || !test_ptr("ectest.c", 174, "p = BN_new()", p = BN_new())
+        || !test_ptr("ectest.c", 175, "a = BN_new()", a = BN_new())
+        || !test_ptr("ectest.c", 176, "b = BN_new()", b = BN_new())
+        || !test_true("ectest.c", 177, "BN_hex2bn(&p, \"17\")", (BN_hex2bn(&p, "17")) != 0)
+        || !test_true("ectest.c", 178, "BN_hex2bn(&a, \"1\")", (BN_hex2bn(&a, "1")) != 0)
+        || !test_true("ectest.c", 179, "BN_hex2bn(&b, \"1\")", (BN_hex2bn(&b, "1")) != 0)
+        || !test_ptr("ectest.c", 180, "group = EC_GROUP_new_curve_GFp(p, a, b, ctx)", group = EC_GROUP_new_curve_GFp(p, a, b, ctx))
+        || !test_true("ectest.c", 181, "EC_GROUP_get_curve(group, p, a, b, ctx)", (EC_GROUP_get_curve(group, p, a, b, ctx)) != 0))
+        goto err;
+
+    test_info("ectest.c", 184, "Curve defined by Weierstrass equation");
+    test_note("     y^2 = x^3 + a*x + b (mod p)");
+    test_output_bignum("a", a);
+    test_output_bignum("b", b);
+    test_output_bignum("p", p);
+
+    buf[0] = 0;
+    if (!test_ptr("ectest.c", 191, "P = EC_POINT_new(group)", P = EC_POINT_new(group))
+        || !test_ptr("ectest.c", 192, "Q = EC_POINT_new(group)", Q = EC_POINT_new(group))
+        || !test_ptr("ectest.c", 193, "R = EC_POINT_new(group)", R = EC_POINT_new(group))
+        || !test_true("ectest.c", 194, "EC_POINT_set_to_infinity(group, P)", (EC_POINT_set_to_infinity(group, P)) != 0)
+        || !test_true("ectest.c", 195, "EC_POINT_is_at_infinity(group, P)", (EC_POINT_is_at_infinity(group, P)) != 0)
+        || !test_true("ectest.c", 196, "EC_POINT_oct2point(group, Q, buf, 1, ctx)", (EC_POINT_oct2point(group, Q, buf, 1, ctx)) != 0)
+        || !test_true("ectest.c", 197, "EC_POINT_add(group, P, P, Q, ctx)", (EC_POINT_add(group, P, P, Q, ctx)) != 0)
+        || !test_true("ectest.c", 198, "EC_POINT_is_at_infinity(group, P)", (EC_POINT_is_at_infinity(group, P)) != 0)
+        || !test_ptr("ectest.c", 199, "x = BN_new()", x = BN_new())
+        || !test_ptr("ectest.c", 200, "y = BN_new()", y = BN_new())
+        || !test_ptr("ectest.c", 201, "z = BN_new()", z = BN_new())
+        || !test_ptr("ectest.c", 202, "yplusone = BN_new()", yplusone = BN_new())
+        || !test_true("ectest.c", 203, "BN_hex2bn(&x, \"D\")", (BN_hex2bn(&x, "D")) != 0)
+        || !test_true("ectest.c", 204, "EC_POINT_set_compressed_coordinates(group, Q, x, 1, ctx)", (EC_POINT_set_compressed_coordinates(group, Q, x, 1, ctx)) != 0))
+        goto err;
+
+    if (!test_int_gt("ectest.c", 207, "EC_POINT_is_on_curve(group, Q, ctx)", "0", EC_POINT_is_on_curve(group, Q, ctx), 0)) {
+        if (!test_true("ectest.c", 208, "EC_POINT_get_affine_coordinates(group, Q, x, y, ctx)", (EC_POINT_get_affine_coordinates(group, Q, x, y, ctx)) != 0))
+            goto err;
+        test_info("ectest.c", 210, "Point is not on curve");
+        test_output_bignum("x", x);
+        test_output_bignum("y", y);
+        goto err;
+    }
+
+    test_note("A cyclic subgroup:");
+    k = 100;
+    do {
+        if (!test_int_ne("ectest.c", 219, "k--", "0", k--, 0))
+            goto err;
+
+        if (EC_POINT_is_at_infinity(group, P)) {
+            test_note("     point at infinity");
+        } else {
+            if (!test_true("ectest.c", 225, "EC_POINT_get_affine_coordinates(group, P, x, y, ctx)", (EC_POINT_get_affine_coordinates(group, P, x, y, ctx)) != 0)
+)
+                goto err;
+
+            test_output_bignum("x", x);
+            test_output_bignum("y", y);
+        }
+
+        if (!test_true("ectest.c", 233, "EC_POINT_copy(R, P)", (EC_POINT_copy(R, P)) != 0)
+            || !test_true("ectest.c", 234, "EC_POINT_add(group, P, P, Q, ctx)", (EC_POINT_add(group, P, P, Q, ctx)) != 0))
+            goto err;
+    } while (!EC_POINT_is_at_infinity(group, P));
+
+    if (!test_true("ectest.c", 239, "EC_POINT_add(group, P, Q, R, ctx)", (EC_POINT_add(group, P, Q, R, ctx)) != 0)
+        || !test_true("ectest.c", 240, "EC_POINT_is_at_infinity(group, P)", (EC_POINT_is_at_infinity(group, P)) != 0))
+        goto err;
+
+    len = EC_POINT_point2oct(group, Q, POINT_CONVERSION_COMPRESSED, buf,
+        sizeof(buf), ctx);
+    if (!test_size_t_ne("ectest.c", 245, "len", "0", len, 0)
+        || !test_true("ectest.c", 246, "EC_POINT_oct2point(group, P, buf, len, ctx)", (EC_POINT_oct2point(group, P, buf, len, ctx)) != 0)
+        || !test_int_eq("ectest.c", 247, "0", "EC_POINT_cmp(group, P, Q, ctx)", 0, EC_POINT_cmp(group, P, Q, ctx)))
+        goto err;
+    test_output_memory("Generator as octet string, compressed form:",
+        buf, len);
+
+    len = EC_POINT_point2oct(group, Q, POINT_CONVERSION_UNCOMPRESSED,
+        buf, sizeof(buf), ctx);
+    if (!test_size_t_ne("ectest.c", 254, "len", "0", len, 0)
+        || !test_true("ectest.c", 255, "EC_POINT_oct2point(group, P, buf, len, ctx)", (EC_POINT_oct2point(group, P, buf, len, ctx)) != 0)
+        || !test_int_eq("ectest.c", 256, "0", "EC_POINT_cmp(group, P, Q, ctx)", 0, EC_POINT_cmp(group, P, Q, ctx)))
+        goto err;
+    test_output_memory("Generator as octet string, uncompressed form:",
+        buf, len);
+
+    len = EC_POINT_point2oct(group, Q, POINT_CONVERSION_HYBRID,
+        buf, sizeof(buf), ctx);
+    if (!test_size_t_ne("ectest.c", 263, "len", "0", len, 0)
+        || !test_true("ectest.c", 264, "EC_POINT_oct2point(group, P, buf, len, ctx)", (EC_POINT_oct2point(group, P, buf, len, ctx)) != 0)
+        || !test_int_eq("ectest.c", 265, "0", "EC_POINT_cmp(group, P, Q, ctx)", 0, EC_POINT_cmp(group, P, Q, ctx)))
+        goto err;
+    test_output_memory("Generator as octet string, hybrid form:",
+        buf, len);
+
+    if (!test_true("ectest.c", 270, "EC_POINT_invert(group, P, ctx)", (EC_POINT_invert(group, P, ctx)) != 0)
+        || !test_int_eq("ectest.c", 271, "0", "EC_POINT_cmp(group, P, R, ctx)", 0, EC_POINT_cmp(group, P, R, ctx))
+
+        /*
+         * Curve secp160r1 (Certicom Research SEC 2 Version 1.0, section 2.4.2,
+         * 2000) -- not a NIST curve, but commonly used
+         */
+
+        || !test_true("ectest.c", 278, "BN_hex2bn(&p, \"FFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFF7FFFFFFF\")", (BN_hex2bn(&p, "FFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFF7FFFFFFF")) != 0)
+
+        || !test_int_eq("ectest.c", 280, "1", "BN_check_prime(p, ctx, NULL)", 1, BN_check_prime(p, ctx, nullptr))
+        || !test_true("ectest.c", 281, "BN_hex2bn(&a, \"FFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFF7FFFFFFC\")", (BN_hex2bn(&a, "FFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFF7FFFFFFC")) != 0)
+
+        || !test_true("ectest.c", 283, "BN_hex2bn(&b, \"1C97BEFC\" \"54BD7A8B65ACF89F81D4D4ADC565FA45\")", (BN_hex2bn(&b, "1C97BEFC" "54BD7A8B65ACF89F81D4D4ADC565FA45")) != 0)
+
+        || !test_true("ectest.c", 285, "EC_GROUP_set_curve(group, p, a, b, ctx)", (EC_GROUP_set_curve(group, p, a, b, ctx)) != 0)
+        || !test_true("ectest.c", 286, "BN_hex2bn(&x, \"4A96B568\" \"8EF573284664698968C38BB913CBFC82\")", (BN_hex2bn(&x, "4A96B568" "8EF573284664698968C38BB913CBFC82")) != 0)
+
+        || !test_true("ectest.c", 288, "BN_hex2bn(&y, \"23a62855\" \"3168947d59dcc912042351377ac5fb32\")", (BN_hex2bn(&y, "23a62855" "3168947d59dcc912042351377ac5fb32")) != 0)
+
+        || !test_true("ectest.c", 290, "BN_add(yplusone, y, BN_value_one())", (BN_add(yplusone, y, BN_value_one())) != 0)
+        /*
+         * When (x, y) is on the curve, (x, y + 1) is, as it happens, not,
+         * and therefore setting the coordinates should fail.
+         */
+        || !test_false("ectest.c", 295, "EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)", (EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)) != 0)
+
+        || !test_true("ectest.c", 297, "EC_POINT_set_affine_coordinates(group, P, x, y, ctx)", (EC_POINT_set_affine_coordinates(group, P, x, y, ctx)) != 0)
+        || !test_int_gt("ectest.c", 298, "EC_POINT_is_on_curve(group, P, ctx)", "0", EC_POINT_is_on_curve(group, P, ctx), 0)
+        || !test_true("ectest.c", 299, "BN_hex2bn(&z, \"0100000000\" \"000000000001F4C8F927AED3CA752257\")", (BN_hex2bn(&z, "0100000000" "000000000001F4C8F927AED3CA752257")) != 0)
+
+        || !test_true("ectest.c", 301, "EC_GROUP_set_generator(group, P, z, BN_value_one())", (EC_GROUP_set_generator(group, P, z, BN_value_one())) != 0)
+        || !test_true("ectest.c", 302, "EC_POINT_get_affine_coordinates(group, P, x, y, ctx)", (EC_POINT_get_affine_coordinates(group, P, x, y, ctx)) != 0))
+        goto err;
+    test_info("ectest.c", 304, "SEC2 curve secp160r1 -- Generator");
+    test_output_bignum("x", x);
+    test_output_bignum("y", y);
+    /* G_y value taken from the standard: */
+    if (!test_true("ectest.c", 308, "BN_hex2bn(&z, \"23a62855\" \"3168947d59dcc912042351377ac5fb32\")", (BN_hex2bn(&z, "23a62855" "3168947d59dcc912042351377ac5fb32")) != 0)
+
+        || !test_BN_eq("ectest.c", 310, "y", "z", y, z)
+        || !test_int_eq("ectest.c", 311, "EC_GROUP_get_degree(group)", "160", EC_GROUP_get_degree(group), 160)
+        || !group_order_tests(group)
+
+        /* Curve P-192 (FIPS PUB 186-2, App. 6) */
+
+        || !test_true("ectest.c", 316, "BN_hex2bn(&p, \"FFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFEFFFFFFFFFFFFFFFF\")", (BN_hex2bn(&p, "FFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFEFFFFFFFFFFFFFFFF")) != 0)
+
+        || !test_int_eq("ectest.c", 318, "1", "BN_check_prime(p, ctx, NULL)", 1, BN_check_prime(p, ctx, nullptr))
+        || !test_true("ectest.c", 319, "BN_hex2bn(&a, \"FFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFEFFFFFFFFFFFFFFFC\")", (BN_hex2bn(&a, "FFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFEFFFFFFFFFFFFFFFC")) != 0)
+
+        || !test_true("ectest.c", 321, "BN_hex2bn(&b, \"64210519E59C80E7\" \"0FA7E9AB72243049FEB8DEECC146B9B1\")", (BN_hex2bn(&b, "64210519E59C80E7" "0FA7E9AB72243049FEB8DEECC146B9B1")) != 0)
+
+        || !test_true("ectest.c", 323, "EC_GROUP_set_curve(group, p, a, b, ctx)", (EC_GROUP_set_curve(group, p, a, b, ctx)) != 0)
+        || !test_true("ectest.c", 324, "BN_hex2bn(&x, \"188DA80EB03090F6\" \"7CBF20EB43A18800F4FF0AFD82FF1012\")", (BN_hex2bn(&x, "188DA80EB03090F6" "7CBF20EB43A18800F4FF0AFD82FF1012")) != 0)
+
+        || !test_true("ectest.c", 326, "EC_POINT_set_compressed_coordinates(group, P, x, 1, ctx)", (EC_POINT_set_compressed_coordinates(group, P, x, 1, ctx)) != 0)
+        || !test_int_gt("ectest.c", 327, "EC_POINT_is_on_curve(group, P, ctx)", "0", EC_POINT_is_on_curve(group, P, ctx), 0)
+        || !test_true("ectest.c", 328, "BN_hex2bn(&z, \"FFFFFFFFFFFFFFFF\" \"FFFFFFFF99DEF836146BC9B1B4D22831\")", (BN_hex2bn(&z, "FFFFFFFFFFFFFFFF" "FFFFFFFF99DEF836146BC9B1B4D22831")) != 0)
+
+        || !test_true("ectest.c", 330, "EC_GROUP_set_generator(group, P, z, BN_value_one())", (EC_GROUP_set_generator(group, P, z, BN_value_one())) != 0)
+        || !test_true("ectest.c", 331, "EC_POINT_get_affine_coordinates(group, P, x, y, ctx)", (EC_POINT_get_affine_coordinates(group, P, x, y, ctx)) != 0))
+        goto err;
+
+    test_info("ectest.c", 334, "NIST curve P-192 -- Generator");
+    test_output_bignum("x", x);
+    test_output_bignum("y", y);
+    /* G_y value taken from the standard: */
+    if (!test_true("ectest.c", 338, "BN_hex2bn(&z, \"07192B95FFC8DA78\" \"631011ED6B24CDD573F977A11E794811\")", (BN_hex2bn(&z, "07192B95FFC8DA78" "631011ED6B24CDD573F977A11E794811")) != 0)
+
+        || !test_BN_eq("ectest.c", 340, "y", "z", y, z)
+        || !test_true("ectest.c", 341, "BN_add(yplusone, y, BN_value_one())", (BN_add(yplusone, y, BN_value_one())) != 0)
+        /*
+         * When (x, y) is on the curve, (x, y + 1) is, as it happens, not,
+         * and therefore setting the coordinates should fail.
+         */
+        || !test_false("ectest.c", 346, "EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)", (EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)) != 0)
+
+        || !test_int_eq("ectest.c", 348, "EC_GROUP_get_degree(group)", "192", EC_GROUP_get_degree(group), 192)
+        || !group_order_tests(group)
+
+        /* Curve P-224 (FIPS PUB 186-2, App. 6) */
+
+        || !test_true("ectest.c", 353, "BN_hex2bn(&p, \"FFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFF000000000000000000000001\")", (BN_hex2bn(&p, "FFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFF000000000000000000000001")) != 0)
+
+        || !test_int_eq("ectest.c", 355, "1", "BN_check_prime(p, ctx, NULL)", 1, BN_check_prime(p, ctx, nullptr))
+        || !test_true("ectest.c", 356, "BN_hex2bn(&a, \"FFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFE\")", (BN_hex2bn(&a, "FFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFE")) != 0)
+
+        || !test_true("ectest.c", 358, "BN_hex2bn(&b, \"B4050A850C04B3ABF5413256\" \"5044B0B7D7BFD8BA270B39432355FFB4\")", (BN_hex2bn(&b, "B4050A850C04B3ABF5413256" "5044B0B7D7BFD8BA270B39432355FFB4")) != 0)
+
+        || !test_true("ectest.c", 360, "EC_GROUP_set_curve(group, p, a, b, ctx)", (EC_GROUP_set_curve(group, p, a, b, ctx)) != 0)
+        || !test_true("ectest.c", 361, "BN_hex2bn(&x, \"B70E0CBD6BB4BF7F321390B9\" \"4A03C1D356C21122343280D6115C1D21\")", (BN_hex2bn(&x, "B70E0CBD6BB4BF7F321390B9" "4A03C1D356C21122343280D6115C1D21")) != 0)
+
+        || !test_true("ectest.c", 363, "EC_POINT_set_compressed_coordinates(group, P, x, 0, ctx)", (EC_POINT_set_compressed_coordinates(group, P, x, 0, ctx)) != 0)
+        || !test_int_gt("ectest.c", 364, "EC_POINT_is_on_curve(group, P, ctx)", "0", EC_POINT_is_on_curve(group, P, ctx), 0)
+        || !test_true("ectest.c", 365, "BN_hex2bn(&z, \"FFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFF16A2E0B8F03E13DD29455C5C2A3D\")", (BN_hex2bn(&z, "FFFFFFFFFFFFFFFFFFFFFFFF" "FFFF16A2E0B8F03E13DD29455C5C2A3D")) != 0)
+
+        || !test_true("ectest.c", 367, "EC_GROUP_set_generator(group, P, z, BN_value_one())", (EC_GROUP_set_generator(group, P, z, BN_value_one())) != 0)
+        || !test_true("ectest.c", 368, "EC_POINT_get_affine_coordinates(group, P, x, y, ctx)", (EC_POINT_get_affine_coordinates(group, P, x, y, ctx)) != 0))
+        goto err;
+
+    test_info("ectest.c", 371, "NIST curve P-224 -- Generator");
+    test_output_bignum("x", x);
+    test_output_bignum("y", y);
+    /* G_y value taken from the standard: */
+    if (!test_true("ectest.c", 375, "BN_hex2bn(&z, \"BD376388B5F723FB4C22DFE6\" \"CD4375A05A07476444D5819985007E34\")", (BN_hex2bn(&z, "BD376388B5F723FB4C22DFE6" "CD4375A05A07476444D5819985007E34")) != 0)
+
+        || !test_BN_eq("ectest.c", 377, "y", "z", y, z)
+        || !test_true("ectest.c", 378, "BN_add(yplusone, y, BN_value_one())", (BN_add(yplusone, y, BN_value_one())) != 0)
+        /*
+         * When (x, y) is on the curve, (x, y + 1) is, as it happens, not,
+         * and therefore setting the coordinates should fail.
+         */
+        || !test_false("ectest.c", 383, "EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)", (EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)) != 0)
+
+        || !test_int_eq("ectest.c", 385, "EC_GROUP_get_degree(group)", "224", EC_GROUP_get_degree(group), 224)
+        || !group_order_tests(group)
+
+        /* Curve P-256 (FIPS PUB 186-2, App. 6) */
+
+        || !test_true("ectest.c", 390, "BN_hex2bn(&p, \"FFFFFFFF000000010000000000000000\" \"00000000FFFFFFFFFFFFFFFFFFFFFFFF\")", (BN_hex2bn(&p, "FFFFFFFF000000010000000000000000" "00000000FFFFFFFFFFFFFFFFFFFFFFFF")) != 0)
+
+        || !test_int_eq("ectest.c", 392, "1", "BN_check_prime(p, ctx, NULL)", 1, BN_check_prime(p, ctx, nullptr))
+        || !test_true("ectest.c", 393, "BN_hex2bn(&a, \"FFFFFFFF000000010000000000000000\" \"00000000FFFFFFFFFFFFFFFFFFFFFFFC\")", (BN_hex2bn(&a, "FFFFFFFF000000010000000000000000" "00000000FFFFFFFFFFFFFFFFFFFFFFFC")) != 0)
+
+        || !test_true("ectest.c", 395, "BN_hex2bn(&b, \"5AC635D8AA3A93E7B3EBBD55769886BC\" \"651D06B0CC53B0F63BCE3C3E27D2604B\")", (BN_hex2bn(&b, "5AC635D8AA3A93E7B3EBBD55769886BC" "651D06B0CC53B0F63BCE3C3E27D2604B")) != 0)
+
+        || !test_true("ectest.c", 397, "EC_GROUP_set_curve(group, p, a, b, ctx)", (EC_GROUP_set_curve(group, p, a, b, ctx)) != 0)
+
+        || !test_true("ectest.c", 399, "BN_hex2bn(&x, \"6B17D1F2E12C4247F8BCE6E563A440F2\" \"77037D812DEB33A0F4A13945D898C296\")", (BN_hex2bn(&x, "6B17D1F2E12C4247F8BCE6E563A440F2" "77037D812DEB33A0F4A13945D898C296")) != 0)
+
+        || !test_true("ectest.c", 401, "EC_POINT_set_compressed_coordinates(group, P, x, 1, ctx)", (EC_POINT_set_compressed_coordinates(group, P, x, 1, ctx)) != 0)
+        || !test_int_gt("ectest.c", 402, "EC_POINT_is_on_curve(group, P, ctx)", "0", EC_POINT_is_on_curve(group, P, ctx), 0)
+        || !test_true("ectest.c", 403, "BN_hex2bn(&z, \"FFFFFFFF00000000FFFFFFFFFFFFFFFF\" \"BCE6FAADA7179E84F3B9CAC2FC632551\")", (BN_hex2bn(&z, "FFFFFFFF00000000FFFFFFFFFFFFFFFF" "BCE6FAADA7179E84F3B9CAC2FC632551")) != 0)
+
+        || !test_true("ectest.c", 405, "EC_GROUP_set_generator(group, P, z, BN_value_one())", (EC_GROUP_set_generator(group, P, z, BN_value_one())) != 0)
+        || !test_true("ectest.c", 406, "EC_POINT_get_affine_coordinates(group, P, x, y, ctx)", (EC_POINT_get_affine_coordinates(group, P, x, y, ctx)) != 0))
+        goto err;
+
+    test_info("ectest.c", 409, "NIST curve P-256 -- Generator");
+    test_output_bignum("x", x);
+    test_output_bignum("y", y);
+    /* G_y value taken from the standard: */
+    if (!test_true("ectest.c", 413, "BN_hex2bn(&z, \"4FE342E2FE1A7F9B8EE7EB4A7C0F9E16\" \"2BCE33576B315ECECBB6406837BF51F5\")", (BN_hex2bn(&z, "4FE342E2FE1A7F9B8EE7EB4A7C0F9E16" "2BCE33576B315ECECBB6406837BF51F5")) != 0)
+
+        || !test_BN_eq("ectest.c", 415, "y", "z", y, z)
+        || !test_true("ectest.c", 416, "BN_add(yplusone, y, BN_value_one())", (BN_add(yplusone, y, BN_value_one())) != 0)
+        /*
+         * When (x, y) is on the curve, (x, y + 1) is, as it happens, not,
+         * and therefore setting the coordinates should fail.
+         */
+        || !test_false("ectest.c", 421, "EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)", (EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)) != 0)
+
+        || !test_int_eq("ectest.c", 423, "EC_GROUP_get_degree(group)", "256", EC_GROUP_get_degree(group), 256)
+        || !group_order_tests(group)
+
+        /* Curve P-384 (FIPS PUB 186-2, App. 6) */
+
+        || !test_true("ectest.c", 428, "BN_hex2bn(&p, \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE\" \"FFFFFFFF0000000000000000FFFFFFFF\")", (BN_hex2bn(&p, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE" "FFFFFFFF0000000000000000FFFFFFFF")) != 0)
+
+        || !test_int_eq("ectest.c", 431, "1", "BN_check_prime(p, ctx, NULL)", 1, BN_check_prime(p, ctx, nullptr))
+        || !test_true("ectest.c", 432, "BN_hex2bn(&a, \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE\" \"FFFFFFFF0000000000000000FFFFFFFC\")", (BN_hex2bn(&a, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE" "FFFFFFFF0000000000000000FFFFFFFC")) != 0)
+
+        || !test_true("ectest.c", 435, "BN_hex2bn(&b, \"B3312FA7E23EE7E4988E056BE3F82D19\" \"181D9C6EFE8141120314088F5013875A\" \"C656398D8A2ED19D2A85C8EDD3EC2AEF\")", (BN_hex2bn(&b, "B3312FA7E23EE7E4988E056BE3F82D19" "181D9C6EFE8141120314088F5013875A" "C656398D8A2ED19D2A85C8EDD3EC2AEF")) != 0)
+
+        || !test_true("ectest.c", 438, "EC_GROUP_set_curve(group, p, a, b, ctx)", (EC_GROUP_set_curve(group, p, a, b, ctx)) != 0)
+
+        || !test_true("ectest.c", 440, "BN_hex2bn(&x, \"AA87CA22BE8B05378EB1C71EF320AD74\" \"6E1D3B628BA79B9859F741E082542A38\" \"5502F25DBF55296C3A545E3872760AB7\")", (BN_hex2bn(&x, "AA87CA22BE8B05378EB1C71EF320AD74" "6E1D3B628BA79B9859F741E082542A38" "5502F25DBF55296C3A545E3872760AB7")) != 0)
+
+        || !test_true("ectest.c", 443, "EC_POINT_set_compressed_coordinates(group, P, x, 1, ctx)", (EC_POINT_set_compressed_coordinates(group, P, x, 1, ctx)) != 0)
+        || !test_int_gt("ectest.c", 444, "EC_POINT_is_on_curve(group, P, ctx)", "0", EC_POINT_is_on_curve(group, P, ctx), 0)
+        || !test_true("ectest.c", 445, "BN_hex2bn(&z, \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFC7634D81F4372DDF\" \"581A0DB248B0A77AECEC196ACCC52973\")", (BN_hex2bn(&z, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFC7634D81F4372DDF" "581A0DB248B0A77AECEC196ACCC52973")) != 0)
+
+        || !test_true("ectest.c", 448, "EC_GROUP_set_generator(group, P, z, BN_value_one())", (EC_GROUP_set_generator(group, P, z, BN_value_one())) != 0)
+        || !test_true("ectest.c", 449, "EC_POINT_get_affine_coordinates(group, P, x, y, ctx)", (EC_POINT_get_affine_coordinates(group, P, x, y, ctx)) != 0))
+        goto err;
+
+    test_info("ectest.c", 452, "NIST curve P-384 -- Generator");
+    test_output_bignum("x", x);
+    test_output_bignum("y", y);
+    /* G_y value taken from the standard: */
+    if (!test_true("ectest.c", 456, "BN_hex2bn(&z, \"3617DE4A96262C6F5D9E98BF9292DC29\" \"F8F41DBD289A147CE9DA3113B5F0B8C0\" \"0A60B1CE1D7E819D7A431D7C90EA0E5F\")", (BN_hex2bn(&z, "3617DE4A96262C6F5D9E98BF9292DC29" "F8F41DBD289A147CE9DA3113B5F0B8C0" "0A60B1CE1D7E819D7A431D7C90EA0E5F")) != 0)
+
+        || !test_BN_eq("ectest.c", 459, "y", "z", y, z)
+        || !test_true("ectest.c", 460, "BN_add(yplusone, y, BN_value_one())", (BN_add(yplusone, y, BN_value_one())) != 0)
+        /*
+         * When (x, y) is on the curve, (x, y + 1) is, as it happens, not,
+         * and therefore setting the coordinates should fail.
+         */
+        || !test_false("ectest.c", 465, "EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)", (EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)) != 0)
+
+        || !test_int_eq("ectest.c", 467, "EC_GROUP_get_degree(group)", "384", EC_GROUP_get_degree(group), 384)
+        || !group_order_tests(group)
+
+        /* Curve P-521 (FIPS PUB 186-2, App. 6) */
+        || !test_true("ectest.c", 471, "BN_hex2bn(&p, \"1FF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\")", (BN_hex2bn(&p, "1FF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF")) != 0)
+
+        || !test_int_eq("ectest.c", 476, "1", "BN_check_prime(p, ctx, NULL)", 1, BN_check_prime(p, ctx, nullptr))
+        || !test_true("ectest.c", 477, "BN_hex2bn(&a, \"1FF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC\")", (BN_hex2bn(&a, "1FF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC")) != 0)
+
+        || !test_true("ectest.c", 482, "BN_hex2bn(&b, \"051\" \"953EB9618E1C9A1F929A21A0B68540EE\" \"A2DA725B99B315F3B8B489918EF109E1\" \"56193951EC7E937B1652C0BD3BB1BF07\" \"3573DF883D2C34F1EF451FD46B503F00\")", (BN_hex2bn(&b, "051" "953EB9618E1C9A1F929A21A0B68540EE" "A2DA725B99B315F3B8B489918EF109E1" "56193951EC7E937B1652C0BD3BB1BF07" "3573DF883D2C34F1EF451FD46B503F00")) != 0)
+
+        || !test_true("ectest.c", 487, "EC_GROUP_set_curve(group, p, a, b, ctx)", (EC_GROUP_set_curve(group, p, a, b, ctx)) != 0)
+        || !test_true("ectest.c", 488, "BN_hex2bn(&x, \"C6\" \"858E06B70404E9CD9E3ECB662395B442\" \"9C648139053FB521F828AF606B4D3DBA\" \"A14B5E77EFE75928FE1DC127A2FFA8DE\" \"3348B3C1856A429BF97E7E31C2E5BD66\")", (BN_hex2bn(&x, "C6" "858E06B70404E9CD9E3ECB662395B442" "9C648139053FB521F828AF606B4D3DBA" "A14B5E77EFE75928FE1DC127A2FFA8DE" "3348B3C1856A429BF97E7E31C2E5BD66")) != 0)
+
+        || !test_true("ectest.c", 493, "EC_POINT_set_compressed_coordinates(group, P, x, 0, ctx)", (EC_POINT_set_compressed_coordinates(group, P, x, 0, ctx)) != 0)
+        || !test_int_gt("ectest.c", 494, "EC_POINT_is_on_curve(group, P, ctx)", "0", EC_POINT_is_on_curve(group, P, ctx), 0)
+        || !test_true("ectest.c", 495, "BN_hex2bn(&z, \"1FF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF\" \"FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA\" \"51868783BF2F966B7FCC0148F709A5D0\" \"3BB5C9B8899C47AEBB6FB71E91386409\")", (BN_hex2bn(&z, "1FF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA" "51868783BF2F966B7FCC0148F709A5D0" "3BB5C9B8899C47AEBB6FB71E91386409")) != 0)
+
+        || !test_true("ectest.c", 500, "EC_GROUP_set_generator(group, P, z, BN_value_one())", (EC_GROUP_set_generator(group, P, z, BN_value_one())) != 0)
+        || !test_true("ectest.c", 501, "EC_POINT_get_affine_coordinates(group, P, x, y, ctx)", (EC_POINT_get_affine_coordinates(group, P, x, y, ctx)) != 0))
+        goto err;
+
+    test_info("ectest.c", 504, "NIST curve P-521 -- Generator");
+    test_output_bignum("x", x);
+    test_output_bignum("y", y);
+    /* G_y value taken from the standard: */
+    if (!test_true("ectest.c", 508, "BN_hex2bn(&z, \"118\" \"39296A789A3BC0045C8A5FB42C7D1BD9\" \"98F54449579B446817AFBD17273E662C\" \"97EE72995EF42640C550B9013FAD0761\" \"353C7086A272C24088BE94769FD16650\")", (BN_hex2bn(&z, "118" "39296A789A3BC0045C8A5FB42C7D1BD9" "98F54449579B446817AFBD17273E662C" "97EE72995EF42640C550B9013FAD0761" "353C7086A272C24088BE94769FD16650")) != 0)
+
+        || !test_BN_eq("ectest.c", 513, "y", "z", y, z)
+        || !test_true("ectest.c", 514, "BN_add(yplusone, y, BN_value_one())", (BN_add(yplusone, y, BN_value_one())) != 0)
+        /*
+         * When (x, y) is on the curve, (x, y + 1) is, as it happens, not,
+         * and therefore setting the coordinates should fail.
+         */
+        || !test_false("ectest.c", 519, "EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)", (EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)) != 0)
+
+        || !test_int_eq("ectest.c", 521, "EC_GROUP_get_degree(group)", "521", EC_GROUP_get_degree(group), 521)
+        || !group_order_tests(group)
+
+        /* more tests using the last curve */
+
+        /* Restore the point that got mangled in the (x, y + 1) test. */
+        || !test_true("ectest.c", 527, "EC_POINT_set_affine_coordinates(group, P, x, y, ctx)", (EC_POINT_set_affine_coordinates(group, P, x, y, ctx)) != 0)
+        || !test_true("ectest.c", 528, "EC_POINT_copy(Q, P)", (EC_POINT_copy(Q, P)) != 0)
+        || !test_false("ectest.c", 529, "EC_POINT_is_at_infinity(group, Q)", (EC_POINT_is_at_infinity(group, Q)) != 0)
+        || !test_true("ectest.c", 530, "EC_POINT_dbl(group, P, P, ctx)", (EC_POINT_dbl(group, P, P, ctx)) != 0)
+        || !test_int_gt("ectest.c", 531, "EC_POINT_is_on_curve(group, P, ctx)", "0", EC_POINT_is_on_curve(group, P, ctx), 0)
+        || !test_true("ectest.c", 532, "EC_POINT_invert(group, Q, ctx)", (EC_POINT_invert(group, Q, ctx)) != 0) /* P = -2Q */
+        || !test_true("ectest.c", 533, "EC_POINT_add(group, R, P, Q, ctx)", (EC_POINT_add(group, R, P, Q, ctx)) != 0)
+        || !test_true("ectest.c", 534, "EC_POINT_add(group, R, R, Q, ctx)", (EC_POINT_add(group, R, R, Q, ctx)) != 0)
+        || !test_true("ectest.c", 535, "EC_POINT_is_at_infinity(group, R)", (EC_POINT_is_at_infinity(group, R)) != 0) /* R = P + 2Q */
+        || !test_false("ectest.c", 536, "EC_POINT_is_at_infinity(group, Q)", (EC_POINT_is_at_infinity(group, Q)) != 0))
+        goto err;
+
+    test_note("combined multiplication ...");
+    points[0] = Q;
+    points[1] = Q;
+    points[2] = Q;
+    points[3] = Q;
+
+    if (!test_true("ectest.c", 546, "EC_GROUP_get_order(group, z, ctx)", (EC_GROUP_get_order(group, z, ctx)) != 0)
+        || !test_true("ectest.c", 547, "BN_add(y, z, BN_value_one())", (BN_add(y, z, BN_value_one())) != 0)
+        || !test_BN_even("ectest.c", 548, "y", y)
+        || !test_true("ectest.c", 549, "BN_rshift1(y, y)", (BN_rshift1(y, y)) != 0))
+        goto err;
+
+    scalars[0] = y; /* (group order + 1)/2, so y*Q + y*Q = Q */
+    scalars[1] = y;
+
+    /* z is still the group order */
+    if (!test_true("ectest.c", 556, "EC_POINTs_mul(group, P, NULL, 2, points, scalars, ctx)", (EC_POINTs_mul(group, P, nullptr, 2, points, scalars, ctx)) != 0)
+        || !test_true("ectest.c", 557, "EC_POINTs_mul(group, R, z, 2, points, scalars, ctx)", (EC_POINTs_mul(group, R, z, 2, points, scalars, ctx)) != 0)
+        || !test_int_eq("ectest.c", 558, "0", "EC_POINT_cmp(group, P, R, ctx)", 0, EC_POINT_cmp(group, P, R, ctx))
+        || !test_int_eq("ectest.c", 559, "0", "EC_POINT_cmp(group, R, Q, ctx)", 0, EC_POINT_cmp(group, R, Q, ctx))
+        || !test_true("ectest.c", 560, "BN_rand(y, BN_num_bits(y), 0, 0)", (BN_rand(y, BN_num_bits(y), 0, 0)) != 0)
+        || !test_true("ectest.c", 561, "BN_add(z, z, y)", (BN_add(z, z, y)) != 0))
+        goto err;
+    BN_set_negative(z, 1);
+    scalars[0] = y;
+    scalars[1] = z; /* z = -(order + y) */
+
+    if (!test_true("ectest.c", 567, "EC_POINTs_mul(group, P, NULL, 2, points, scalars, ctx)", (EC_POINTs_mul(group, P, nullptr, 2, points, scalars, ctx)) != 0)
+        || !test_true("ectest.c", 568, "EC_POINT_is_at_infinity(group, P)", (EC_POINT_is_at_infinity(group, P)) != 0)
+        || !test_true("ectest.c", 569, "BN_rand(x, BN_num_bits(y) - 1, 0, 0)", (BN_rand(x, BN_num_bits(y) - 1, 0, 0)) != 0)
+        || !test_true("ectest.c", 570, "BN_add(z, x, y)", (BN_add(z, x, y)) != 0))
+        goto err;
+    BN_set_negative(z, 1);
+    scalars[0] = x;
+    scalars[1] = y;
+    scalars[2] = z; /* z = -(x+y) */
+
+    if (!test_ptr("ectest.c", 577, "scalar3 = BN_new()", scalar3 = BN_new()))
+        goto err;
+    BN_zero_ex(scalar3);
+    scalars[3] = scalar3;
+
+    if (!test_true("ectest.c", 582, "EC_POINTs_mul(group, P, NULL, 4, points, scalars, ctx)", (EC_POINTs_mul(group, P, nullptr, 4, points, scalars, ctx)) != 0)
+        || !test_true("ectest.c", 583, "EC_POINT_is_at_infinity(group, P)", (EC_POINT_is_at_infinity(group, P)) != 0))
+        goto err;
+    test_note(" ok\n");
+    r = 1;
+err:
+    BN_CTX_free(ctx);
+    BN_free(p);
+    BN_free(a);
+    BN_free(b);
+    EC_GROUP_free(group);
+    EC_POINT_free(P);
+    EC_POINT_free(Q);
+    EC_POINT_free(R);
+    BN_free(x);
+    BN_free(y);
+    BN_free(z);
+    BN_free(yplusone);
+    BN_free(scalar3);
+    return r;
+}
+
+private struct c2_curve_test {
+    const char *name;
+    const char *p;
+    const char *a;
+    const char *b;
+    const char *x;
+    const char *y;
+    int ybit;
+    const char *order;
+    const char *cof;
+    int degree;
+} char2_curve_tests[] = {
+    /* Curve K-163 (FIPS PUB 186-2, App. 6) */
+    {
+        "NIST curve K-163",
+        "0800000000000000000000000000000000000000C9",
+        "1",
+        "1",
+        "02FE13C0537BBC11ACAA07D793DE4E6D5E5C94EEE8",
+        "0289070FB05D38FF58321F2E800536D538CCDAA3D9",
+        1, "04000000000000000000020108A2E0CC0D99F8A5EF", "2", 163 },
+    /* Curve B-163 (FIPS PUB 186-2, App. 6) */
+    {
+        "NIST curve B-163",
+        "0800000000000000000000000000000000000000C9",
+        "1",
+        "020A601907B8C953CA1481EB10512F78744A3205FD",
+        "03F0EBA16286A2D57EA0991168D4994637E8343E36",
+        "00D51FBC6C71A0094FA2CDD545B11C5C0C797324F1",
+        1, "040000000000000000000292FE77E70C12A4234C33", "2", 163 },
+    /* Curve K-233 (FIPS PUB 186-2, App. 6) */
+    {
+        "NIST curve K-233",
+        "020000000000000000000000000000000000000004000000000000000001",
+        "0",
+        "1",
+        "017232BA853A7E731AF129F22FF4149563A419C26BF50A4C9D6EEFAD6126",
+        "01DB537DECE819B7F70F555A67C427A8CD9BF18AEB9B56E0C11056FAE6A3",
+        0,
+        "008000000000000000000000000000069D5BB915BCD46EFB1AD5F173ABDF",
+        "4", 233 },
+    /* Curve B-233 (FIPS PUB 186-2, App. 6) */
+    {
+        "NIST curve B-233",
+        "020000000000000000000000000000000000000004000000000000000001",
+        "000000000000000000000000000000000000000000000000000000000001",
+        "0066647EDE6C332C7F8C0923BB58213B333B20E9CE4281FE115F7D8F90AD",
+        "00FAC9DFCBAC8313BB2139F1BB755FEF65BC391F8B36F8F8EB7371FD558B",
+        "01006A08A41903350678E58528BEBF8A0BEFF867A7CA36716F7E01F81052",
+        1,
+        "01000000000000000000000000000013E974E72F8A6922031D2603CFE0D7",
+        "2", 233 },
+    /* Curve K-283 (FIPS PUB 186-2, App. 6) */
+    {
+        "NIST curve K-283",
+        "08000000"
+        "00000000000000000000000000000000000000000000000000000000000010A1",
+        "0",
+        "1",
+        "0503213F"
+        "78CA44883F1A3B8162F188E553CD265F23C1567A16876913B0C2AC2458492836",
+        "01CCDA38"
+        "0F1C9E318D90F95D07E5426FE87E45C0E8184698E45962364E34116177DD2259",
+        0,
+        "01FFFFFF"
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFE9AE2ED07577265DFF7F94451E061E163C61",
+        "4", 283 },
+    /* Curve B-283 (FIPS PUB 186-2, App. 6) */
+    {
+        "NIST curve B-283",
+        "08000000"
+        "00000000000000000000000000000000000000000000000000000000000010A1",
+        "00000000"
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        "027B680A"
+        "C8B8596DA5A4AF8A19A0303FCA97FD7645309FA2A581485AF6263E313B79A2F5",
+        "05F93925"
+        "8DB7DD90E1934F8C70B0DFEC2EED25B8557EAC9C80E2E198F8CDBECD86B12053",
+        "03676854"
+        "FE24141CB98FE6D4B20D02B4516FF702350EDDB0826779C813F0DF45BE8112F4",
+        1,
+        "03FFFFFF"
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFEF90399660FC938A90165B042A7CEFADB307",
+        "2", 283 },
+    /* Curve K-409 (FIPS PUB 186-2, App. 6) */
+    {
+        "NIST curve K-409",
+        "0200000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000008000000000000000000001",
+        "0",
+        "1",
+        "0060F05F658F49C1AD3AB1890F7184210EFD0987"
+        "E307C84C27ACCFB8F9F67CC2C460189EB5AAAA62EE222EB1B35540CFE9023746",
+        "01E369050B7C4E42ACBA1DACBF04299C3460782F"
+        "918EA427E6325165E9EA10E3DA5F6C42E9C55215AA9CA27A5863EC48D8E0286B",
+        1,
+        "007FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+        "FFFFFFFFFFFFFE5F83B2D4EA20400EC4557D5ED3E3E7CA5B4B5C83B8E01E5FCF",
+        "4", 409 },
+    /* Curve B-409 (FIPS PUB 186-2, App. 6) */
+    {
+        "NIST curve B-409",
+        "0200000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000008000000000000000000001",
+        "0000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        "0021A5C2C8EE9FEB5C4B9A753B7B476B7FD6422E"
+        "F1F3DD674761FA99D6AC27C8A9A197B272822F6CD57A55AA4F50AE317B13545F",
+        "015D4860D088DDB3496B0C6064756260441CDE4A"
+        "F1771D4DB01FFE5B34E59703DC255A868A1180515603AEAB60794E54BB7996A7",
+        "0061B1CFAB6BE5F32BBFA78324ED106A7636B9C5"
+        "A7BD198D0158AA4F5488D08F38514F1FDF4B4F40D2181B3681C364BA0273C706",
+        1,
+        "0100000000000000000000000000000000000000"
+        "00000000000001E2AAD6A612F33307BE5FA47C3C9E052F838164CD37D9A21173",
+        "2", 409 },
+    /* Curve K-571 (FIPS PUB 186-2, App. 6) */
+    {
+        "NIST curve K-571",
+        "800000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000425",
+        "0",
+        "1",
+        "026EB7A859923FBC"
+        "82189631F8103FE4AC9CA2970012D5D46024804801841CA44370958493B205E6"
+        "47DA304DB4CEB08CBBD1BA39494776FB988B47174DCA88C7E2945283A01C8972",
+        "0349DC807F4FBF37"
+        "4F4AEADE3BCA95314DD58CEC9F307A54FFC61EFC006D8A2C9D4979C0AC44AEA7"
+        "4FBEBBB9F772AEDCB620B01A7BA7AF1B320430C8591984F601CD4C143EF1C7A3",
+        0,
+        "0200000000000000"
+        "00000000000000000000000000000000000000000000000000000000131850E1"
+        "F19A63E4B391A8DB917F4138B630D84BE5D639381E91DEB45CFE778F637C1001",
+        "4", 571 },
+    /* Curve B-571 (FIPS PUB 186-2, App. 6) */
+    {
+        "NIST curve B-571",
+        "800000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000425",
+        "0000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000000"
+        "0000000000000000000000000000000000000000000000000000000000000001",
+        "02F40E7E2221F295"
+        "DE297117B7F3D62F5C6A97FFCB8CEFF1CD6BA8CE4A9A18AD84FFABBD8EFA5933"
+        "2BE7AD6756A66E294AFD185A78FF12AA520E4DE739BACA0C7FFEFF7F2955727A",
+        "0303001D34B85629"
+        "6C16C0D40D3CD7750A93D1D2955FA80AA5F40FC8DB7B2ABDBDE53950F4C0D293"
+        "CDD711A35B67FB1499AE60038614F1394ABFA3B4C850D927E1E7769C8EEC2D19",
+        "037BF27342DA639B"
+        "6DCCFFFEB73D69D78C6C27A6009CBBCA1980F8533921E8A684423E43BAB08A57"
+        "6291AF8F461BB2A8B3531D2F0485C19B16E2F1516E23DD3C1A4827AF1B8AC15B",
+        1,
+        "03FFFFFFFFFFFFFF"
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE661CE18"
+        "FF55987308059B186823851EC7DD9CA1161DE93D5174D66E8382E9BB2FE84E47",
+        "2", 571 }
+};
+
+private int char2_curve_test(int n)
+{
+    int r = 0;
+    BN_CTX *ctx = nullptr;
+    BIGNUM *p = nullptr, *a = nullptr, *b = nullptr;
+    BIGNUM *x = nullptr, *y = nullptr, *z = nullptr, *cof = nullptr, *yplusone = nullptr;
+    EC_GROUP *group = nullptr;
+    EC_POINT *P = nullptr, *Q = nullptr, *R = nullptr;
+    const EC_POINT *points[3];
+    const BIGNUM *scalars[3];
+    struct c2_curve_test *const test = char2_curve_tests + n;
+
+    if (!test_ptr("ectest.c", 781, "ctx = BN_CTX_new()", ctx = BN_CTX_new())
+        || !test_ptr("ectest.c", 782, "p = BN_new()", p = BN_new())
+        || !test_ptr("ectest.c", 783, "a = BN_new()", a = BN_new())
+        || !test_ptr("ectest.c", 784, "b = BN_new()", b = BN_new())
+        || !test_ptr("ectest.c", 785, "x = BN_new()", x = BN_new())
+        || !test_ptr("ectest.c", 786, "y = BN_new()", y = BN_new())
+        || !test_ptr("ectest.c", 787, "z = BN_new()", z = BN_new())
+        || !test_ptr("ectest.c", 788, "yplusone = BN_new()", yplusone = BN_new())
+        || !test_true("ectest.c", 789, "BN_hex2bn(&p, test->p)", (BN_hex2bn(&p, test->p)) != 0)
+        || !test_true("ectest.c", 790, "BN_hex2bn(&a, test->a)", (BN_hex2bn(&a, test->a)) != 0)
+        || !test_true("ectest.c", 791, "BN_hex2bn(&b, test->b)", (BN_hex2bn(&b, test->b)) != 0)
+        || !test_true("ectest.c", 792, "group = EC_GROUP_new_curve_GF2m(p, a, b, ctx)", (group = EC_GROUP_new_curve_GF2m(p, a, b, ctx)) != nullptr)
+        || !test_ptr("ectest.c", 793, "P = EC_POINT_new(group)", P = EC_POINT_new(group))
+        || !test_ptr("ectest.c", 794, "Q = EC_POINT_new(group)", Q = EC_POINT_new(group))
+        || !test_ptr("ectest.c", 795, "R = EC_POINT_new(group)", R = EC_POINT_new(group))
+        || !test_true("ectest.c", 796, "BN_hex2bn(&x, test->x)", (BN_hex2bn(&x, test->x)) != 0)
+        || !test_true("ectest.c", 797, "BN_hex2bn(&y, test->y)", (BN_hex2bn(&y, test->y)) != 0)
+        || !test_true("ectest.c", 798, "BN_add(yplusone, y, BN_value_one())", (BN_add(yplusone, y, BN_value_one())) != 0))
+        goto err;
+
+/* Change test based on whether binary point compression is enabled or not. */
+    /*
+     * When (x, y) is on the curve, (x, y + 1) is, as it happens, not,
+     * and therefore setting the coordinates should fail.
+     */
+    if (!test_false("ectest.c", 829, "EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)", (EC_POINT_set_affine_coordinates(group, P, x, yplusone, ctx)) != 0)
+        || !test_true("ectest.c", 830, "EC_POINT_set_affine_coordinates(group, P, x, y, ctx)", (EC_POINT_set_affine_coordinates(group, P, x, y, ctx)) != 0)
+        || !test_int_gt("ectest.c", 831, "EC_POINT_is_on_curve(group, P, ctx)", "0", EC_POINT_is_on_curve(group, P, ctx), 0)
+        || !test_true("ectest.c", 832, "BN_hex2bn(&z, test->order)", (BN_hex2bn(&z, test->order)) != 0)
+        || !test_true("ectest.c", 833, "BN_hex2bn(&cof, test->cof)", (BN_hex2bn(&cof, test->cof)) != 0)
+        || !test_true("ectest.c", 834, "EC_GROUP_set_generator(group, P, z, cof)", (EC_GROUP_set_generator(group, P, z, cof)) != 0))
+        goto err;
+    test_info("ectest.c", 836, "%s -- Generator:", test->name);
+    test_output_bignum("x", x);
+    test_output_bignum("y", y);
+
+    if (!test_int_eq("ectest.c", 841, "EC_GROUP_get_degree(group)", "test->degree", EC_GROUP_get_degree(group), test->degree)
+        || !group_order_tests(group))
+        goto err;
+
+    /* more tests using the last curve */
+    if (n == (sizeof(char2_curve_tests) / sizeof((char2_curve_tests)[0])) - 1) {
+        if (!test_true("ectest.c", 847, "EC_POINT_set_affine_coordinates(group, P, x, y, ctx)", (EC_POINT_set_affine_coordinates(group, P, x, y, ctx)) != 0)
+            || !test_true("ectest.c", 848, "EC_POINT_copy(Q, P)", (EC_POINT_copy(Q, P)) != 0)
+            || !test_false("ectest.c", 849, "EC_POINT_is_at_infinity(group, Q)", (EC_POINT_is_at_infinity(group, Q)) != 0)
+            || !test_true("ectest.c", 850, "EC_POINT_dbl(group, P, P, ctx)", (EC_POINT_dbl(group, P, P, ctx)) != 0)
+            || !test_int_gt("ectest.c", 851, "EC_POINT_is_on_curve(group, P, ctx)", "0", EC_POINT_is_on_curve(group, P, ctx), 0)
+            || !test_true("ectest.c", 852, "EC_POINT_invert(group, Q, ctx)", (EC_POINT_invert(group, Q, ctx)) != 0) /* P = -2Q */
+            || !test_true("ectest.c", 853, "EC_POINT_add(group, R, P, Q, ctx)", (EC_POINT_add(group, R, P, Q, ctx)) != 0)
+            || !test_true("ectest.c", 854, "EC_POINT_add(group, R, R, Q, ctx)", (EC_POINT_add(group, R, R, Q, ctx)) != 0)
+            || !test_true("ectest.c", 855, "EC_POINT_is_at_infinity(group, R)", (EC_POINT_is_at_infinity(group, R)) != 0) /* R = P + 2Q */
+            || !test_false("ectest.c", 856, "EC_POINT_is_at_infinity(group, Q)", (EC_POINT_is_at_infinity(group, Q)) != 0))
+            goto err;
+
+        test_note("combined multiplication ...");
+        points[0] = Q;
+        points[1] = Q;
+        points[2] = Q;
+
+        if (!test_true("ectest.c", 865, "BN_add(y, z, BN_value_one())", (BN_add(y, z, BN_value_one())) != 0)
+            || !test_BN_even("ectest.c", 866, "y", y)
+            || !test_true("ectest.c", 867, "BN_rshift1(y, y)", (BN_rshift1(y, y)) != 0))
+            goto err;
+        scalars[0] = y; /* (group order + 1)/2, so y*Q + y*Q = Q */
+        scalars[1] = y;
+
+        /* z is still the group order */
+        if (!test_true("ectest.c", 873, "EC_POINTs_mul(group, P, NULL, 2, points, scalars, ctx)", (EC_POINTs_mul(group, P, nullptr, 2, points, scalars, ctx)) != 0)
+            || !test_true("ectest.c", 874, "EC_POINTs_mul(group, R, z, 2, points, scalars, ctx)", (EC_POINTs_mul(group, R, z, 2, points, scalars, ctx)) != 0)
+            || !test_int_eq("ectest.c", 875, "0", "EC_POINT_cmp(group, P, R, ctx)", 0, EC_POINT_cmp(group, P, R, ctx))
+            || !test_int_eq("ectest.c", 876, "0", "EC_POINT_cmp(group, R, Q, ctx)", 0, EC_POINT_cmp(group, R, Q, ctx)))
+            goto err;
+
+        if (!test_true("ectest.c", 879, "BN_rand(y, BN_num_bits(y), 0, 0)", (BN_rand(y, BN_num_bits(y), 0, 0)) != 0)
+            || !test_true("ectest.c", 880, "BN_add(z, z, y)", (BN_add(z, z, y)) != 0))
+            goto err;
+        BN_set_negative(z, 1);
+        scalars[0] = y;
+        scalars[1] = z; /* z = -(order + y) */
+
+        if (!test_true("ectest.c", 886, "EC_POINTs_mul(group, P, NULL, 2, points, scalars, ctx)", (EC_POINTs_mul(group, P, nullptr, 2, points, scalars, ctx)) != 0)
+            || !test_true("ectest.c", 887, "EC_POINT_is_at_infinity(group, P)", (EC_POINT_is_at_infinity(group, P)) != 0))
+            goto err;
+
+        if (!test_true("ectest.c", 890, "BN_rand(x, BN_num_bits(y) - 1, 0, 0)", (BN_rand(x, BN_num_bits(y) - 1, 0, 0)) != 0)
+            || !test_true("ectest.c", 891, "BN_add(z, x, y)", (BN_add(z, x, y)) != 0))
+            goto err;
+        BN_set_negative(z, 1);
+        scalars[0] = x;
+        scalars[1] = y;
+        scalars[2] = z; /* z = -(x+y) */
+
+        if (!test_true("ectest.c", 898, "EC_POINTs_mul(group, P, NULL, 3, points, scalars, ctx)", (EC_POINTs_mul(group, P, nullptr, 3, points, scalars, ctx)) != 0)
+            || !test_true("ectest.c", 899, "EC_POINT_is_at_infinity(group, P)", (EC_POINT_is_at_infinity(group, P)) != 0))
+            goto err;
+    }
+
+    r = 1;
+err:
+    BN_CTX_free(ctx);
+    BN_free(p);
+    BN_free(a);
+    BN_free(b);
+    BN_free(x);
+    BN_free(y);
+    BN_free(z);
+    BN_free(yplusone);
+    BN_free(cof);
+    EC_POINT_free(P);
+    EC_POINT_free(Q);
+    EC_POINT_free(R);
+    EC_GROUP_free(group);
+    return r;
+}
+
+private int char2_field_tests(void)
+{
+    BN_CTX *ctx = nullptr;
+    BIGNUM *p = nullptr, *a = nullptr, *b = nullptr;
+    EC_GROUP *group = nullptr;
+    EC_POINT *P = nullptr, *Q = nullptr, *R = nullptr;
+    BIGNUM *x = nullptr, *y = nullptr, *z = nullptr, *cof = nullptr, *yplusone = nullptr;
+    unsigned char buf[100];
+    size_t len;
+    int k, r = 0;
+
+    if (!test_ptr("ectest.c", 933, "ctx = BN_CTX_new()", ctx = BN_CTX_new())
+        || !test_ptr("ectest.c", 934, "p = BN_new()", p = BN_new())
+        || !test_ptr("ectest.c", 935, "a = BN_new()", a = BN_new())
+        || !test_ptr("ectest.c", 936, "b = BN_new()", b = BN_new())
+        || !test_true("ectest.c", 937, "BN_hex2bn(&p, \"13\")", (BN_hex2bn(&p, "13")) != 0)
+        || !test_true("ectest.c", 938, "BN_hex2bn(&a, \"3\")", (BN_hex2bn(&a, "3")) != 0)
+        || !test_true("ectest.c", 939, "BN_hex2bn(&b, \"1\")", (BN_hex2bn(&b, "1")) != 0))
+        goto err;
+
+    if (!test_ptr("ectest.c", 942, "group = EC_GROUP_new_curve_GF2m(p, a, b, ctx)", group = EC_GROUP_new_curve_GF2m(p, a, b, ctx))
+        || !test_true("ectest.c", 943, "EC_GROUP_get_curve(group, p, a, b, ctx)", (EC_GROUP_get_curve(group, p, a, b, ctx)) != 0))
+        goto err;
+
+    test_info("ectest.c", 946, "Curve defined by Weierstrass equation");
+    test_note("     y^2 + x*y = x^3 + a*x^2 + b (mod p)");
+    test_output_bignum("a", a);
+    test_output_bignum("b", b);
+    test_output_bignum("p", p);
+
+    if (!test_ptr("ectest.c", 952, "P = EC_POINT_new(group)", P = EC_POINT_new(group))
+        || !test_ptr("ectest.c", 953, "Q = EC_POINT_new(group)", Q = EC_POINT_new(group))
+        || !test_ptr("ectest.c", 954, "R = EC_POINT_new(group)", R = EC_POINT_new(group))
+        || !test_true("ectest.c", 955, "EC_POINT_set_to_infinity(group, P)", (EC_POINT_set_to_infinity(group, P)) != 0)
+        || !test_true("ectest.c", 956, "EC_POINT_is_at_infinity(group, P)", (EC_POINT_is_at_infinity(group, P)) != 0))
+        goto err;
+
+    buf[0] = 0;
+    if (!test_true("ectest.c", 960, "EC_POINT_oct2point(group, Q, buf, 1, ctx)", (EC_POINT_oct2point(group, Q, buf, 1, ctx)) != 0)
+        || !test_true("ectest.c", 961, "EC_POINT_add(group, P, P, Q, ctx)", (EC_POINT_add(group, P, P, Q, ctx)) != 0)
+        || !test_true("ectest.c", 962, "EC_POINT_is_at_infinity(group, P)", (EC_POINT_is_at_infinity(group, P)) != 0)
+        || !test_ptr("ectest.c", 963, "x = BN_new()", x = BN_new())
+        || !test_ptr("ectest.c", 964, "y = BN_new()", y = BN_new())
+        || !test_ptr("ectest.c", 965, "z = BN_new()", z = BN_new())
+        || !test_ptr("ectest.c", 966, "cof = BN_new()", cof = BN_new())
+        || !test_ptr("ectest.c", 967, "yplusone = BN_new()", yplusone = BN_new())
+        || !test_true("ectest.c", 968, "BN_hex2bn(&x, \"6\")", (BN_hex2bn(&x, "6")) != 0)
+/* Change test based on whether binary point compression is enabled or not. */
+        || !test_true("ectest.c", 973, "BN_hex2bn(&y, \"8\")", (BN_hex2bn(&y, "8")) != 0)
+        || !test_true("ectest.c", 974, "EC_POINT_set_affine_coordinates(group, Q, x, y, ctx)", (EC_POINT_set_affine_coordinates(group, Q, x, y, ctx)) != 0)
+    )
+        goto err;
+    if (!test_int_gt("ectest.c", 978, "EC_POINT_is_on_curve(group, Q, ctx)", "0", EC_POINT_is_on_curve(group, Q, ctx), 0)) {
+/* Change test based on whether binary point compression is enabled or not. */
+        test_info("ectest.c", 984, "Point is not on curve");
+        test_output_bignum("x", x);
+        test_output_bignum("y", y);
+        goto err;
+    }
+
+    test_note("A cyclic subgroup:");
+    k = 100;
+    do {
+        if (!test_int_ne("ectest.c", 993, "k--", "0", k--, 0))
+            goto err;
+
+        if (EC_POINT_is_at_infinity(group, P))
+            test_note("     point at infinity");
+        else {
+            if (!test_true("ectest.c", 999, "EC_POINT_get_affine_coordinates(group, P, x, y, ctx)", (EC_POINT_get_affine_coordinates(group, P, x, y, ctx)) != 0)
+)
+                goto err;
+
+            test_output_bignum("x", x);
+            test_output_bignum("y", y);
+        }
+
+        if (!test_true("ectest.c", 1007, "EC_POINT_copy(R, P)", (EC_POINT_copy(R, P)) != 0)
+            || !test_true("ectest.c", 1008, "EC_POINT_add(group, P, P, Q, ctx)", (EC_POINT_add(group, P, P, Q, ctx)) != 0))
+            goto err;
+    } while (!EC_POINT_is_at_infinity(group, P));
+
+    if (!test_true("ectest.c", 1012, "EC_POINT_add(group, P, Q, R, ctx)", (EC_POINT_add(group, P, Q, R, ctx)) != 0)
+        || !test_true("ectest.c", 1013, "EC_POINT_is_at_infinity(group, P)", (EC_POINT_is_at_infinity(group, P)) != 0))
+        goto err;
+
+/* Change test based on whether binary point compression is enabled or not. */
+
+    len = EC_POINT_point2oct(group, Q, POINT_CONVERSION_UNCOMPRESSED,
+        buf, sizeof(buf), ctx);
+    if (!test_size_t_ne("ectest.c", 1030, "len", "0", len, 0)
+        || !test_true("ectest.c", 1031, "EC_POINT_oct2point(group, P, buf, len, ctx)", (EC_POINT_oct2point(group, P, buf, len, ctx)) != 0)
+        || !test_int_eq("ectest.c", 1032, "0", "EC_POINT_cmp(group, P, Q, ctx)", 0, EC_POINT_cmp(group, P, Q, ctx)))
+        goto err;
+    test_output_memory("Generator as octet string, uncompressed form:",
+        buf, len);
+
+/* Change test based on whether binary point compression is enabled or not. */
+
+    if (!test_true("ectest.c", 1049, "EC_POINT_invert(group, P, ctx)", (EC_POINT_invert(group, P, ctx)) != 0)
+        || !test_int_eq("ectest.c", 1050, "0", "EC_POINT_cmp(group, P, R, ctx)", 0, EC_POINT_cmp(group, P, R, ctx)))
+        goto err;
+
+    test_note("\n");
+
+    r = 1;
+err:
+    BN_CTX_free(ctx);
+    BN_free(p);
+    BN_free(a);
+    BN_free(b);
+    EC_GROUP_free(group);
+    EC_POINT_free(P);
+    EC_POINT_free(Q);
+    EC_POINT_free(R);
+    BN_free(x);
+    BN_free(y);
+    BN_free(z);
+    BN_free(cof);
+    BN_free(yplusone);
+    return r;
+}
+
+private int hybrid_point_encoding_test(void)
+{
+    BIGNUM *x = nullptr, *y = nullptr;
+    EC_GROUP *group = nullptr;
+    EC_POINT *point = nullptr;
+    unsigned char *buf = nullptr;
+    size_t len;
+    int r = 0;
+
+    if (!test_true("ectest.c", 1082, "BN_dec2bn(&x, \"0\")", (BN_dec2bn(&x, "0")) != 0)
+        || !test_true("ectest.c", 1083, "BN_dec2bn(&y, \"1\")", (BN_dec2bn(&y, "1")) != 0)
+        || !test_ptr("ectest.c", 1084, "group = EC_GROUP_new_by_curve_name(NID_sect571k1)", group = EC_GROUP_new_by_curve_name(733))
+        || !test_ptr("ectest.c", 1085, "point = EC_POINT_new(group)", point = EC_POINT_new(group))
+        || !test_true("ectest.c", 1086, "EC_POINT_set_affine_coordinates(group, point, x, y, NULL)", (EC_POINT_set_affine_coordinates(group, point, x, y, nullptr)) != 0)
+        || !test_size_t_ne("ectest.c", 1087, "0", "(len = EC_POINT_point2oct(group, point, POINT_CONVERSION_HYBRID, NULL, 0, NULL))", 0, (len = EC_POINT_point2oct(group, point, POINT_CONVERSION_HYBRID, nullptr, 0, nullptr)))
+        || !test_ptr("ectest.c", 1088, "buf = OPENSSL_malloc(len)", buf = (unsigned char*)CRYPTO_malloc(len, "ectest.c", 1088))
+        || !test_size_t_eq("ectest.c", 1089, "len", "EC_POINT_point2oct(group, point, POINT_CONVERSION_HYBRID, buf, len, NULL)", len, EC_POINT_point2oct(group, point, POINT_CONVERSION_HYBRID, buf, len, nullptr)))
+        goto err;
+
+    r = 1;
+
+    /* buf contains a valid hybrid point, check that we can decode it. */
+    if (!test_true("ectest.c", 1095, "EC_POINT_oct2point(group, point, buf, len, NULL)", (EC_POINT_oct2point(group, point, buf, len, nullptr)) != 0))
+        r = 0;
+
+    /* Flip the y_bit and verify that the invalid encoding is rejected. */
+    buf[0] ^= 1;
+    if (!test_false("ectest.c", 1100, "EC_POINT_oct2point(group, point, buf, len, NULL)", (EC_POINT_oct2point(group, point, buf, len, nullptr)) != 0))
+        r = 0;
+
+err:
+    BN_free(x);
+    BN_free(y);
+    EC_GROUP_free(group);
+    EC_POINT_free(point);
+    CRYPTO_free(buf, "ectest.c", 1108);
+    return r;
+}
+
+private int internal_curve_test(int n)
+{
+    EC_GROUP *group = nullptr;
+    int nid = curves[n].nid;
+
+    if (!test_ptr("ectest.c", 1118, "group = EC_GROUP_new_by_curve_name(nid)", group = EC_GROUP_new_by_curve_name(nid))) {
+        test_info("ectest.c", 1119, "EC_GROUP_new_curve_name() failed with curve %s\n", OBJ_nid2sn(nid));
+        return 0;
+    }
+    if (!test_true("ectest.c", 1123, "EC_GROUP_check(group, NULL)", (EC_GROUP_check(group, nullptr)) != 0)) {
+        test_info("ectest.c", 1124, "EC_GROUP_check() failed with curve %s\n", OBJ_nid2sn(nid));
+        EC_GROUP_free(group);
+        return 0;
+    }
+    EC_GROUP_free(group);
+    return 1;
+}
+
+private int internal_curve_test_method(int n)
+{
+    int r, nid = curves[n].nid;
+    EC_GROUP *group;
+
+    if (!test_ptr("ectest.c", 1137, "group = EC_GROUP_new_by_curve_name(nid)", group = EC_GROUP_new_by_curve_name(nid))) {
+        test_info("ectest.c", 1138, "Curve %s failed\n", OBJ_nid2sn(nid));
+        return 0;
+    }
+    r = group_order_tests(group);
+    EC_GROUP_free(group);
+    return r;
+}
+
+private int group_field_test(void)
+{
+    int r = 1;
+    BIGNUM *secp521r1_field = nullptr;
+    BIGNUM *sect163r2_field = nullptr;
+    EC_GROUP *secp521r1_group = nullptr;
+    EC_GROUP *sect163r2_group = nullptr;
+
+    BN_hex2bn(&secp521r1_field,
+        "01FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"
+        "FFFF");
+
+    BN_hex2bn(&sect163r2_field,
+        "08000000000000000000000000000000"
+        "00000000C9");
+
+    secp521r1_group = EC_GROUP_new_by_curve_name(716);
+    if (BN_cmp(secp521r1_field, EC_GROUP_get0_field(secp521r1_group)))
+        r = 0;
+
+    sect163r2_group = EC_GROUP_new_by_curve_name(723);
+    if (BN_cmp(sect163r2_field, EC_GROUP_get0_field(sect163r2_group)))
+        r = 0;
+
+    EC_GROUP_free(secp521r1_group);
+    EC_GROUP_free(sect163r2_group);
+    BN_free(secp521r1_field);
+    BN_free(sect163r2_field);
+    return r;
+}
+
+/*
+ * nistp_test_params contains magic numbers for testing
+ * several NIST curves with characteristic > 3.
+ */
+private struct nistp_test_params {
+    const int nid;
+    int degree;
+    /*
+     * Qx, Qy and D are taken from
+     * http://csrc.nist.gov/groups/ST/toolkit/documents/Examples/ECDSA_Prime.pdf
+     * Otherwise, values are standard curve parameters from FIPS 180-3
+     */
+    const char *p, *a, *b, *Qx, *Qy, *Gx, *Gy, *order, *d;
+};
+
+private const struct nistp_test_params nistp_tests_params[] = {
+    {
+        /* P-224 */
+        713,
+        224,
+        /* p */
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF000000000000000000000001",
+        /* a */
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFE",
+        /* b */
+        "B4050A850C04B3ABF54132565044B0B7D7BFD8BA270B39432355FFB4",
+        /* Qx */
+        "E84FB0B8E7000CB657D7973CF6B42ED78B301674276DF744AF130B3E",
+        /* Qy */
+        "4376675C6FC5612C21A0FF2D2A89D2987DF7A2BC52183B5982298555",
+        /* Gx */
+        "B70E0CBD6BB4BF7F321390B94A03C1D356C21122343280D6115C1D21",
+        /* Gy */
+        "BD376388B5F723FB4C22DFE6CD4375A05A07476444D5819985007E34",
+        /* order */
+        "FFFFFFFFFFFFFFFFFFFFFFFFFFFF16A2E0B8F03E13DD29455C5C2A3D",
+
+        /* d */
+        "3F0C488E987C80BE0FEE521F8D90BE6034EC69AE11CA72AA777481E8",
+    },
+    {
+        /* P-256 */
+        415,
+        256,
+        /* p */
+        "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+        /* a */
+        "ffffffff00000001000000000000000000000000fffffffffffffffffffffffc",
+        /* b */
+        "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+        /* Qx */
+        "b7e08afdfe94bad3f1dc8c734798ba1c62b3a0ad1e9ea2a38201cd0889bc7a19",
+        /* Qy */
+        "3603f747959dbf7a4bb226e41928729063adc7ae43529e61b563bbc606cc5e09",
+        /* Gx */
+        "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        /* Gy */
+        "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+        /* order */
+        "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+
+        /* d */
+        "c477f9f65c22cce20657faa5b2d1d8122336f851a508a1ed04e479c34985bf96",
+    },
+    {
+        /* P-521 */
+        716,
+        521,
+        /* p */
+        "1ff"
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        /* a */
+        "1ff"
+        "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc",
+        /* b */
+        "051"
+        "953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e1"
+        "56193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+        /* Qx */
+        "0098"
+        "e91eef9a68452822309c52fab453f5f117c1da8ed796b255e9ab8f6410cca16e"
+        "59df403a6bdc6ca467a37056b1e54b3005d8ac030decfeb68df18b171885d5c4",
+        /* Qy */
+        "0164"
+        "350c321aecfc1cca1ba4364c9b15656150b4b78d6a48d7d28e7f31985ef17be8"
+        "554376b72900712c4b83ad668327231526e313f5f092999a4632fd50d946bc2e",
+        /* Gx */
+        "c6"
+        "858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dba"
+        "a14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66",
+        /* Gy */
+        "118"
+        "39296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c"
+        "97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650",
+        /* order */
+        "1ff"
+        "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa"
+        "51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409",
+        /* d */
+        "0100"
+        "085f47b8e1b8b11b7eb33028c0b2888e304bfc98501955b45bba1478dc184eee"
+        "df09b86a5f7c21994406072787205e69a63709fe35aa93ba333514b24f961722",
+    },
+};
+
+private int nistp_single_test(int idx)
+{
+    const struct nistp_test_params *test = nistp_tests_params + idx;
+    BN_CTX *ctx = nullptr;
+    BIGNUM *p = nullptr, *a = nullptr, *b = nullptr, *x = nullptr, *y = nullptr;
+    BIGNUM *n = nullptr, *m = nullptr, *order = nullptr, *yplusone = nullptr;
+    EC_GROUP *NISTP = nullptr;
+    EC_POINT *G = nullptr, *P = nullptr, *Q = nullptr, *Q_CHECK = nullptr;
+    int r = 0;
+
+    test_note("NIST curve P-%d (optimised implementation):",
+        test->degree);
+    if (!test_ptr("ectest.c", 1299, "ctx = BN_CTX_new()", ctx = BN_CTX_new())
+        || !test_ptr("ectest.c", 1300, "p = BN_new()", p = BN_new())
+        || !test_ptr("ectest.c", 1301, "a = BN_new()", a = BN_new())
+        || !test_ptr("ectest.c", 1302, "b = BN_new()", b = BN_new())
+        || !test_ptr("ectest.c", 1303, "x = BN_new()", x = BN_new())
+        || !test_ptr("ectest.c", 1304, "y = BN_new()", y = BN_new())
+        || !test_ptr("ectest.c", 1305, "m = BN_new()", m = BN_new())
+        || !test_ptr("ectest.c", 1306, "n = BN_new()", n = BN_new())
+        || !test_ptr("ectest.c", 1307, "order = BN_new()", order = BN_new())
+        || !test_ptr("ectest.c", 1308, "yplusone = BN_new()", yplusone = BN_new())
+
+        || !test_ptr("ectest.c", 1310, "NISTP = EC_GROUP_new_by_curve_name(test->nid)", NISTP = EC_GROUP_new_by_curve_name(test->nid))
+        || !test_true("ectest.c", 1311, "BN_hex2bn(&p, test->p)", (BN_hex2bn(&p, test->p)) != 0)
+        || !test_int_eq("ectest.c", 1312, "1", "BN_check_prime(p, ctx, NULL)", 1, BN_check_prime(p, ctx, nullptr))
+        || !test_true("ectest.c", 1313, "BN_hex2bn(&a, test->a)", (BN_hex2bn(&a, test->a)) != 0)
+        || !test_true("ectest.c", 1314, "BN_hex2bn(&b, test->b)", (BN_hex2bn(&b, test->b)) != 0)
+        || !test_true("ectest.c", 1315, "EC_GROUP_set_curve(NISTP, p, a, b, ctx)", (EC_GROUP_set_curve(NISTP, p, a, b, ctx)) != 0)
+        || !test_ptr("ectest.c", 1316, "G = EC_POINT_new(NISTP)", G = EC_POINT_new(NISTP))
+        || !test_ptr("ectest.c", 1317, "P = EC_POINT_new(NISTP)", P = EC_POINT_new(NISTP))
+        || !test_ptr("ectest.c", 1318, "Q = EC_POINT_new(NISTP)", Q = EC_POINT_new(NISTP))
+        || !test_ptr("ectest.c", 1319, "Q_CHECK = EC_POINT_new(NISTP)", Q_CHECK = EC_POINT_new(NISTP))
+        || !test_true("ectest.c", 1320, "BN_hex2bn(&x, test->Qx)", (BN_hex2bn(&x, test->Qx)) != 0)
+        || !test_true("ectest.c", 1321, "BN_hex2bn(&y, test->Qy)", (BN_hex2bn(&y, test->Qy)) != 0)
+        || !test_true("ectest.c", 1322, "BN_add(yplusone, y, BN_value_one())", (BN_add(yplusone, y, BN_value_one())) != 0)
+        /*
+         * When (x, y) is on the curve, (x, y + 1) is, as it happens, not,
+         * and therefore setting the coordinates should fail.
+         */
+        || !test_false("ectest.c", 1327, "EC_POINT_set_affine_coordinates(NISTP, Q_CHECK, x, yplusone, ctx)", (EC_POINT_set_affine_coordinates(NISTP, Q_CHECK, x, yplusone, ctx)) != 0)
+
+        || !test_true("ectest.c", 1329, "EC_POINT_set_affine_coordinates(NISTP, Q_CHECK, x, y, ctx)", (EC_POINT_set_affine_coordinates(NISTP, Q_CHECK, x, y, ctx)) != 0)
+
+        || !test_true("ectest.c", 1331, "BN_hex2bn(&x, test->Gx)", (BN_hex2bn(&x, test->Gx)) != 0)
+        || !test_true("ectest.c", 1332, "BN_hex2bn(&y, test->Gy)", (BN_hex2bn(&y, test->Gy)) != 0)
+        || !test_true("ectest.c", 1333, "EC_POINT_set_affine_coordinates(NISTP, G, x, y, ctx)", (EC_POINT_set_affine_coordinates(NISTP, G, x, y, ctx)) != 0)
+        || !test_true("ectest.c", 1334, "BN_hex2bn(&order, test->order)", (BN_hex2bn(&order, test->order)) != 0)
+        || !test_true("ectest.c", 1335, "EC_GROUP_set_generator(NISTP, G, order, BN_value_one())", (EC_GROUP_set_generator(NISTP, G, order, BN_value_one())) != 0)
+        || !test_int_eq("ectest.c", 1336, "EC_GROUP_get_degree(NISTP)", "test->degree", EC_GROUP_get_degree(NISTP), test->degree))
+        goto err;
+
+    test_note("NIST test vectors ... ");
+    if (!test_true("ectest.c", 1340, "BN_hex2bn(&n, test->d)", (BN_hex2bn(&n, test->d)) != 0))
+        goto err;
+    /* fixed point multiplication */
+    EC_POINT_mul(NISTP, Q, n, nullptr, nullptr, ctx);
+    if (!test_int_eq("ectest.c", 1344, "0", "EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)", 0, EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)))
+        goto err;
+    /* random point multiplication */
+    EC_POINT_mul(NISTP, Q, nullptr, G, n, ctx);
+    if (!test_int_eq("ectest.c", 1348, "0", "EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)", 0, EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx))
+
+        /* set generator to P = 2*G, where G is the standard generator */
+        || !test_true("ectest.c", 1351, "EC_POINT_dbl(NISTP, P, G, ctx)", (EC_POINT_dbl(NISTP, P, G, ctx)) != 0)
+        || !test_true("ectest.c", 1352, "EC_GROUP_set_generator(NISTP, P, order, BN_value_one())", (EC_GROUP_set_generator(NISTP, P, order, BN_value_one())) != 0)
+        /* set the scalar to m=n/2, where n is the NIST test scalar */
+        || !test_true("ectest.c", 1354, "BN_rshift(m, n, 1)", (BN_rshift(m, n, 1)) != 0))
+        goto err;
+
+    /* test the non-standard generator */
+    /* fixed point multiplication */
+    EC_POINT_mul(NISTP, Q, m, nullptr, nullptr, ctx);
+    if (!test_int_eq("ectest.c", 1360, "0", "EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)", 0, EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)))
+        goto err;
+    /* random point multiplication */
+    EC_POINT_mul(NISTP, Q, nullptr, P, m, ctx);
+    if (!test_int_eq("ectest.c", 1364, "0", "EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)", 0, EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx))
+        /* We have not performed precomp so this should be false */
+        || !test_false("ectest.c", 1367, "EC_GROUP_have_precompute_mult(NISTP)", (EC_GROUP_have_precompute_mult(NISTP)) != 0)
+        /* now repeat all tests with precomputation */
+        || !test_true("ectest.c", 1369, "EC_GROUP_precompute_mult(NISTP, ctx)", (EC_GROUP_precompute_mult(NISTP, ctx)) != 0)
+    )
+        goto err;
+
+    /* fixed point multiplication */
+    EC_POINT_mul(NISTP, Q, m, nullptr, nullptr, ctx);
+    if (!test_int_eq("ectest.c", 1376, "0", "EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)", 0, EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)))
+        goto err;
+    /* random point multiplication */
+    EC_POINT_mul(NISTP, Q, nullptr, P, m, ctx);
+    if (!test_int_eq("ectest.c", 1380, "0", "EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)", 0, EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx))
+
+        /* reset generator */
+        || !test_true("ectest.c", 1383, "EC_GROUP_set_generator(NISTP, G, order, BN_value_one())", (EC_GROUP_set_generator(NISTP, G, order, BN_value_one())) != 0))
+        goto err;
+    /* fixed point multiplication */
+    EC_POINT_mul(NISTP, Q, n, nullptr, nullptr, ctx);
+    if (!test_int_eq("ectest.c", 1387, "0", "EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)", 0, EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)))
+        goto err;
+    /* random point multiplication */
+    EC_POINT_mul(NISTP, Q, nullptr, G, n, ctx);
+    if (!test_int_eq("ectest.c", 1391, "0", "EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)", 0, EC_POINT_cmp(NISTP, Q, Q_CHECK, ctx)))
+        goto err;
+
+    /* regression test for felem_neg bug */
+    if (!test_true("ectest.c", 1395, "BN_set_word(m, 32)", (BN_set_word(m, 32)) != 0)
+        || !test_true("ectest.c", 1396, "BN_set_word(n, 31)", (BN_set_word(n, 31)) != 0)
+        || !test_true("ectest.c", 1397, "EC_POINT_copy(P, G)", (EC_POINT_copy(P, G)) != 0)
+        || !test_true("ectest.c", 1398, "EC_POINT_invert(NISTP, P, ctx)", (EC_POINT_invert(NISTP, P, ctx)) != 0)
+        || !test_true("ectest.c", 1399, "EC_POINT_mul(NISTP, Q, m, P, n, ctx)", (EC_POINT_mul(NISTP, Q, m, P, n, ctx)) != 0)
+        || !test_int_eq("ectest.c", 1400, "0", "EC_POINT_cmp(NISTP, Q, G, ctx)", 0, EC_POINT_cmp(NISTP, Q, G, ctx)))
+        goto err;
+
+    r = 1;
+err:
+    EC_GROUP_free(NISTP);
+    EC_POINT_free(G);
+    EC_POINT_free(P);
+    EC_POINT_free(Q);
+    EC_POINT_free(Q_CHECK);
+    BN_free(n);
+    BN_free(m);
+    BN_free(p);
+    BN_free(a);
+    BN_free(b);
+    BN_free(x);
+    BN_free(y);
+    BN_free(order);
+    BN_free(yplusone);
+    BN_CTX_free(ctx);
+    return r;
+}
+
+private const unsigned char p521_named[] = {
+    0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x23
+};
+
+private const unsigned char p521_explicit[] = {
+    0x30, 0x82, 0x01, 0xc3, 0x02, 0x01, 0x01, 0x30, 0x4d, 0x06,
+    0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x01, 0x01, 0x02, 0x42,
+    0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x30, 0x81, 0x9f, 0x04,
+    0x42, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfc, 0x04, 0x42, 0x00,
+    0x51, 0x95, 0x3e, 0xb9, 0x61, 0x8e, 0x1c, 0x9a, 0x1f, 0x92,
+    0x9a, 0x21, 0xa0, 0xb6, 0x85, 0x40, 0xee, 0xa2, 0xda, 0x72,
+    0x5b, 0x99, 0xb3, 0x15, 0xf3, 0xb8, 0xb4, 0x89, 0x91, 0x8e,
+    0xf1, 0x09, 0xe1, 0x56, 0x19, 0x39, 0x51, 0xec, 0x7e, 0x93,
+    0x7b, 0x16, 0x52, 0xc0, 0xbd, 0x3b, 0xb1, 0xbf, 0x07, 0x35,
+    0x73, 0xdf, 0x88, 0x3d, 0x2c, 0x34, 0xf1, 0xef, 0x45, 0x1f,
+    0xd4, 0x6b, 0x50, 0x3f, 0x00, 0x03, 0x15, 0x00, 0xd0, 0x9e,
+    0x88, 0x00, 0x29, 0x1c, 0xb8, 0x53, 0x96, 0xcc, 0x67, 0x17,
+    0x39, 0x32, 0x84, 0xaa, 0xa0, 0xda, 0x64, 0xba, 0x04, 0x81,
+    0x85, 0x04, 0x00, 0xc6, 0x85, 0x8e, 0x06, 0xb7, 0x04, 0x04,
+    0xe9, 0xcd, 0x9e, 0x3e, 0xcb, 0x66, 0x23, 0x95, 0xb4, 0x42,
+    0x9c, 0x64, 0x81, 0x39, 0x05, 0x3f, 0xb5, 0x21, 0xf8, 0x28,
+    0xaf, 0x60, 0x6b, 0x4d, 0x3d, 0xba, 0xa1, 0x4b, 0x5e, 0x77,
+    0xef, 0xe7, 0x59, 0x28, 0xfe, 0x1d, 0xc1, 0x27, 0xa2, 0xff,
+    0xa8, 0xde, 0x33, 0x48, 0xb3, 0xc1, 0x85, 0x6a, 0x42, 0x9b,
+    0xf9, 0x7e, 0x7e, 0x31, 0xc2, 0xe5, 0xbd, 0x66, 0x01, 0x18,
+    0x39, 0x29, 0x6a, 0x78, 0x9a, 0x3b, 0xc0, 0x04, 0x5c, 0x8a,
+    0x5f, 0xb4, 0x2c, 0x7d, 0x1b, 0xd9, 0x98, 0xf5, 0x44, 0x49,
+    0x57, 0x9b, 0x44, 0x68, 0x17, 0xaf, 0xbd, 0x17, 0x27, 0x3e,
+    0x66, 0x2c, 0x97, 0xee, 0x72, 0x99, 0x5e, 0xf4, 0x26, 0x40,
+    0xc5, 0x50, 0xb9, 0x01, 0x3f, 0xad, 0x07, 0x61, 0x35, 0x3c,
+    0x70, 0x86, 0xa2, 0x72, 0xc2, 0x40, 0x88, 0xbe, 0x94, 0x76,
+    0x9f, 0xd1, 0x66, 0x50, 0x02, 0x42, 0x01, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfa,
+    0x51, 0x86, 0x87, 0x83, 0xbf, 0x2f, 0x96, 0x6b, 0x7f, 0xcc,
+    0x01, 0x48, 0xf7, 0x09, 0xa5, 0xd0, 0x3b, 0xb5, 0xc9, 0xb8,
+    0x89, 0x9c, 0x47, 0xae, 0xbb, 0x6f, 0xb7, 0x1e, 0x91, 0x38,
+    0x64, 0x09, 0x02, 0x01, 0x01
+};
+
+/*
+ * This test validates a named curve's group parameters using
+ * EC_GROUP_check_named_curve(). It also checks that modifying any of the
+ * group parameters results in the curve not being valid.
+ */
+private int check_named_curve_test(int id)
+{
+    int ret = 0, nid, field_nid, has_seed;
+    EC_GROUP *group = nullptr, *gtest = nullptr;
+    const EC_POINT *group_gen = nullptr;
+    EC_POINT *other_gen = nullptr;
+    BIGNUM *group_p = nullptr, *group_a = nullptr, *group_b = nullptr;
+    BIGNUM *other_p = nullptr, *other_a = nullptr, *other_b = nullptr;
+    BIGNUM *group_cofactor = nullptr, *other_cofactor = nullptr;
+    BIGNUM *other_order = nullptr;
+    const BIGNUM *group_order = nullptr;
+    BN_CTX *bn_ctx = nullptr;
+    static const unsigned char invalid_seed[] = "THIS IS NOT A VALID SEED";
+    static size_t invalid_seed_len = sizeof(invalid_seed);
+
+    /* Do some setup */
+    nid = curves[id].nid;
+    if (!test_ptr("ectest.c", 1498, "bn_ctx = BN_CTX_new()", bn_ctx = BN_CTX_new())
+        || !test_ptr("ectest.c", 1499, "group = EC_GROUP_new_by_curve_name(nid)", group = EC_GROUP_new_by_curve_name(nid))
+        || !test_ptr("ectest.c", 1500, "gtest = EC_GROUP_dup(group)", gtest = EC_GROUP_dup(group))
+        || !test_ptr("ectest.c", 1501, "group_p = BN_new()", group_p = BN_new())
+        || !test_ptr("ectest.c", 1502, "group_a = BN_new()", group_a = BN_new())
+        || !test_ptr("ectest.c", 1503, "group_b = BN_new()", group_b = BN_new())
+        || !test_ptr("ectest.c", 1504, "group_cofactor = BN_new()", group_cofactor = BN_new())
+        || !test_ptr("ectest.c", 1505, "group_gen = EC_GROUP_get0_generator(group)", group_gen = EC_GROUP_get0_generator(group))
+        || !test_ptr("ectest.c", 1506, "group_order = EC_GROUP_get0_order(group)", group_order = EC_GROUP_get0_order(group))
+        || !test_true("ectest.c", 1507, "EC_GROUP_get_cofactor(group, group_cofactor, NULL)", (EC_GROUP_get_cofactor(group, group_cofactor, nullptr)) != 0)
+        || !test_true("ectest.c", 1508, "EC_GROUP_get_curve(group, group_p, group_a, group_b, NULL)", (EC_GROUP_get_curve(group, group_p, group_a, group_b, nullptr)) != 0)
+        || !test_ptr("ectest.c", 1509, "other_gen = EC_POINT_dup(group_gen, group)", other_gen = EC_POINT_dup(group_gen, group))
+        || !test_true("ectest.c", 1510, "EC_POINT_add(group, other_gen, group_gen, group_gen, NULL)", (EC_POINT_add(group, other_gen, group_gen, group_gen, nullptr)) != 0)
+        || !test_ptr("ectest.c", 1511, "other_order = BN_dup(group_order)", other_order = BN_dup(group_order))
+        || !test_true("ectest.c", 1512, "BN_add_word(other_order, 1)", (BN_add_word(other_order, 1)) != 0)
+        || !test_ptr("ectest.c", 1513, "other_a = BN_dup(group_a)", other_a = BN_dup(group_a))
+        || !test_true("ectest.c", 1514, "BN_add_word(other_a, 1)", (BN_add_word(other_a, 1)) != 0)
+        || !test_ptr("ectest.c", 1515, "other_b = BN_dup(group_b)", other_b = BN_dup(group_b))
+        || !test_true("ectest.c", 1516, "BN_add_word(other_b, 1)", (BN_add_word(other_b, 1)) != 0)
+        || !test_ptr("ectest.c", 1517, "other_cofactor = BN_dup(group_cofactor)", other_cofactor = BN_dup(group_cofactor))
+        || !test_true("ectest.c", 1518, "BN_add_word(other_cofactor, 1)", (BN_add_word(other_cofactor, 1)) != 0))
+        goto err;
+
+    /* Determine if the built-in curve has a seed field set */
+    has_seed = (EC_GROUP_get_seed_len(group) > 0);
+    field_nid = EC_GROUP_get_field_type(group);
+    if (field_nid == 407) {
+        if (!test_ptr("ectest.c", 1525, "other_p = BN_dup(group_p)", other_p = BN_dup(group_p))
+            || !test_true("ectest.c", 1526, "BN_lshift1(other_p, other_p)", (BN_lshift1(other_p, other_p)) != 0))
+            goto err;
+    } else {
+        if (!test_ptr("ectest.c", 1529, "other_p = BN_dup(group_p)", other_p = BN_dup(group_p)))
+            goto err;
+        /*
+         * Just choosing any arbitrary prime does not work..
+         * Setting p via ec_GFp_nist_group_set_curve() needs the prime to be a
+         * nist prime. So only select one of these as an alternate prime.
+         */
+        if (!test_ptr("ectest.c", 1536, "BN_copy(other_p, BN_ucmp(BN_get0_nist_prime_192(), other_p) == 0 ? BN_get0_nist_prime_256() : BN_get0_nist_prime_192())", BN_copy(other_p, BN_ucmp(BN_get0_nist_prime_192(), other_p) == 0 ? BN_get0_nist_prime_256() : BN_get0_nist_prime_192()))
+)
+            goto err;
+    }
+
+    /* Passes because this is a valid curve */
+    if (!test_int_eq("ectest.c", 1542, "EC_GROUP_check_named_curve(group, 0, NULL)", "nid", EC_GROUP_check_named_curve(group, 0, nullptr), nid)
+        /* Only NIST curves pass */
+        || !test_int_eq("ectest.c", 1544, "EC_GROUP_check_named_curve(group, 1, NULL)", "EC_curve_nid2nist(nid) != NULL ? nid : NID_undef", EC_GROUP_check_named_curve(group, 1, nullptr), EC_curve_nid2nist(nid) != nullptr ? nid : 0)
+)
+        goto err;
+
+    /* Fail if the curve name doesn't match the parameters */
+    EC_GROUP_set_curve_name(group, nid + 1);
+    ERR_set_mark();
+    if (!test_int_le("ectest.c", 1551, "EC_GROUP_check_named_curve(group, 0, NULL)", "0", EC_GROUP_check_named_curve(group, 0, nullptr), 0))
+        goto err;
+    ERR_pop_to_mark();
+
+    /* Restore curve name and ensure it's passing */
+    EC_GROUP_set_curve_name(group, nid);
+    if (!test_int_eq("ectest.c", 1557, "EC_GROUP_check_named_curve(group, 0, NULL)", "nid", EC_GROUP_check_named_curve(group, 0, nullptr), nid))
+        goto err;
+
+    if (!test_int_eq("ectest.c", 1560, "EC_GROUP_set_seed(group, invalid_seed, invalid_seed_len)", "invalid_seed_len", EC_GROUP_set_seed(group, invalid_seed, invalid_seed_len), invalid_seed_len)
+)
+        goto err;
+
+    if (has_seed) {
+        /*
+         * If the built-in curve has a seed and we set the seed to another value
+         * then it will fail the check.
+         */
+        if (!test_int_eq("ectest.c", 1569, "EC_GROUP_check_named_curve(group, 0, NULL)", "0", EC_GROUP_check_named_curve(group, 0, nullptr), 0))
+            goto err;
+    } else {
+        /*
+         * If the built-in curve does not have a seed then setting the seed will
+         * pass the check (as the seed is optional).
+         */
+        if (!test_int_eq("ectest.c", 1576, "EC_GROUP_check_named_curve(group, 0, NULL)", "nid", EC_GROUP_check_named_curve(group, 0, nullptr), nid))
+            goto err;
+    }
+    /* Pass if the seed is unknown (as it is optional) */
+    if (!test_int_eq("ectest.c", 1580, "EC_GROUP_set_seed(group, NULL, 0)", "1", EC_GROUP_set_seed(group, nullptr, 0), 1)
+        || !test_int_eq("ectest.c", 1581, "EC_GROUP_check_named_curve(group, 0, NULL)", "nid", EC_GROUP_check_named_curve(group, 0, nullptr), nid))
+        goto err;
+
+    /* Check that a duped group passes */
+    if (!test_int_eq("ectest.c", 1585, "EC_GROUP_check_named_curve(gtest, 0, NULL)", "nid", EC_GROUP_check_named_curve(gtest, 0, nullptr), nid))
+        goto err;
+
+    /* check that changing any generator parameter fails */
+    if (!test_true("ectest.c", 1589, "EC_GROUP_set_generator(gtest, other_gen, group_order, group_cofactor)", (EC_GROUP_set_generator(gtest, other_gen, group_order, group_cofactor)) != 0)
+
+        || !test_int_eq("ectest.c", 1591, "EC_GROUP_check_named_curve(gtest, 0, NULL)", "0", EC_GROUP_check_named_curve(gtest, 0, nullptr), 0)
+        || !test_true("ectest.c", 1592, "EC_GROUP_set_generator(gtest, group_gen, other_order, group_cofactor)", (EC_GROUP_set_generator(gtest, group_gen, other_order, group_cofactor)) != 0)
+
+        || !test_int_eq("ectest.c", 1594, "EC_GROUP_check_named_curve(gtest, 0, NULL)", "0", EC_GROUP_check_named_curve(gtest, 0, nullptr), 0)
+        /* The order is not an optional field, so this should fail */
+        || !test_false("ectest.c", 1596, "EC_GROUP_set_generator(gtest, group_gen, NULL, group_cofactor)", (EC_GROUP_set_generator(gtest, group_gen, nullptr, group_cofactor)) != 0)
+
+        || !test_true("ectest.c", 1598, "EC_GROUP_set_generator(gtest, group_gen, group_order, other_cofactor)", (EC_GROUP_set_generator(gtest, group_gen, group_order, other_cofactor)) != 0)
+
+        || !test_int_eq("ectest.c", 1600, "EC_GROUP_check_named_curve(gtest, 0, NULL)", "0", EC_GROUP_check_named_curve(gtest, 0, nullptr), 0)
+        /* Check that if the cofactor is not set then it still passes */
+        || !test_true("ectest.c", 1602, "EC_GROUP_set_generator(gtest, group_gen, group_order, NULL)", (EC_GROUP_set_generator(gtest, group_gen, group_order, nullptr)) != 0)
+
+        || !test_int_eq("ectest.c", 1604, "EC_GROUP_check_named_curve(gtest, 0, NULL)", "nid", EC_GROUP_check_named_curve(gtest, 0, nullptr), nid)
+        /* check that restoring the generator passes */
+        || !test_true("ectest.c", 1606, "EC_GROUP_set_generator(gtest, group_gen, group_order, group_cofactor)", (EC_GROUP_set_generator(gtest, group_gen, group_order, group_cofactor)) != 0)
+
+        || !test_int_eq("ectest.c", 1608, "EC_GROUP_check_named_curve(gtest, 0, NULL)", "nid", EC_GROUP_check_named_curve(gtest, 0, nullptr), nid))
+        goto err;
+
+    /*
+     * check that changing any curve parameter fails
+     *
+     * Setting arbitrary p, a or b might fail for some EC_GROUPs
+     * depending on the internal EC_METHOD implementation, hence run
+     * these tests conditionally to the success of EC_GROUP_set_curve().
+     */
+    ERR_set_mark();
+    if (EC_GROUP_set_curve(gtest, other_p, group_a, group_b, nullptr)) {
+        if (!test_int_le("ectest.c", 1620, "EC_GROUP_check_named_curve(gtest, 0, NULL)", "0", EC_GROUP_check_named_curve(gtest, 0, nullptr), 0))
+            goto err;
+    } else {
+        /* clear the error stack if EC_GROUP_set_curve() failed */
+        ERR_pop_to_mark();
+        ERR_set_mark();
+    }
+    if (EC_GROUP_set_curve(gtest, group_p, other_a, group_b, nullptr)) {
+        if (!test_int_le("ectest.c", 1628, "EC_GROUP_check_named_curve(gtest, 0, NULL)", "0", EC_GROUP_check_named_curve(gtest, 0, nullptr), 0))
+            goto err;
+    } else {
+        /* clear the error stack if EC_GROUP_set_curve() failed */
+        ERR_pop_to_mark();
+        ERR_set_mark();
+    }
+    if (EC_GROUP_set_curve(gtest, group_p, group_a, other_b, nullptr)) {
+        if (!test_int_le("ectest.c", 1636, "EC_GROUP_check_named_curve(gtest, 0, NULL)", "0", EC_GROUP_check_named_curve(gtest, 0, nullptr), 0))
+            goto err;
+    } else {
+        /* clear the error stack if EC_GROUP_set_curve() failed */
+        ERR_pop_to_mark();
+        ERR_set_mark();
+    }
+    ERR_pop_to_mark();
+
+    /* Check that restoring the curve parameters passes */
+    if (!test_true("ectest.c", 1646, "EC_GROUP_set_curve(gtest, group_p, group_a, group_b, NULL)", (EC_GROUP_set_curve(gtest, group_p, group_a, group_b, nullptr)) != 0)
+        || !test_int_eq("ectest.c", 1647, "EC_GROUP_check_named_curve(gtest, 0, NULL)", "nid", EC_GROUP_check_named_curve(gtest, 0, nullptr), nid))
+        goto err;
+
+    ret = 1;
+err:
+    BN_free(group_p);
+    BN_free(other_p);
+    BN_free(group_a);
+    BN_free(other_a);
+    BN_free(group_b);
+    BN_free(other_b);
+    BN_free(group_cofactor);
+    BN_free(other_cofactor);
+    BN_free(other_order);
+    EC_POINT_free(other_gen);
+    EC_GROUP_free(gtest);
+    EC_GROUP_free(group);
+    BN_CTX_free(bn_ctx);
+    return ret;
+}
+
+/*
+ * This checks the lookup capability of EC_GROUP_check_named_curve()
+ * when the given group was created with explicit parameters.
+ *
+ * It is possible to retrieve an alternative alias that does not match
+ * the original nid in this case.
+ */
+private int check_named_curve_lookup_test(int id)
+{
+    int ret = 0, nid, rv = 0;
+    EC_GROUP *g = nullptr, *ga = nullptr;
+    ECPARAMETERS *p = nullptr, *pa = nullptr;
+    BN_CTX *ctx = nullptr;
+
+    /* Do some setup */
+    nid = curves[id].nid;
+    if (!test_ptr("ectest.c", 1684, "ctx = BN_CTX_new()", ctx = BN_CTX_new())
+        || !test_ptr("ectest.c", 1685, "g = EC_GROUP_new_by_curve_name(nid)", g = EC_GROUP_new_by_curve_name(nid))
+        || !test_ptr("ectest.c", 1686, "p = EC_GROUP_get_ecparameters(g, NULL)", p = EC_GROUP_get_ecparameters(g, nullptr)))
+        goto err;
+
+    /* replace with group from explicit parameters */
+    EC_GROUP_free(g);
+    if (!test_ptr("ectest.c", 1691, "g = EC_GROUP_new_from_ecparameters(p)", g = EC_GROUP_new_from_ecparameters(p)))
+        goto err;
+
+    if (!test_int_gt("ectest.c", 1694, "rv = EC_GROUP_check_named_curve(g, 0, NULL)", "0", rv = EC_GROUP_check_named_curve(g, 0, nullptr), 0))
+        goto err;
+    if (rv != nid) {
+        /*
+         * Found an alias:
+         * fail if the returned nid is not an alias of the original group.
+         *
+         * The comparison here is done by comparing two explicit
+         * parameter EC_GROUPs with EC_GROUP_cmp(), to ensure the
+         * comparison happens with unnamed EC_GROUPs using the same
+         * EC_METHODs.
+         */
+        if (!test_ptr("ectest.c", 1706, "ga = EC_GROUP_new_by_curve_name(rv)", ga = EC_GROUP_new_by_curve_name(rv))
+            || !test_ptr("ectest.c", 1707, "pa = EC_GROUP_get_ecparameters(ga, NULL)", pa = EC_GROUP_get_ecparameters(ga, nullptr)))
+            goto err;
+
+        /* replace with group from explicit parameters, then compare */
+        EC_GROUP_free(ga);
+        if (!test_ptr("ectest.c", 1712, "ga = EC_GROUP_new_from_ecparameters(pa)", ga = EC_GROUP_new_from_ecparameters(pa))
+            || !test_int_eq("ectest.c", 1713, "EC_GROUP_cmp(g, ga, ctx)", "0", EC_GROUP_cmp(g, ga, ctx), 0))
+            goto err;
+    }
+
+    ret = 1;
+
+err:
+    EC_GROUP_free(g);
+    EC_GROUP_free(ga);
+    ECPARAMETERS_free(p);
+    ECPARAMETERS_free(pa);
+    BN_CTX_free(ctx);
+
+    return ret;
+}
+
+/*
+ * Sometime we cannot compare nids for equality, as the built-in curve table
+ * includes aliases with different names for the same curve.
+ *
+ * This function returns TRUE (1) if the checked nids are identical, or if they
+ * alias to the same curve. FALSE (0) otherwise.
+ */
+private inline int are_ec_nids_compatible(int n1d, int n2d)
+{
+    int ret = 0;
+    switch (n1d) {
+    case 717, 737:
+        ret = (n2d == 717 || n2d == 737);
+    case 721, 736:
+        ret = (n2d == 721 || n2d == 736);
+    case 726, 743:
+        ret = (n2d == 726 || n2d == 743);
+    case 727, 744:
+        ret = (n2d == 727 || n2d == 744);
+    case 684, 738:
+        ret = (n2d == 684
+            || n2d == 738);
+    case 704, 739:
+        ret = (n2d == 704 || n2d == 739);
+    case 710, 740:
+        ret = (n2d == 710 || n2d == 740);
+    case 713, 745:
+        ret = (n2d == 713 || n2d == 745);
+
+    default:
+        ret = (n1d == n2d);
+    }
+    return ret;
+}
+
+/*
+ * This checks that EC_GROUP_bew_from_ecparameters() returns a "named"
+ * EC_GROUP for built-in curves.
+ *
+ * Note that it is possible to retrieve an alternative alias that does not match
+ * the original nid.
+ *
+ * Ensure that the OPENSSL_EC_EXPLICIT_CURVE ASN1 flag is set.
+ */
+private int check_named_curve_from_ecparameters(int id)
+{
+    int ret = 0, nid, tnid;
+    EC_GROUP *group = nullptr, *tgroup = nullptr, *tmpg = nullptr;
+    const EC_POINT *group_gen = nullptr;
+    EC_POINT *other_gen = nullptr;
+    BIGNUM *group_cofactor = nullptr, *other_cofactor = nullptr;
+    BIGNUM *other_gen_x = nullptr, *other_gen_y = nullptr;
+    const BIGNUM *group_order = nullptr;
+    BIGNUM *other_order = nullptr;
+    BN_CTX *bn_ctx = nullptr;
+    static const unsigned char invalid_seed[] = "THIS IS NOT A VALID SEED";
+    static size_t invalid_seed_len = sizeof(invalid_seed);
+    ECPARAMETERS *params = nullptr, *other_params = nullptr;
+    EC_GROUP *g_ary[8] = { nullptr };
+    EC_GROUP **g_next = &g_ary[0];
+    ECPARAMETERS *p_ary[8] = { nullptr };
+    ECPARAMETERS **p_next = &p_ary[0];
+
+    /* Do some setup */
+    nid = curves[id].nid;
+    test_note("Curve %s", OBJ_nid2sn(nid));
+    if (!test_ptr("ectest.c", 1823, "bn_ctx = BN_CTX_new()", bn_ctx = BN_CTX_new()))
+        return ret;
+    BN_CTX_start(bn_ctx);
+
+    if (/* Allocations */
+        !test_ptr("ectest.c", 1828, "group_cofactor = BN_CTX_get(bn_ctx)", group_cofactor = BN_CTX_get(bn_ctx))
+        || !test_ptr("ectest.c", 1829, "other_gen_x = BN_CTX_get(bn_ctx)", other_gen_x = BN_CTX_get(bn_ctx))
+        || !test_ptr("ectest.c", 1830, "other_gen_y = BN_CTX_get(bn_ctx)", other_gen_y = BN_CTX_get(bn_ctx))
+        || !test_ptr("ectest.c", 1831, "other_order = BN_CTX_get(bn_ctx)", other_order = BN_CTX_get(bn_ctx))
+        || !test_ptr("ectest.c", 1832, "other_cofactor = BN_CTX_get(bn_ctx)", other_cofactor = BN_CTX_get(bn_ctx))
+        /* Generate reference group and params */
+        || !test_ptr("ectest.c", 1834, "group = EC_GROUP_new_by_curve_name(nid)", group = EC_GROUP_new_by_curve_name(nid))
+        || !test_ptr("ectest.c", 1835, "params = EC_GROUP_get_ecparameters(group, NULL)", params = EC_GROUP_get_ecparameters(group, nullptr))
+        || !test_ptr("ectest.c", 1836, "group_gen = EC_GROUP_get0_generator(group)", group_gen = EC_GROUP_get0_generator(group))
+        || !test_ptr("ectest.c", 1837, "group_order = EC_GROUP_get0_order(group)", group_order = EC_GROUP_get0_order(group))
+        || !test_true("ectest.c", 1838, "EC_GROUP_get_cofactor(group, group_cofactor, NULL)", (EC_GROUP_get_cofactor(group, group_cofactor, nullptr)) != 0)
+        /* compute `other_*` values */
+        || !test_ptr("ectest.c", 1840, "tmpg = EC_GROUP_dup(group)", tmpg = EC_GROUP_dup(group))
+        || !test_ptr("ectest.c", 1841, "other_gen = EC_POINT_dup(group_gen, group)", other_gen = EC_POINT_dup(group_gen, group))
+        || !test_true("ectest.c", 1842, "EC_POINT_add(group, other_gen, group_gen, group_gen, NULL)", (EC_POINT_add(group, other_gen, group_gen, group_gen, nullptr)) != 0)
+        || !test_true("ectest.c", 1843, "EC_POINT_get_affine_coordinates(group, other_gen, other_gen_x, other_gen_y, bn_ctx)", (EC_POINT_get_affine_coordinates(group, other_gen, other_gen_x, other_gen_y, bn_ctx)) != 0)
+
+        || !test_true("ectest.c", 1845, "BN_copy(other_order, group_order)", (BN_copy(other_order, group_order)) != nullptr)
+        || !test_true("ectest.c", 1846, "BN_add_word(other_order, 1)", (BN_add_word(other_order, 1)) != 0)
+        || !test_true("ectest.c", 1847, "BN_copy(other_cofactor, group_cofactor)", (BN_copy(other_cofactor, group_cofactor)) != nullptr)
+        || !test_true("ectest.c", 1848, "BN_add_word(other_cofactor, 1)", (BN_add_word(other_cofactor, 1)) != 0))
+        goto err;
+
+    EC_POINT_free(other_gen);
+    other_gen = nullptr;
+
+    if (!test_ptr("ectest.c", 1854, "other_gen = EC_POINT_new(tmpg)", other_gen = EC_POINT_new(tmpg))
+        || !test_true("ectest.c", 1855, "EC_POINT_set_affine_coordinates(tmpg, other_gen, other_gen_x, other_gen_y, bn_ctx)", (EC_POINT_set_affine_coordinates(tmpg, other_gen, other_gen_x, other_gen_y, bn_ctx)) != 0)
+
+)
+        goto err;
+
+    /*
+     * ###########################
+     * # Actual tests start here #
+     * ###########################
+     */
+
+    /*
+     * Creating a group from built-in explicit parameters returns a
+     * "named" EC_GROUP
+     */
+    if (!test_ptr("ectest.c", 1870, "tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(params)", tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(params))
+        || !test_int_ne("ectest.c", 1871, "(tnid = EC_GROUP_get_curve_name(tgroup))", "NID_undef", (tnid = EC_GROUP_get_curve_name(tgroup)), 0))
+        goto err;
+    /*
+     * We cannot always guarantee the names match, as the built-in table
+     * contains aliases for the same curve with different names.
+     */
+    if (!test_true("ectest.c", 1877, "are_ec_nids_compatible(nid, tnid)", (are_ec_nids_compatible(nid, tnid)) != 0)) {
+        test_info("ectest.c", 1878, "nid = %s, tnid = %s", OBJ_nid2sn(nid), OBJ_nid2sn(tnid));
+        goto err;
+    }
+    /* Ensure that the OPENSSL_EC_EXPLICIT_CURVE ASN1 flag is set. */
+    if (!test_int_eq("ectest.c", 1882, "EC_GROUP_get_asn1_flag(tgroup)", "OPENSSL_EC_EXPLICIT_CURVE", EC_GROUP_get_asn1_flag(tgroup), 0x000))
+        goto err;
+
+    /*
+     * An invalid seed in the parameters should be ignored: expect a "named"
+     * group.
+     */
+    if (!test_int_eq("ectest.c", 1889, "EC_GROUP_set_seed(tmpg, invalid_seed, invalid_seed_len)", "invalid_seed_len", EC_GROUP_set_seed(tmpg, invalid_seed, invalid_seed_len), invalid_seed_len)
+
+        || !test_ptr("ectest.c", 1891, "other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, NULL)", other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, nullptr))
+        || !test_ptr("ectest.c", 1892, "tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params)", tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params))
+        || !test_int_ne("ectest.c", 1893, "(tnid = EC_GROUP_get_curve_name(tgroup))", "NID_undef", (tnid = EC_GROUP_get_curve_name(tgroup)), 0)
+        || !test_true("ectest.c", 1894, "are_ec_nids_compatible(nid, tnid)", (are_ec_nids_compatible(nid, tnid)) != 0)
+        || !test_int_eq("ectest.c", 1895, "EC_GROUP_get_asn1_flag(tgroup)", "OPENSSL_EC_EXPLICIT_CURVE", EC_GROUP_get_asn1_flag(tgroup), 0x000)
+) {
+        test_info("ectest.c", 1897, "nid = %s, tnid = %s", OBJ_nid2sn(nid), OBJ_nid2sn(tnid));
+        goto err;
+    }
+
+    /*
+     * A null seed in the parameters should be ignored, as it is optional:
+     * expect a "named" group.
+     */
+    if (!test_int_eq("ectest.c", 1905, "EC_GROUP_set_seed(tmpg, NULL, 0)", "1", EC_GROUP_set_seed(tmpg, nullptr, 0), 1)
+        || !test_ptr("ectest.c", 1906, "other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, NULL)", other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, nullptr))
+        || !test_ptr("ectest.c", 1907, "tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params)", tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params))
+        || !test_int_ne("ectest.c", 1908, "(tnid = EC_GROUP_get_curve_name(tgroup))", "NID_undef", (tnid = EC_GROUP_get_curve_name(tgroup)), 0)
+        || !test_true("ectest.c", 1909, "are_ec_nids_compatible(nid, tnid)", (are_ec_nids_compatible(nid, tnid)) != 0)
+        || !test_int_eq("ectest.c", 1910, "EC_GROUP_get_asn1_flag(tgroup)", "OPENSSL_EC_EXPLICIT_CURVE", EC_GROUP_get_asn1_flag(tgroup), 0x000)
+) {
+        test_info("ectest.c", 1912, "nid = %s, tnid = %s", OBJ_nid2sn(nid), OBJ_nid2sn(tnid));
+        goto err;
+    }
+
+    /*
+     * Check that changing any of the generator parameters does not yield a
+     * match with the built-in curves
+     */
+    if (/* Other gen, same group order & cofactor */
+        !test_true("ectest.c", 1921, "EC_GROUP_set_generator(tmpg, other_gen, group_order, group_cofactor)", (EC_GROUP_set_generator(tmpg, other_gen, group_order, group_cofactor)) != 0)
+
+        || !test_ptr("ectest.c", 1923, "other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, NULL)", other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, nullptr))
+        || !test_ptr("ectest.c", 1924, "tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params)", tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params))
+        || !test_int_eq("ectest.c", 1925, "(tnid = EC_GROUP_get_curve_name(tgroup))", "NID_undef", (tnid = EC_GROUP_get_curve_name(tgroup)), 0)
+        /* Same gen & cofactor, different order */
+        || !test_true("ectest.c", 1927, "EC_GROUP_set_generator(tmpg, group_gen, other_order, group_cofactor)", (EC_GROUP_set_generator(tmpg, group_gen, other_order, group_cofactor)) != 0)
+
+        || !test_ptr("ectest.c", 1929, "other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, NULL)", other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, nullptr))
+        || !test_ptr("ectest.c", 1930, "tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params)", tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params))
+        || !test_int_eq("ectest.c", 1931, "(tnid = EC_GROUP_get_curve_name(tgroup))", "NID_undef", (tnid = EC_GROUP_get_curve_name(tgroup)), 0)
+        /* The order is not an optional field, so this should fail */
+        || !test_false("ectest.c", 1933, "EC_GROUP_set_generator(tmpg, group_gen, NULL, group_cofactor)", (EC_GROUP_set_generator(tmpg, group_gen, nullptr, group_cofactor)) != 0)
+
+        /* Check that a wrong cofactor is ignored, and we still match */
+        || !test_true("ectest.c", 1936, "EC_GROUP_set_generator(tmpg, group_gen, group_order, other_cofactor)", (EC_GROUP_set_generator(tmpg, group_gen, group_order, other_cofactor)) != 0)
+
+        || !test_ptr("ectest.c", 1938, "other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, NULL)", other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, nullptr))
+        || !test_ptr("ectest.c", 1939, "tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params)", tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params))
+        || !test_int_ne("ectest.c", 1940, "(tnid = EC_GROUP_get_curve_name(tgroup))", "NID_undef", (tnid = EC_GROUP_get_curve_name(tgroup)), 0)
+        || !test_true("ectest.c", 1941, "are_ec_nids_compatible(nid, tnid)", (are_ec_nids_compatible(nid, tnid)) != 0)
+        || !test_int_eq("ectest.c", 1942, "EC_GROUP_get_asn1_flag(tgroup)", "OPENSSL_EC_EXPLICIT_CURVE", EC_GROUP_get_asn1_flag(tgroup), 0x000)
+
+        /* Check that if the cofactor is not set then it still matches */
+        || !test_true("ectest.c", 1945, "EC_GROUP_set_generator(tmpg, group_gen, group_order, NULL)", (EC_GROUP_set_generator(tmpg, group_gen, group_order, nullptr)) != 0)
+
+        || !test_ptr("ectest.c", 1947, "other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, NULL)", other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, nullptr))
+        || !test_ptr("ectest.c", 1948, "tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params)", tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params))
+        || !test_int_ne("ectest.c", 1949, "(tnid = EC_GROUP_get_curve_name(tgroup))", "NID_undef", (tnid = EC_GROUP_get_curve_name(tgroup)), 0)
+        || !test_true("ectest.c", 1950, "are_ec_nids_compatible(nid, tnid)", (are_ec_nids_compatible(nid, tnid)) != 0)
+        || !test_int_eq("ectest.c", 1951, "EC_GROUP_get_asn1_flag(tgroup)", "OPENSSL_EC_EXPLICIT_CURVE", EC_GROUP_get_asn1_flag(tgroup), 0x000)
+
+        /* check that restoring the generator passes */
+        || !test_true("ectest.c", 1954, "EC_GROUP_set_generator(tmpg, group_gen, group_order, group_cofactor)", (EC_GROUP_set_generator(tmpg, group_gen, group_order, group_cofactor)) != 0)
+
+        || !test_ptr("ectest.c", 1956, "other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, NULL)", other_params = *p_next++ = EC_GROUP_get_ecparameters(tmpg, nullptr))
+        || !test_ptr("ectest.c", 1957, "tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params)", tgroup = *g_next++ = EC_GROUP_new_from_ecparameters(other_params))
+        || !test_int_ne("ectest.c", 1958, "(tnid = EC_GROUP_get_curve_name(tgroup))", "NID_undef", (tnid = EC_GROUP_get_curve_name(tgroup)), 0)
+        || !test_true("ectest.c", 1959, "are_ec_nids_compatible(nid, tnid)", (are_ec_nids_compatible(nid, tnid)) != 0)
+        || !test_int_eq("ectest.c", 1960, "EC_GROUP_get_asn1_flag(tgroup)", "OPENSSL_EC_EXPLICIT_CURVE", EC_GROUP_get_asn1_flag(tgroup), 0x000)
+)
+        goto err;
+
+    ret = 1;
+err:
+    for (g_next = &g_ary[0]; g_next < g_ary + (sizeof(g_ary) / sizeof((g_ary)[0])); g_next++)
+        EC_GROUP_free(*g_next);
+    for (p_next = &p_ary[0]; p_next < p_ary + (sizeof(g_ary) / sizeof((g_ary)[0])); p_next++)
+        ECPARAMETERS_free(*p_next);
+    ECPARAMETERS_free(params);
+    EC_POINT_free(other_gen);
+    EC_GROUP_free(tmpg);
+    EC_GROUP_free(group);
+    BN_CTX_end(bn_ctx);
+    BN_CTX_free(bn_ctx);
+    return ret;
+}
+
+private int parameter_test(void)
+{
+    EC_GROUP *group = nullptr, *group2 = nullptr;
+    ECPARAMETERS *ecparameters = nullptr;
+    unsigned char *buf = nullptr;
+    int r = 0, len;
+
+    if (!test_ptr("ectest.c", 1986, "group = EC_GROUP_new_by_curve_name(NID_secp384r1)", group = EC_GROUP_new_by_curve_name(715))
+        || !test_ptr("ectest.c", 1987, "ecparameters = EC_GROUP_get_ecparameters(group, NULL)", ecparameters = EC_GROUP_get_ecparameters(group, nullptr))
+        || !test_ptr("ectest.c", 1988, "group2 = EC_GROUP_new_from_ecparameters(ecparameters)", group2 = EC_GROUP_new_from_ecparameters(ecparameters))
+        || !test_int_eq("ectest.c", 1989, "EC_GROUP_cmp(group, group2, NULL)", "0", EC_GROUP_cmp(group, group2, nullptr), 0))
+        goto err;
+
+    EC_GROUP_free(group);
+    group = nullptr;
+
+    /* Test the named curve encoding, which should be default. */
+    if (!test_ptr("ectest.c", 1996, "group = EC_GROUP_new_by_curve_name(NID_secp521r1)", group = EC_GROUP_new_by_curve_name(716))
+        || !test_true("ectest.c", 1997, "(len = i2d_ECPKParameters(group, &buf)) >= 0", ((len = i2d_ECPKParameters(group, &buf)) >= 0) != 0)
+        || !test_mem_eq("ectest.c", 1998, "buf", "p521_named", buf, len, p521_named, sizeof(p521_named)))
+        goto err;
+
+    CRYPTO_free(buf, "ectest.c", 2001);
+    buf = nullptr;
+
+    /*
+     * Test the explicit encoding. P-521 requires correctly zero-padding the
+     * curve coefficients.
+     */
+    EC_GROUP_set_asn1_flag(group, 0x000);
+    if (!test_true("ectest.c", 2009, "(len = i2d_ECPKParameters(group, &buf)) >= 0", ((len = i2d_ECPKParameters(group, &buf)) >= 0) != 0)
+        || !test_mem_eq("ectest.c", 2010, "buf", "p521_explicit", buf, len, p521_explicit, sizeof(p521_explicit)))
+        goto err;
+
+    r = 1;
+err:
+    EC_GROUP_free(group);
+    EC_GROUP_free(group2);
+    ECPARAMETERS_free(ecparameters);
+    CRYPTO_free(buf, "ectest.c", 2018);
+    return r;
+}
+
+/*
+ * EC_GROUP_cmp() reports an error if either group has no generator.
+ */
+private int group_cmp_no_generator_test(void)
+{
+    EC_GROUP *named = nullptr, *g = nullptr, *h = nullptr;
+    EC_POINT *gen = nullptr;
+    BIGNUM *p = nullptr, *a = nullptr, *b = nullptr, *x = nullptr, *y = nullptr;
+    BN_CTX *ctx = nullptr;
+    int r = 0;
+
+    if (!test_ptr("ectest.c", 2033, "ctx = BN_CTX_new()", ctx = BN_CTX_new())
+        || !test_ptr("ectest.c", 2034, "p = BN_new()", p = BN_new())
+        || !test_ptr("ectest.c", 2035, "a = BN_new()", a = BN_new())
+        || !test_ptr("ectest.c", 2036, "b = BN_new()", b = BN_new())
+        || !test_ptr("ectest.c", 2037, "x = BN_new()", x = BN_new())
+        || !test_ptr("ectest.c", 2038, "y = BN_new()", y = BN_new())
+        || !test_ptr("ectest.c", 2039, "named = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1)", named = EC_GROUP_new_by_curve_name(415))
+        || !test_true("ectest.c", 2040, "EC_GROUP_get_curve(named, p, a, b, ctx)", (EC_GROUP_get_curve(named, p, a, b, ctx)) != 0)
+        || !test_ptr("ectest.c", 2041, "g = EC_GROUP_new_curve_GFp(p, a, b, ctx)", g = EC_GROUP_new_curve_GFp(p, a, b, ctx))
+        || !test_ptr("ectest.c", 2042, "h = EC_GROUP_dup(g)", h = EC_GROUP_dup(g))
+        || !test_ptr_null("ectest.c", 2043, "EC_GROUP_get0_generator(g)", EC_GROUP_get0_generator(g))
+        || !test_int_eq("ectest.c", 2044, "EC_GROUP_cmp(g, h, ctx)", "-1", EC_GROUP_cmp(g, h, ctx), -1)
+        || !test_int_eq("ectest.c", 2045, "EC_GROUP_cmp(named, named, ctx)", "0", EC_GROUP_cmp(named, named, ctx), 0))
+        goto err;
+
+    if (!test_true("ectest.c", 2048, "EC_POINT_get_affine_coordinates(named, EC_GROUP_get0_generator(named), x, y, ctx)", (EC_POINT_get_affine_coordinates(named, EC_GROUP_get0_generator(named), x, y, ctx)) != 0)
+
+        || !test_ptr("ectest.c", 2051, "gen = EC_POINT_new(h)", gen = EC_POINT_new(h))
+        || !test_true("ectest.c", 2052, "EC_POINT_set_affine_coordinates(h, gen, x, y, ctx)", (EC_POINT_set_affine_coordinates(h, gen, x, y, ctx)) != 0)
+        || !test_true("ectest.c", 2053, "EC_GROUP_set_generator(h, gen, EC_GROUP_get0_order(named), EC_GROUP_get0_cofactor(named))", (EC_GROUP_set_generator(h, gen, EC_GROUP_get0_order(named), EC_GROUP_get0_cofactor(named))) != 0)
+
+        || !test_int_eq("ectest.c", 2056, "EC_GROUP_cmp(g, h, ctx)", "-1", EC_GROUP_cmp(g, h, ctx), -1)
+        || !test_int_eq("ectest.c", 2057, "EC_GROUP_cmp(h, g, ctx)", "-1", EC_GROUP_cmp(h, g, ctx), -1))
+        goto err;
+
+    r = 1;
+err:
+    EC_GROUP_free(named);
+    EC_GROUP_free(g);
+    EC_GROUP_free(h);
+    EC_POINT_free(gen);
+    BN_free(p);
+    BN_free(a);
+    BN_free(b);
+    BN_free(x);
+    BN_free(y);
+    BN_CTX_free(ctx);
+    return r;
+}
+
+/*
+ * This test validates converting an EC_GROUP to an OSSL_PARAM array
+ * using EC_GROUP_to_params(). A named and an explicit curve are tested.
+ */
+private int ossl_parameter_test(void)
+{
+    EC_GROUP *group_nmd = nullptr, *group_nmd2 = nullptr, *group_nmd3 = nullptr;
+    EC_GROUP *group_exp = nullptr, *group_exp2 = nullptr;
+    OSSL_PARAM *params_nmd = nullptr, *params_nmd2 = nullptr;
+    OSSL_PARAM *params_exp = nullptr, *params_exp2 = nullptr;
+    unsigned char *buf = nullptr, *buf2 = nullptr;
+    BN_CTX *bn_ctx = nullptr;
+    OSSL_PARAM_BLD *bld = nullptr;
+    BIGNUM *p, *a, *b;
+    const EC_POINT *group_gen = nullptr;
+    size_t bsize;
+    int r = 0;
+
+    if (!test_ptr("ectest.c", 2093, "bn_ctx = BN_CTX_new()", bn_ctx = BN_CTX_new()))
+        goto err;
+
+    /* test named curve */
+    if (!test_ptr("ectest.c", 2097, "group_nmd = EC_GROUP_new_by_curve_name(NID_secp384r1)", group_nmd = EC_GROUP_new_by_curve_name(715))
+        /* test with null BN_CTX */
+        || !test_ptr("ectest.c", 2099, "params_nmd = EC_GROUP_to_params( group_nmd, NULL, NULL, NULL)", params_nmd = EC_GROUP_to_params( group_nmd, nullptr, nullptr, nullptr))
+
+        || !test_ptr("ectest.c", 2101, "group_nmd2 = EC_GROUP_new_from_params( params_nmd, NULL, NULL)", group_nmd2 = EC_GROUP_new_from_params( params_nmd, nullptr, nullptr))
+
+        || !test_int_eq("ectest.c", 2103, "EC_GROUP_cmp(group_nmd, group_nmd2, NULL)", "0", EC_GROUP_cmp(group_nmd, group_nmd2, nullptr), 0)
+        /* test with BN_CTX set */
+        || !test_ptr("ectest.c", 2105, "params_nmd2 = EC_GROUP_to_params( group_nmd, NULL, NULL, bn_ctx)", params_nmd2 = EC_GROUP_to_params( group_nmd, nullptr, nullptr, bn_ctx))
+
+        || !test_ptr("ectest.c", 2107, "group_nmd3 = EC_GROUP_new_from_params( params_nmd2, NULL, NULL)", group_nmd3 = EC_GROUP_new_from_params( params_nmd2, nullptr, nullptr))
+
+        || !test_int_eq("ectest.c", 2109, "EC_GROUP_cmp(group_nmd, group_nmd3, NULL)", "0", EC_GROUP_cmp(group_nmd, group_nmd3, nullptr), 0))
+        goto err;
+
+    /* test explicit curve */
+    if (!test_ptr("ectest.c", 2113, "bld = OSSL_PARAM_BLD_new()", bld = OSSL_PARAM_BLD_new()))
+        goto err;
+
+    BN_CTX_start(bn_ctx);
+    p = BN_CTX_get(bn_ctx);
+    a = BN_CTX_get(bn_ctx);
+    b = BN_CTX_get(bn_ctx);
+
+    if (!test_true("ectest.c", 2121, "EC_GROUP_get_curve(group_nmd, p, a, b, bn_ctx)", (EC_GROUP_get_curve(group_nmd, p, a, b, bn_ctx)) != 0)
+        || !test_true("ectest.c", 2122, "OSSL_PARAM_BLD_push_utf8_string( bld, OSSL_PKEY_PARAM_EC_FIELD_TYPE, SN_X9_62_prime_field, 0)", (OSSL_PARAM_BLD_push_utf8_string( bld, "field-type", "prime-field", 0)) != 0)
+
+        || !test_true("ectest.c", 2124, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_P, p)", (OSSL_PARAM_BLD_push_BN(bld, "p", p)) != 0)
+        || !test_true("ectest.c", 2125, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_A, a)", (OSSL_PARAM_BLD_push_BN(bld, "a", a)) != 0)
+        || !test_true("ectest.c", 2126, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_B, b)", (OSSL_PARAM_BLD_push_BN(bld, "b", b)) != 0))
+        goto err;
+
+    if (EC_GROUP_get0_seed(group_nmd) != nullptr) {
+        if (!test_true("ectest.c", 2130, "OSSL_PARAM_BLD_push_octet_string( bld, OSSL_PKEY_PARAM_EC_SEED, EC_GROUP_get0_seed(group_nmd), EC_GROUP_get_seed_len(group_nmd))", (OSSL_PARAM_BLD_push_octet_string( bld, "seed", EC_GROUP_get0_seed(group_nmd), EC_GROUP_get_seed_len(group_nmd))) != 0)
+
+)
+            goto err;
+    }
+    if (EC_GROUP_get0_cofactor(group_nmd) != nullptr) {
+        if (!test_true("ectest.c", 2136, "OSSL_PARAM_BLD_push_BN( bld, OSSL_PKEY_PARAM_EC_COFACTOR, EC_GROUP_get0_cofactor(group_nmd))", (OSSL_PARAM_BLD_push_BN( bld, "cofactor", EC_GROUP_get0_cofactor(group_nmd))) != 0)
+
+)
+            goto err;
+    }
+
+    if (!test_ptr("ectest.c", 2142, "group_gen = EC_GROUP_get0_generator(group_nmd)", group_gen = EC_GROUP_get0_generator(group_nmd))
+        || !test_size_t_gt("ectest.c", 2143, "bsize = EC_POINT_point2oct( group_nmd, EC_GROUP_get0_generator(group_nmd), POINT_CONVERSION_UNCOMPRESSED, NULL, 0, bn_ctx)", "0", bsize = EC_POINT_point2oct( group_nmd, EC_GROUP_get0_generator(group_nmd), POINT_CONVERSION_UNCOMPRESSED, nullptr, 0, bn_ctx), 0)
+
+        || !test_ptr("ectest.c", 2147, "buf2 = OPENSSL_malloc(bsize)", buf2 = (unsigned char*)CRYPTO_malloc(bsize, "ectest.c", 2147))
+        || !test_size_t_eq("ectest.c", 2148, "EC_POINT_point2oct( group_nmd, EC_GROUP_get0_generator(group_nmd), POINT_CONVERSION_UNCOMPRESSED, buf2, bsize, bn_ctx)", "bsize", EC_POINT_point2oct( group_nmd, EC_GROUP_get0_generator(group_nmd), POINT_CONVERSION_UNCOMPRESSED, buf2, bsize, bn_ctx), bsize)
+
+        || !test_true("ectest.c", 2152, "OSSL_PARAM_BLD_push_octet_string( bld, OSSL_PKEY_PARAM_EC_GENERATOR, buf2, bsize)", (OSSL_PARAM_BLD_push_octet_string( bld, "generator", buf2, bsize)) != 0)
+
+        || !test_true("ectest.c", 2154, "OSSL_PARAM_BLD_push_BN( bld, OSSL_PKEY_PARAM_EC_ORDER, EC_GROUP_get0_order(group_nmd))", (OSSL_PARAM_BLD_push_BN( bld, "order", EC_GROUP_get0_order(group_nmd))) != 0)
+)
+        goto err;
+
+    if (!test_ptr("ectest.c", 2158, "params_exp = OSSL_PARAM_BLD_to_param(bld)", params_exp = OSSL_PARAM_BLD_to_param(bld))
+        || !test_ptr("ectest.c", 2159, "group_exp = EC_GROUP_new_from_params(params_exp, NULL, NULL)", group_exp = EC_GROUP_new_from_params(params_exp, nullptr, nullptr))
+        || !test_ptr("ectest.c", 2160, "params_exp2 = EC_GROUP_to_params(group_exp, NULL, NULL, NULL)", params_exp2 = EC_GROUP_to_params(group_exp, nullptr, nullptr, nullptr))
+        || !test_ptr("ectest.c", 2161, "group_exp2 = EC_GROUP_new_from_params(params_exp2, NULL, NULL)", group_exp2 = EC_GROUP_new_from_params(params_exp2, nullptr, nullptr))
+        || !test_int_eq("ectest.c", 2162, "EC_GROUP_cmp(group_exp, group_exp2, NULL)", "0", EC_GROUP_cmp(group_exp, group_exp2, nullptr), 0))
+        goto err;
+
+    r = 1;
+
+err:
+    EC_GROUP_free(group_nmd);
+    EC_GROUP_free(group_nmd2);
+    EC_GROUP_free(group_nmd3);
+    OSSL_PARAM_free(params_nmd);
+    OSSL_PARAM_free(params_nmd2);
+    CRYPTO_free(buf, "ectest.c", 2173);
+
+    EC_GROUP_free(group_exp);
+    EC_GROUP_free(group_exp2);
+    BN_CTX_end(bn_ctx);
+    BN_CTX_free(bn_ctx);
+    CRYPTO_free(buf2, "ectest.c", 2179);
+    OSSL_PARAM_BLD_free(bld);
+    OSSL_PARAM_free(params_exp);
+    OSSL_PARAM_free(params_exp2);
+    return r;
+}
+
+/*-
+ * random 256-bit explicit parameters curve, cofactor absent
+ * order:    0x0c38d96a9f892b88772ec2e39614a82f4f (132 bit)
+ * cofactor:   0x12bc94785251297abfafddf1565100da (125 bit)
+ */
+private const unsigned char params_cf_pass[] = {
+    0x30, 0x81, 0xcd, 0x02, 0x01, 0x01, 0x30, 0x2c, 0x06, 0x07, 0x2a, 0x86,
+    0x48, 0xce, 0x3d, 0x01, 0x01, 0x02, 0x21, 0x00, 0xe5, 0x00, 0x1f, 0xc5,
+    0xca, 0x71, 0x9d, 0x8e, 0xf7, 0x07, 0x4b, 0x48, 0x37, 0xf9, 0x33, 0x2d,
+    0x71, 0xbf, 0x79, 0xe7, 0xdc, 0x91, 0xc2, 0xff, 0xb6, 0x7b, 0xc3, 0x93,
+    0x44, 0x88, 0xe6, 0x91, 0x30, 0x44, 0x04, 0x20, 0xe5, 0x00, 0x1f, 0xc5,
+    0xca, 0x71, 0x9d, 0x8e, 0xf7, 0x07, 0x4b, 0x48, 0x37, 0xf9, 0x33, 0x2d,
+    0x71, 0xbf, 0x79, 0xe7, 0xdc, 0x91, 0xc2, 0xff, 0xb6, 0x7b, 0xc3, 0x93,
+    0x44, 0x88, 0xe6, 0x8e, 0x04, 0x20, 0x18, 0x8c, 0x59, 0x57, 0xc4, 0xbc,
+    0x85, 0x57, 0xc3, 0x66, 0x9f, 0x89, 0xd5, 0x92, 0x0d, 0x7e, 0x42, 0x27,
+    0x07, 0x64, 0xaa, 0x26, 0xed, 0x89, 0xc4, 0x09, 0x05, 0x4d, 0xc7, 0x23,
+    0x47, 0xda, 0x04, 0x41, 0x04, 0x1b, 0x6b, 0x41, 0x0b, 0xf9, 0xfb, 0x77,
+    0xfd, 0x50, 0xb7, 0x3e, 0x23, 0xa3, 0xec, 0x9a, 0x3b, 0x09, 0x31, 0x6b,
+    0xfa, 0xf6, 0xce, 0x1f, 0xff, 0xeb, 0x57, 0x93, 0x24, 0x70, 0xf3, 0xf4,
+    0xba, 0x7e, 0xfa, 0x86, 0x6e, 0x19, 0x89, 0xe3, 0x55, 0x6d, 0x5a, 0xe9,
+    0xc0, 0x3d, 0xbc, 0xfb, 0xaf, 0xad, 0xd4, 0x7e, 0xa6, 0xe5, 0xfa, 0x1a,
+    0x58, 0x07, 0x9e, 0x8f, 0x0d, 0x3b, 0xf7, 0x38, 0xca, 0x02, 0x11, 0x0c,
+    0x38, 0xd9, 0x6a, 0x9f, 0x89, 0x2b, 0x88, 0x77, 0x2e, 0xc2, 0xe3, 0x96,
+    0x14, 0xa8, 0x2f, 0x4f
+};
+
+/*-
+ * random 256-bit explicit parameters curve, cofactor absent
+ * order:    0x045a75c0c17228ebd9b169a10e34a22101 (131 bit)
+ * cofactor:   0x2e134b4ede82649f67a2e559d361e5fe (126 bit)
+ */
+private const unsigned char params_cf_fail[] = {
+    0x30, 0x81, 0xcd, 0x02, 0x01, 0x01, 0x30, 0x2c, 0x06, 0x07, 0x2a, 0x86,
+    0x48, 0xce, 0x3d, 0x01, 0x01, 0x02, 0x21, 0x00, 0xc8, 0x95, 0x27, 0x37,
+    0xe8, 0xe1, 0xfd, 0xcc, 0xf9, 0x6e, 0x0c, 0xa6, 0x21, 0xc1, 0x7d, 0x6b,
+    0x9d, 0x44, 0x42, 0xea, 0x73, 0x4e, 0x04, 0xb6, 0xac, 0x62, 0x50, 0xd0,
+    0x33, 0xc2, 0xea, 0x13, 0x30, 0x44, 0x04, 0x20, 0xc8, 0x95, 0x27, 0x37,
+    0xe8, 0xe1, 0xfd, 0xcc, 0xf9, 0x6e, 0x0c, 0xa6, 0x21, 0xc1, 0x7d, 0x6b,
+    0x9d, 0x44, 0x42, 0xea, 0x73, 0x4e, 0x04, 0xb6, 0xac, 0x62, 0x50, 0xd0,
+    0x33, 0xc2, 0xea, 0x10, 0x04, 0x20, 0xbf, 0xa6, 0xa8, 0x05, 0x1d, 0x09,
+    0xac, 0x70, 0x39, 0xbb, 0x4d, 0xb2, 0x90, 0x8a, 0x15, 0x41, 0x14, 0x1d,
+    0x11, 0x86, 0x9f, 0x13, 0xa2, 0x63, 0x1a, 0xda, 0x95, 0x22, 0x4d, 0x02,
+    0x15, 0x0a, 0x04, 0x41, 0x04, 0xaf, 0x16, 0x71, 0xf9, 0xc4, 0xc8, 0x59,
+    0x1d, 0xa3, 0x6f, 0xe7, 0xc3, 0x57, 0xa1, 0xfa, 0x9f, 0x49, 0x7c, 0x11,
+    0x27, 0x05, 0xa0, 0x7f, 0xff, 0xf9, 0xe0, 0xe7, 0x92, 0xdd, 0x9c, 0x24,
+    0x8e, 0xc7, 0xb9, 0x52, 0x71, 0x3f, 0xbc, 0x7f, 0x6a, 0x9f, 0x35, 0x70,
+    0xe1, 0x27, 0xd5, 0x35, 0x8a, 0x13, 0xfa, 0xa8, 0x33, 0x3e, 0xd4, 0x73,
+    0x1c, 0x14, 0x58, 0x9e, 0xc7, 0x0a, 0x87, 0x65, 0x8d, 0x02, 0x11, 0x04,
+    0x5a, 0x75, 0xc0, 0xc1, 0x72, 0x28, 0xeb, 0xd9, 0xb1, 0x69, 0xa1, 0x0e,
+    0x34, 0xa2, 0x21, 0x01
+};
+
+/*-
+ * Test two random 256-bit explicit parameters curves with absent cofactor.
+ * The two curves are chosen to roughly straddle the bounds at which the lib
+ * can compute the cofactor automatically, roughly 4*sqrt(p). So test that:
+ *
+ * - params_cf_pass: order is sufficiently close to p to compute cofactor
+ * - params_cf_fail: order is too far away from p to compute cofactor
+ *
+ * For standards-compliant curves, cofactor is chosen as small as possible.
+ * So you can see neither of these curves are fit for cryptographic use.
+ *
+ * Some standards even mandate an upper bound on the cofactor, e.g. SECG1 v2:
+ * h <= 2**(t/8) where t is the security level of the curve, for which the lib
+ * will always succeed in computing the cofactor. Neither of these curves
+ * conform to that -- this is just robustness testing.
+ */
+private int cofactor_range_test(void)
+{
+    EC_GROUP *group = nullptr;
+    BIGNUM *cf = nullptr;
+    int ret = 0;
+    const unsigned char *b1 = (const unsigned char *)params_cf_fail;
+    const unsigned char *b2 = (const unsigned char *)params_cf_pass;
+
+    if (!test_ptr("ectest.c", 2262, "group = d2i_ECPKParameters(NULL, &b1, sizeof(params_cf_fail))", group = d2i_ECPKParameters(nullptr, &b1, sizeof(params_cf_fail)))
+        || !test_BN_eq_zero("ectest.c", 2263, "EC_GROUP_get0_cofactor(group)", EC_GROUP_get0_cofactor(group))
+        || !test_ptr("ectest.c", 2264, "group = d2i_ECPKParameters(&group, &b2, sizeof(params_cf_pass))", group = d2i_ECPKParameters(&group, &b2, sizeof(params_cf_pass)))
+
+        || !test_int_gt("ectest.c", 2266, "BN_hex2bn(&cf, \"12bc94785251297abfafddf1565100da\")", "0", BN_hex2bn(&cf, "12bc94785251297abfafddf1565100da"), 0)
+        || !test_BN_eq("ectest.c", 2267, "cf", "EC_GROUP_get0_cofactor(group)", cf, EC_GROUP_get0_cofactor(group)))
+        goto err;
+    ret = 1;
+err:
+    BN_free(cf);
+    EC_GROUP_free(group);
+    return ret;
+}
+
+/*-
+ * For named curves, test that:
+ * - the lib correctly computes the cofactor if passed a NULL or zero cofactor
+ * - a nonsensical cofactor throws an error (negative test)
+ * - nonsensical orders throw errors (negative tests)
+ */
+private int cardinality_test(int n)
+{
+    int ret = 0, is_binary = 0;
+    int nid = curves[n].nid;
+    BN_CTX *ctx = nullptr;
+    EC_GROUP *g1 = nullptr, *g2 = nullptr;
+    EC_POINT *g2_gen = nullptr;
+    BIGNUM *g1_p = nullptr, *g1_a = nullptr, *g1_b = nullptr, *g1_x = nullptr, *g1_y = nullptr,
+           *g1_order = nullptr, *g1_cf = nullptr, *g2_cf = nullptr;
+
+    test_info("ectest.c", 2292, "Curve %s cardinality test", OBJ_nid2sn(nid));
+
+    if (!test_ptr("ectest.c", 2294, "ctx = BN_CTX_new()", ctx = BN_CTX_new())
+        || !test_ptr("ectest.c", 2295, "g1 = EC_GROUP_new_by_curve_name(nid)", g1 = EC_GROUP_new_by_curve_name(nid))) {
+        BN_CTX_free(ctx);
+        return 0;
+    }
+
+    is_binary = (EC_GROUP_get_field_type(g1) == 407);
+
+    BN_CTX_start(ctx);
+    g1_p = BN_CTX_get(ctx);
+    g1_a = BN_CTX_get(ctx);
+    g1_b = BN_CTX_get(ctx);
+    g1_x = BN_CTX_get(ctx);
+    g1_y = BN_CTX_get(ctx);
+    g1_order = BN_CTX_get(ctx);
+    g1_cf = BN_CTX_get(ctx);
+
+    if (!test_ptr("ectest.c", 2311, "g2_cf = BN_CTX_get(ctx)", g2_cf = BN_CTX_get(ctx))
+        /* pull out the explicit curve parameters */
+        || !test_true("ectest.c", 2313, "EC_GROUP_get_curve(g1, g1_p, g1_a, g1_b, ctx)", (EC_GROUP_get_curve(g1, g1_p, g1_a, g1_b, ctx)) != 0)
+        || !test_true("ectest.c", 2314, "EC_POINT_get_affine_coordinates(g1, EC_GROUP_get0_generator(g1), g1_x, g1_y, ctx)", (EC_POINT_get_affine_coordinates(g1, EC_GROUP_get0_generator(g1), g1_x, g1_y, ctx)) != 0)
+
+        || !test_true("ectest.c", 2316, "BN_copy(g1_order, EC_GROUP_get0_order(g1))", (BN_copy(g1_order, EC_GROUP_get0_order(g1))) != nullptr)
+        || !test_true("ectest.c", 2317, "EC_GROUP_get_cofactor(g1, g1_cf, ctx)", (EC_GROUP_get_cofactor(g1, g1_cf, ctx)) != 0)
+    /* construct g2 manually with g1 parameters */
+        || !test_ptr("ectest.c", 2320, "g2 = (is_binary) ? EC_GROUP_new_curve_GF2m(g1_p, g1_a, g1_b, ctx) : EC_GROUP_new_curve_GFp(g1_p, g1_a, g1_b, ctx)", g2 = (is_binary) ? EC_GROUP_new_curve_GF2m(g1_p, g1_a, g1_b, ctx) : EC_GROUP_new_curve_GFp(g1_p, g1_a, g1_b, ctx))
+        || !test_ptr("ectest.c", 2325, "g2_gen = EC_POINT_new(g2)", g2_gen = EC_POINT_new(g2))
+        || !test_true("ectest.c", 2326, "EC_POINT_set_affine_coordinates(g2, g2_gen, g1_x, g1_y, ctx)", (EC_POINT_set_affine_coordinates(g2, g2_gen, g1_x, g1_y, ctx)) != 0)
+        /* pass NULL cofactor: lib should compute it */
+        || !test_true("ectest.c", 2328, "EC_GROUP_set_generator(g2, g2_gen, g1_order, NULL)", (EC_GROUP_set_generator(g2, g2_gen, g1_order, nullptr)) != 0)
+        || !test_true("ectest.c", 2329, "EC_GROUP_get_cofactor(g2, g2_cf, ctx)", (EC_GROUP_get_cofactor(g2, g2_cf, ctx)) != 0)
+        || !test_BN_eq("ectest.c", 2330, "g1_cf", "g2_cf", g1_cf, g2_cf)
+        /* pass zero cofactor: lib should compute it */
+        || !test_true("ectest.c", 2332, "BN_set_word(g2_cf, 0)", (BN_set_word(g2_cf, 0)) != 0)
+        || !test_true("ectest.c", 2333, "EC_GROUP_set_generator(g2, g2_gen, g1_order, g2_cf)", (EC_GROUP_set_generator(g2, g2_gen, g1_order, g2_cf)) != 0)
+        || !test_true("ectest.c", 2334, "EC_GROUP_get_cofactor(g2, g2_cf, ctx)", (EC_GROUP_get_cofactor(g2, g2_cf, ctx)) != 0)
+        || !test_BN_eq("ectest.c", 2335, "g1_cf", "g2_cf", g1_cf, g2_cf)
+        /* negative test for invalid cofactor */
+        || !test_true("ectest.c", 2337, "BN_set_word(g2_cf, 0)", (BN_set_word(g2_cf, 0)) != 0)
+        || !test_true("ectest.c", 2338, "BN_sub(g2_cf, g2_cf, BN_value_one())", (BN_sub(g2_cf, g2_cf, BN_value_one())) != 0)
+        || !test_false("ectest.c", 2339, "EC_GROUP_set_generator(g2, g2_gen, g1_order, g2_cf)", (EC_GROUP_set_generator(g2, g2_gen, g1_order, g2_cf)) != 0)
+        /* negative test for NULL order */
+        || !test_false("ectest.c", 2341, "EC_GROUP_set_generator(g2, g2_gen, NULL, NULL)", (EC_GROUP_set_generator(g2, g2_gen, nullptr, nullptr)) != 0)
+        /* negative test for zero order */
+        || !test_true("ectest.c", 2343, "BN_set_word(g1_order, 0)", (BN_set_word(g1_order, 0)) != 0)
+        || !test_false("ectest.c", 2344, "EC_GROUP_set_generator(g2, g2_gen, g1_order, NULL)", (EC_GROUP_set_generator(g2, g2_gen, g1_order, nullptr)) != 0)
+        /* negative test for negative order */
+        || !test_true("ectest.c", 2346, "BN_set_word(g2_cf, 0)", (BN_set_word(g2_cf, 0)) != 0)
+        || !test_true("ectest.c", 2347, "BN_sub(g2_cf, g2_cf, BN_value_one())", (BN_sub(g2_cf, g2_cf, BN_value_one())) != 0)
+        || !test_false("ectest.c", 2348, "EC_GROUP_set_generator(g2, g2_gen, g1_order, NULL)", (EC_GROUP_set_generator(g2, g2_gen, g1_order, nullptr)) != 0)
+        /* negative test for too large order */
+        || !test_true("ectest.c", 2350, "BN_lshift(g1_order, g1_p, 2)", (BN_lshift(g1_order, g1_p, 2)) != 0)
+        || !test_false("ectest.c", 2351, "EC_GROUP_set_generator(g2, g2_gen, g1_order, NULL)", (EC_GROUP_set_generator(g2, g2_gen, g1_order, nullptr)) != 0))
+        goto err;
+    ret = 1;
+err:
+    EC_POINT_free(g2_gen);
+    EC_GROUP_free(g1);
+    EC_GROUP_free(g2);
+    BN_CTX_end(ctx);
+    BN_CTX_free(ctx);
+    return ret;
+}
+
+private int check_ec_key_field_public_range_test(int id)
+{
+    int ret = 0, type = 0;
+    const EC_POINT *pub = nullptr;
+    const EC_GROUP *group = nullptr;
+    const BIGNUM *field = nullptr;
+    BIGNUM *x = nullptr, *y = nullptr;
+    EC_KEY *key = nullptr;
+
+    if (!test_ptr("ectest.c", 2372, "x = BN_new()", x = BN_new())
+        || !test_ptr("ectest.c", 2373, "y = BN_new()", y = BN_new())
+        || !test_ptr("ectest.c", 2374, "key = EC_KEY_new_by_curve_name(curves[id].nid)", key = EC_KEY_new_by_curve_name(curves[id].nid))
+        || !test_ptr("ectest.c", 2375, "group = EC_KEY_get0_group(key)", group = EC_KEY_get0_group(key))
+        || !test_ptr("ectest.c", 2376, "field = EC_GROUP_get0_field(group)", field = EC_GROUP_get0_field(group))
+        || !test_int_gt("ectest.c", 2377, "EC_KEY_generate_key(key)", "0", EC_KEY_generate_key(key), 0)
+        || !test_int_gt("ectest.c", 2378, "EC_KEY_check_key(key)", "0", EC_KEY_check_key(key), 0)
+        || !test_ptr("ectest.c", 2379, "pub = EC_KEY_get0_public_key(key)", pub = EC_KEY_get0_public_key(key))
+        || !test_int_gt("ectest.c", 2380, "EC_POINT_get_affine_coordinates(group, pub, x, y, NULL)", "0", EC_POINT_get_affine_coordinates(group, pub, x, y, nullptr), 0)
+
+)
+        goto err;
+
+    /*
+     * Make the public point out of range by adding the field (which will still
+     * be the same point on the curve). The add is different for char2 fields.
+     */
+    type = EC_GROUP_get_field_type(group);
+    if (type == 407) {
+        /* test for binary curves */
+        if (!test_true("ectest.c", 2393, "BN_GF2m_add(x, x, field)", (BN_GF2m_add(x, x, field)) != 0))
+            goto err;
+    } else
+        if (type == 406) {
+        /* test for prime curves */
+        if (!test_true("ectest.c", 2399, "BN_add(x, x, field)", (BN_add(x, x, field)) != 0))
+            goto err;
+    } else {
+        /* this should never happen */
+        test_error("ectest.c", 2403, "Unsupported EC_METHOD field_type");
+        goto err;
+    }
+    if (!test_int_le("ectest.c", 2406, "EC_KEY_set_public_key_affine_coordinates(key, x, y)", "0", EC_KEY_set_public_key_affine_coordinates(key, x, y), 0))
+        goto err;
+
+    ret = 1;
+err:
+    BN_free(x);
+    BN_free(y);
+    EC_KEY_free(key);
+    return ret;
+}
+
+private int keygen_invalid_order_test(void)
+{
+    int ret = 0;
+    EC_GROUP *group = nullptr;
+    EC_POINT *generator = nullptr;
+    EC_KEY *key = nullptr;
+    BIGNUM *order = nullptr;
+
+    if (!test_ptr("ectest.c", 2425, "group = EC_GROUP_new_by_curve_name(NID_X9_62_prime256v1)", group = EC_GROUP_new_by_curve_name(415))
+        || !test_ptr("ectest.c", 2426, "generator = EC_POINT_dup( EC_GROUP_get0_generator(group), group)", generator = EC_POINT_dup( EC_GROUP_get0_generator(group), group))
+
+        || !test_ptr("ectest.c", 2428, "order = BN_new()", order = BN_new())
+        || !test_true("ectest.c", 2429, "BN_one(order)", ((BN_set_word((order), 1))) != 0)
+        || !test_true("ectest.c", 2430, "EC_GROUP_set_generator(group, generator, order, BN_value_one())", (EC_GROUP_set_generator(group, generator, order, BN_value_one())) != 0)
+
+        || !test_ptr("ectest.c", 2432, "key = EC_KEY_new()", key = EC_KEY_new())
+        || !test_true("ectest.c", 2433, "EC_KEY_set_group(key, group)", (EC_KEY_set_group(key, group)) != 0)
+        || !test_false("ectest.c", 2434, "EC_KEY_generate_key(key)", (EC_KEY_generate_key(key)) != 0)
+        || !test_int_eq("ectest.c", 2435, "ERR_GET_REASON(ERR_peek_last_error())", "EC_R_INVALID_GROUP_ORDER", ERR_GET_REASON(ERR_peek_last_error()), 122)
+)
+        goto err;
+
+    ret = 1;
+err:
+    ERR_clear_error();
+    BN_free(order);
+    EC_KEY_free(key);
+    EC_POINT_free(generator);
+    EC_GROUP_free(group);
+    return ret;
+}
+
+/*
+ * Helper for ec_point_hex2point_test
+ *
+ * Self-tests EC_POINT_point2hex() against EC_POINT_hex2point() for the given
+ * (group,P) pair.
+ *
+ * If P is NULL use point at infinity.
+ */
+private inline int ec_point_hex2point_test_helper(const EC_GROUP *group, const EC_POINT *P,
+    point_conversion_form_t form,
+    BN_CTX *bnctx)
+{
+    int ret = 0;
+    EC_POINT *Q = nullptr, *Pinf = nullptr;
+    char *hex = nullptr;
+
+    if (P == nullptr) {
+        /* If P is NULL use point at infinity. */
+        if (!test_ptr("ectest.c", 2467, "Pinf = EC_POINT_new(group)", Pinf = EC_POINT_new(group))
+            || !test_true("ectest.c", 2468, "EC_POINT_set_to_infinity(group, Pinf)", (EC_POINT_set_to_infinity(group, Pinf)) != 0))
+            goto err;
+        P = Pinf;
+    }
+
+    if (!test_ptr("ectest.c", 2473, "hex = EC_POINT_point2hex(group, P, form, bnctx)", hex = EC_POINT_point2hex(group, P, form, bnctx))
+        || !test_ptr("ectest.c", 2474, "Q = EC_POINT_hex2point(group, hex, NULL, bnctx)", Q = EC_POINT_hex2point(group, hex, nullptr, bnctx))
+        || !test_int_eq("ectest.c", 2475, "0", "EC_POINT_cmp(group, Q, P, bnctx)", 0, EC_POINT_cmp(group, Q, P, bnctx)))
+        goto err;
+
+    /*
+     * The next check is most likely superfluous, as EC_POINT_cmp should already
+     * cover this.
+     * Nonetheless it increases the test coverage for EC_POINT_is_at_infinity,
+     * so we include it anyway!
+     */
+    if (Pinf != nullptr
+        && !test_true("ectest.c", 2485, "EC_POINT_is_at_infinity(group, Q)", (EC_POINT_is_at_infinity(group, Q)) != 0))
+        goto err;
+
+    ret = 1;
+
+err:
+    EC_POINT_free(Pinf);
+    CRYPTO_free(hex, "ectest.c", 2492);
+    EC_POINT_free(Q);
+
+    return ret;
+}
+
+/*
+ * This test self-validates EC_POINT_hex2point() and EC_POINT_point2hex()
+ */
+private int ec_point_hex2point_test(int id)
+{
+    int ret = 0, nid;
+    EC_GROUP *group = nullptr;
+    const EC_POINT *G = nullptr;
+    EC_POINT *P = nullptr;
+    BN_CTX *bnctx = nullptr;
+
+    /* Do some setup */
+    nid = curves[id].nid;
+    if (!test_ptr("ectest.c", 2511, "bnctx = BN_CTX_new()", bnctx = BN_CTX_new())
+        || !test_ptr("ectest.c", 2512, "group = EC_GROUP_new_by_curve_name(nid)", group = EC_GROUP_new_by_curve_name(nid))
+        || !test_ptr("ectest.c", 2513, "G = EC_GROUP_get0_generator(group)", G = EC_GROUP_get0_generator(group))
+        || !test_ptr("ectest.c", 2514, "P = EC_POINT_dup(G, group)", P = EC_POINT_dup(G, group)))
+        goto err;
+
+    if (!test_true("ectest.c", 2517, "ec_point_hex2point_test_helper(group, P, POINT_CONVERSION_COMPRESSED, bnctx)", (ec_point_hex2point_test_helper(group, P, POINT_CONVERSION_COMPRESSED, bnctx)) != 0)
+
+        || !test_true("ectest.c", 2520, "ec_point_hex2point_test_helper(group, NULL, POINT_CONVERSION_COMPRESSED, bnctx)", (ec_point_hex2point_test_helper(group, nullptr, POINT_CONVERSION_COMPRESSED, bnctx)) != 0)
+
+        || !test_true("ectest.c", 2523, "ec_point_hex2point_test_helper(group, P, POINT_CONVERSION_UNCOMPRESSED, bnctx)", (ec_point_hex2point_test_helper(group, P, POINT_CONVERSION_UNCOMPRESSED, bnctx)) != 0)
+
+        || !test_true("ectest.c", 2526, "ec_point_hex2point_test_helper(group, NULL, POINT_CONVERSION_UNCOMPRESSED, bnctx)", (ec_point_hex2point_test_helper(group, nullptr, POINT_CONVERSION_UNCOMPRESSED, bnctx)) != 0)
+
+        || !test_true("ectest.c", 2529, "ec_point_hex2point_test_helper(group, P, POINT_CONVERSION_HYBRID, bnctx)", (ec_point_hex2point_test_helper(group, P, POINT_CONVERSION_HYBRID, bnctx)) != 0)
+
+        || !test_true("ectest.c", 2532, "ec_point_hex2point_test_helper(group, NULL, POINT_CONVERSION_HYBRID, bnctx)", (ec_point_hex2point_test_helper(group, nullptr, POINT_CONVERSION_HYBRID, bnctx)) != 0)
+
+)
+        goto err;
+
+    ret = 1;
+
+err:
+    EC_POINT_free(P);
+    EC_GROUP_free(group);
+    BN_CTX_free(bnctx);
+
+    return ret;
+}
+
+private int do_test_custom_explicit_fromdata(EC_GROUP *group, BN_CTX *ctx,
+    unsigned char *gen, int gen_size)
+{
+    int ret = 0, i_out;
+    EVP_PKEY_CTX *pctx = nullptr;
+    EVP_PKEY *pkeyparam = nullptr;
+    OSSL_PARAM_BLD *bld = nullptr;
+    const char *field_name;
+    OSSL_PARAM *params = nullptr;
+    const OSSL_PARAM *gettable;
+    BIGNUM *p, *a, *b;
+    BIGNUM *p_out = nullptr, *a_out = nullptr, *b_out = nullptr;
+    BIGNUM *order_out = nullptr, *cofactor_out = nullptr;
+    char name[80];
+    unsigned char buf[1024];
+    size_t buf_len, name_len;
+    unsigned int k1 = 0, k2 = 0, k3 = 0;
+    const char *basis_name = nullptr;
+
+    p = BN_CTX_get(ctx);
+    a = BN_CTX_get(ctx);
+    b = BN_CTX_get(ctx);
+
+    if (!test_ptr("ectest.c", 2572, "b", b)
+        || !test_ptr("ectest.c", 2573, "bld = OSSL_PARAM_BLD_new()", bld = OSSL_PARAM_BLD_new()))
+        goto err;
+
+    if (EC_GROUP_get_field_type(group) == 406) {
+        field_name = "prime-field";
+    } else {
+        field_name = "characteristic-two-field";
+        if (EC_GROUP_get_basis_type(group) == 682) {
+            basis_name = "tpBasis";
+            if (!test_true("ectest.c", 2583, "EC_GROUP_get_trinomial_basis(group, &k1)", (EC_GROUP_get_trinomial_basis(group, &k1)) != 0))
+                goto err;
+        } else {
+            basis_name = "ppBasis";
+            if (!test_true("ectest.c", 2587, "EC_GROUP_get_pentanomial_basis(group, &k1, &k2, &k3)", (EC_GROUP_get_pentanomial_basis(group, &k1, &k2, &k3)) != 0))
+                goto err;
+        }
+    }
+    if (!test_true("ectest.c", 2592, "EC_GROUP_get_curve(group, p, a, b, ctx)", (EC_GROUP_get_curve(group, p, a, b, ctx)) != 0)
+        || !test_true("ectest.c", 2593, "OSSL_PARAM_BLD_push_utf8_string(bld, OSSL_PKEY_PARAM_EC_FIELD_TYPE, field_name, 0)", (OSSL_PARAM_BLD_push_utf8_string(bld, "field-type", field_name, 0)) != 0)
+
+        || !test_true("ectest.c", 2595, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_P, p)", (OSSL_PARAM_BLD_push_BN(bld, "p", p)) != 0)
+        || !test_true("ectest.c", 2596, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_A, a)", (OSSL_PARAM_BLD_push_BN(bld, "a", a)) != 0)
+        || !test_true("ectest.c", 2597, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_B, b)", (OSSL_PARAM_BLD_push_BN(bld, "b", b)) != 0))
+        goto err;
+
+    if (EC_GROUP_get0_seed(group) != nullptr) {
+        if (!test_true("ectest.c", 2601, "OSSL_PARAM_BLD_push_octet_string(bld, OSSL_PKEY_PARAM_EC_SEED, EC_GROUP_get0_seed(group), EC_GROUP_get_seed_len(group))", (OSSL_PARAM_BLD_push_octet_string(bld, "seed", EC_GROUP_get0_seed(group), EC_GROUP_get_seed_len(group))) != 0)
+
+)
+            goto err;
+    }
+    if (EC_GROUP_get0_cofactor(group) != nullptr) {
+        if (!test_true("ectest.c", 2607, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_COFACTOR, EC_GROUP_get0_cofactor(group))", (OSSL_PARAM_BLD_push_BN(bld, "cofactor", EC_GROUP_get0_cofactor(group))) != 0)
+)
+            goto err;
+    }
+
+    if (!test_true("ectest.c", 2612, "OSSL_PARAM_BLD_push_octet_string(bld, OSSL_PKEY_PARAM_EC_GENERATOR, gen, gen_size)", (OSSL_PARAM_BLD_push_octet_string(bld, "generator", gen, gen_size)) != 0)
+
+        || !test_true("ectest.c", 2614, "OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_EC_ORDER, EC_GROUP_get0_order(group))", (OSSL_PARAM_BLD_push_BN(bld, "order", EC_GROUP_get0_order(group))) != 0)
+)
+        goto err;
+
+    if (!test_ptr("ectest.c", 2618, "params = OSSL_PARAM_BLD_to_param(bld)", params = OSSL_PARAM_BLD_to_param(bld))
+        || !test_ptr("ectest.c", 2619, "pctx = EVP_PKEY_CTX_new_from_name(NULL, \"EC\", NULL)", pctx = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr))
+        || !test_int_gt("ectest.c", 2620, "EVP_PKEY_fromdata_init(pctx)", "0", EVP_PKEY_fromdata_init(pctx), 0)
+        || !test_int_gt("ectest.c", 2621, "EVP_PKEY_fromdata(pctx, &pkeyparam, EVP_PKEY_KEY_PARAMETERS, params)", "0", EVP_PKEY_fromdata(pctx, &pkeyparam, ((0x04          | 0x80)), params), 0)
+
+)
+        goto err;
+
+    /*- Check that all the set values are retrievable -*/
+
+    /* There should be no match to a group name since the generator changed */
+    if (!test_false("ectest.c", 2629, "EVP_PKEY_get_utf8_string_param(pkeyparam, OSSL_PKEY_PARAM_GROUP_NAME, name, sizeof(name), &name_len)", (EVP_PKEY_get_utf8_string_param(pkeyparam, "group", name, sizeof(name), &name_len)) != 0)
+
+)
+        goto err;
+
+    /* The encoding should be explicit as it has no group */
+    if (!test_true("ectest.c", 2635, "EVP_PKEY_get_utf8_string_param(pkeyparam, OSSL_PKEY_PARAM_EC_ENCODING, name, sizeof(name), &name_len)", (EVP_PKEY_get_utf8_string_param(pkeyparam, "encoding", name, sizeof(name), &name_len)) != 0)
+
+        || !test_str_eq("ectest.c", 2638, "name", "OSSL_PKEY_EC_ENCODING_EXPLICIT", name, "explicit"))
+        goto err;
+
+    if (!test_true("ectest.c", 2641, "EVP_PKEY_get_utf8_string_param(pkeyparam, OSSL_PKEY_PARAM_EC_FIELD_TYPE, name, sizeof(name), &name_len)", (EVP_PKEY_get_utf8_string_param(pkeyparam, "field-type", name, sizeof(name), &name_len)) != 0)
+
+        || !test_str_eq("ectest.c", 2644, "name", "field_name", name, field_name))
+        goto err;
+
+    if (!test_true("ectest.c", 2647, "EVP_PKEY_get_octet_string_param(pkeyparam, OSSL_PKEY_PARAM_EC_GENERATOR, buf, sizeof(buf), &buf_len)", (EVP_PKEY_get_octet_string_param(pkeyparam, "generator", buf, sizeof(buf), &buf_len)) != 0)
+
+        || !test_mem_eq("ectest.c", 2649, "buf", "gen", buf, (int)buf_len, gen, gen_size))
+        goto err;
+
+    if (!test_true("ectest.c", 2652, "EVP_PKEY_get_bn_param(pkeyparam, OSSL_PKEY_PARAM_EC_P, &p_out)", (EVP_PKEY_get_bn_param(pkeyparam, "p", &p_out)) != 0)
+        || !test_BN_eq("ectest.c", 2653, "p_out", "p", p_out, p)
+        || !test_true("ectest.c", 2654, "EVP_PKEY_get_bn_param(pkeyparam, OSSL_PKEY_PARAM_EC_A, &a_out)", (EVP_PKEY_get_bn_param(pkeyparam, "a", &a_out)) != 0)
+
+        || !test_BN_eq("ectest.c", 2656, "a_out", "a", a_out, a)
+        || !test_true("ectest.c", 2657, "EVP_PKEY_get_bn_param(pkeyparam, OSSL_PKEY_PARAM_EC_B, &b_out)", (EVP_PKEY_get_bn_param(pkeyparam, "b", &b_out)) != 0)
+
+        || !test_BN_eq("ectest.c", 2659, "b_out", "b", b_out, b)
+        || !test_true("ectest.c", 2660, "EVP_PKEY_get_bn_param(pkeyparam, OSSL_PKEY_PARAM_EC_ORDER, &order_out)", (EVP_PKEY_get_bn_param(pkeyparam, "order", &order_out)) != 0)
+
+        || !test_BN_eq("ectest.c", 2662, "order_out", "EC_GROUP_get0_order(group)", order_out, EC_GROUP_get0_order(group)))
+        goto err;
+
+    if (EC_GROUP_get0_cofactor(group) != nullptr) {
+        if (!test_true("ectest.c", 2666, "EVP_PKEY_get_bn_param(pkeyparam, OSSL_PKEY_PARAM_EC_COFACTOR, &cofactor_out)", (EVP_PKEY_get_bn_param(pkeyparam, "cofactor", &cofactor_out)) != 0)
+
+            || !test_BN_eq("ectest.c", 2668, "cofactor_out", "EC_GROUP_get0_cofactor(group)", cofactor_out, EC_GROUP_get0_cofactor(group)))
+            goto err;
+    }
+    if (EC_GROUP_get0_seed(group) != nullptr) {
+        if (!test_true("ectest.c", 2672, "EVP_PKEY_get_octet_string_param(pkeyparam, OSSL_PKEY_PARAM_EC_SEED, buf, sizeof(buf), &buf_len)", (EVP_PKEY_get_octet_string_param(pkeyparam, "seed", buf, sizeof(buf), &buf_len)) != 0)
+
+            || !test_mem_eq("ectest.c", 2674, "buf", "EC_GROUP_get0_seed(group)", buf, buf_len, EC_GROUP_get0_seed(group), EC_GROUP_get_seed_len(group))
+)
+            goto err;
+    }
+
+    if (EC_GROUP_get_field_type(group) == 406) {
+        /* No extra fields should be set for a prime field */
+        if (!test_false("ectest.c", 2681, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_M, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "m", &i_out)) != 0)
+
+            || !test_false("ectest.c", 2683, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_TP_BASIS, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "tp", &i_out)) != 0)
+
+            || !test_false("ectest.c", 2685, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_PP_K1, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "k1", &i_out)) != 0)
+
+            || !test_false("ectest.c", 2687, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_PP_K2, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "k2", &i_out)) != 0)
+
+            || !test_false("ectest.c", 2689, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_PP_K3, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "k3", &i_out)) != 0)
+
+            || !test_false("ectest.c", 2691, "EVP_PKEY_get_utf8_string_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_TYPE, name, sizeof(name), &name_len)", (EVP_PKEY_get_utf8_string_param(pkeyparam, "basis-type", name, sizeof(name), &name_len)) != 0)
+
+)
+            goto err;
+    } else {
+        if (!test_true("ectest.c", 2697, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_M, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "m", &i_out)) != 0)
+
+            || !test_int_eq("ectest.c", 2699, "EC_GROUP_get_degree(group)", "i_out", EC_GROUP_get_degree(group), i_out)
+            || !test_true("ectest.c", 2700, "EVP_PKEY_get_utf8_string_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_TYPE, name, sizeof(name), &name_len)", (EVP_PKEY_get_utf8_string_param(pkeyparam, "basis-type", name, sizeof(name), &name_len)) != 0)
+
+            || !test_str_eq("ectest.c", 2703, "name", "basis_name", name, basis_name))
+            goto err;
+
+        if (EC_GROUP_get_basis_type(group) == 682) {
+            if (!test_true("ectest.c", 2707, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_TP_BASIS, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "tp", &i_out)) != 0)
+
+                || !test_int_eq("ectest.c", 2709, "k1", "i_out", k1, i_out)
+                || !test_false("ectest.c", 2710, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_PP_K1, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "k1", &i_out)) != 0)
+
+                || !test_false("ectest.c", 2712, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_PP_K2, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "k2", &i_out)) != 0)
+
+                || !test_false("ectest.c", 2714, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_PP_K3, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "k3", &i_out)) != 0)
+)
+                goto err;
+        } else {
+            if (!test_false("ectest.c", 2718, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_TP_BASIS, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "tp", &i_out)) != 0)
+
+                || !test_true("ectest.c", 2720, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_PP_K1, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "k1", &i_out)) != 0)
+
+                || !test_int_eq("ectest.c", 2722, "k1", "i_out", k1, i_out)
+                || !test_true("ectest.c", 2723, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_PP_K2, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "k2", &i_out)) != 0)
+
+                || !test_int_eq("ectest.c", 2725, "k2", "i_out", k2, i_out)
+                || !test_true("ectest.c", 2726, "EVP_PKEY_get_int_param(pkeyparam, OSSL_PKEY_PARAM_EC_CHAR2_PP_K3, &i_out)", (EVP_PKEY_get_int_param(pkeyparam, "k3", &i_out)) != 0)
+
+                || !test_int_eq("ectest.c", 2728, "k3", "i_out", k3, i_out))
+                goto err;
+        }
+    }
+    if (!test_ptr("ectest.c", 2733, "gettable = EVP_PKEY_gettable_params(pkeyparam)", gettable = EVP_PKEY_gettable_params(pkeyparam))
+        || !test_ptr("ectest.c", 2734, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_GROUP_NAME)", OSSL_PARAM_locate_const(gettable, "group"))
+        || !test_ptr("ectest.c", 2735, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_ENCODING)", OSSL_PARAM_locate_const(gettable, "encoding"))
+        || !test_ptr("ectest.c", 2736, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_FIELD_TYPE)", OSSL_PARAM_locate_const(gettable, "field-type"))
+        || !test_ptr("ectest.c", 2737, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_P)", OSSL_PARAM_locate_const(gettable, "p"))
+        || !test_ptr("ectest.c", 2738, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_A)", OSSL_PARAM_locate_const(gettable, "a"))
+        || !test_ptr("ectest.c", 2739, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_B)", OSSL_PARAM_locate_const(gettable, "b"))
+        || !test_ptr("ectest.c", 2740, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_GENERATOR)", OSSL_PARAM_locate_const(gettable, "generator"))
+        || !test_ptr("ectest.c", 2741, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_ORDER)", OSSL_PARAM_locate_const(gettable, "order"))
+        || !test_ptr("ectest.c", 2742, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_COFACTOR)", OSSL_PARAM_locate_const(gettable, "cofactor"))
+        || !test_ptr("ectest.c", 2743, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_SEED)", OSSL_PARAM_locate_const(gettable, "seed"))
+        || !test_ptr("ectest.c", 2745, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_CHAR2_M)", OSSL_PARAM_locate_const(gettable, "m"))
+        || !test_ptr("ectest.c", 2746, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_CHAR2_TYPE)", OSSL_PARAM_locate_const(gettable, "basis-type"))
+        || !test_ptr("ectest.c", 2747, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_CHAR2_TP_BASIS)", OSSL_PARAM_locate_const(gettable, "tp"))
+        || !test_ptr("ectest.c", 2748, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_CHAR2_PP_K1)", OSSL_PARAM_locate_const(gettable, "k1"))
+        || !test_ptr("ectest.c", 2749, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_CHAR2_PP_K2)", OSSL_PARAM_locate_const(gettable, "k2"))
+        || !test_ptr("ectest.c", 2750, "OSSL_PARAM_locate_const(gettable, OSSL_PKEY_PARAM_EC_CHAR2_PP_K3)", OSSL_PARAM_locate_const(gettable, "k3"))
+    )
+        goto err;
+    ret = 1;
+err:
+    BN_free(order_out);
+    BN_free(cofactor_out);
+    BN_free(a_out);
+    BN_free(b_out);
+    BN_free(p_out);
+    OSSL_PARAM_free(params);
+    OSSL_PARAM_BLD_free(bld);
+    EVP_PKEY_free(pkeyparam);
+    EVP_PKEY_CTX_free(pctx);
+    return ret;
+}
+
+/*
+ * check the EC_METHOD respects the supplied EC_GROUP_set_generator G
+ */
+private int custom_generator_test(int id)
+{
+    int ret = 0, nid, bsize;
+    EC_GROUP *group = nullptr;
+    EC_POINT *G2 = nullptr, *Q1 = nullptr, *Q2 = nullptr;
+    BN_CTX *ctx = nullptr;
+    BIGNUM *k = nullptr;
+    unsigned char *b1 = nullptr, *b2 = nullptr;
+
+    /* Do some setup */
+    nid = curves[id].nid;
+    test_note("Curve %s", OBJ_nid2sn(nid));
+    if (!test_ptr("ectest.c", 2783, "ctx = BN_CTX_new()", ctx = BN_CTX_new()))
+        return 0;
+
+    BN_CTX_start(ctx);
+
+    if (!test_ptr("ectest.c", 2788, "group = EC_GROUP_new_by_curve_name(nid)", group = EC_GROUP_new_by_curve_name(nid)))
+        goto err;
+
+    /* expected byte length of encoded points */
+    bsize = (EC_GROUP_get_degree(group) + 7) / 8;
+    bsize = 1 + 2 * bsize; /* UNCOMPRESSED_POINT format */
+
+    if (!test_ptr("ectest.c", 2795, "k = BN_CTX_get(ctx)", k = BN_CTX_get(ctx))
+        /* fetch a testing scalar k != 0,1 */
+        || !test_true("ectest.c", 2797, "BN_rand(k, EC_GROUP_order_bits(group) - 1, BN_RAND_TOP_ONE, BN_RAND_BOTTOM_ANY)", (BN_rand(k, EC_GROUP_order_bits(group) - 1, 0, 0)) != 0)
+
+        /* make k even */
+        || !test_true("ectest.c", 2800, "BN_clear_bit(k, 0)", (BN_clear_bit(k, 0)) != 0)
+        || !test_ptr("ectest.c", 2801, "G2 = EC_POINT_new(group)", G2 = EC_POINT_new(group))
+        || !test_ptr("ectest.c", 2802, "Q1 = EC_POINT_new(group)", Q1 = EC_POINT_new(group))
+        /* Q1 := kG */
+        || !test_true("ectest.c", 2804, "EC_POINT_mul(group, Q1, k, NULL, NULL, ctx)", (EC_POINT_mul(group, Q1, k, nullptr, nullptr, ctx)) != 0)
+        /* pull out the bytes of that */
+        || !test_int_eq("ectest.c", 2806, "EC_POINT_point2oct(group, Q1, POINT_CONVERSION_UNCOMPRESSED, NULL, 0, ctx)", "bsize", EC_POINT_point2oct(group, Q1, POINT_CONVERSION_UNCOMPRESSED, nullptr, 0, ctx), bsize)
+
+        || !test_ptr("ectest.c", 2810, "b1 = OPENSSL_malloc(bsize)", b1 = (unsigned char*)CRYPTO_malloc(bsize, "ectest.c", 2810))
+        || !test_int_eq("ectest.c", 2811, "EC_POINT_point2oct(group, Q1, POINT_CONVERSION_UNCOMPRESSED, b1, bsize, ctx)", "bsize", EC_POINT_point2oct(group, Q1, POINT_CONVERSION_UNCOMPRESSED, b1, bsize, ctx), bsize)
+
+        /* new generator is G2 := 2G */
+        || !test_true("ectest.c", 2816, "EC_POINT_dbl(group, G2, EC_GROUP_get0_generator(group), ctx)", (EC_POINT_dbl(group, G2, EC_GROUP_get0_generator(group), ctx)) != 0)
+
+        || !test_true("ectest.c", 2818, "EC_GROUP_set_generator(group, G2, EC_GROUP_get0_order(group), EC_GROUP_get0_cofactor(group))", (EC_GROUP_set_generator(group, G2, EC_GROUP_get0_order(group), EC_GROUP_get0_cofactor(group))) != 0)
+
+        || !test_ptr("ectest.c", 2821, "Q2 = EC_POINT_new(group)", Q2 = EC_POINT_new(group))
+        || !test_true("ectest.c", 2822, "BN_rshift1(k, k)", (BN_rshift1(k, k)) != 0)
+        /* Q2 := k/2 G2 */
+        || !test_true("ectest.c", 2824, "EC_POINT_mul(group, Q2, k, NULL, NULL, ctx)", (EC_POINT_mul(group, Q2, k, nullptr, nullptr, ctx)) != 0)
+        || !test_int_eq("ectest.c", 2825, "EC_POINT_point2oct(group, Q2, POINT_CONVERSION_UNCOMPRESSED, NULL, 0, ctx)", "bsize", EC_POINT_point2oct(group, Q2, POINT_CONVERSION_UNCOMPRESSED, nullptr, 0, ctx), bsize)
+
+        || !test_ptr("ectest.c", 2829, "b2 = OPENSSL_malloc(bsize)", b2 = (unsigned char*)CRYPTO_malloc(bsize, "ectest.c", 2829))
+        || !test_int_eq("ectest.c", 2830, "EC_POINT_point2oct(group, Q2, POINT_CONVERSION_UNCOMPRESSED, b2, bsize, ctx)", "bsize", EC_POINT_point2oct(group, Q2, POINT_CONVERSION_UNCOMPRESSED, b2, bsize, ctx), bsize)
+
+        /* Q1 = kG = k/2 G2 = Q2 should hold */
+        || !test_mem_eq("ectest.c", 2835, "b1", "b2", b1, bsize, b2, bsize))
+        goto err;
+
+    if (!do_test_custom_explicit_fromdata(group, ctx, b1, bsize))
+        goto err;
+
+    ret = 1;
+
+err:
+    EC_POINT_free(Q1);
+    EC_POINT_free(Q2);
+    EC_POINT_free(G2);
+    EC_GROUP_free(group);
+    BN_CTX_end(ctx);
+    BN_CTX_free(ctx);
+    CRYPTO_free(b1, "ectest.c", 2850);
+    CRYPTO_free(b2, "ectest.c", 2851);
+
+    return ret;
+}
+
+/*
+ * check creation of curves from explicit params through the public API
+ */
+private int custom_params_test(int id)
+{
+    int ret = 0, nid, bsize;
+    const char *curve_name = nullptr;
+    EC_GROUP *group = nullptr, *altgroup = nullptr;
+    EC_POINT *G2 = nullptr, *Q1 = nullptr, *Q2 = nullptr;
+    const EC_POINT *Q = nullptr;
+    BN_CTX *ctx = nullptr;
+    BIGNUM *k = nullptr;
+    unsigned char *buf1 = nullptr, *buf2 = nullptr;
+    const BIGNUM *z = nullptr, *cof = nullptr, *priv1 = nullptr;
+    BIGNUM *p = nullptr, *a = nullptr, *b = nullptr;
+    int is_prime = 0;
+    EC_KEY *eckey1 = nullptr, *eckey2 = nullptr;
+    EVP_PKEY *pkey1 = nullptr, *pkey2 = nullptr;
+    EVP_PKEY_CTX *pctx1 = nullptr, *pctx2 = nullptr, *dctx = nullptr;
+    size_t sslen, t;
+    unsigned char *pub1 = nullptr, *pub2 = nullptr;
+    OSSL_PARAM_BLD *param_bld = nullptr;
+    OSSL_PARAM *params1 = nullptr, *params2 = nullptr;
+
+    /* Do some setup */
+    nid = curves[id].nid;
+    curve_name = OBJ_nid2sn(nid);
+    test_note("Curve %s", curve_name);
+
+    if (nid == 1172)
+        return test_skip("ectest.c", 2886, "custom params not supported with SM2");
+
+    if (!test_ptr("ectest.c", 2888, "ctx = BN_CTX_new()", ctx = BN_CTX_new()))
+        return 0;
+
+    BN_CTX_start(ctx);
+    if (!test_ptr("ectest.c", 2892, "p = BN_CTX_get(ctx)", p = BN_CTX_get(ctx))
+        || !test_ptr("ectest.c", 2893, "a = BN_CTX_get(ctx)", a = BN_CTX_get(ctx))
+        || !test_ptr("ectest.c", 2894, "b = BN_CTX_get(ctx)", b = BN_CTX_get(ctx))
+        || !test_ptr("ectest.c", 2895, "k = BN_CTX_get(ctx)", k = BN_CTX_get(ctx)))
+        goto err;
+
+    if (!test_ptr("ectest.c", 2898, "group = EC_GROUP_new_by_curve_name(nid)", group = EC_GROUP_new_by_curve_name(nid)))
+        goto err;
+
+    is_prime = EC_GROUP_get_field_type(group) == 406;
+
+    /* expected byte length of encoded points */
+    bsize = (EC_GROUP_get_degree(group) + 7) / 8;
+    bsize = 1 + 2 * bsize; /* UNCOMPRESSED_POINT format */
+
+    /* extract parameters from built-in curve */
+    if (!test_true("ectest.c", 2914, "EC_GROUP_get_curve(group, p, a, b, ctx)", (EC_GROUP_get_curve(group, p, a, b, ctx)) != 0)
+        || !test_ptr("ectest.c", 2915, "G2 = EC_POINT_new(group)", G2 = EC_POINT_new(group))
+        /* new generator is G2 := 2G */
+        || !test_true("ectest.c", 2917, "EC_POINT_dbl(group, G2, EC_GROUP_get0_generator(group), ctx)", (EC_POINT_dbl(group, G2, EC_GROUP_get0_generator(group), ctx)) != 0)
+
+        /* pull out the bytes of that */
+        || !test_int_eq("ectest.c", 2920, "EC_POINT_point2oct(group, G2, POINT_CONVERSION_UNCOMPRESSED, NULL, 0, ctx)", "bsize", EC_POINT_point2oct(group, G2, POINT_CONVERSION_UNCOMPRESSED, nullptr, 0, ctx), bsize)
+
+        || !test_ptr("ectest.c", 2924, "buf1 = OPENSSL_malloc(bsize)", buf1 = (unsigned char*)CRYPTO_malloc(bsize, "ectest.c", 2924))
+        || !test_int_eq("ectest.c", 2925, "EC_POINT_point2oct(group, G2, POINT_CONVERSION_UNCOMPRESSED, buf1, bsize, ctx)", "bsize", EC_POINT_point2oct(group, G2, POINT_CONVERSION_UNCOMPRESSED, buf1, bsize, ctx), bsize)
+
+        || !test_ptr("ectest.c", 2929, "z = EC_GROUP_get0_order(group)", z = EC_GROUP_get0_order(group))
+        || !test_ptr("ectest.c", 2930, "cof = EC_GROUP_get0_cofactor(group)", cof = EC_GROUP_get0_cofactor(group)))
+        goto err;
+
+    /* create a new group using same params (but different generator) */
+    if (is_prime) {
+        if (!test_ptr("ectest.c", 2935, "altgroup = EC_GROUP_new_curve_GFp(p, a, b, ctx)", altgroup = EC_GROUP_new_curve_GFp(p, a, b, ctx)))
+            goto err;
+    }
+    else {
+        if (!test_ptr("ectest.c", 2940, "altgroup = EC_GROUP_new_curve_GF2m(p, a, b, ctx)", altgroup = EC_GROUP_new_curve_GF2m(p, a, b, ctx)))
+            goto err;
+    }
+
+    /* set 2*G as the generator of altgroup */
+    EC_POINT_free(G2); /* discard G2 as it refers to the original group */
+    if (!test_ptr("ectest.c", 2947, "G2 = EC_POINT_new(altgroup)", G2 = EC_POINT_new(altgroup))
+        || !test_true("ectest.c", 2948, "EC_POINT_oct2point(altgroup, G2, buf1, bsize, ctx)", (EC_POINT_oct2point(altgroup, G2, buf1, bsize, ctx)) != 0)
+        || !test_int_eq("ectest.c", 2949, "EC_POINT_is_on_curve(altgroup, G2, ctx)", "1", EC_POINT_is_on_curve(altgroup, G2, ctx), 1)
+        || !test_true("ectest.c", 2950, "EC_GROUP_set_generator(altgroup, G2, z, cof)", (EC_GROUP_set_generator(altgroup, G2, z, cof)) != 0))
+        goto err;
+
+    /* verify math checks out */
+    if (/* allocate temporary points on group and altgroup */
+        !test_ptr("ectest.c", 2955, "Q1 = EC_POINT_new(group)", Q1 = EC_POINT_new(group))
+        || !test_ptr("ectest.c", 2956, "Q2 = EC_POINT_new(altgroup)", Q2 = EC_POINT_new(altgroup))
+        /* fetch a testing scalar k != 0,1 */
+        || !test_true("ectest.c", 2958, "BN_rand(k, EC_GROUP_order_bits(group) - 1, BN_RAND_TOP_ONE, BN_RAND_BOTTOM_ANY)", (BN_rand(k, EC_GROUP_order_bits(group) - 1, 0, 0)) != 0)
+
+        /* make k even */
+        || !test_true("ectest.c", 2961, "BN_clear_bit(k, 0)", (BN_clear_bit(k, 0)) != 0)
+        /* Q1 := kG on group */
+        || !test_true("ectest.c", 2963, "EC_POINT_mul(group, Q1, k, NULL, NULL, ctx)", (EC_POINT_mul(group, Q1, k, nullptr, nullptr, ctx)) != 0)
+        /* pull out the bytes of that */
+        || !test_int_eq("ectest.c", 2965, "EC_POINT_point2oct(group, Q1, POINT_CONVERSION_UNCOMPRESSED, NULL, 0, ctx)", "bsize", EC_POINT_point2oct(group, Q1, POINT_CONVERSION_UNCOMPRESSED, nullptr, 0, ctx), bsize)
+
+        || !test_int_eq("ectest.c", 2969, "EC_POINT_point2oct(group, Q1, POINT_CONVERSION_UNCOMPRESSED, buf1, bsize, ctx)", "bsize", EC_POINT_point2oct(group, Q1, POINT_CONVERSION_UNCOMPRESSED, buf1, bsize, ctx), bsize)
+
+        /* k := k/2 */
+        || !test_true("ectest.c", 2974, "BN_rshift1(k, k)", (BN_rshift1(k, k)) != 0)
+        /* Q2 := k/2 G2 on altgroup */
+        || !test_true("ectest.c", 2976, "EC_POINT_mul(altgroup, Q2, k, NULL, NULL, ctx)", (EC_POINT_mul(altgroup, Q2, k, nullptr, nullptr, ctx)) != 0)
+        /* pull out the bytes of that */
+        || !test_int_eq("ectest.c", 2978, "EC_POINT_point2oct(altgroup, Q2, POINT_CONVERSION_UNCOMPRESSED, NULL, 0, ctx)", "bsize", EC_POINT_point2oct(altgroup, Q2, POINT_CONVERSION_UNCOMPRESSED, nullptr, 0, ctx), bsize)
+
+        || !test_ptr("ectest.c", 2982, "buf2 = OPENSSL_malloc(bsize)", buf2 = (unsigned char*)CRYPTO_malloc(bsize, "ectest.c", 2982))
+        || !test_int_eq("ectest.c", 2983, "EC_POINT_point2oct(altgroup, Q2, POINT_CONVERSION_UNCOMPRESSED, buf2, bsize, ctx)", "bsize", EC_POINT_point2oct(altgroup, Q2, POINT_CONVERSION_UNCOMPRESSED, buf2, bsize, ctx), bsize)
+
+        /* Q1 = kG = k/2 G2 = Q2 should hold */
+        || !test_mem_eq("ectest.c", 2988, "buf1", "buf2", buf1, bsize, buf2, bsize))
+        goto err;
+
+    /* create two `EC_KEY`s on altgroup */
+    if (!test_ptr("ectest.c", 2992, "eckey1 = EC_KEY_new()", eckey1 = EC_KEY_new())
+        || !test_true("ectest.c", 2993, "EC_KEY_set_group(eckey1, altgroup)", (EC_KEY_set_group(eckey1, altgroup)) != 0)
+        || !test_true("ectest.c", 2994, "EC_KEY_generate_key(eckey1)", (EC_KEY_generate_key(eckey1)) != 0)
+        || !test_ptr("ectest.c", 2995, "eckey2 = EC_KEY_new()", eckey2 = EC_KEY_new())
+        || !test_true("ectest.c", 2996, "EC_KEY_set_group(eckey2, altgroup)", (EC_KEY_set_group(eckey2, altgroup)) != 0)
+        || !test_true("ectest.c", 2997, "EC_KEY_generate_key(eckey2)", (EC_KEY_generate_key(eckey2)) != 0))
+        goto err;
+
+    /* retrieve priv1 for later */
+    if (!test_ptr("ectest.c", 3001, "priv1 = EC_KEY_get0_private_key(eckey1)", priv1 = EC_KEY_get0_private_key(eckey1)))
+        goto err;
+
+    /*
+     * retrieve bytes for pub1 for later
+     *
+     * We compute the pub key in the original group as we will later use it to
+     * define a provider key in the built-in group.
+     */
+    if (!test_true("ectest.c", 3010, "EC_POINT_mul(group, Q1, priv1, NULL, NULL, ctx)", (EC_POINT_mul(group, Q1, priv1, nullptr, nullptr, ctx)) != 0)
+        || !test_int_eq("ectest.c", 3011, "EC_POINT_point2oct(group, Q1, POINT_CONVERSION_UNCOMPRESSED, NULL, 0, ctx)", "bsize", EC_POINT_point2oct(group, Q1, POINT_CONVERSION_UNCOMPRESSED, nullptr, 0, ctx), bsize)
+
+        || !test_ptr("ectest.c", 3015, "pub1 = OPENSSL_malloc(bsize)", pub1 = (unsigned char*)CRYPTO_malloc(bsize, "ectest.c", 3015))
+        || !test_int_eq("ectest.c", 3016, "EC_POINT_point2oct(group, Q1, POINT_CONVERSION_UNCOMPRESSED, pub1, bsize, ctx)", "bsize", EC_POINT_point2oct(group, Q1, POINT_CONVERSION_UNCOMPRESSED, pub1, bsize, ctx), bsize)
+
+)
+        goto err;
+
+    /* retrieve bytes for pub2 for later */
+    if (!test_ptr("ectest.c", 3023, "Q = EC_KEY_get0_public_key(eckey2)", Q = EC_KEY_get0_public_key(eckey2))
+        || !test_int_eq("ectest.c", 3024, "EC_POINT_point2oct(altgroup, Q, POINT_CONVERSION_UNCOMPRESSED, NULL, 0, ctx)", "bsize", EC_POINT_point2oct(altgroup, Q, POINT_CONVERSION_UNCOMPRESSED, nullptr, 0, ctx), bsize)
+
+        || !test_ptr("ectest.c", 3028, "pub2 = OPENSSL_malloc(bsize)", pub2 = (unsigned char*)CRYPTO_malloc(bsize, "ectest.c", 3028))
+        || !test_int_eq("ectest.c", 3029, "EC_POINT_point2oct(altgroup, Q, POINT_CONVERSION_UNCOMPRESSED, pub2, bsize, ctx)", "bsize", EC_POINT_point2oct(altgroup, Q, POINT_CONVERSION_UNCOMPRESSED, pub2, bsize, ctx), bsize)
+
+)
+        goto err;
+
+    /* create two `EVP_PKEY`s from the `EC_KEY`s */
+    if (!test_ptr("ectest.c", 3036, "pkey1 = EVP_PKEY_new()", pkey1 = EVP_PKEY_new())
+        || !test_int_eq("ectest.c", 3037, "EVP_PKEY_assign_EC_KEY(pkey1, eckey1)", "1", EVP_PKEY_assign((pkey1), 408, (eckey1)), 1))
+        goto err;
+    eckey1 = nullptr; /* ownership passed to pkey1 */
+    if (!test_ptr("ectest.c", 3040, "pkey2 = EVP_PKEY_new()", pkey2 = EVP_PKEY_new())
+        || !test_int_eq("ectest.c", 3041, "EVP_PKEY_assign_EC_KEY(pkey2, eckey2)", "1", EVP_PKEY_assign((pkey2), 408, (eckey2)), 1))
+        goto err;
+    eckey2 = nullptr; /* ownership passed to pkey2 */
+
+    /* Compute keyexchange in both directions */
+    if (!test_ptr("ectest.c", 3046, "pctx1 = EVP_PKEY_CTX_new(pkey1, NULL)", pctx1 = EVP_PKEY_CTX_new(pkey1, nullptr))
+        || !test_int_eq("ectest.c", 3047, "EVP_PKEY_derive_init(pctx1)", "1", EVP_PKEY_derive_init(pctx1), 1)
+        || !test_int_eq("ectest.c", 3048, "EVP_PKEY_derive_set_peer(pctx1, pkey2)", "1", EVP_PKEY_derive_set_peer(pctx1, pkey2), 1)
+        || !test_int_eq("ectest.c", 3049, "EVP_PKEY_derive(pctx1, NULL, &sslen)", "1", EVP_PKEY_derive(pctx1, nullptr, &sslen), 1)
+        || !test_int_gt("ectest.c", 3050, "bsize", "sslen", bsize, sslen)
+        || !test_int_eq("ectest.c", 3051, "EVP_PKEY_derive(pctx1, buf1, &sslen)", "1", EVP_PKEY_derive(pctx1, buf1, &sslen), 1))
+        goto err;
+    if (!test_ptr("ectest.c", 3053, "pctx2 = EVP_PKEY_CTX_new(pkey2, NULL)", pctx2 = EVP_PKEY_CTX_new(pkey2, nullptr))
+        || !test_int_eq("ectest.c", 3054, "EVP_PKEY_derive_init(pctx2)", "1", EVP_PKEY_derive_init(pctx2), 1)
+        || !test_int_eq("ectest.c", 3055, "EVP_PKEY_derive_set_peer(pctx2, pkey1)", "1", EVP_PKEY_derive_set_peer(pctx2, pkey1), 1)
+        || !test_int_eq("ectest.c", 3056, "EVP_PKEY_derive(pctx2, NULL, &t)", "1", EVP_PKEY_derive(pctx2, nullptr, &t), 1)
+        || !test_int_gt("ectest.c", 3057, "bsize", "t", bsize, t)
+        || !test_int_le("ectest.c", 3058, "sslen", "t", sslen, t)
+        || !test_int_eq("ectest.c", 3059, "EVP_PKEY_derive(pctx2, buf2, &t)", "1", EVP_PKEY_derive(pctx2, buf2, &t), 1))
+        goto err;
+
+    /* Both sides should expect the same shared secret */
+    if (!test_mem_eq("ectest.c", 3063, "buf1", "buf2", buf1, sslen, buf2, t))
+        goto err;
+
+    /* Build parameters for provider-native keys */
+    if (!test_ptr("ectest.c", 3067, "param_bld = OSSL_PARAM_BLD_new()", param_bld = OSSL_PARAM_BLD_new())
+        || !test_true("ectest.c", 3068, "OSSL_PARAM_BLD_push_utf8_string(param_bld, OSSL_PKEY_PARAM_GROUP_NAME, curve_name, 0)", (OSSL_PARAM_BLD_push_utf8_string(param_bld, "group", curve_name, 0)) != 0)
+
+        || !test_true("ectest.c", 3071, "OSSL_PARAM_BLD_push_octet_string(param_bld, OSSL_PKEY_PARAM_PUB_KEY, pub1, bsize)", (OSSL_PARAM_BLD_push_octet_string(param_bld, "pub", pub1, bsize)) != 0)
+
+        || !test_true("ectest.c", 3074, "OSSL_PARAM_BLD_push_BN(param_bld, OSSL_PKEY_PARAM_PRIV_KEY, priv1)", (OSSL_PARAM_BLD_push_BN(param_bld, "priv", priv1)) != 0)
+
+        || !test_ptr("ectest.c", 3077, "params1 = OSSL_PARAM_BLD_to_param(param_bld)", params1 = OSSL_PARAM_BLD_to_param(param_bld)))
+        goto err;
+
+    OSSL_PARAM_BLD_free(param_bld);
+    if (!test_ptr("ectest.c", 3081, "param_bld = OSSL_PARAM_BLD_new()", param_bld = OSSL_PARAM_BLD_new())
+        || !test_true("ectest.c", 3082, "OSSL_PARAM_BLD_push_utf8_string(param_bld, OSSL_PKEY_PARAM_GROUP_NAME, curve_name, 0)", (OSSL_PARAM_BLD_push_utf8_string(param_bld, "group", curve_name, 0)) != 0)
+
+        || !test_true("ectest.c", 3085, "OSSL_PARAM_BLD_push_octet_string(param_bld, OSSL_PKEY_PARAM_PUB_KEY, pub2, bsize)", (OSSL_PARAM_BLD_push_octet_string(param_bld, "pub", pub2, bsize)) != 0)
+
+        || !test_ptr("ectest.c", 3088, "params2 = OSSL_PARAM_BLD_to_param(param_bld)", params2 = OSSL_PARAM_BLD_to_param(param_bld)))
+        goto err;
+
+    /* create two new provider-native `EVP_PKEY`s */
+    EVP_PKEY_CTX_free(pctx2);
+    if (!test_ptr("ectest.c", 3093, "pctx2 = EVP_PKEY_CTX_new_from_name(NULL, \"EC\", NULL)", pctx2 = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr))
+        || !test_int_eq("ectest.c", 3094, "EVP_PKEY_fromdata_init(pctx2)", "1", EVP_PKEY_fromdata_init(pctx2), 1)
+        || !test_int_eq("ectest.c", 3095, "EVP_PKEY_fromdata(pctx2, &pkey1, EVP_PKEY_KEYPAIR, params1)", "1", EVP_PKEY_fromdata(pctx2, &pkey1, ((((0x04          | 0x80)) | 0x02) | 0x01), params1), 1)
+
+        || !test_int_eq("ectest.c", 3098, "EVP_PKEY_fromdata(pctx2, &pkey2, EVP_PKEY_PUBLIC_KEY, params2)", "1", EVP_PKEY_fromdata(pctx2, &pkey2, (((0x04          | 0x80)) | 0x02), params2), 1)
+
+)
+        goto err;
+
+    /* compute keyexchange once more using the provider keys */
+    EVP_PKEY_CTX_free(pctx1);
+    if (!test_ptr("ectest.c", 3105, "pctx1 = EVP_PKEY_CTX_new(pkey1, NULL)", pctx1 = EVP_PKEY_CTX_new(pkey1, nullptr))
+        || !test_int_eq("ectest.c", 3106, "EVP_PKEY_derive_init(pctx1)", "1", EVP_PKEY_derive_init(pctx1), 1)
+        || !test_ptr("ectest.c", 3107, "dctx = EVP_PKEY_CTX_dup(pctx1)", dctx = EVP_PKEY_CTX_dup(pctx1))
+        || !test_int_eq("ectest.c", 3108, "EVP_PKEY_derive_set_peer_ex(dctx, pkey2, 1)", "1", EVP_PKEY_derive_set_peer_ex(dctx, pkey2, 1), 1)
+        || !test_int_eq("ectest.c", 3109, "EVP_PKEY_derive(dctx, NULL, &t)", "1", EVP_PKEY_derive(dctx, nullptr, &t), 1)
+        || !test_int_gt("ectest.c", 3110, "bsize", "t", bsize, t)
+        || !test_int_le("ectest.c", 3111, "sslen", "t", sslen, t)
+        || !test_int_eq("ectest.c", 3112, "EVP_PKEY_derive(dctx, buf1, &t)", "1", EVP_PKEY_derive(dctx, buf1, &t), 1)
+        /* compare with previous result */
+        || !test_mem_eq("ectest.c", 3114, "buf1", "buf2", buf1, t, buf2, sslen))
+        goto err;
+
+    ret = 1;
+
+err:
+    BN_CTX_end(ctx);
+    BN_CTX_free(ctx);
+    OSSL_PARAM_BLD_free(param_bld);
+    OSSL_PARAM_free(params1);
+    OSSL_PARAM_free(params2);
+    EC_POINT_free(Q1);
+    EC_POINT_free(Q2);
+    EC_POINT_free(G2);
+    EC_GROUP_free(group);
+    EC_GROUP_free(altgroup);
+    CRYPTO_free(buf1, "ectest.c", 3130);
+    CRYPTO_free(buf2, "ectest.c", 3131);
+    CRYPTO_free(pub1, "ectest.c", 3132);
+    CRYPTO_free(pub2, "ectest.c", 3133);
+    EC_KEY_free(eckey1);
+    EC_KEY_free(eckey2);
+    EVP_PKEY_free(pkey1);
+    EVP_PKEY_free(pkey2);
+    EVP_PKEY_CTX_free(pctx1);
+    EVP_PKEY_CTX_free(pctx2);
+    EVP_PKEY_CTX_free(dctx);
+
+    return ret;
+}
+
+private int ec_d2i_publickey_test(void)
+{
+    unsigned char buf[1000];
+    unsigned char *pubkey_enc = buf;
+    const unsigned char *pk_enc = pubkey_enc;
+    EVP_PKEY *gen_key = nullptr, *decoded_key = nullptr;
+    EVP_PKEY_CTX *pctx = nullptr;
+    int pklen, ret = 0;
+    OSSL_PARAM params[2];
+
+    if (!test_ptr("ectest.c", 3155, "gen_key = EVP_EC_gen(\"P-256\")", gen_key = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", (char *)(strstr("P-256", "")))))
+        goto err;
+
+    if (!test_int_gt("ectest.c", 3158, "pklen = i2d_PublicKey(gen_key, &pubkey_enc)", "0", pklen = i2d_PublicKey(gen_key, &pubkey_enc), 0))
+        goto err;
+
+    params[0] = OSSL_PARAM_construct_utf8_string("group",
+        (char*)"P-256", 0);
+    params[1] = OSSL_PARAM_construct_end();
+
+    if (!test_ptr("ectest.c", 3165, "pctx = EVP_PKEY_CTX_new_from_name(NULL, \"EC\", NULL)", pctx = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr))
+        || !test_true("ectest.c", 3166, "EVP_PKEY_fromdata_init(pctx)", (EVP_PKEY_fromdata_init(pctx)) != 0)
+        || !test_true("ectest.c", 3167, "EVP_PKEY_fromdata(pctx, &decoded_key, OSSL_KEYMGMT_SELECT_DOMAIN_PARAMETERS, params)", (EVP_PKEY_fromdata(pctx, &decoded_key, 0x04, params)) != 0)
+
+        || !test_ptr("ectest.c", 3170, "decoded_key", decoded_key)
+        || !test_ptr("ectest.c", 3171, "decoded_key = d2i_PublicKey(EVP_PKEY_EC, &decoded_key, &pk_enc, pklen)", decoded_key = d2i_PublicKey(408, &decoded_key, &pk_enc, pklen))
+)
+        goto err;
+
+    if (!test_true("ectest.c", 3175, "EVP_PKEY_eq(gen_key, decoded_key)", (EVP_PKEY_eq(gen_key, decoded_key)) != 0))
+        goto err;
+    ret = 1;
+
+err:
+    EVP_PKEY_CTX_free(pctx);
+    EVP_PKEY_free(gen_key);
+    EVP_PKEY_free(decoded_key);
+    return ret;
+}
+
+int ectest_setup_tests(void)
+{
+    crv_len = EC_get_builtin_curves(nullptr, 0);
+    if (!test_ptr("ectest.c", 3189, "curves = OPENSSL_malloc(sizeof(*curves) * crv_len)", curves = (EC_builtin_curve*)CRYPTO_malloc(sizeof(*curves) * crv_len, "ectest.c", 3189))
+        || !test_true("ectest.c", 3190, "EC_get_builtin_curves(curves, crv_len)", (EC_get_builtin_curves(curves, crv_len)) != 0))
+        return 0;
+
+    add_test("parameter_test", parameter_test);
+    add_test("group_cmp_no_generator_test", group_cmp_no_generator_test);
+    add_test("ossl_parameter_test", ossl_parameter_test);
+    add_test("cofactor_range_test", cofactor_range_test);
+    add_all_tests("cardinality_test", cardinality_test, crv_len, 1);
+    add_test("prime_field_tests", prime_field_tests);
+    add_test("hybrid_point_encoding_test", hybrid_point_encoding_test);
+    add_test("char2_field_tests", char2_field_tests);
+    add_all_tests("char2_curve_test", char2_curve_test, (sizeof(char2_curve_tests) / sizeof((char2_curve_tests)[0])), 1);
+    add_all_tests("nistp_single_test", nistp_single_test, (sizeof(nistp_tests_params) / sizeof((nistp_tests_params)[0])), 1);
+    add_all_tests("internal_curve_test", internal_curve_test, crv_len, 1);
+    add_all_tests("internal_curve_test_method", internal_curve_test_method, crv_len, 1);
+    add_test("group_field_test", group_field_test);
+    add_all_tests("check_named_curve_test", check_named_curve_test, crv_len, 1);
+    add_all_tests("check_named_curve_lookup_test", check_named_curve_lookup_test, crv_len, 1);
+    add_all_tests("check_ec_key_field_public_range_test", check_ec_key_field_public_range_test, crv_len, 1);
+    add_test("keygen_invalid_order_test", keygen_invalid_order_test);
+    add_all_tests("check_named_curve_from_ecparameters", check_named_curve_from_ecparameters, crv_len, 1);
+    add_all_tests("ec_point_hex2point_test", ec_point_hex2point_test, crv_len, 1);
+    add_all_tests("custom_generator_test", custom_generator_test, crv_len, 1);
+    add_all_tests("custom_params_test", custom_params_test, crv_len, 1);
+    add_test("ec_d2i_publickey_test", ec_d2i_publickey_test);
+    return 1;
+}
+
+void ectest_cleanup_tests(void) { CRYPTO_free(curves, "ectest.c", 3222); }
