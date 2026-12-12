@@ -7,9 +7,32 @@
  * https://www.openssl.org/source/license.html
  */
 
-typedef pthread_t thread_t;
+when (config::platform == Platform::Windows) typedef HANDLE thread_t;
 
-void *thread_run(void *arg)
+when (config::platform == Platform::Windows) DWORD  thread_run(LPVOID arg)
+{
+    void (*f)(void);
+
+    *(void **)(&f) = arg;
+
+    f();
+    return 0;
+}
+
+when (config::platform == Platform::Windows) int run_thread(thread_t *t, void (*f)(void))
+{
+    *t = CreateThread(nullptr, 0, thread_run, *(void **)&f, 0, nullptr);
+    return *t != nullptr;
+}
+
+when (config::platform == Platform::Windows) int wait_for_thread(thread_t thread)
+{
+    return WaitForSingleObject(thread, INFINITE) == 0;
+}
+
+when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) typedef pthread_t thread_t;
+
+when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) void *thread_run(void *arg)
 {
     void (*f)(void);
 
@@ -20,8 +43,15 @@ void *thread_run(void *arg)
     return nullptr;
 }
 
-int run_thread(thread_t *t, void (*f)(void)) { return pthread_create(t, nullptr, thread_run, *(void **)&f) == 0; }
-int wait_for_thread(thread_t thread) { return pthread_join(thread, nullptr) == 0; }
+when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) int run_thread(thread_t *t, void (*f)(void))
+{
+    return pthread_create(t, nullptr, thread_run, *(void **)&f) == 0;
+}
+
+when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) int wait_for_thread(thread_t thread)
+{
+    return pthread_join(thread, nullptr) == 0;
+}
 
 /*
  * Copyright 2016-2026 The OpenSSL Project Authors. All Rights Reserved.
@@ -64,7 +94,10 @@ private int get_new_uid(void)
      * we generate a new OID.
      */
     static volatile int current_uid = 1 << (sizeof(int) * 8 - 2);
-    return __atomic_fetch_add(((&current_uid)), (1), __ATOMIC_RELAXED);
+    if constexpr (config::platform == Platform::Windows)
+      return (sizeof(*((&current_uid))) == 8 ? _InterlockedExchangeAdd64(((&current_uid)), (1)) : _InterlockedExchangeAdd(((&current_uid)), (1)));
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+      return __atomic_fetch_add(((&current_uid)), (1), __ATOMIC_RELAXED);
 }
 
 private int test_lock(void)
@@ -482,7 +515,16 @@ private int torture_rcu_high2(void)
     return _torture_rcu();
 }
 
-private CRYPTO_ONCE once_run = PTHREAD_ONCE_INIT;
+if constexpr (config::platform == Platform::Windows)
+{
+  private CRYPTO_ONCE once_run = 0;
+}
+
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+  private CRYPTO_ONCE once_run = PTHREAD_ONCE_INIT;
+}
+
 private unsigned once_run_count = 0;
 
 private void once_do_run(void) { once_run_count++; }
@@ -553,8 +595,11 @@ private int test_thread_local(void)
     if (!test_ptr_null("threadstest.c", 592, "ptr", ptr))
         return 0;
 
-    if (!test_int_eq("threadstest.c", 596, "destructor_run_count", "1", destructor_run_count, 1))
-        return 0;
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (!test_int_eq("threadstest.c", 596, "destructor_run_count", "1", destructor_run_count, 1))
+          return 0;
+    }
 
     if (!test_true("threadstest.c", 601, "CRYPTO_THREAD_cleanup_local(&thread_local_key)", (CRYPTO_THREAD_cleanup_local(&thread_local_key)) != 0))
         return 0;

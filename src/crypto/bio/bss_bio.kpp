@@ -176,72 +176,152 @@ private int bio_read(BIO *bio, char *buf, int size_)
  * WARNING: The non-copying interface is largely untested as of yet and may
  * contain bugs.
  */
-private ssize_t bio_nread0(BIO *bio, char **buf)
+if constexpr (config::platform == Platform::Windows)
 {
-    struct bio_bio_st *b, *peer_b;
-    ssize_t num;
+  private long long bio_nread0(BIO *bio, char **buf)
+  {
+      struct bio_bio_st *b, *peer_b;
+      long long num;
 
-    BIO_clear_flags(bio, ((0x01 | 0x02 | 0x04) | 0x08));
+      BIO_clear_flags(bio, ((0x01 | 0x02 | 0x04) | 0x08));
 
-    if (!bio->init)
-        return 0;
+      if (!bio->init)
+          return 0;
 
-    b = (bio_bio_st*)bio->ptr;
-    assert(b != nullptr);
-    assert(b->peer != nullptr);
-    peer_b = (bio_bio_st*)b->peer->ptr;
-    assert(peer_b != nullptr);
-    assert(peer_b->buf != nullptr);
+      b = (bio_bio_st*)bio->ptr;
+      assert(b != nullptr);
+      assert(b->peer != nullptr);
+      peer_b = (bio_bio_st*)b->peer->ptr;
+      assert(peer_b != nullptr);
+      assert(peer_b->buf != nullptr);
 
-    peer_b->request = 0;
+      peer_b->request = 0;
 
-    if (peer_b->len == 0) {
-        char dummy;
+      if (peer_b->len == 0) {
+          char dummy;
 
-        /* avoid code duplication -- nothing available for reading */
-        return bio_read(bio, &dummy, 1); /* returns 0 or -1 */
-    }
+          /* avoid code duplication -- nothing available for reading */
+          return bio_read(bio, &dummy, 1); /* returns 0 or -1 */
+      }
 
-    num = peer_b->len;
-    if (peer_b->size < peer_b->offset + num)
-        /* no ring buffer wrap-around for non-copying interface */
-        num = peer_b->size - peer_b->offset;
-    assert(num > 0);
+      num = peer_b->len;
+      if (peer_b->size < peer_b->offset + num)
+          /* no ring buffer wrap-around for non-copying interface */
+          num = peer_b->size - peer_b->offset;
+      assert(num > 0);
 
-    if (buf != nullptr)
-        *buf = peer_b->buf + peer_b->offset;
-    return num;
+      if (buf != nullptr)
+          *buf = peer_b->buf + peer_b->offset;
+      return num;
+  }
 }
 
-private ssize_t bio_nread(BIO *bio, char **buf, size_t num_)
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
 {
-    struct bio_bio_st *b, *peer_b;
-    ssize_t num, available;
+  private ssize_t bio_nread0(BIO *bio, char **buf)
+  {
+      struct bio_bio_st *b, *peer_b;
+      ssize_t num;
 
-    if (num_ > ((ssize_t)(SIZE_MAX >> 1)))
-        num = ((ssize_t)(SIZE_MAX >> 1));
-    else
-        num = (ssize_t)num_;
+      BIO_clear_flags(bio, ((0x01 | 0x02 | 0x04) | 0x08));
 
-    available = bio_nread0(bio, buf);
-    if (num > available)
-        num = available;
-    if (num <= 0)
-        return num;
+      if (!bio->init)
+          return 0;
 
-    b = (bio_bio_st*)bio->ptr;
-    peer_b = (bio_bio_st*)b->peer->ptr;
+      b = (bio_bio_st*)bio->ptr;
+      assert(b != nullptr);
+      assert(b->peer != nullptr);
+      peer_b = (bio_bio_st*)b->peer->ptr;
+      assert(peer_b != nullptr);
+      assert(peer_b->buf != nullptr);
 
-    peer_b->len -= num;
-    if (peer_b->len) {
-        peer_b->offset += num;
-        assert(peer_b->offset <= peer_b->size);
-        if (peer_b->offset == peer_b->size)
-            peer_b->offset = 0;
-    } else
-        peer_b->offset = 0;
+      peer_b->request = 0;
 
-    return num;
+      if (peer_b->len == 0) {
+          char dummy;
+
+          /* avoid code duplication -- nothing available for reading */
+          return bio_read(bio, &dummy, 1); /* returns 0 or -1 */
+      }
+
+      num = peer_b->len;
+      if (peer_b->size < peer_b->offset + num)
+          /* no ring buffer wrap-around for non-copying interface */
+          num = peer_b->size - peer_b->offset;
+      assert(num > 0);
+
+      if (buf != nullptr)
+          *buf = peer_b->buf + peer_b->offset;
+      return num;
+  }
+}
+
+if constexpr (config::platform == Platform::Windows)
+{
+  private long long bio_nread(BIO *bio, char **buf, size_t num_)
+  {
+      struct bio_bio_st *b, *peer_b;
+      long long num, available;
+
+      if (num_ > _I64_MAX)
+          num = _I64_MAX;
+      else
+          num = (long long)num_;
+
+      available = bio_nread0(bio, buf);
+      if (num > available)
+          num = available;
+      if (num <= 0)
+          return num;
+
+      b = (bio_bio_st*)bio->ptr;
+      peer_b = (bio_bio_st*)b->peer->ptr;
+
+      peer_b->len -= num;
+      if (peer_b->len) {
+          peer_b->offset += num;
+          assert(peer_b->offset <= peer_b->size);
+          if (peer_b->offset == peer_b->size)
+              peer_b->offset = 0;
+      } else
+          peer_b->offset = 0;
+
+      return num;
+  }
+}
+
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+  private ssize_t bio_nread(BIO *bio, char **buf, size_t num_)
+  {
+      struct bio_bio_st *b, *peer_b;
+      ssize_t num, available;
+
+      if (num_ > ((ssize_t)(SIZE_MAX >> 1)))
+          num = ((ssize_t)(SIZE_MAX >> 1));
+      else
+          num = (ssize_t)num_;
+
+      available = bio_nread0(bio, buf);
+      if (num > available)
+          num = available;
+      if (num <= 0)
+          return num;
+
+      b = (bio_bio_st*)bio->ptr;
+      peer_b = (bio_bio_st*)b->peer->ptr;
+
+      peer_b->len -= num;
+      if (peer_b->len) {
+          peer_b->offset += num;
+          assert(peer_b->offset <= peer_b->size);
+          if (peer_b->offset == peer_b->size)
+              peer_b->offset = 0;
+      } else
+          peer_b->offset = 0;
+
+      return num;
+  }
 }
 
 private int bio_write(BIO *bio, const char *buf, int num_)
@@ -320,75 +400,158 @@ private int bio_write(BIO *bio, const char *buf, int num_)
  * (example usage:  bio_nwrite0(), write to buffer, bio_nwrite()
  *  or just         bio_nwrite(), write to buffer)
  */
-private ssize_t bio_nwrite0(BIO *bio, char **buf)
+if constexpr (config::platform == Platform::Windows)
 {
-    struct bio_bio_st *b;
-    size_t num;
-    size_t write_offset;
+  private long long bio_nwrite0(BIO *bio, char **buf)
+  {
+      struct bio_bio_st *b;
+      size_t num;
+      size_t write_offset;
 
-    BIO_clear_flags(bio, ((0x01 | 0x02 | 0x04) | 0x08));
+      BIO_clear_flags(bio, ((0x01 | 0x02 | 0x04) | 0x08));
 
-    if (!bio->init)
-        return 0;
+      if (!bio->init)
+          return 0;
 
-    b = (bio_bio_st*)bio->ptr;
-    assert(b != nullptr);
-    assert(b->peer != nullptr);
-    assert(b->buf != nullptr);
+      b = (bio_bio_st*)bio->ptr;
+      assert(b != nullptr);
+      assert(b->peer != nullptr);
+      assert(b->buf != nullptr);
 
-    b->request = 0;
-    if (b->closed) {
-        (ERR_new(),                                                           ERR_set_debug("bss_bio.c", 361, "bio_nwrite0"),          ERR_set_error)((32), (124), nullptr);
-        return -1;
-    }
+      b->request = 0;
+      if (b->closed) {
+          (ERR_new(),                                                           ERR_set_debug("bss_bio.c", 361, "bio_nwrite0"),          ERR_set_error)((32), (124), nullptr);
+          return -1;
+      }
 
-    assert(b->len <= b->size);
+      assert(b->len <= b->size);
 
-    if (b->len == b->size) {
-        BIO_set_flags(bio, (0x02 | 0x08));
-        return -1;
-    }
+      if (b->len == b->size) {
+          BIO_set_flags(bio, (0x02 | 0x08));
+          return -1;
+      }
 
-    num = b->size - b->len;
-    write_offset = b->offset + b->len;
-    if (write_offset >= b->size)
-        write_offset -= b->size;
-    if (write_offset + num > b->size)
-        /*
-         * no ring buffer wrap-around for non-copying interface (to fulfil
-         * the promise by BIO_ctrl_get_write_guarantee, BIO_nwrite may have
-         * to be called twice)
-         */
-        num = b->size - write_offset;
+      num = b->size - b->len;
+      write_offset = b->offset + b->len;
+      if (write_offset >= b->size)
+          write_offset -= b->size;
+      if (write_offset + num > b->size)
+          /*
+           * no ring buffer wrap-around for non-copying interface (to fulfil
+           * the promise by BIO_ctrl_get_write_guarantee, BIO_nwrite may have
+           * to be called twice)
+           */
+          num = b->size - write_offset;
 
-    if (buf != nullptr)
-        *buf = b->buf + write_offset;
-    assert(write_offset + num <= b->size);
+      if (buf != nullptr)
+          *buf = b->buf + write_offset;
+      assert(write_offset + num <= b->size);
 
-    return num;
+      return num;
+  }
 }
 
-private ssize_t bio_nwrite(BIO *bio, char **buf, size_t num_)
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
 {
-    struct bio_bio_st *b;
-    ssize_t num, space;
+  private ssize_t bio_nwrite0(BIO *bio, char **buf)
+  {
+      struct bio_bio_st *b;
+      size_t num;
+      size_t write_offset;
 
-    if (num_ > ((ssize_t)(SIZE_MAX >> 1)))
-        num = ((ssize_t)(SIZE_MAX >> 1));
-    else
-        num = (ssize_t)num_;
+      BIO_clear_flags(bio, ((0x01 | 0x02 | 0x04) | 0x08));
 
-    space = bio_nwrite0(bio, buf);
-    if (num > space)
-        num = space;
-    if (num <= 0)
-        return num;
-    b = (bio_bio_st*)bio->ptr;
-    assert(b != nullptr);
-    b->len += num;
-    assert(b->len <= b->size);
+      if (!bio->init)
+          return 0;
 
-    return num;
+      b = (bio_bio_st*)bio->ptr;
+      assert(b != nullptr);
+      assert(b->peer != nullptr);
+      assert(b->buf != nullptr);
+
+      b->request = 0;
+      if (b->closed) {
+          (ERR_new(),                                                           ERR_set_debug("bss_bio.c", 361, "bio_nwrite0"),          ERR_set_error)((32), (124), nullptr);
+          return -1;
+      }
+
+      assert(b->len <= b->size);
+
+      if (b->len == b->size) {
+          BIO_set_flags(bio, (0x02 | 0x08));
+          return -1;
+      }
+
+      num = b->size - b->len;
+      write_offset = b->offset + b->len;
+      if (write_offset >= b->size)
+          write_offset -= b->size;
+      if (write_offset + num > b->size)
+          /*
+           * no ring buffer wrap-around for non-copying interface (to fulfil
+           * the promise by BIO_ctrl_get_write_guarantee, BIO_nwrite may have
+           * to be called twice)
+           */
+          num = b->size - write_offset;
+
+      if (buf != nullptr)
+          *buf = b->buf + write_offset;
+      assert(write_offset + num <= b->size);
+
+      return num;
+  }
+}
+
+if constexpr (config::platform == Platform::Windows)
+{
+  private long long bio_nwrite(BIO *bio, char **buf, size_t num_)
+  {
+      struct bio_bio_st *b;
+      long long num, space;
+
+      if (num_ > _I64_MAX)
+          num = _I64_MAX;
+      else
+          num = (long long)num_;
+
+      space = bio_nwrite0(bio, buf);
+      if (num > space)
+          num = space;
+      if (num <= 0)
+          return num;
+      b = (bio_bio_st*)bio->ptr;
+      assert(b != nullptr);
+      b->len += num;
+      assert(b->len <= b->size);
+
+      return num;
+  }
+}
+
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+  private ssize_t bio_nwrite(BIO *bio, char **buf, size_t num_)
+  {
+      struct bio_bio_st *b;
+      ssize_t num, space;
+
+      if (num_ > ((ssize_t)(SIZE_MAX >> 1)))
+          num = ((ssize_t)(SIZE_MAX >> 1));
+      else
+          num = (ssize_t)num_;
+
+      space = bio_nwrite0(bio, buf);
+      if (num > space)
+          num = space;
+      if (num <= 0)
+          return num;
+      b = (bio_bio_st*)bio->ptr;
+      assert(b != nullptr);
+      b->len += num;
+      assert(b->len <= b->size);
+
+      return num;
+  }
 }
 
 private long bio_ctrl(BIO *bio, int cmd, long num, void *ptr)

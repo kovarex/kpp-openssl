@@ -1,3 +1,4 @@
+requires config::platform == Platform::Windows;
 /*
  * Copyright 2019-2023 The OpenSSL Project Authors. All Rights Reserved.
  *
@@ -6,3 +7,225 @@
  * in the file LICENSE in the source distribution or at
  * https://www.openssl.org/source/license.html
  */
+
+private unsigned __stdcall thread_start_thunk(LPVOID vthread)
+{
+    CRYPTO_THREAD *thread;
+    CRYPTO_THREAD_RETVAL ret;
+
+    thread = (CRYPTO_THREAD *)vthread;
+
+    thread->thread_id = GetCurrentThreadId();
+
+    ret = thread->routine(thread->data);
+    ossl_crypto_mutex_lock(thread->statelock);
+    do { (thread)->state |= ((1UL << 0)); } while ((void)0, 0);
+    thread->retval = ret;
+    ossl_crypto_condvar_signal(thread->condvar);
+    ossl_crypto_mutex_unlock(thread->statelock);
+
+    return 0;
+}
+
+extern "C" int ossl_crypto_thread_native_spawn(CRYPTO_THREAD *thread)
+{
+    HANDLE *handle;
+
+    handle = (HANDLE*)CRYPTO_zalloc(sizeof(*handle), "thread_win.c", 39);
+    if (handle == nullptr)
+        goto fail;
+
+    *handle = (HANDLE)_beginthreadex(nullptr, 0, &thread_start_thunk, thread, 0, nullptr);
+    if (*handle == nullptr)
+        goto fail;
+
+    thread->handle = handle;
+    return 1;
+
+fail:
+    thread->handle = nullptr;
+    CRYPTO_free(handle, "thread_win.c", 52);
+    return 0;
+}
+
+extern "C" int ossl_crypto_thread_native_perform_join(CRYPTO_THREAD *thread, [[maybe_unused]] CRYPTO_THREAD_RETVAL *retval)
+{
+    DWORD thread_retval;
+    HANDLE *handle;
+
+    if (thread == nullptr || thread->handle == nullptr)
+        return 0;
+
+    handle = (HANDLE *)thread->handle;
+    if (WaitForSingleObject(*handle, INFINITE) != WAIT_OBJECT_0)
+        return 0;
+
+    if (GetExitCodeThread(*handle, &thread_retval) == 0)
+        return 0;
+
+    /*
+     * GetExitCodeThread call followed by this check is to make sure that
+     * the thread exited properly. In particular, thread_retval may be
+     * non-zero when exited via explicit ExitThread/TerminateThread or
+     * if the thread is still active (returns STILL_ACTIVE (259)).
+     */
+    if (thread_retval != 0)
+        return 0;
+
+    if (CloseHandle(*handle) == 0)
+        return 0;
+
+    return 1;
+}
+
+extern "C" int ossl_crypto_thread_native_exit(void)
+{
+    _endthreadex(0);
+    return 1;
+}
+
+extern "C" int ossl_crypto_thread_native_is_self(CRYPTO_THREAD *thread)
+{
+    return thread->thread_id == GetCurrentThreadId();
+}
+
+extern "C" CRYPTO_MUTEX *ossl_crypto_mutex_new(void)
+{
+    CRITICAL_SECTION *mutex;
+
+    if ((mutex = (CRITICAL_SECTION*)CRYPTO_zalloc(sizeof(*mutex), "thread_win.c", 101)) == nullptr)
+        return nullptr;
+    InitializeCriticalSection(mutex);
+    return (CRYPTO_MUTEX *)mutex;
+}
+
+extern "C" void ossl_crypto_mutex_lock(CRYPTO_MUTEX *mutex)
+{
+    CRITICAL_SECTION *mutex_p;
+
+    mutex_p = (CRITICAL_SECTION *)mutex;
+    EnterCriticalSection(mutex_p);
+}
+
+extern "C" int ossl_crypto_mutex_try_lock(CRYPTO_MUTEX *mutex)
+{
+    CRITICAL_SECTION *mutex_p;
+
+    mutex_p = (CRITICAL_SECTION *)mutex;
+    if (TryEnterCriticalSection(mutex_p))
+        return 1;
+
+    return 0;
+}
+
+extern "C" void ossl_crypto_mutex_unlock(CRYPTO_MUTEX *mutex)
+{
+    CRITICAL_SECTION *mutex_p;
+
+    mutex_p = (CRITICAL_SECTION *)mutex;
+    LeaveCriticalSection(mutex_p);
+}
+
+extern "C" void ossl_crypto_mutex_free(CRYPTO_MUTEX **mutex)
+{
+    CRITICAL_SECTION **mutex_p;
+
+    mutex_p = (CRITICAL_SECTION **)mutex;
+    if (*mutex_p != nullptr)
+        DeleteCriticalSection(*mutex_p);
+    CRYPTO_free(*mutex_p, "thread_win.c", 141);
+    *mutex = nullptr;
+}
+
+private int determine_timeout(OSSL_TIME deadline, DWORD *w_timeout_p)
+{
+    OSSL_TIME now, delta;
+    uint64_t ms;
+
+    if (ossl_time_is_infinite(deadline)) {
+        *w_timeout_p = INFINITE;
+        return 1;
+    }
+
+    now = ossl_time_now();
+    delta = ossl_time_subtract(deadline, now);
+
+    if (ossl_time_is_zero(delta))
+        return 0;
+
+    ms = (ossl_time2ticks(delta) / (((uint64_t)1000000000) / 1000));
+
+    /*
+     * Amount of time we want to wait is too long for the 32-bit argument to
+     * the Win32 API, so just wait as long as possible.
+     */
+    if (ms > (uint64_t)(INFINITE - 1))
+        *w_timeout_p = INFINITE - 1;
+    else
+        *w_timeout_p = (DWORD)ms;
+
+    return 1;
+}
+
+extern "C" CRYPTO_CONDVAR *ossl_crypto_condvar_new(void)
+{
+    CONDITION_VARIABLE *cv_p;
+
+    if ((cv_p = (CONDITION_VARIABLE*)CRYPTO_zalloc(sizeof(*cv_p), "thread_win.c", 538)) == nullptr)
+        return nullptr;
+    InitializeConditionVariable(cv_p);
+    return (CRYPTO_CONDVAR *)cv_p;
+}
+
+extern "C" void ossl_crypto_condvar_wait(CRYPTO_CONDVAR *cv, CRYPTO_MUTEX *mutex)
+{
+    CONDITION_VARIABLE *cv_p;
+    CRITICAL_SECTION *mutex_p;
+
+    cv_p = (CONDITION_VARIABLE *)cv;
+    mutex_p = (CRITICAL_SECTION *)mutex;
+    SleepConditionVariableCS(cv_p, mutex_p, INFINITE);
+}
+
+void ossl_crypto_condvar_wait_timeout(CRYPTO_CONDVAR *cv, CRYPTO_MUTEX *mutex,
+    OSSL_TIME deadline)
+{
+    DWORD timeout;
+    CONDITION_VARIABLE *cv_p = (CONDITION_VARIABLE *)cv;
+    CRITICAL_SECTION *mutex_p = (CRITICAL_SECTION *)mutex;
+
+    if (!determine_timeout(deadline, &timeout))
+        timeout = 1;
+
+    SleepConditionVariableCS(cv_p, mutex_p, timeout);
+}
+
+extern "C" void ossl_crypto_condvar_broadcast(CRYPTO_CONDVAR *cv)
+{
+    CONDITION_VARIABLE *cv_p;
+
+    cv_p = (CONDITION_VARIABLE *)cv;
+    WakeAllConditionVariable(cv_p);
+}
+
+extern "C" void ossl_crypto_condvar_signal(CRYPTO_CONDVAR *cv)
+{
+    CONDITION_VARIABLE *cv_p;
+
+    cv_p = (CONDITION_VARIABLE *)cv;
+    WakeConditionVariable(cv_p);
+}
+
+extern "C" void ossl_crypto_condvar_free(CRYPTO_CONDVAR **cv)
+{
+    CONDITION_VARIABLE **cv_p;
+
+    cv_p = (CONDITION_VARIABLE **)cv;
+    CRYPTO_free(*cv_p, "thread_win.c", 588);
+    *cv_p = nullptr;
+}
+
+extern "C" void ossl_crypto_mem_barrier(void)
+{
+    MemoryBarrier();
+}

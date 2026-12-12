@@ -38,99 +38,218 @@ extern "C" void ASYNC_WAIT_CTX_free(ASYNC_WAIT_CTX *ctx)
     CRYPTO_free(ctx, "async_wait.c", 41);
 }
 
-extern "C" int ASYNC_WAIT_CTX_set_wait_fd(ASYNC_WAIT_CTX *ctx, const void *key,
-    int fd, void *custom_data,
-    void (*cleanup)(ASYNC_WAIT_CTX *, const void *,
-        int, void *))
+if constexpr (config::platform == Platform::Windows)
 {
-    struct fd_lookup_st *fdlookup;
+  extern "C" int ASYNC_WAIT_CTX_set_wait_fd(ASYNC_WAIT_CTX *ctx, const void *key,
+      HANDLE fd, void *custom_data,
+      void (*cleanup)(ASYNC_WAIT_CTX *, const void *,
+          HANDLE, void *))
+  {
+      struct fd_lookup_st *fdlookup;
 
-    if ((fdlookup = (fd_lookup_st*)CRYPTO_zalloc(sizeof(*fdlookup), "async_wait.c", 51)) == nullptr)
-        return 0;
+      if ((fdlookup = (fd_lookup_st*)CRYPTO_zalloc(sizeof(*fdlookup), "async_wait.c", 51)) == nullptr)
+          return 0;
 
-    fdlookup->key = key;
-    fdlookup->fd = fd;
-    fdlookup->custom_data = custom_data;
-    fdlookup->cleanup = cleanup;
-    fdlookup->add = 1;
-    fdlookup->next = ctx->fds;
-    ctx->fds = fdlookup;
-    ctx->numadd++;
-    return 1;
+      fdlookup->key = key;
+      fdlookup->fd = fd;
+      fdlookup->custom_data = custom_data;
+      fdlookup->cleanup = cleanup;
+      fdlookup->add = 1;
+      fdlookup->next = ctx->fds;
+      ctx->fds = fdlookup;
+      ctx->numadd++;
+      return 1;
+  }
 }
 
-extern "C" int ASYNC_WAIT_CTX_get_fd(ASYNC_WAIT_CTX *ctx, const void *key,
-    int *fd, void **custom_data)
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
 {
-    struct fd_lookup_st *curr;
+  extern "C" int ASYNC_WAIT_CTX_set_wait_fd(ASYNC_WAIT_CTX *ctx, const void *key,
+      int fd, void *custom_data,
+      void (*cleanup)(ASYNC_WAIT_CTX *, const void *,
+          int, void *))
+  {
+      struct fd_lookup_st *fdlookup;
 
-    curr = ctx->fds;
-    while (curr != nullptr) {
-        if (curr->del) {
-            /* This one has been marked deleted so do nothing */
-            curr = curr->next;
-            continue;
-        }
-        if (curr->key == key) {
-            *fd = curr->fd;
-            *custom_data = curr->custom_data;
-            return 1;
-        }
-        curr = curr->next;
-    }
-    return 0;
+      if ((fdlookup = (fd_lookup_st*)CRYPTO_zalloc(sizeof(*fdlookup), "async_wait.c", 51)) == nullptr)
+          return 0;
+
+      fdlookup->key = key;
+      fdlookup->fd = fd;
+      fdlookup->custom_data = custom_data;
+      fdlookup->cleanup = cleanup;
+      fdlookup->add = 1;
+      fdlookup->next = ctx->fds;
+      ctx->fds = fdlookup;
+      ctx->numadd++;
+      return 1;
+  }
 }
 
-extern "C" int ASYNC_WAIT_CTX_get_all_fds(ASYNC_WAIT_CTX *ctx, int *fd,
-               size_t *numfds)
+if constexpr (config::platform == Platform::Windows)
 {
-    struct fd_lookup_st *curr;
+  extern "C" int ASYNC_WAIT_CTX_get_fd(ASYNC_WAIT_CTX *ctx, const void *key,
+      HANDLE *fd, void **custom_data)
+  {
+      struct fd_lookup_st *curr;
 
-    curr = ctx->fds;
-    *numfds = 0;
-    while (curr != nullptr) {
-        if (curr->del) {
-            /* This one has been marked deleted so do nothing */
-            curr = curr->next;
-            continue;
-        }
-        if (fd != nullptr) {
-            *fd = curr->fd;
-            fd++;
-        }
-        (*numfds)++;
-        curr = curr->next;
-    }
-    return 1;
+      curr = ctx->fds;
+      while (curr != nullptr) {
+          if (curr->del) {
+              /* This one has been marked deleted so do nothing */
+              curr = curr->next;
+              continue;
+          }
+          if (curr->key == key) {
+              *fd = curr->fd;
+              *custom_data = curr->custom_data;
+              return 1;
+          }
+          curr = curr->next;
+      }
+      return 0;
+  }
 }
 
-extern "C" int ASYNC_WAIT_CTX_get_changed_fds(ASYNC_WAIT_CTX *ctx, int *addfd,
-               size_t *numaddfds, int *delfd,
-               size_t *numdelfds)
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
 {
-    struct fd_lookup_st *curr;
+  extern "C" int ASYNC_WAIT_CTX_get_fd(ASYNC_WAIT_CTX *ctx, const void *key,
+      int *fd, void **custom_data)
+  {
+      struct fd_lookup_st *curr;
 
-    *numaddfds = ctx->numadd;
-    *numdelfds = ctx->numdel;
-    if (addfd == nullptr && delfd == nullptr)
-        return 1;
+      curr = ctx->fds;
+      while (curr != nullptr) {
+          if (curr->del) {
+              /* This one has been marked deleted so do nothing */
+              curr = curr->next;
+              continue;
+          }
+          if (curr->key == key) {
+              *fd = curr->fd;
+              *custom_data = curr->custom_data;
+              return 1;
+          }
+          curr = curr->next;
+      }
+      return 0;
+  }
+}
 
-    curr = ctx->fds;
+if constexpr (config::platform == Platform::Windows)
+{
+  extern "C" int ASYNC_WAIT_CTX_get_all_fds(ASYNC_WAIT_CTX *ctx, HANDLE *fd,
+                 size_t *numfds)
+  {
+      struct fd_lookup_st *curr;
 
-    while (curr != nullptr) {
-        /* We ignore fds that have been marked as both added and deleted */
-        if (curr->del && !curr->add && (delfd != nullptr)) {
-            *delfd = curr->fd;
-            delfd++;
-        }
-        if (curr->add && !curr->del && (addfd != nullptr)) {
-            *addfd = curr->fd;
-            addfd++;
-        }
-        curr = curr->next;
-    }
+      curr = ctx->fds;
+      *numfds = 0;
+      while (curr != nullptr) {
+          if (curr->del) {
+              /* This one has been marked deleted so do nothing */
+              curr = curr->next;
+              continue;
+          }
+          if (fd != nullptr) {
+              *fd = curr->fd;
+              fd++;
+          }
+          (*numfds)++;
+          curr = curr->next;
+      }
+      return 1;
+  }
+}
 
-    return 1;
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+  extern "C" int ASYNC_WAIT_CTX_get_all_fds(ASYNC_WAIT_CTX *ctx, int *fd,
+                 size_t *numfds)
+  {
+      struct fd_lookup_st *curr;
+
+      curr = ctx->fds;
+      *numfds = 0;
+      while (curr != nullptr) {
+          if (curr->del) {
+              /* This one has been marked deleted so do nothing */
+              curr = curr->next;
+              continue;
+          }
+          if (fd != nullptr) {
+              *fd = curr->fd;
+              fd++;
+          }
+          (*numfds)++;
+          curr = curr->next;
+      }
+      return 1;
+  }
+}
+
+if constexpr (config::platform == Platform::Windows)
+{
+  extern "C" int ASYNC_WAIT_CTX_get_changed_fds(ASYNC_WAIT_CTX *ctx, HANDLE *addfd,
+                 size_t *numaddfds, HANDLE *delfd,
+                 size_t *numdelfds)
+  {
+      struct fd_lookup_st *curr;
+
+      *numaddfds = ctx->numadd;
+      *numdelfds = ctx->numdel;
+      if (addfd == nullptr && delfd == nullptr)
+          return 1;
+
+      curr = ctx->fds;
+
+      while (curr != nullptr) {
+          /* We ignore fds that have been marked as both added and deleted */
+          if (curr->del && !curr->add && (delfd != nullptr)) {
+              *delfd = curr->fd;
+              delfd++;
+          }
+          if (curr->add && !curr->del && (addfd != nullptr)) {
+              *addfd = curr->fd;
+              addfd++;
+          }
+          curr = curr->next;
+      }
+
+      return 1;
+  }
+}
+
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+  extern "C" int ASYNC_WAIT_CTX_get_changed_fds(ASYNC_WAIT_CTX *ctx, int *addfd,
+                 size_t *numaddfds, int *delfd,
+                 size_t *numdelfds)
+  {
+      struct fd_lookup_st *curr;
+
+      *numaddfds = ctx->numadd;
+      *numdelfds = ctx->numdel;
+      if (addfd == nullptr && delfd == nullptr)
+          return 1;
+
+      curr = ctx->fds;
+
+      while (curr != nullptr) {
+          /* We ignore fds that have been marked as both added and deleted */
+          if (curr->del && !curr->add && (delfd != nullptr)) {
+              *delfd = curr->fd;
+              delfd++;
+          }
+          if (curr->add && !curr->del && (addfd != nullptr)) {
+              *addfd = curr->fd;
+              addfd++;
+          }
+          curr = curr->next;
+      }
+
+      return 1;
+  }
 }
 
 extern "C" int ASYNC_WAIT_CTX_clear_fd(ASYNC_WAIT_CTX *ctx, const void *key)

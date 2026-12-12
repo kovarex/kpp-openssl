@@ -1127,164 +1127,317 @@ err:
 
 private const auto MAXLOOPS = 1000000;
 
-extern "C" int wait_until_sock_readable(int sock)
+if constexpr (config::platform == Platform::Windows)
 {
-    fd_set readfds;
-    struct timeval timeout;
-    int width;
+  extern "C" int wait_until_sock_readable(int sock)
+  {
+      fd_set readfds;
+      struct timeval timeout;
+      int width;
 
-    width = sock + 1;
+      width = sock + 1;
+      (((fd_set *)(&readfds))->fd_count = 0);
+      { u_int __i; for(__i = 0; __i < ((fd_set *)(&readfds))->fd_count; __i++) { if (((fd_set *)(&readfds))->fd_array[__i] == ((unsigned int)(sock))) { break; } } if (__i == ((fd_set *)(&readfds))->fd_count) { if (((fd_set *)(&readfds))->fd_count < FD_SETSIZE) { ((fd_set *)(&readfds))->fd_array[__i] = ((unsigned int)(sock)); ((fd_set *)(&readfds))->fd_count++; } } }
+      timeout.tv_sec = 10; /* give up after 10 seconds */
+      timeout.tv_usec = 0;
 
-    if constexpr (config::platform == Platform::Linux)
-{
-  { unsigned int __i; fd_set *__arr = (&readfds); for (__i = 0; __i < sizeof (fd_set) / sizeof (__fd_mask); ++__i) ((__arr)->fds_bits)[__i] = 0; }
+      select(width, &readfds, nullptr, nullptr, &timeout);
+
+      return __WSAFDIsSet((SOCKET)(sock), (fd_set*)(&readfds));
+  }
+
+  extern "C" int create_test_sockets(int *cfdp, int *sfdp, int socktype, BIO_ADDR *saddr)
+  {
+      struct sockaddr_in sin;
+      const char *host = "127.0.0.1";
+      int cfd_connected = 0, ret = 0;
+      socklen_t slen = sizeof(sin);
+      int afd = -1, cfd = -1, sfd = -1;
+
+      memset((char *)&sin, 0, sizeof(sin));
+      sin.sin_family = AF_INET;
+      sin.sin_addr.S_un.S_addr = inet_addr(host);
+
+      afd = BIO_socket(AF_INET, socktype,
+          socktype == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP, 0);
+      if (afd == INVALID_SOCKET)
+          return 0;
+
+      if (bind(afd, (struct sockaddr *)&sin, sizeof(sin)) < 0)
+          goto out;
+
+      if (getsockname(afd, (struct sockaddr *)&sin, &slen) < 0)
+          goto out;
+
+      if (saddr != nullptr
+          && !BIO_ADDR_rawmake(saddr, sin.sin_family, &sin.sin_addr,
+              sizeof(sin.sin_addr), sin.sin_port))
+          goto out;
+
+      if (socktype == SOCK_STREAM && listen(afd, 1) < 0)
+          goto out;
+
+      cfd = BIO_socket(AF_INET, socktype,
+          socktype == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP, 0);
+      if (cfd == INVALID_SOCKET)
+          goto out;
+
+      if (!BIO_socket_nbio(afd, 1))
+          goto out;
+
+      /*
+       * If a DGRAM socket then we don't call "accept" or "connect" - so act like
+       * we already called them.
+       */
+      if (socktype == SOCK_DGRAM) {
+          cfd_connected = 1;
+          sfd = afd;
+          afd = -1;
+      }
+
+      while (sfd == -1 || !cfd_connected) {
+          sfd = ((int)accept(afd, nullptr, nullptr));
+          if (sfd == -1 && (*std::platform::errnoLocation()) != EAGAIN)
+              goto out;
+
+          if (!cfd_connected && connect(cfd, (struct sockaddr *)&sin, sizeof(sin)) < 0)
+              goto out;
+          else
+              cfd_connected = 1;
+      }
+
+      if (!BIO_socket_nbio(cfd, 1) || !BIO_socket_nbio(sfd, 1))
+          goto out;
+      ret = 1;
+      *cfdp = cfd;
+      *sfdp = sfd;
+      goto success;
+
+  out:
+      if (cfd != -1)
+          close(cfd);
+      if (sfd != -1)
+          close(sfd);
+  success:
+      if (afd != -1)
+          close(afd);
+      return ret;
+  }
+
+  extern "C" int create_ssl_objects2(SSL_CTX *serverctx, SSL_CTX *clientctx, SSL **sssl,
+                 SSL **cssl, int sfd, int cfd)
+  {
+      SSL *serverssl = nullptr, *clientssl = nullptr;
+      BIO *s_to_c_bio = nullptr, *c_to_s_bio = nullptr;
+      BIO_POLL_DESCRIPTOR rdesc = { 0 }, wdesc = { 0 };
+
+      if (*sssl != nullptr)
+          serverssl = *sssl;
+      else if (!test_ptr("ssltestlib.c", 1193, "serverssl = SSL_new(serverctx)", serverssl = SSL_new(serverctx)))
+          goto error;
+      if (*cssl != nullptr)
+          clientssl = *cssl;
+      else if (!test_ptr("ssltestlib.c", 1197, "clientssl = SSL_new(clientctx)", clientssl = SSL_new(clientctx)))
+          goto error;
+
+      if (!test_ptr("ssltestlib.c", 1200, "s_to_c_bio = BIO_new_socket(sfd, BIO_NOCLOSE)", s_to_c_bio = BIO_new_socket(sfd, 0x00))
+          || !test_ptr("ssltestlib.c", 1201, "c_to_s_bio = BIO_new_socket(cfd, BIO_NOCLOSE)", c_to_s_bio = BIO_new_socket(cfd, 0x00)))
+          goto error;
+
+      if (!test_false("ssltestlib.c", 1204, "SSL_get_rpoll_descriptor(clientssl, &rdesc) || !TEST_false(SSL_get_wpoll_descriptor(clientssl, &wdesc))",
+              (SSL_get_rpoll_descriptor(clientssl, &rdesc) || !test_false("ssltestlib.c", 1205, "SSL_get_wpoll_descriptor(clientssl, &wdesc)", (SSL_get_wpoll_descriptor(clientssl, &wdesc)) != 0)) != 0))
+          goto error;
+
+      SSL_set_bio(clientssl, c_to_s_bio, c_to_s_bio);
+      SSL_set_bio(serverssl, s_to_c_bio, s_to_c_bio);
+
+      if (!test_true("ssltestlib.c", 1211, "SSL_get_rpoll_descriptor(clientssl, &rdesc)", (SSL_get_rpoll_descriptor(clientssl, &rdesc)) != 0)
+          || !test_true("ssltestlib.c", 1212, "SSL_get_wpoll_descriptor(clientssl, &wdesc)", (SSL_get_wpoll_descriptor(clientssl, &wdesc)) != 0)
+          || !test_int_eq("ssltestlib.c", 1213, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, 1)
+          || !test_int_eq("ssltestlib.c", 1214, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, 1)
+          || !test_int_eq("ssltestlib.c", 1215, "rdesc.value.fd", "cfd", rdesc.value.fd, cfd)
+          || !test_int_eq("ssltestlib.c", 1216, "wdesc.value.fd", "cfd", wdesc.value.fd, cfd))
+          goto error;
+
+      if (!test_true("ssltestlib.c", 1219, "SSL_get_rpoll_descriptor(serverssl, &rdesc)", (SSL_get_rpoll_descriptor(serverssl, &rdesc)) != 0)
+          || !test_true("ssltestlib.c", 1220, "SSL_get_wpoll_descriptor(serverssl, &wdesc)", (SSL_get_wpoll_descriptor(serverssl, &wdesc)) != 0)
+          || !test_int_eq("ssltestlib.c", 1221, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, 1)
+          || !test_int_eq("ssltestlib.c", 1222, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, 1)
+          || !test_int_eq("ssltestlib.c", 1223, "rdesc.value.fd", "sfd", rdesc.value.fd, sfd)
+          || !test_int_eq("ssltestlib.c", 1224, "wdesc.value.fd", "sfd", wdesc.value.fd, sfd))
+          goto error;
+
+      *sssl = serverssl;
+      *cssl = clientssl;
+      return 1;
+
+  error:
+      SSL_free(serverssl);
+      SSL_free(clientssl);
+      BIO_free(s_to_c_bio);
+      BIO_free(c_to_s_bio);
+      return 0;
+  }
 }
 
-if constexpr (config::platform == Platform::FreeBSD)
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
 {
-  { fd_set *_p; __size_t _n; _p = (&readfds); _n = (((FD_SETSIZE) + (((sizeof(__fd_mask) * 8)) - 1)) / ((sizeof(__fd_mask) * 8))); while (_n > 0) _p->__fds_bits[--_n] = 0; }
-}
+  extern "C" int wait_until_sock_readable(int sock)
+  {
+      fd_set readfds;
+      struct timeval timeout;
+      int width;
 
-    if constexpr (config::platform == Platform::Linux) { ((void) (((&readfds)->fds_bits)[((sock) / (8 * (int) sizeof (__fd_mask)))] |= ((__fd_mask) (1UL << ((sock) % (8 * (int) sizeof (__fd_mask))))))); } else { ((&readfds)->__fds_bits[(sock)/(sizeof(__fd_mask) * 8)] |= ((__fd_mask)1 << ((sock) % (sizeof(__fd_mask) * 8)))); }
-    timeout.tv_sec = 10; /* give up after 10 seconds */
-    timeout.tv_usec = 0;
+      width = sock + 1;
+      if constexpr (config::platform == Platform::Linux)
+  {
+    { unsigned int __i; fd_set *__arr = (&readfds); for (__i = 0; __i < sizeof (fd_set) / sizeof (__fd_mask); ++__i) ((__arr)->fds_bits)[__i] = 0; }
+  }
+  if constexpr (config::platform == Platform::FreeBSD)
+  {
+    { fd_set *_p; __size_t _n; _p = (&readfds); _n = (((FD_SETSIZE) + (((sizeof(__fd_mask) * 8)) - 1)) / ((sizeof(__fd_mask) * 8))); while (_n > 0) _p->__fds_bits[--_n] = 0; }
+  }
+      if constexpr (config::platform == Platform::Linux) { ((void) (((&readfds)->fds_bits)[((sock) / (8 * (int) sizeof (__fd_mask)))] |= ((__fd_mask) (1UL << ((sock) % (8 * (int) sizeof (__fd_mask))))))); } else { ((&readfds)->__fds_bits[(sock)/(sizeof(__fd_mask) * 8)] |= ((__fd_mask)1 << ((sock) % (sizeof(__fd_mask) * 8)))); }
+      timeout.tv_sec = 10; /* give up after 10 seconds */
+      timeout.tv_usec = 0;
 
-    select(width, &readfds, nullptr, nullptr, &timeout);
+      select(width, &readfds, nullptr, nullptr, &timeout);
 
-    return ((((__fd_mask*)(&readfds))[(sock) / (8 * (i32)sizeof(__fd_mask))] & ((__fd_mask)1 << ((sock) % (8 * (i32)sizeof(__fd_mask))))) != 0);
-}
+      return ((((__fd_mask*)(&readfds))[(sock) / (8 * (i32)sizeof(__fd_mask))] & ((__fd_mask)1 << ((sock) % (8 * (i32)sizeof(__fd_mask))))) != 0);
+  }
 
-extern "C" int create_test_sockets(int *cfdp, int *sfdp, int socktype, BIO_ADDR *saddr)
-{
-    struct sockaddr_in sin;
-    const char *host = "127.0.0.1";
-    int cfd_connected = 0, ret = 0;
-    socklen_t slen = sizeof(sin);
-    int afd = -1, cfd = -1, sfd = -1;
+  extern "C" int create_test_sockets(int *cfdp, int *sfdp, int socktype, BIO_ADDR *saddr)
+  {
+      struct sockaddr_in sin;
+      const char *host = "127.0.0.1";
+      int cfd_connected = 0, ret = 0;
+      socklen_t slen = sizeof(sin);
+      int afd = -1, cfd = -1, sfd = -1;
 
-    memset((char *)&sin, 0, sizeof(sin));
-    sin.sin_family = AF_INET;
-    sin.sin_addr.s_addr = inet_addr(host);
+      memset((char *)&sin, 0, sizeof(sin));
+      sin.sin_family = AF_INET;
+      sin.sin_addr.s_addr = inet_addr(host);
 
-    afd = BIO_socket(AF_INET, socktype,
-        socktype == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP, 0);
-    if (afd == (-1))
-        return 0;
+      afd = BIO_socket(AF_INET, socktype,
+          socktype == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP, 0);
+      if (afd == (-1))
+          return 0;
 
-    if (bind(afd, (struct sockaddr *)&sin, sizeof(sin)) < 0)
-        goto out;
+      if (bind(afd, (struct sockaddr *)&sin, sizeof(sin)) < 0)
+          goto out;
 
-    if (getsockname(afd, (struct sockaddr *)&sin, &slen) < 0)
-        goto out;
+      if (getsockname(afd, (struct sockaddr *)&sin, &slen) < 0)
+          goto out;
 
-    if (saddr != nullptr
-        && !BIO_ADDR_rawmake(saddr, sin.sin_family, &sin.sin_addr,
-            sizeof(sin.sin_addr), sin.sin_port))
-        goto out;
+      if (saddr != nullptr
+          && !BIO_ADDR_rawmake(saddr, sin.sin_family, &sin.sin_addr,
+              sizeof(sin.sin_addr), sin.sin_port))
+          goto out;
 
-    if (socktype == SOCK_STREAM && listen(afd, 1) < 0)
-        goto out;
+      if (socktype == SOCK_STREAM && listen(afd, 1) < 0)
+          goto out;
 
-    cfd = BIO_socket(AF_INET, socktype,
-        socktype == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP, 0);
-    if (cfd == (-1))
-        goto out;
+      cfd = BIO_socket(AF_INET, socktype,
+          socktype == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP, 0);
+      if (cfd == (-1))
+          goto out;
 
-    if (!BIO_socket_nbio(afd, 1))
-        goto out;
+      if (!BIO_socket_nbio(afd, 1))
+          goto out;
 
-    /*
-     * If a DGRAM socket then we don't call "accept" or "connect" - so act like
-     * we already called them.
-     */
-    if (socktype == SOCK_DGRAM) {
-        cfd_connected = 1;
-        sfd = afd;
-        afd = -1;
-    }
+      /*
+       * If a DGRAM socket then we don't call "accept" or "connect" - so act like
+       * we already called them.
+       */
+      if (socktype == SOCK_DGRAM) {
+          cfd_connected = 1;
+          sfd = afd;
+          afd = -1;
+      }
 
-    while (sfd == -1 || !cfd_connected) {
-        sfd = accept(afd, nullptr, nullptr);
-        if (sfd == -1 && (*std::platform::errnoLocation()) != EAGAIN)
-            goto out;
+      while (sfd == -1 || !cfd_connected) {
+          sfd = accept(afd, nullptr, nullptr);
+          if (sfd == -1 && (*std::platform::errnoLocation()) != EAGAIN)
+              goto out;
 
-        if (!cfd_connected && connect(cfd, (struct sockaddr *)&sin, sizeof(sin)) < 0)
-            goto out;
-        else
-            cfd_connected = 1;
-    }
+          if (!cfd_connected && connect(cfd, (struct sockaddr *)&sin, sizeof(sin)) < 0)
+              goto out;
+          else
+              cfd_connected = 1;
+      }
 
-    if (!BIO_socket_nbio(cfd, 1) || !BIO_socket_nbio(sfd, 1))
-        goto out;
-    ret = 1;
-    *cfdp = cfd;
-    *sfdp = sfd;
-    goto success;
+      if (!BIO_socket_nbio(cfd, 1) || !BIO_socket_nbio(sfd, 1))
+          goto out;
+      ret = 1;
+      *cfdp = cfd;
+      *sfdp = sfd;
+      goto success;
 
-out:
-    if (cfd != -1)
-        close(cfd);
-    if (sfd != -1)
-        close(sfd);
-success:
-    if (afd != -1)
-        close(afd);
-    return ret;
-}
+  out:
+      if (cfd != -1)
+          close(cfd);
+      if (sfd != -1)
+          close(sfd);
+  success:
+      if (afd != -1)
+          close(afd);
+      return ret;
+  }
 
-extern "C" int create_ssl_objects2(SSL_CTX *serverctx, SSL_CTX *clientctx, SSL **sssl,
-               SSL **cssl, int sfd, int cfd)
-{
-    SSL *serverssl = nullptr, *clientssl = nullptr;
-    BIO *s_to_c_bio = nullptr, *c_to_s_bio = nullptr;
-    BIO_POLL_DESCRIPTOR rdesc = { 0 }, wdesc = { 0 };
+  extern "C" int create_ssl_objects2(SSL_CTX *serverctx, SSL_CTX *clientctx, SSL **sssl,
+                 SSL **cssl, int sfd, int cfd)
+  {
+      SSL *serverssl = nullptr, *clientssl = nullptr;
+      BIO *s_to_c_bio = nullptr, *c_to_s_bio = nullptr;
+      BIO_POLL_DESCRIPTOR rdesc = { 0 }, wdesc = { 0 };
 
-    if (*sssl != nullptr)
-        serverssl = *sssl;
-    else if (!test_ptr("ssltestlib.c", 1193, "serverssl = SSL_new(serverctx)", serverssl = SSL_new(serverctx)))
-        goto error;
-    if (*cssl != nullptr)
-        clientssl = *cssl;
-    else if (!test_ptr("ssltestlib.c", 1197, "clientssl = SSL_new(clientctx)", clientssl = SSL_new(clientctx)))
-        goto error;
+      if (*sssl != nullptr)
+          serverssl = *sssl;
+      else if (!test_ptr("ssltestlib.c", 1193, "serverssl = SSL_new(serverctx)", serverssl = SSL_new(serverctx)))
+          goto error;
+      if (*cssl != nullptr)
+          clientssl = *cssl;
+      else if (!test_ptr("ssltestlib.c", 1197, "clientssl = SSL_new(clientctx)", clientssl = SSL_new(clientctx)))
+          goto error;
 
-    if (!test_ptr("ssltestlib.c", 1200, "s_to_c_bio = BIO_new_socket(sfd, BIO_NOCLOSE)", s_to_c_bio = BIO_new_socket(sfd, 0x00))
-        || !test_ptr("ssltestlib.c", 1201, "c_to_s_bio = BIO_new_socket(cfd, BIO_NOCLOSE)", c_to_s_bio = BIO_new_socket(cfd, 0x00)))
-        goto error;
+      if (!test_ptr("ssltestlib.c", 1200, "s_to_c_bio = BIO_new_socket(sfd, BIO_NOCLOSE)", s_to_c_bio = BIO_new_socket(sfd, 0x00))
+          || !test_ptr("ssltestlib.c", 1201, "c_to_s_bio = BIO_new_socket(cfd, BIO_NOCLOSE)", c_to_s_bio = BIO_new_socket(cfd, 0x00)))
+          goto error;
 
-    if (!test_false("ssltestlib.c", 1204, "SSL_get_rpoll_descriptor(clientssl, &rdesc) || !TEST_false(SSL_get_wpoll_descriptor(clientssl, &wdesc))",
-            (SSL_get_rpoll_descriptor(clientssl, &rdesc) || !test_false("ssltestlib.c", 1205, "SSL_get_wpoll_descriptor(clientssl, &wdesc)", (SSL_get_wpoll_descriptor(clientssl, &wdesc)) != 0)) != 0))
-        goto error;
+      if (!test_false("ssltestlib.c", 1204, "SSL_get_rpoll_descriptor(clientssl, &rdesc) || !TEST_false(SSL_get_wpoll_descriptor(clientssl, &wdesc))",
+              (SSL_get_rpoll_descriptor(clientssl, &rdesc) || !test_false("ssltestlib.c", 1205, "SSL_get_wpoll_descriptor(clientssl, &wdesc)", (SSL_get_wpoll_descriptor(clientssl, &wdesc)) != 0)) != 0))
+          goto error;
 
-    SSL_set_bio(clientssl, c_to_s_bio, c_to_s_bio);
-    SSL_set_bio(serverssl, s_to_c_bio, s_to_c_bio);
+      SSL_set_bio(clientssl, c_to_s_bio, c_to_s_bio);
+      SSL_set_bio(serverssl, s_to_c_bio, s_to_c_bio);
 
-    if (!test_true("ssltestlib.c", 1211, "SSL_get_rpoll_descriptor(clientssl, &rdesc)", (SSL_get_rpoll_descriptor(clientssl, &rdesc)) != 0)
-        || !test_true("ssltestlib.c", 1212, "SSL_get_wpoll_descriptor(clientssl, &wdesc)", (SSL_get_wpoll_descriptor(clientssl, &wdesc)) != 0)
-        || !test_int_eq("ssltestlib.c", 1213, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, 1)
-        || !test_int_eq("ssltestlib.c", 1214, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, 1)
-        || !test_int_eq("ssltestlib.c", 1215, "rdesc.value.fd", "cfd", rdesc.value.fd, cfd)
-        || !test_int_eq("ssltestlib.c", 1216, "wdesc.value.fd", "cfd", wdesc.value.fd, cfd))
-        goto error;
+      if (!test_true("ssltestlib.c", 1211, "SSL_get_rpoll_descriptor(clientssl, &rdesc)", (SSL_get_rpoll_descriptor(clientssl, &rdesc)) != 0)
+          || !test_true("ssltestlib.c", 1212, "SSL_get_wpoll_descriptor(clientssl, &wdesc)", (SSL_get_wpoll_descriptor(clientssl, &wdesc)) != 0)
+          || !test_int_eq("ssltestlib.c", 1213, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, 1)
+          || !test_int_eq("ssltestlib.c", 1214, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, 1)
+          || !test_int_eq("ssltestlib.c", 1215, "rdesc.value.fd", "cfd", rdesc.value.fd, cfd)
+          || !test_int_eq("ssltestlib.c", 1216, "wdesc.value.fd", "cfd", wdesc.value.fd, cfd))
+          goto error;
 
-    if (!test_true("ssltestlib.c", 1219, "SSL_get_rpoll_descriptor(serverssl, &rdesc)", (SSL_get_rpoll_descriptor(serverssl, &rdesc)) != 0)
-        || !test_true("ssltestlib.c", 1220, "SSL_get_wpoll_descriptor(serverssl, &wdesc)", (SSL_get_wpoll_descriptor(serverssl, &wdesc)) != 0)
-        || !test_int_eq("ssltestlib.c", 1221, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, 1)
-        || !test_int_eq("ssltestlib.c", 1222, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, 1)
-        || !test_int_eq("ssltestlib.c", 1223, "rdesc.value.fd", "sfd", rdesc.value.fd, sfd)
-        || !test_int_eq("ssltestlib.c", 1224, "wdesc.value.fd", "sfd", wdesc.value.fd, sfd))
-        goto error;
+      if (!test_true("ssltestlib.c", 1219, "SSL_get_rpoll_descriptor(serverssl, &rdesc)", (SSL_get_rpoll_descriptor(serverssl, &rdesc)) != 0)
+          || !test_true("ssltestlib.c", 1220, "SSL_get_wpoll_descriptor(serverssl, &wdesc)", (SSL_get_wpoll_descriptor(serverssl, &wdesc)) != 0)
+          || !test_int_eq("ssltestlib.c", 1221, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, 1)
+          || !test_int_eq("ssltestlib.c", 1222, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, 1)
+          || !test_int_eq("ssltestlib.c", 1223, "rdesc.value.fd", "sfd", rdesc.value.fd, sfd)
+          || !test_int_eq("ssltestlib.c", 1224, "wdesc.value.fd", "sfd", wdesc.value.fd, sfd))
+          goto error;
 
-    *sssl = serverssl;
-    *cssl = clientssl;
-    return 1;
+      *sssl = serverssl;
+      *cssl = clientssl;
+      return 1;
 
-error:
-    SSL_free(serverssl);
-    SSL_free(clientssl);
-    BIO_free(s_to_c_bio);
-    BIO_free(c_to_s_bio);
-    return 0;
+  error:
+      SSL_free(serverssl);
+      SSL_free(clientssl);
+      BIO_free(s_to_c_bio);
+      BIO_free(c_to_s_bio);
+      return 0;
+  }
 }
 
 /*

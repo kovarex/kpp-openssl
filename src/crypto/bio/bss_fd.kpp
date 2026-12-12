@@ -65,7 +65,10 @@ private int fd_free(BIO *a)
         return 0;
     if (a->shutdown) {
         if (a->init) {
-            close(a->num);
+            if constexpr (config::platform == Platform::Windows)
+              _close(a->num);
+            if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+              close(a->num);
         }
         a->init = 0;
         a->flags = 0;
@@ -78,8 +81,11 @@ private int fd_read(BIO *b, char *out, int outl)
     int ret = 0;
 
     if (out != nullptr) {
-        (*std::platform::errnoLocation()) = 0;
-        ret = read(b->num, out, outl);
+        if constexpr (config::platform == Platform::Windows) { SetLastError(0); } else { (*std::platform::errnoLocation()) = 0; }
+        if constexpr (config::platform == Platform::Windows)
+          ret = _read(b->num, out, outl);
+        if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+          ret = read(b->num, out, outl);
         BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
         if (ret <= 0) {
             if (BIO_fd_should_retry(ret))
@@ -94,8 +100,11 @@ private int fd_read(BIO *b, char *out, int outl)
 private int fd_write(BIO *b, const char *in, int inl)
 {
     int ret;
-    (*std::platform::errnoLocation()) = 0;
-    ret = write(b->num, in, inl);
+    if constexpr (config::platform == Platform::Windows) { SetLastError(0); } else { (*std::platform::errnoLocation()) = 0; }
+    if constexpr (config::platform == Platform::Windows)
+      ret = _write(b->num, in, inl);
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+      ret = write(b->num, in, inl);
     BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
     if (ret <= 0) {
         if (BIO_fd_should_retry(ret))
@@ -109,40 +118,81 @@ private long fd_ctrl(BIO *b, int cmd, long num, void *ptr)
     long ret = 1;
     int *ip;
 
-    switch (cmd) {
-    case 1:
-        num = 0;
-        /* fall through */
-        fallthrough;
-    case 128:
-        ret = (long)lseek(b->num, num, 0);
-    case 133, 3:
-        ret = (long)lseek(b->num, 0, 1);
-    case 104:
-        fd_free(b);
-        b->num = *((int *)ptr);
-        b->shutdown = (int)num;
-        b->init = 1;
-    case 105:
-        if (b->init) {
-            ip = (int *)ptr;
-            if (ip != nullptr)
-                *ip = b->num;
-            ret = b->num;
-        } else
-            ret = -1;
-    case 8:
-        ret = b->shutdown;
-    case 9:
-        b->shutdown = (int)num;
-    case 10, 13:
-        ret = 0;
-    case 12, 11:
-        ret = 1;
-    case 2:
-        ret = (b->flags & 0x800) != 0;
-    default:
-        ret = 0;
+    if constexpr (config::platform == Platform::Windows)
+    {
+      switch (cmd) {
+      case 1:
+          num = 0;
+          /* fall through */
+          fallthrough;
+      case 128:
+          ret = (long)_lseek(b->num, num, 0);
+      case 133, 3:
+          ret = (long)_lseek(b->num, 0, 1);
+      case 104:
+          fd_free(b);
+          b->num = *((int *)ptr);
+          b->shutdown = (int)num;
+          b->init = 1;
+      case 105:
+          if (b->init) {
+              ip = (int *)ptr;
+              if (ip != nullptr)
+                  *ip = b->num;
+              ret = b->num;
+          } else
+              ret = -1;
+      case 8:
+          ret = b->shutdown;
+      case 9:
+          b->shutdown = (int)num;
+      case 10, 13:
+          ret = 0;
+      case 12, 11:
+          ret = 1;
+      case 2:
+          ret = (b->flags & 0x800) != 0;
+      default:
+          ret = 0;
+      }
+    }
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      switch (cmd) {
+      case 1:
+          num = 0;
+          /* fall through */
+          fallthrough;
+      case 128:
+          ret = (long)lseek(b->num, num, 0);
+      case 133, 3:
+          ret = (long)lseek(b->num, 0, 1);
+      case 104:
+          fd_free(b);
+          b->num = *((int *)ptr);
+          b->shutdown = (int)num;
+          b->init = 1;
+      case 105:
+          if (b->init) {
+              ip = (int *)ptr;
+              if (ip != nullptr)
+                  *ip = b->num;
+              ret = b->num;
+          } else
+              ret = -1;
+      case 8:
+          ret = b->shutdown;
+      case 9:
+          b->shutdown = (int)num;
+      case 10, 13:
+          ret = 0;
+      case 12, 11:
+          ret = 1;
+      case 2:
+          ret = (b->flags & 0x800) != 0;
+      default:
+          ret = 0;
+      }
     }
     return ret;
 }
@@ -179,7 +229,14 @@ extern "C" int BIO_fd_should_retry(int i)
     int err;
 
     if ((i == 0) || (i == -1)) {
-        err = (*std::platform::errnoLocation());
+        if constexpr (config::platform == Platform::Windows)
+        {
+          err = GetLastError();
+        }
+        if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+        {
+          err = (*std::platform::errnoLocation());
+        }
 
         return BIO_fd_non_fatal_error(err);
     }
@@ -188,20 +245,45 @@ extern "C" int BIO_fd_should_retry(int i)
 
 extern "C" int BIO_fd_non_fatal_error(int err)
 {
-    switch (err) {
-    case EWOULDBLOCK: fallthrough;
+    if constexpr (config::platform == Platform::Windows)
+    {
+      switch (err) {
+      case EWOULDBLOCK: fallthrough;
 
-    case ENOTCONN: fallthrough;
+      case ENOTCONN: fallthrough;
 
-    case EINTR: fallthrough;
+      case EINTR: fallthrough;
 
-    case EPROTO: fallthrough;
+      case EAGAIN: fallthrough;
 
-    case EINPROGRESS: fallthrough;
+      case EPROTO: fallthrough;
 
-    case EALREADY:
-        return 1;
-    default:
+      case EINPROGRESS: fallthrough;
+
+      case EALREADY:
+          return 1;
+      default:
+      }
     }
+
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      switch (err) {
+      case EWOULDBLOCK: fallthrough;
+
+      case ENOTCONN: fallthrough;
+
+      case EINTR: fallthrough;
+
+      case EPROTO: fallthrough;
+
+      case EINPROGRESS: fallthrough;
+
+      case EALREADY:
+          return 1;
+      default:
+      }
+    }
+
     return 0;
 }

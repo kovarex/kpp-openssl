@@ -65,12 +65,43 @@ extern "C" void ossl_quic_reactor_cleanup(QUIC_REACTOR *rtor)
     }
 }
 
+if constexpr (config::platform == Platform::Windows)
+{
+  /* Work around for MinGW builds. */
+  // macro written out at its uses: SIO_UDP_NETRESET
+
+  /*
+   * On Windows recvfrom() may return WSAECONNRESET when destination port
+   * used in preceding call to sendto() is no longer reachable. The reset
+   * error received from UDP socket takes the whole port down. This behavior
+   * must be suppressed for QUIC protocol so QUIC applications may rely on
+   * QUIC protocol itself to detect network failures.
+   */
+  private void rtor_configure_winsock(BIO_POLL_DESCRIPTOR *bpd)
+  {
+      BOOL bNewBehavior = FALSE;
+      DWORD dwBytesReturned = 0;
+
+      if (bpd->type == 1) {
+          WSAIoctl(bpd->value.fd, SIO_UDP_CONNRESET, &bNewBehavior,
+              sizeof(bNewBehavior), nullptr, 0, &dwBytesReturned, nullptr, nullptr);
+          WSAIoctl(bpd->value.fd, (IOC_IN|(IOC_VENDOR)|(15)), &bNewBehavior,
+              sizeof(bNewBehavior), nullptr, 0, &dwBytesReturned, nullptr, nullptr);
+      }
+  }
+}
+
 extern "C" void ossl_quic_reactor_set_poll_r(QUIC_REACTOR *rtor, const BIO_POLL_DESCRIPTOR *r)
 {
     if (r == nullptr)
         rtor->poll_r.type = 0;
     else
         rtor->poll_r = *r;
+
+    if constexpr (config::platform == Platform::Windows)
+    {
+      rtor_configure_winsock(&rtor->poll_r);
+    }
 
     rtor->can_poll_r
         = ossl_quic_reactor_can_support_poll_descriptor(rtor, &rtor->poll_r);
@@ -82,6 +113,11 @@ extern "C" void ossl_quic_reactor_set_poll_w(QUIC_REACTOR *rtor, const BIO_POLL_
         rtor->poll_w.type = 0;
     else
         rtor->poll_w = *w;
+
+    if constexpr (config::platform == Platform::Windows)
+    {
+      rtor_configure_winsock(&rtor->poll_w);
+    }
 
     rtor->can_poll_w
         = ossl_quic_reactor_can_support_poll_descriptor(rtor, &rtor->poll_w);
@@ -202,70 +238,158 @@ private int poll_two_fds(int rfd, int rfd_want_read,
     OSSL_TIME deadline,
     CRYPTO_MUTEX *mutex)
 {
-    int pres, timeout_ms;
-    OSSL_TIME now, timeout;
-    struct pollfd pfds[3] = { 0 };
-    size_t npfd = 0;
+    when (config::platform == Platform::Windows) fd_set rfd_set, wfd_set, efd_set;
+    when (config::platform == Platform::Windows) OSSL_TIME now, timeout;
+    when (config::platform == Platform::Windows) struct timeval tv, *ptv;
+    when (config::platform == Platform::Windows) int maxfd, pres;
+    if constexpr (config::platform == Platform::Windows)
+    {
+      (((fd_set *)(&rfd_set))->fd_count = 0);
+      (((fd_set *)(&wfd_set))->fd_count = 0);
+      (((fd_set *)(&efd_set))->fd_count = 0);
 
-    if (rfd == wfd) {
-        pfds[npfd].fd = rfd;
-        pfds[npfd].events = (rfd_want_read ? POLLIN : 0)
-            | (wfd_want_write ? POLLOUT : 0);
-        if (rfd >= 0 && pfds[npfd].events != 0)
-            ++npfd;
-    } else {
-        pfds[npfd].fd = rfd;
-        pfds[npfd].events = (rfd_want_read ? POLLIN : 0);
-        if (rfd >= 0 && pfds[npfd].events != 0)
-            ++npfd;
+      if (rfd != INVALID_SOCKET && rfd_want_read)
+          { u_int __i; for(__i = 0; __i < ((fd_set *)(&rfd_set))->fd_count; __i++) { if (((fd_set *)(&rfd_set))->fd_array[__i] == ((unsigned int)(rfd))) { break; } } if (__i == ((fd_set *)(&rfd_set))->fd_count) { if (((fd_set *)(&rfd_set))->fd_count < FD_SETSIZE) { ((fd_set *)(&rfd_set))->fd_array[__i] = ((unsigned int)(rfd)); ((fd_set *)(&rfd_set))->fd_count++; } } }
+      if (wfd != INVALID_SOCKET && wfd_want_write)
+          { u_int __i; for(__i = 0; __i < ((fd_set *)(&wfd_set))->fd_count; __i++) { if (((fd_set *)(&wfd_set))->fd_array[__i] == ((unsigned int)(wfd))) { break; } } if (__i == ((fd_set *)(&wfd_set))->fd_count) { if (((fd_set *)(&wfd_set))->fd_count < FD_SETSIZE) { ((fd_set *)(&wfd_set))->fd_array[__i] = ((unsigned int)(wfd)); ((fd_set *)(&wfd_set))->fd_count++; } } }
 
-        pfds[npfd].fd = wfd;
-        pfds[npfd].events = (wfd_want_write ? POLLOUT : 0);
-        if (wfd >= 0 && pfds[npfd].events != 0)
-            ++npfd;
+      /* Always check for error conditions. */
+      if (rfd != INVALID_SOCKET)
+          { u_int __i; for(__i = 0; __i < ((fd_set *)(&efd_set))->fd_count; __i++) { if (((fd_set *)(&efd_set))->fd_array[__i] == ((unsigned int)(rfd))) { break; } } if (__i == ((fd_set *)(&efd_set))->fd_count) { if (((fd_set *)(&efd_set))->fd_count < FD_SETSIZE) { ((fd_set *)(&efd_set))->fd_array[__i] = ((unsigned int)(rfd)); ((fd_set *)(&efd_set))->fd_count++; } } }
+      if (wfd != INVALID_SOCKET)
+          { u_int __i; for(__i = 0; __i < ((fd_set *)(&efd_set))->fd_count; __i++) { if (((fd_set *)(&efd_set))->fd_array[__i] == ((unsigned int)(wfd))) { break; } } if (__i == ((fd_set *)(&efd_set))->fd_count) { if (((fd_set *)(&efd_set))->fd_count < FD_SETSIZE) { ((fd_set *)(&efd_set))->fd_array[__i] = ((unsigned int)(wfd)); ((fd_set *)(&efd_set))->fd_count++; } } }
+
+      /* Check for notifier FD readability. */
+      if (notify_rfd != INVALID_SOCKET) {
+          { u_int __i; for(__i = 0; __i < ((fd_set *)(&rfd_set))->fd_count; __i++) { if (((fd_set *)(&rfd_set))->fd_array[__i] == ((unsigned int)(notify_rfd))) { break; } } if (__i == ((fd_set *)(&rfd_set))->fd_count) { if (((fd_set *)(&rfd_set))->fd_count < FD_SETSIZE) { ((fd_set *)(&rfd_set))->fd_array[__i] = ((unsigned int)(notify_rfd)); ((fd_set *)(&rfd_set))->fd_count++; } } }
+          { u_int __i; for(__i = 0; __i < ((fd_set *)(&efd_set))->fd_count; __i++) { if (((fd_set *)(&efd_set))->fd_array[__i] == ((unsigned int)(notify_rfd))) { break; } } if (__i == ((fd_set *)(&efd_set))->fd_count) { if (((fd_set *)(&efd_set))->fd_count < FD_SETSIZE) { ((fd_set *)(&efd_set))->fd_array[__i] = ((unsigned int)(notify_rfd)); ((fd_set *)(&efd_set))->fd_count++; } } }
+      }
+
+      maxfd = rfd;
+      if (wfd > maxfd)
+          maxfd = wfd;
+      if (notify_rfd > maxfd)
+          maxfd = notify_rfd;
+
+      if (!__builtin_expect(!!((rfd != INVALID_SOCKET || wfd != INVALID_SOCKET
+              || !ossl_time_is_infinite(deadline)) != 0), 1))
+          /* Do not block forever; should not happen. */
+          return 0;
+
+      /*
+       * The mutex dance (unlock/re-locak after poll/seclect) is
+       * potentially problematic. This may create a situation when
+       * two threads arrive to select/poll with the same file
+       * descriptors. We just need to be aware of this.
+       */
+      if (mutex != nullptr)
+          ossl_crypto_mutex_unlock(mutex);
+
+      do {
+          /*
+           * select expects a timeout, not a deadline, so do the conversion.
+           * Update for each call to ensure the correct value is used if we repeat
+           * due to EINTR.
+           */
+          if (ossl_time_is_infinite(deadline)) {
+              ptv = nullptr;
+          } else {
+              now = ossl_time_now();
+              /*
+               * ossl_time_subtract saturates to zero so we don't need to check if
+               * now > deadline.
+               */
+              timeout = ossl_time_subtract(deadline, now);
+              tv = ossl_time_to_timeval(timeout);
+              ptv = &tv;
+          }
+
+          pres = select(maxfd + 1, &rfd_set, &wfd_set, &efd_set, ptv);
+      } while (pres == -1 && (WSAGetLastError() == WSAEINTR));
+
+      if (mutex != nullptr)
+          ossl_crypto_mutex_lock(mutex);
+
+      return pres < 0 ? 0 : 1;
     }
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) int pres, timeout_ms;
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) OSSL_TIME now, timeout;
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) struct pollfd pfds[3] = { 0 };
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) size_t npfd = 0;
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (rfd == wfd) {
+          pfds[npfd].fd = rfd;
+          pfds[npfd].events = (rfd_want_read ? POLLIN : 0)
+              | (wfd_want_write ? POLLOUT : 0);
+          if (rfd >= 0 && pfds[npfd].events != 0)
+              ++npfd;
+      } else {
+          pfds[npfd].fd = rfd;
+          pfds[npfd].events = (rfd_want_read ? POLLIN : 0);
+          if (rfd >= 0 && pfds[npfd].events != 0)
+              ++npfd;
 
-    if (notify_rfd >= 0) {
-        pfds[npfd].fd = notify_rfd;
-        pfds[npfd].events = POLLIN;
-        ++npfd;
+          pfds[npfd].fd = wfd;
+          pfds[npfd].events = (wfd_want_write ? POLLOUT : 0);
+          if (wfd >= 0 && pfds[npfd].events != 0)
+              ++npfd;
+      }
+
+      if (notify_rfd >= 0) {
+          pfds[npfd].fd = notify_rfd;
+          pfds[npfd].events = POLLIN;
+          ++npfd;
+      }
+
+      if (!__builtin_expect(!!((npfd != 0 || !ossl_time_is_infinite(deadline)) != 0), 1))
+          /* Do not block forever; should not happen. */
+          return 0;
+
+      if (mutex != nullptr)
+          ossl_crypto_mutex_unlock(mutex);
+
+      do {
+          if (ossl_time_is_infinite(deadline)) {
+              timeout_ms = -1;
+          } else {
+              now = ossl_time_now();
+              timeout = ossl_time_subtract(deadline, now);
+              timeout_ms = (ossl_time2ticks(timeout) / (((uint64_t)1000000000) / 1000));
+          }
+
+          pres = poll(pfds, npfd, timeout_ms);
+      } while (pres == -1 && ((*std::platform::errnoLocation()) == EINTR));
+
+      if (mutex != nullptr)
+          ossl_crypto_mutex_lock(mutex);
+
+      return pres < 0 ? 0 : 1;
     }
-
-    if (!__builtin_expect(!!((npfd != 0 || !ossl_time_is_infinite(deadline)) != 0), 1))
-        /* Do not block forever; should not happen. */
-        return 0;
-
-    if (mutex != nullptr)
-        ossl_crypto_mutex_unlock(mutex);
-
-    do {
-        if (ossl_time_is_infinite(deadline)) {
-            timeout_ms = -1;
-        } else {
-            now = ossl_time_now();
-            timeout = ossl_time_subtract(deadline, now);
-            timeout_ms = (ossl_time2ticks(timeout) / (((uint64_t)1000000000) / 1000));
-        }
-
-        pres = poll(pfds, npfd, timeout_ms);
-    } while (pres == -1 && ((*std::platform::errnoLocation()) == EINTR));
-
-    if (mutex != nullptr)
-        ossl_crypto_mutex_lock(mutex);
-
-    return pres < 0 ? 0 : 1;
 }
 
 private int poll_descriptor_to_fd(const BIO_POLL_DESCRIPTOR *d, int *fd)
 {
     if (d == nullptr || d->type == 0) {
-        *fd = (-1);
+        if constexpr (config::platform == Platform::Windows)
+          *fd = INVALID_SOCKET;
+        if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+          *fd = (-1);
         return 1;
     }
 
-    if (d->type != 1
-        || d->value.fd == (-1))
-        return 0;
+    if constexpr (config::platform == Platform::Windows)
+    {
+      if (d->type != 1
+          || d->value.fd == INVALID_SOCKET)
+          return 0;
+    }
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (d->type != 1
+          || d->value.fd == (-1))
+          return 0;
+    }
 
     *fd = d->value.fd;
     return 1;
@@ -363,9 +487,19 @@ extern "C" int ossl_quic_reactor_block_until_pred(QUIC_REACTOR *rtor,
     int res, net_read_desired, net_write_desired, notifier_fd;
     OSSL_TIME tick_deadline;
 
-    notifier_fd
-        = (rtor->have_notifier ? ossl_rio_notifier_as_fd(&rtor->notifier)
-                               : (-1));
+    if constexpr (config::platform == Platform::Windows)
+    {
+      notifier_fd
+          = (rtor->have_notifier ? ossl_rio_notifier_as_fd(&rtor->notifier)
+                                 : INVALID_SOCKET);
+    }
+
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      notifier_fd
+          = (rtor->have_notifier ? ossl_rio_notifier_as_fd(&rtor->notifier)
+                                 : (-1));
+    }
 
     for (;;) {
         if ((flags & (1U << 0)) != 0)

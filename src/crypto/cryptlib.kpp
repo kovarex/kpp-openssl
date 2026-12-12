@@ -8,23 +8,182 @@
  * https://www.openssl.org/source/license.html
  */
 
-extern "C" void OPENSSL_showfatal(const char *fmta, ...)
+if constexpr (config::platform == Platform::Windows)
 {
-    va_list ap;
+  extern "C" int OPENSSL_isservice(void)
+  {
+      HWINSTA h;
+      DWORD len;
+      WCHAR *name;
+      static union {
+          void *p;
+          FARPROC f;
+      } _OPENSSL_isservice = {
+          nullptr
+      };
 
-    va_start(ap, fmta);
-    vfprintf(stderr, fmta, ap);
-    va_end(ap);
+      if (_OPENSSL_isservice.p == nullptr) {
+          HANDLE mod = GetModuleHandleA(nullptr);
+          FARPROC f = nullptr;
+
+          if (mod != nullptr)
+              f = GetProcAddress((HMODULE)mod, "_OPENSSL_isservice");
+          if (f == nullptr)
+              _OPENSSL_isservice.p = (void *)-1;
+          else
+              _OPENSSL_isservice.f = f;
+      }
+
+      if (_OPENSSL_isservice.p != (void *)-1)
+          return (*_OPENSSL_isservice.f)();
+
+      h = GetProcessWindowStation();
+      if (h == nullptr)
+          return -1;
+
+      if (GetUserObjectInformationW(h, UOI_NAME, nullptr, 0, &len) || GetLastError() != ERROR_INSUFFICIENT_BUFFER)
+          return -1;
+
+      if (len > 512)
+          return -1; /* paranoia */
+      len++, len &= ~1; /* paranoia */
+      name = (WCHAR *)__builtin_alloca((len + sizeof(WCHAR)));
+      if (!GetUserObjectInformationW(h, UOI_NAME, name, len, &len))
+          return -1;
+
+      len++, len &= ~1; /* paranoia */
+      name[len / sizeof(WCHAR)] = L'\0'; /* paranoia */
+      /*
+       * This doesn't cover "interactive" services [working with real
+       * WinSta0's] nor programs started non-interactively by Task Scheduler
+       * [those are working with SAWinSta].
+       */
+      if (wcsstr(name, L"Service-0x"))
+          return 1;
+      else
+          return 0;
+  }
+
+  extern "C" void OPENSSL_showfatal(const char *fmta, ...)
+  {
+      va_list ap;
+      TCHAR buf[256];
+      const TCHAR *fmt;
+      /*
+       * First check if it's a console application, in which case the
+       * error message would be printed to standard error.
+       * Windows CE does not have a concept of a console application,
+       * so we need to guard the check.
+       */
+      HANDLE h;
+
+      if ((h = GetStdHandle(STD_ERROR_HANDLE)) != nullptr && GetFileType(h) != FILE_TYPE_UNKNOWN) {
+          /* must be console application */
+          int len;
+          DWORD out;
+
+          va_start(ap, fmta);
+          len = _vsnprintf((char *)buf, sizeof(buf), fmta, ap);
+          WriteFile(h, buf, len < 0 ? sizeof(buf) : (DWORD)len, &out, nullptr);
+          va_end(ap);
+          return;
+      }
+
+      if (sizeof(TCHAR) == sizeof(char))
+          fmt = (const TCHAR *)fmta;
+      else
+          do {
+              int keepgoing;
+              size_t len_0 = strlen(fmta) + 1, i;
+              WCHAR *fmtw;
+
+              fmtw = (WCHAR *)__builtin_alloca((len_0 * sizeof(WCHAR)));
+              if (fmtw == nullptr) {
+                  fmt = (const TCHAR *)L"no stack?";
+                  break;
+              }
+              if (!MultiByteToWideChar(CP_ACP, 0, fmta, len_0, fmtw, len_0))
+                  for (i = 0; i < len_0; i++)
+                      fmtw[i] = (WCHAR)fmta[i];
+              for (i = 0; i < len_0; i++) {
+                  if (fmtw[i] == L'%')
+                      do {
+                          keepgoing = 0;
+                          switch (fmtw[i + 1]) {
+                          case L'0', L'1', L'2', L'3', L'4', L'5', L'6', L'7', L'8', L'9', L'.', L'*', L'-':
+                              i++;
+                              keepgoing = 1;
+                          case L's':
+                              fmtw[i + 1] = L'S';
+                          case L'S':
+                              fmtw[i + 1] = L's';
+                          case L'c':
+                              fmtw[i + 1] = L'C';
+                          case L'C':
+                              fmtw[i + 1] = L'c';
+                          }
+                      } while (keepgoing);
+              }
+              fmt = (const TCHAR *)fmtw;
+          } while (0);
+
+      va_start(ap, fmta);
+      _vsntprintf(buf, (sizeof(buf) / sizeof((buf)[0])) - 1, fmt, ap);
+      buf[(sizeof(buf) / sizeof((buf)[0])) - 1] = '\0';
+      va_end(ap);
+
+      /* this -------------v--- guards NT-specific calls */
+      if ((1) && OPENSSL_isservice() > 0) {
+          HANDLE hEventLog = RegisterEventSource(nullptr, "OpenSSL");
+
+          if (hEventLog != nullptr) {
+              const TCHAR *pmsg = buf;
+
+              if (!ReportEvent(hEventLog, EVENTLOG_ERROR_TYPE, 0, 0, nullptr,
+                      1, 0, &pmsg, nullptr)) {
+              }
+
+              (void)DeregisterEventSource(hEventLog);
+          }
+      } else {
+          MessageBox(nullptr, buf, "OpenSSL: FATAL", MB_OK | MB_ICONERROR);
+      }
+  }
 }
 
-extern "C" int OPENSSL_isservice(void)
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
 {
-    return 0;
+  extern "C" void OPENSSL_showfatal(const char *fmta, ...)
+  {
+      va_list ap;
+
+      va_start(ap, fmta);
+      vfprintf(stderr, fmta, ap);
+      va_end(ap);
+  }
+
+  extern "C" int OPENSSL_isservice(void)
+  {
+      return 0;
+  }
 }
 
 extern "C" void OPENSSL_die(const char *message, const char *file, int line)
 {
     OPENSSL_showfatal("%s:%d: OpenSSL internal error: %s\n",
         file, line, message);
-    abort();
+
+    if constexpr (config::platform == Platform::Windows)
+    {
+      /*
+       * Win32 abort() customarily shows a dialog, but we just did that...
+       */
+      raise(SIGABRT);
+      _exit(3);
+    }
+
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      abort();
+    }
 }

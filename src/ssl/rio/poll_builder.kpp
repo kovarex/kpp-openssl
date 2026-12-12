@@ -19,9 +19,11 @@
  * FDs.
  */
 typedef struct rio_poll_builder_st {
-    struct pollfd *pfd_heap;
-    struct pollfd pfds[32];
-    size_t pfd_num, pfd_alloc;
+    when (config::platform == Platform::Windows) fd_set rfd, wfd, efd;
+    when (config::platform == Platform::Windows) int hwm_fd;
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) struct pollfd *pfd_heap;
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) struct pollfd pfds[32];
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) size_t pfd_num, pfd_alloc;
 } RIO_POLL_BUILDER;
 
 /*
@@ -77,138 +79,250 @@ extern void *ossl_quic_poll_translate_test_step_cb_arg;
  * https://www.openssl.org/source/license.html
  */
 
-private inline __attribute__((unused)) size_t safe_add_size_t(size_t a, size_t b, int *err)
+if constexpr (config::platform == Platform::Windows)
 {
-  size_t r;
-  if (!__builtin_add_overflow(a, b, &r))
+  private inline size_t safe_add_size_t(size_t a, size_t b, int *err)
+  {
+    size_t r;
+    if (!__builtin_add_overflow(a, b, &r))
+      return r;
+    *err |= 1;
+    return a + b;
+  }
+  private inline size_t safe_sub_size_t(size_t a, size_t b, int *err) { if (b > a) *err |= 1; return a - b; }
+  private inline size_t safe_mul_size_t(size_t a, size_t b, int *err)
+  {
+    size_t r;
+    if (!__builtin_mul_overflow(a, b, &r))
+      return r;
+    *err |= 1;
     return r;
-  *err |= 1;
-  return a + b;
-}
-
-private inline __attribute__((unused)) size_t safe_sub_size_t(size_t a, size_t b, int *err)
-{
-  if (b > a)
-    *err |= 1;
-  return a - b;
-}
-
-private inline __attribute__((unused)) size_t safe_mul_size_t(size_t a, size_t b, int *err)
-{
-  size_t r;
-  if (!__builtin_mul_overflow(a, b, &r))
-    return r;
-  *err |= 1;
-  return r;
-}
-
-private inline __attribute__((unused)) size_t safe_div_size_t(size_t a, size_t b, int *err)
-{
-  if (b != 0)
-    return a / b;
-  *err |= 1;
-  return ((size_t) ~(size_t)0);
-}
-
-private inline __attribute__((unused)) size_t safe_mod_size_t(size_t a, size_t b, int *err)
-{
-  if (b != 0)
-    return a % b;
-  *err |= 1;
-  return 0;
-}
-
-private inline __attribute__((unused)) size_t safe_div_round_up_size_t(size_t a, size_t b, int *errp)
-{
-  size_t x;
-  int *err, err_local = 0;
-  err = errp != nullptr ? errp : &err_local;
-  if (b > 0 && a > 0)
-  {
-    if (a < ((size_t) ~(size_t)0) - b)
-      return (a + b - 1) / b;
-    return a / b + (a % b != 0);
   }
-  if (b == 0)
+  private inline size_t safe_div_size_t(size_t a, size_t b, int *err)
   {
+    if (b != 0)
+      return a / b;
     *err |= 1;
-    return a == 0 ? 0 : ((size_t) ~(size_t)0);
+    return ((size_t) ~(size_t)0);
   }
-  if (a == 0)
-    return 0;
-  x = safe_mod_size_t(a, b, err);
-  return safe_add_size_t(safe_div_size_t(a, b, err), x != 0, err);
-}
-
-private inline __attribute__((unused)) size_t safe_muldiv_size_t(size_t a, size_t b, size_t c, int *err)
-{
-  int e2 = 0;
-  size_t q, r, x, y;
-  if (c == 0)
+  private inline size_t safe_mod_size_t(size_t a, size_t b, int *err) { if (b != 0) return a % b; *err |= 1; return 0; }
+  private inline size_t safe_div_round_up_size_t(size_t a, size_t b, int *errp)
   {
-    *err |= 1;
-    return a == 0 || b == 0 ? 0 : ((size_t) ~(size_t)0);
-  }
-  x = safe_mul_size_t(a, b, &e2);
-  if (!e2)
-    return x / c;
-  x = a / c;
-  y = a % c;
-  q = r = 0;
-  e2 = 0;
-  while (b != 0)
-  {
-    if (b % 2 != 0)
+    size_t x;
+    int *err, err_local = 0;
+    err = errp != nullptr ? errp : &err_local;
+    if (b > 0 && a > 0)
     {
-      q = safe_add_size_t(q, x, &e2);
-      if (r >= c - y)
+      if (a < ((size_t) ~(size_t)0) - b)
+        return (a + b - 1) / b;
+      return a / b + (a % b != 0);
+    }
+    if (b == 0)
+    {
+      *err |= 1;
+      return a == 0 ? 0 : ((size_t) ~(size_t)0);
+    }
+    if (a == 0)
+      return 0;
+    x = safe_mod_size_t(a, b, err);
+    return safe_add_size_t(safe_div_size_t(a, b, err), x != 0, err);
+  }
+  private inline size_t safe_muldiv_size_t(size_t a, size_t b, size_t c, int *err)
+  {
+    int e2 = 0;
+    size_t q, r, x, y;
+    if (c == 0)
+    {
+      *err |= 1;
+      return a == 0 || b == 0 ? 0 : ((size_t) ~(size_t)0);
+    }
+    x = safe_mul_size_t(a, b, &e2);
+    if (!e2)
+      return x / c;
+    x = a / c;
+    y = a % c;
+    q = r = 0;
+    e2 = 0;
+    while (b != 0)
+    {
+      if (b % 2 != 0)
       {
-        r -= c - y;
-        q = safe_add_size_t(q, 1, &e2);
+        q = safe_add_size_t(q, x, &e2);
+        if (r >= c - y)
+        {
+          r -= c - y;
+          q = safe_add_size_t(q, 1, &e2);
+        }
+        else
+        {
+          r += y;
+        }
+        if (e2)
+          goto overflow;
+      }
+      b /= 2;
+      if (b == 0)
+        break;
+      x = safe_add_size_t(x, x, &e2);
+      if (y >= c - y)
+      {
+        y -= c - y;
+        x = safe_add_size_t(x, 1, &e2);
       }
       else
       {
-        r += y;
+        y += y;
       }
       if (e2)
         goto overflow;
     }
-    b /= 2;
-    if (b == 0)
-      break;
-    x = safe_add_size_t(x, x, &e2);
-    if (y >= c - y)
-    {
-      y -= c - y;
-      x = safe_add_size_t(x, 1, &e2);
-    }
-    else
-    {
-      y += y;
-    }
-    if (e2)
-      goto overflow;
+    return q;
+    overflow: *err |= 1;
+    return ((size_t) ~(size_t)0);
   }
-  return q;
-  overflow: *err |= 1;
-  return ((size_t) ~(size_t)0);
+  private inline size_t safe_neg_size_t(size_t a, int *err) { if (a == 0) return a; *err |= 1; return 1 + ~a; }
+  private inline size_t safe_abs_size_t(size_t a, [[maybe_unused]] int *err) { return a; }
 }
 
-private inline __attribute__((unused)) size_t safe_neg_size_t(size_t a, int *err)
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
 {
-  if (a == 0)
-    return a;
-  *err |= 1;
-  return 1 + ~a;
+  private inline __attribute__((unused)) size_t safe_add_size_t(size_t a, size_t b, int *err)
+  {
+    size_t r;
+    if (!__builtin_add_overflow(a, b, &r))
+      return r;
+    *err |= 1;
+    return a + b;
+  }
+  private inline __attribute__((unused)) size_t safe_sub_size_t(size_t a, size_t b, int *err)
+  {
+    if (b > a)
+      *err |= 1;
+    return a - b;
+  }
+  private inline __attribute__((unused)) size_t safe_mul_size_t(size_t a, size_t b, int *err)
+  {
+    size_t r;
+    if (!__builtin_mul_overflow(a, b, &r))
+      return r;
+    *err |= 1;
+    return r;
+  }
+  private inline __attribute__((unused)) size_t safe_div_size_t(size_t a, size_t b, int *err)
+  {
+    if (b != 0)
+      return a / b;
+    *err |= 1;
+    return ((size_t) ~(size_t)0);
+  }
+  private inline __attribute__((unused)) size_t safe_mod_size_t(size_t a, size_t b, int *err)
+  {
+    if (b != 0)
+      return a % b;
+    *err |= 1;
+    return 0;
+  }
+  private inline __attribute__((unused)) size_t safe_div_round_up_size_t(size_t a, size_t b, int *errp)
+  {
+    size_t x;
+    int *err, err_local = 0;
+    err = errp != nullptr ? errp : &err_local;
+    if (b > 0 && a > 0)
+    {
+      if (a < ((size_t) ~(size_t)0) - b)
+        return (a + b - 1) / b;
+      return a / b + (a % b != 0);
+    }
+    if (b == 0)
+    {
+      *err |= 1;
+      return a == 0 ? 0 : ((size_t) ~(size_t)0);
+    }
+    if (a == 0)
+      return 0;
+    x = safe_mod_size_t(a, b, err);
+    return safe_add_size_t(safe_div_size_t(a, b, err), x != 0, err);
+  }
+  private inline __attribute__((unused)) size_t safe_muldiv_size_t(size_t a, size_t b, size_t c, int *err)
+  {
+    int e2 = 0;
+    size_t q, r, x, y;
+    if (c == 0)
+    {
+      *err |= 1;
+      return a == 0 || b == 0 ? 0 : ((size_t) ~(size_t)0);
+    }
+    x = safe_mul_size_t(a, b, &e2);
+    if (!e2)
+      return x / c;
+    x = a / c;
+    y = a % c;
+    q = r = 0;
+    e2 = 0;
+    while (b != 0)
+    {
+      if (b % 2 != 0)
+      {
+        q = safe_add_size_t(q, x, &e2);
+        if (r >= c - y)
+        {
+          r -= c - y;
+          q = safe_add_size_t(q, 1, &e2);
+        }
+        else
+        {
+          r += y;
+        }
+        if (e2)
+          goto overflow;
+      }
+      b /= 2;
+      if (b == 0)
+        break;
+      x = safe_add_size_t(x, x, &e2);
+      if (y >= c - y)
+      {
+        y -= c - y;
+        x = safe_add_size_t(x, 1, &e2);
+      }
+      else
+      {
+        y += y;
+      }
+      if (e2)
+        goto overflow;
+    }
+    return q;
+    overflow: *err |= 1;
+    return ((size_t) ~(size_t)0);
+  }
+  private inline __attribute__((unused)) size_t safe_neg_size_t(size_t a, int *err)
+  {
+    if (a == 0)
+      return a;
+    *err |= 1;
+    return 1 + ~a;
+  }
+  private inline __attribute__((unused)) size_t safe_abs_size_t(size_t a, [[maybe_unused]] int *err) { return a; }
 }
-
-private inline __attribute__((unused)) size_t safe_abs_size_t(size_t a, [[maybe_unused]] int *err) { return a; }
 
 extern "C" int ossl_rio_poll_builder_init(RIO_POLL_BUILDER *rpb)
 {
-    rpb->pfd_heap = nullptr;
-    rpb->pfd_num = 0;
-    rpb->pfd_alloc = (sizeof(rpb->pfds) / sizeof((rpb->pfds)[0]));
+    if constexpr (config::platform == Platform::Windows)
+    {
+      (((fd_set *)(&rpb->rfd))->fd_count = 0);
+      (((fd_set *)(&rpb->wfd))->fd_count = 0);
+      (((fd_set *)(&rpb->efd))->fd_count = 0);
+      rpb->hwm_fd = -1;
+    }
+
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      rpb->pfd_heap = nullptr;
+      rpb->pfd_num = 0;
+      rpb->pfd_alloc = (sizeof(rpb->pfds) / sizeof((rpb->pfds)[0]));
+    }
+
     return 1;
 }
 
@@ -217,92 +331,142 @@ extern "C" void ossl_rio_poll_builder_cleanup(RIO_POLL_BUILDER *rpb)
     if (rpb == nullptr)
         return;
 
-    CRYPTO_free(rpb->pfd_heap, "poll_builder.c", 40);
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      CRYPTO_free(rpb->pfd_heap, "poll_builder.c", 40);
+    }
 }
 
-private int rpb_ensure_alloc(RIO_POLL_BUILDER *rpb, size_t alloc)
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
 {
-    struct pollfd *pfd_heap_new;
-    size_t total_size;
-    int error = 0;
+  private int rpb_ensure_alloc(RIO_POLL_BUILDER *rpb, size_t alloc)
+  {
+      struct pollfd *pfd_heap_new;
+      size_t total_size;
+      int error = 0;
 
-    if (alloc <= rpb->pfd_alloc)
-        return 1;
+      if (alloc <= rpb->pfd_alloc)
+          return 1;
 
-    total_size = safe_mul_size_t(alloc, sizeof(struct pollfd), &error);
-    if (error)
-        return 0;
+      total_size = safe_mul_size_t(alloc, sizeof(struct pollfd), &error);
+      if (error)
+          return 0;
 
-    pfd_heap_new = (pollfd*)CRYPTO_realloc(rpb->pfd_heap, total_size, "poll_builder.c", 58);
-    if (pfd_heap_new == nullptr)
-        return 0;
+      pfd_heap_new = (pollfd*)CRYPTO_realloc(rpb->pfd_heap, total_size, "poll_builder.c", 58);
+      if (pfd_heap_new == nullptr)
+          return 0;
 
-    if (rpb->pfd_heap == nullptr) {
-        /* Copy the contents of the stacked array. */
-        memcpy(pfd_heap_new, rpb->pfds, sizeof(rpb->pfds));
-    }
-    rpb->pfd_heap = pfd_heap_new;
-    rpb->pfd_alloc = alloc;
-    return 1;
+      if (rpb->pfd_heap == nullptr) {
+          /* Copy the contents of the stacked array. */
+          memcpy(pfd_heap_new, rpb->pfds, sizeof(rpb->pfds));
+      }
+      rpb->pfd_heap = pfd_heap_new;
+      rpb->pfd_alloc = alloc;
+      return 1;
+  }
 }
 
 extern "C" int ossl_rio_poll_builder_add_fd(RIO_POLL_BUILDER *rpb, int fd,
                int want_read, int want_write)
 {
-    size_t i;
-    struct pollfd *pfds = (rpb->pfd_heap != nullptr ? rpb->pfd_heap : rpb->pfds);
-    struct pollfd *pfd;
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) size_t i;
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) struct pollfd *pfds = (rpb->pfd_heap != nullptr ? rpb->pfd_heap : rpb->pfds);
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) struct pollfd *pfd;
 
     if (fd < 0)
         return 0;
 
-    for (i = 0; i < rpb->pfd_num; ++i) {
-        pfd = &pfds[i];
+    if constexpr (config::platform == Platform::Windows)
+    {
+      if (want_read)
+          { u_int __i; for(__i = 0; __i < ((fd_set *)(&rpb->rfd))->fd_count; __i++) { if (((fd_set *)(&rpb->rfd))->fd_array[__i] == ((unsigned int)(fd))) { break; } } if (__i == ((fd_set *)(&rpb->rfd))->fd_count) { if (((fd_set *)(&rpb->rfd))->fd_count < FD_SETSIZE) { ((fd_set *)(&rpb->rfd))->fd_array[__i] = ((unsigned int)(fd)); ((fd_set *)(&rpb->rfd))->fd_count++; } } }
 
-        if (pfd->fd == -1 || pfd->fd == fd)
-            break;
+      if (want_write)
+          { u_int __i; for(__i = 0; __i < ((fd_set *)(&rpb->wfd))->fd_count; __i++) { if (((fd_set *)(&rpb->wfd))->fd_array[__i] == ((unsigned int)(fd))) { break; } } if (__i == ((fd_set *)(&rpb->wfd))->fd_count) { if (((fd_set *)(&rpb->wfd))->fd_count < FD_SETSIZE) { ((fd_set *)(&rpb->wfd))->fd_array[__i] = ((unsigned int)(fd)); ((fd_set *)(&rpb->wfd))->fd_count++; } } }
+
+      { u_int __i; for(__i = 0; __i < ((fd_set *)(&rpb->efd))->fd_count; __i++) { if (((fd_set *)(&rpb->efd))->fd_array[__i] == ((unsigned int)(fd))) { break; } } if (__i == ((fd_set *)(&rpb->efd))->fd_count) { if (((fd_set *)(&rpb->efd))->fd_count < FD_SETSIZE) { ((fd_set *)(&rpb->efd))->fd_array[__i] = ((unsigned int)(fd)); ((fd_set *)(&rpb->efd))->fd_count++; } } }
+      if (fd > rpb->hwm_fd)
+          rpb->hwm_fd = fd;
+
+      return 1;
     }
 
-    if (i >= rpb->pfd_alloc) {
-        if (!rpb_ensure_alloc(rpb, rpb->pfd_alloc * 2))
-            return 0;
-        pfds = rpb->pfd_heap;
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      for (i = 0; i < rpb->pfd_num; ++i) {
+          pfd = &pfds[i];
+
+          if (pfd->fd == -1 || pfd->fd == fd)
+              break;
+      }
+
+      if (i >= rpb->pfd_alloc) {
+          if (!rpb_ensure_alloc(rpb, rpb->pfd_alloc * 2))
+              return 0;
+          pfds = rpb->pfd_heap;
+      }
+
+      assert((rpb->pfd_heap != nullptr && rpb->pfd_heap == pfds) || (rpb->pfd_heap == nullptr && rpb->pfds == pfds));
+      assert(i <= rpb->pfd_num && rpb->pfd_num <= rpb->pfd_alloc);
+      /* Check the index first because an appended entry is uninitialised. */
+      if (i == rpb->pfd_num || pfds[i].fd == -1)
+          pfds[i].events = 0;
+      pfds[i].fd = fd;
+
+      if (want_read)
+          pfds[i].events |= POLLIN;
+      if (want_write)
+          pfds[i].events |= POLLOUT;
+
+      if (i == rpb->pfd_num)
+          ++rpb->pfd_num;
+
+      return 1;
     }
-
-    assert((rpb->pfd_heap != nullptr && rpb->pfd_heap == pfds) || (rpb->pfd_heap == nullptr && rpb->pfds == pfds));
-    assert(i <= rpb->pfd_num && rpb->pfd_num <= rpb->pfd_alloc);
-    /* Check the index first because an appended entry is uninitialised. */
-    if (i == rpb->pfd_num || pfds[i].fd == -1)
-        pfds[i].events = 0;
-    pfds[i].fd = fd;
-
-    if (want_read)
-        pfds[i].events |= POLLIN;
-    if (want_write)
-        pfds[i].events |= POLLOUT;
-
-    if (i == rpb->pfd_num)
-        ++rpb->pfd_num;
-
-    return 1;
 }
 
 int ossl_rio_poll_builder_poll(RIO_POLL_BUILDER *rpb, OSSL_TIME deadline)
 {
     int rc;
 
-    do {
-        int timeout_ms;
+    if constexpr (config::platform == Platform::Windows)
+    {
+      do {
+          struct timeval timeout, *p_timeout = &timeout;
 
-        if (ossl_time_is_infinite(deadline))
-            timeout_ms = -1;
-        else
-            timeout_ms = (ossl_time2ticks(ossl_time_subtract(deadline,
-                ossl_time_now())) / (((uint64_t)1000000000) / 1000));
+          /*
+           * select expects a timeout, not a deadline, so do the conversion.
+           * Update for each call to ensure the correct value is used if we repeat
+           * due to EINTR.
+           */
+          if (ossl_time_is_infinite(deadline))
+              p_timeout = nullptr;
+          else
+              /*
+               * ossl_time_subtract saturates to zero so we don't need to check if
+               * now > deadline.
+               */
+              timeout = ossl_time_to_timeval(ossl_time_subtract(deadline,
+                  ossl_time_now()));
 
-        rc = poll(rpb->pfd_heap != nullptr ? rpb->pfd_heap : rpb->pfds,
-            rpb->pfd_num, timeout_ms);
-    } while (rc == -1 && ((*std::platform::errnoLocation()) == EINTR));
+          rc = select(rpb->hwm_fd + 1, &rpb->rfd, &rpb->wfd, &rpb->efd, p_timeout);
+      } while (rc == -1 && (WSAGetLastError() == WSAEINTR));
+    }
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      do {
+          int timeout_ms;
+
+          if (ossl_time_is_infinite(deadline))
+              timeout_ms = -1;
+          else
+              timeout_ms = (ossl_time2ticks(ossl_time_subtract(deadline,
+                  ossl_time_now())) / (((uint64_t)1000000000) / 1000));
+
+          rc = poll(rpb->pfd_heap != nullptr ? rpb->pfd_heap : rpb->pfds,
+              rpb->pfd_num, timeout_ms);
+      } while (rc == -1 && ((*std::platform::errnoLocation()) == EINTR));
+    }
 
     return rc < 0 ? 0 : 1;
 }

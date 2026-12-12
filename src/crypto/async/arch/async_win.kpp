@@ -1,3 +1,4 @@
+requires config::platform == Platform::Windows;
 /*
  * Copyright 2015-2022 The OpenSSL Project Authors. All Rights Reserved.
  *
@@ -11,6 +12,32 @@
  * This is the same detection used in cryptlib to set up the thread local
  * storage that we depend on, so just copy that
  */
+// macro written out at its uses: ASYNC_WIN
+// macro written out at its uses: ASYNC_ARCH
+
+typedef struct async_fibre_st {
+    LPVOID fibre;
+    int converted;
+} async_fibre;
+
+inline int async_fibre_swapcontext([[maybe_unused]] async_fibre *o, async_fibre *n, [[maybe_unused]] int r)
+{
+    SwitchToFiber(n->fibre);
+    return 1;
+}
+
+inline int async_fibre_makecontext(async_fibre *c)
+{
+    c->fibre = CreateFiberEx(0, 0, FIBER_FLAG_FLOAT_SWITCH, async_start_func_win, nullptr);
+    return c->fibre != nullptr;
+}
+
+inline void async_fibre_free(async_fibre *f) { DeleteFiber(f->fibre); }
+inline int async_local_init(void) { return 1; }
+
+inline void async_local_deinit(void)
+{
+}
 
 /*
  * Copyright 2015-2022 The OpenSSL Project Authors. All Rights Reserved.
@@ -22,3 +49,52 @@
  */
 
 /* This must be the first #include file */
+
+extern "C" int ASYNC_is_capable(void)
+{
+    return 1;
+}
+
+extern "C" int ASYNC_set_mem_functions([[maybe_unused]] ASYNC_stack_alloc_fn alloc_fn,
+               [[maybe_unused]] ASYNC_stack_free_fn free_fn) { return 0; }
+
+extern "C" void ASYNC_get_mem_functions(ASYNC_stack_alloc_fn *alloc_fn,
+    ASYNC_stack_free_fn *free_fn)
+{
+    if (alloc_fn != nullptr)
+        *alloc_fn = nullptr;
+    if (free_fn != nullptr)
+        *free_fn = nullptr;
+}
+
+extern "C" void async_local_cleanup(void)
+{
+    async_ctx *ctx = async_get_ctx();
+    if (ctx != nullptr) {
+        async_fibre *fibre = &ctx->dispatcher;
+        if (fibre != nullptr && fibre->fibre != nullptr && fibre->converted) {
+            ConvertFiberToThread();
+            fibre->fibre = nullptr;
+        }
+    }
+}
+
+extern "C" int async_fibre_init_dispatcher(async_fibre *fibre)
+{
+    fibre->fibre = ConvertThreadToFiberEx(nullptr, FIBER_FLAG_FLOAT_SWITCH);
+    if (fibre->fibre == nullptr) {
+        fibre->converted = 0;
+        fibre->fibre = GetCurrentFiber();
+        if (fibre->fibre == nullptr)
+            return 0;
+    } else {
+        fibre->converted = 1;
+    }
+
+    return 1;
+}
+
+extern "C" void  async_start_func_win([[maybe_unused]] PVOID unused)
+{
+    async_start_func();
+}

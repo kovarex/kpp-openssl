@@ -1,0 +1,71 @@
+# The port's tests on Windows, a part of the port's CI that kpp's docs/library-registry.md plans ("builds and tests it
+# with kpp's Latest on Windows, Linux and FreeBSD"): `kpp --test` here, debug and release, by kpp's Latest release for
+# Windows, its zip, whose bundled toolchain (llvm-mingw's clang, lld and MinGW-w64) builds a program with nothing of
+# Visual Studio's. The port is meant for Linux and FreeBSD (README.md). On Windows the library builds whole, as
+# OpenSSL's converted tests do, and the tests that run are tests/KnownAnswers.kpp's: the runner of OpenSSL's own tests,
+# tests/OpenSSLTests.kpp, is Linux's and FreeBSD's (it starts processes with fork and talks to them through pipes).
+name: Windows tests
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # kpp's Latest release: its zip, unpacked as package.ps1's own check of it unpacks it.
+      - name: kpp
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = "$env:RUNNER_TEMP\kpp"
+          gh release download --repo kovarex/kpp --pattern 'kpp-*[0-9].zip' --dir $dir
+          if ($LASTEXITCODE -ne 0) { throw "downloading kpp's latest release failed" }
+          $zip = Get-ChildItem "$dir\kpp-*.zip" | Select-Object -First 1
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [IO.Compression.ZipFile]::ExtractToDirectory($zip.FullName, "$dir\kpp")
+          $kpp = "$dir\kpp\kpp.exe"
+          if (-not (Test-Path $kpp)) { throw "the release's zip has no kpp.exe" }
+          & $kpp --version
+          "KPP=$kpp" | Out-File -Append -Encoding ascii $env:GITHUB_ENV
+
+      # Each configuration's `kpp --test`, its output in windows-tests/; the step fails unless each says "N tests, 0
+      # failed".
+      - name: Tests
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force windows-tests | Out-Null
+          $failed = 0
+          foreach ($configuration in 'debug', 'release') {
+            $flags = @('--no-server', '--test')
+            if ($configuration -eq 'release') { $flags += '--release' }
+            & $env:KPP @flags *> "windows-tests\$configuration.log"
+            $code = $LASTEXITCODE
+            $last = Select-String -Path "windows-tests\$configuration.log" -Pattern '^[0-9]+ tests?, [0-9]+ failed$' | Select-Object -Last 1
+            $summary = if ($last) { $last.Line } else { 'no summary line' }
+            "### Windows, ${configuration}: $summary, exit code $code" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+            if ($code -ne 0 -or -not $last -or $last.Line -notmatch ', 0 failed$') {
+              $failed = 1
+              "FAIL ${configuration}: $summary, exit code $code"
+              Get-Content "windows-tests\$configuration.log" | Select-Object -Last 50 | ForEach-Object { "    $_" }
+            } else {
+              "ok   ${configuration}: $summary"
+            }
+          }
+          exit $failed
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-tests
+          path: windows-tests/*.log
+          retention-days: 3
+          if-no-files-found: ignore

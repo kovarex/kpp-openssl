@@ -39,9 +39,26 @@
 private const auto NX509_SIG = 32;
 
 /* Define globals.  They are protected by a lock */
-private struct sigaction savsig[NX509_SIG];
+if constexpr (config::platform == Platform::Windows)
+{
+  private void (*savsig[NX509_SIG])(int);
+}
 
-private struct termios tty_orig, tty_new;
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+  private struct sigaction savsig[NX509_SIG];
+}
+
+if constexpr (config::platform == Platform::Windows)
+{
+  private DWORD tty_orig, tty_new;
+}
+
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+  private struct termios tty_orig, tty_new;
+}
+
 private FILE *tty_in, *tty_out;
 private int is_a_tty;
 
@@ -132,7 +149,42 @@ private int read_string_inner(UI *ui, UI_STRING *uis, int echo, int strip_nl)
     ps = 2;
 
     result[0] = '\0';
-        p = fgets(result, maxsize, tty_in);
+if constexpr (config::platform == Platform::Windows)
+{
+      if (is_a_tty) {
+          DWORD numread;
+          if (GetEnvironmentVariableW(L"OPENSSL_WIN32_UTF8", nullptr, 0) != 0) {
+              WCHAR wresult[BUFSIZ];
+
+              if (ReadConsoleW(GetStdHandle(STD_INPUT_HANDLE),
+                      wresult, maxsize, &numread, nullptr)) {
+                  if (numread >= 2 && wresult[numread - 2] == L'\r' && wresult[numread - 1] == L'\n') {
+                      wresult[numread - 2] = L'\n';
+                      numread--;
+                  }
+                  wresult[numread] = '\0';
+                  if (WideCharToMultiByte(CP_UTF8, 0, wresult, -1,
+                          result, sizeof(result), nullptr, nullptr)
+                      > 0)
+                      p = result;
+
+                  OPENSSL_cleanse(wresult, sizeof(wresult));
+              }
+          } else
+              if (ReadConsoleA(GetStdHandle(STD_INPUT_HANDLE),
+                      result, maxsize, &numread, nullptr)) {
+              if (numread >= 2 && result[numread - 2] == '\r' && result[numread - 1] == '\n') {
+                  result[numread - 2] = '\n';
+                  numread--;
+              }
+              result[numread] = '\0';
+              p = result;
+          }
+      } else
+          p = fgets(result, maxsize, tty_in);
+}
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+  p = fgets(result, maxsize, tty_in);
     if (p == nullptr)
         goto error;
     if (feof(tty_in))
@@ -169,75 +221,118 @@ private int open_console(UI *ui)
         return 0;
     is_a_tty = 1;
 
-    if ((tty_in = fopen("/dev/tty", "r")) == nullptr)
-        tty_in = stdin;
-    if ((tty_out = fopen("/dev/tty", "w")) == nullptr)
-        tty_out = stderr;
+    if constexpr (config::platform == Platform::Windows)
+    {
+      if ((tty_out = fopen("conout$", "w")) == nullptr)
+          tty_out = stderr;
 
-    if (tcgetattr(fileno(tty_in), &tty_orig) == -1) {
-        if ((*std::platform::errnoLocation()) == ENOTTY)
-            is_a_tty = 0;
-        else
-            /*
-             * Ariel Glenn reports that solaris can return EINVAL instead.
-             * This should be ok
-             */
-            if ((*std::platform::errnoLocation()) == EINVAL)
-                is_a_tty = 0;
-            else
-                /*
-                 * Solaris can return ENXIO.
-                 * This should be ok
-                 */
-                if ((*std::platform::errnoLocation()) == ENXIO)
-                    is_a_tty = 0;
-                else
-                    /*
-                     * Linux can return EIO.
-                     * This should be ok
-                     */
-                    if ((*std::platform::errnoLocation()) == EIO)
-                        is_a_tty = 0;
-                    else
-                        /*
-                         * Linux can return EPERM (Operation not permitted),
-                         * e.g. if a daemon executes openssl via fork()+execve()
-                         * This should be ok
-                         */
-                        if ((*std::platform::errnoLocation()) == EPERM)
-                            is_a_tty = 0;
-                        else
-                            /*
-                             * MacOS X returns ENODEV (Operation not supported by device),
-                             * which seems appropriate.
-                             */
-                            if ((*std::platform::errnoLocation()) == ENODEV)
-                                is_a_tty = 0;
-                            else
-                            {
-                                (ERR_new(),                                                           ERR_set_debug("ui_openssl.c", 457, "open_console"),          ERR_set_error)(40, 108,
-                                    "errno=%d", (*std::platform::errnoLocation()));
-                                return 0;
-                            }
+      if (GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &tty_orig)) {
+          tty_in = stdin;
+      } else {
+          is_a_tty = 0;
+          if ((tty_in = fopen("conin$", "r")) == nullptr)
+              tty_in = stdin;
+      }
+    }
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if ((tty_in = fopen("/dev/tty", "r")) == nullptr)
+          tty_in = stdin;
+      if ((tty_out = fopen("/dev/tty", "w")) == nullptr)
+          tty_out = stderr;
+    }
+
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (tcgetattr(fileno(tty_in), &tty_orig) == -1) {
+          if ((*std::platform::errnoLocation()) == ENOTTY)
+              is_a_tty = 0;
+          else
+              /*
+               * Ariel Glenn reports that solaris can return EINVAL instead.
+               * This should be ok
+               */
+              if ((*std::platform::errnoLocation()) == EINVAL)
+                  is_a_tty = 0;
+              else
+                  /*
+                   * Solaris can return ENXIO.
+                   * This should be ok
+                   */
+                  if ((*std::platform::errnoLocation()) == ENXIO)
+                      is_a_tty = 0;
+                  else
+                      /*
+                       * Linux can return EIO.
+                       * This should be ok
+                       */
+                      if ((*std::platform::errnoLocation()) == EIO)
+                          is_a_tty = 0;
+                      else
+                          /*
+                           * Linux can return EPERM (Operation not permitted),
+                           * e.g. if a daemon executes openssl via fork()+execve()
+                           * This should be ok
+                           */
+                          if ((*std::platform::errnoLocation()) == EPERM)
+                              is_a_tty = 0;
+                          else
+                              /*
+                               * MacOS X returns ENODEV (Operation not supported by device),
+                               * which seems appropriate.
+                               */
+                              if ((*std::platform::errnoLocation()) == ENODEV)
+                                  is_a_tty = 0;
+                              else
+                              {
+                                  (ERR_new(),                                                           ERR_set_debug("ui_openssl.c", 457, "open_console"),          ERR_set_error)(40, 108,
+                                      "errno=%d", (*std::platform::errnoLocation()));
+                                  return 0;
+                              }
+      }
     }
     return 1;
 }
 
 private int noecho_console([[maybe_unused]] UI *ui)
 {
-    memcpy(&(tty_new), &(tty_orig), sizeof(tty_orig));
-    tty_new.c_lflag &= ~ECHO;
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      memcpy(&(tty_new), &(tty_orig), sizeof(tty_orig));
+      tty_new.c_lflag &= ~ECHO;
+    }
 
-    if (is_a_tty && (tcsetattr(fileno(tty_in), TCSANOW, &tty_new) == -1))
-        return 0;
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (is_a_tty && (tcsetattr(fileno(tty_in), TCSANOW, &tty_new) == -1))
+          return 0;
+    }
+    if constexpr (config::platform == Platform::Windows)
+    {
+      if (is_a_tty) {
+          tty_new = tty_orig;
+          tty_new &= ~ENABLE_ECHO_INPUT;
+          SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), tty_new);
+      }
+    }
     return 1;
 }
 
 private int echo_console([[maybe_unused]] UI *ui)
 {
-    memcpy(&(tty_new), &(tty_orig), sizeof(tty_orig));
-    if (is_a_tty && (tcsetattr(fileno(tty_in), TCSANOW, &tty_new) == -1))
-        return 0;
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      memcpy(&(tty_new), &(tty_orig), sizeof(tty_orig));
+      if (is_a_tty && (tcsetattr(fileno(tty_in), TCSANOW, &tty_new) == -1))
+          return 0;
+    }
+    if constexpr (config::platform == Platform::Windows)
+    {
+      if (is_a_tty) {
+          tty_new = tty_orig;
+          SetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), tty_new);
+      }
+    }
     return 1;
 }
 
@@ -257,37 +352,64 @@ private int close_console(UI *ui)
 /* Internal functions to handle signals and act on them */
 private void pushsig(void)
 {
-    int i;
-    struct sigaction sa;
-
-    memset(&sa, 0, sizeof(sa));
-    if constexpr (config::platform == Platform::Linux)
-      sa.__sigaction_handler.sa_handler = recsig;
-    if constexpr (config::platform == Platform::FreeBSD)
-      sa.__sigaction_u.__sa_handler = recsig;
-
-    for (i = 1; i < NX509_SIG; i++) {
-        if (i == SIGUSR1)
-            continue;
-        if (i == SIGUSR2)
-            continue;
-        if (i == SIGKILL) /* We can't make any action on that. */
-            continue;
-        sigaction(i, &sa, &savsig[i]);
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) int i;
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) struct sigaction sa;
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      memset(&sa, 0, sizeof(sa));
+      if constexpr (config::platform == Platform::Linux)
+        sa.__sigaction_handler.sa_handler = recsig;
+      if constexpr (config::platform == Platform::FreeBSD)
+        sa.__sigaction_u.__sa_handler = recsig;
     }
 
-    signal(SIGWINCH, nullptr);
+    if constexpr (config::platform == Platform::Windows)
+    {
+      savsig[SIGABRT] = signal(SIGABRT, recsig);
+      savsig[SIGFPE] = signal(SIGFPE, recsig);
+      savsig[SIGILL] = signal(SIGILL, recsig);
+      savsig[SIGINT] = signal(SIGINT, recsig);
+      savsig[SIGSEGV] = signal(SIGSEGV, recsig);
+      savsig[SIGTERM] = signal(SIGTERM, recsig);
+    }
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      for (i = 1; i < NX509_SIG; i++) {
+          if (i == SIGUSR1)
+              continue;
+          if (i == SIGUSR2)
+              continue;
+          if (i == SIGKILL) /* We can't make any action on that. */
+              continue;
+          sigaction(i, &sa, &savsig[i]);
+      }
+    }
+
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+      signal(SIGWINCH, nullptr);
 }
 
 private void popsig(void)
 {
-    int i;
-    for (i = 1; i < NX509_SIG; i++) {
-        if (i == SIGUSR1)
-            continue;
-        if (i == SIGUSR2)
-            continue;
-        sigaction(i, &savsig[i], nullptr);
+    if constexpr (config::platform == Platform::Windows)
+    {
+      signal(SIGABRT, savsig[SIGABRT]);
+      signal(SIGFPE, savsig[SIGFPE]);
+      signal(SIGILL, savsig[SIGILL]);
+      signal(SIGINT, savsig[SIGINT]);
+      signal(SIGSEGV, savsig[SIGSEGV]);
+      signal(SIGTERM, savsig[SIGTERM]);
+    }
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) int i;
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      for (i = 1; i < NX509_SIG; i++) {
+          if (i == SIGUSR1)
+              continue;
+          if (i == SIGUSR2)
+              continue;
+          sigaction(i, &savsig[i], nullptr);
+      }
     }
 }
 

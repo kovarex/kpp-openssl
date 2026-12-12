@@ -5,9 +5,11 @@ OpenSSL Project, converted to [kpp](https://github.com/kovarex/kpp) by kpp's con
 version of OpenSSL, not the original: its C sources were converted to kpp, as described below. OpenSSL's licence is in
 [LICENSE](LICENSE), the port's own files' in [LICENSE-kpp](LICENSE-kpp).
 
-**The port is meant for Linux and FreeBSD** (x86-64), where programs use OpenSSL; it is not meant for Windows. Its
-conversion is made for both (build.kpp's `targets()`): one `src/`, whose code is each platform's where OpenSSL's `#if`
-lines choose by platform.
+**The port is meant for Linux and FreeBSD** (x86-64), where programs use OpenSSL. It builds for Windows (x86-64) too, so
+that a program that uses it builds for each of its targets, but there only its own known-answer tests run, not OpenSSL's
+([Known gaps](#known-gaps)). Its conversion is made for the three (build.kpp's `targets()`): one `src/`, whose code is
+each platform's where OpenSSL's `#if` lines choose by platform. On Windows a program that uses it links bcrypt
+(build.kpp's `systemLibrary`), whose BCryptGenRandom gives OpenSSL its entropy there, as C's build links it.
 
 ```kpp
 // build.kpp
@@ -27,8 +29,9 @@ names, which C code built with the program calls through `include/openssl/` (the
 ## What a release holds, and this repository
 
 A release (`kpp publish`) holds build.kpp, `src/` (the converted kpp), `include/openssl/` (OpenSSL's 142 public
-headers as `make install` installs them: upstream's 114 and the 28 its build generates, unchanged), this README,
-LICENSE and LICENSE-kpp. The repository also keeps:
+headers as `make install` installs them on Linux: upstream's 114 and the 28 its build generates, unchanged but for
+configuration.h's word of the bignums, `SIXTY_FOUR_BIT`, as `src/` has it on every platform: [the
+recipe](#the-recipe-convert)), this README, LICENSE and LICENSE-kpp. The repository also keeps:
 
 - `upstream/`: the files of upstream's release that the conversion and the tests read (the library's 1,589, the
   tests' 906, their sources and the data files their runs name, and its LICENSE.txt and README.md), unchanged, and
@@ -37,40 +40,46 @@ LICENSE and LICENSE-kpp. The repository also keeps:
   each file's SHA-256.
 - `convert/`: the recipe of the conversion (kpp's converter reads it: its `--overrides`), `convert/generated/`, the
   files OpenSSL's build generates before it compiles, which the conversion reads beside upstream's (each platform's
-  own in `convert/generated-linux/` and `convert/generated-freebsd/`), and `convert/tests/`, the recipe of the tests'
-  conversion.
+  own in `convert/generated-linux/`, `convert/generated-freebsd/` and `convert/generated-windows/`), and
+  `convert/tests/`, the recipe of the tests' conversion.
 - `tests/`: the port's tests (`kpp --test` here, below), OpenSSL's own converted into `tests/converted/`.
 
 ## How src/ was made
 
 kpp's [tools/ports/convert.py](https://github.com/kovarex/kpp/blob/master/tools/ports/README.md) made it from
-`upstream/` and `convert/`, with kpp 0.2.2373 (the version build.kpp's `converter` names), run in kpp's repository on
-Linux, for build.kpp's targets, Linux and FreeBSD (FreeBSD's builds with kpp's FreeBSD sysroot):
+`upstream/` and `convert/`, with kpp 0.2.2424 (the version build.kpp's `converter` names), run in kpp's repository
+on Linux, for build.kpp's targets, Linux, FreeBSD and Windows (FreeBSD's builds with kpp's FreeBSD sysroot, Windows'
+for windows-gnu with llvm-mingw's clang, `MINGW` the root that kpp's `sh tools/sysroot/llvm-mingw.sh` prints):
 
 ```
-python tools/ports/convert.py PORT
+MINGW=LLVM_MINGW python tools/ports/convert.py PORT
 ```
 
 Its converter (its C rules: `kpp --convert --c-sources`) converted OpenSSL's libcrypto and libssl as OpenSSL's C build
-compiles them for each platform (x86-64), the 1,628 files `convert/sources.txt` lists (1,110 C files and their headers;
-Linux's build compiles engines/e_afalg.c, FreeBSD's engines/e_devcrypto.c, which the other platform reads empty). The
-two conversions are one text, `src/`'s 1,673 files: where they differ, in 53 places inside OpenSSL's `#if` lines, an
-`if constexpr (config::platform == ...)` holds each platform's code, and the C headers one platform alone imports are in
-its own file (`c-imports-linux.kpp`, `c-imports-freebsd.kpp`). Then two passes, from builds for both: each literal `0`
-that is a pointer written `nullptr` (1,082 of them, in 159 files), and every name the unused checks report kept with
-`[[maybe_unused]]` (2,333). Last, the result builds for Linux and FreeBSD, debug and release, with the unused checks on.
-Then it converts OpenSSL's tests the same way into `tests/converted/` ([Tests](#tests)). `--check` makes both again and
-compares: this `src/` and `tests/converted/` are what it gives.
+compiles them for each platform (x86-64), the 1,630 files `convert/sources.txt` lists (1,112 C files and their headers;
+Linux's build compiles engines/e_afalg.c, FreeBSD's engines/e_devcrypto.c, which the other platforms read empty). It
+reads Windows as clang-cl does, MSVC's C (`_MSC_VER`, no `__MINGW32__`), and kpp's C import reads MinGW-w64's headers
+there. The three conversions are one text, `src/`'s 1,697 files: Linux's and FreeBSD's first, which differ in
+53 places inside OpenSSL's `#if` lines, then Windows' and theirs, which differ in 515. Where they
+differ, an `if constexpr (config::platform == ...)` holds each platform's code, and the C headers that some of the
+platforms alone import are in their own files (`c-imports-windows.kpp`, `c-imports-linux-freebsd.kpp`,
+`c-imports-linux.kpp`, `c-imports-freebsd.kpp`). Then two passes, from builds for the three: each literal `0` that is
+a pointer written `nullptr` (1,092 of them, in 162 files), and every name the unused checks report kept
+with `[[maybe_unused]]` (2,366). Last, the result builds for Linux, FreeBSD and Windows, debug and release, with the
+unused checks on. Then it converts OpenSSL's tests the same way into `tests/converted/` ([Tests](#tests)). `--check`
+makes both again and compares: this `src/` and `tests/converted/` are what it gives.
 
 ### The C build it mirrors
 
 ```
 ./Configure linux-x86_64-clang no-asm no-shared no-dso no-module --openssldir=/etc/ssl
 ./Configure BSD-x86_64 no-asm no-shared no-dso no-module --openssldir=/etc/ssl
+./Configure VC-WIN64A no-asm no-shared no-dso no-module no-capieng no-winstore --openssldir=/etc/ssl
 ```
 
-for Linux and for FreeBSD 14.3 (clang for x86_64-unknown-freebsd14 with kpp's FreeBSD sysroot, on Linux), with
-`-DPEDANTIC -D__STDC_NO_ATOMICS__` added:
+for Linux, for FreeBSD 14.3 (clang for x86_64-unknown-freebsd14 with kpp's FreeBSD sysroot, on Linux) and for Windows
+(configured on Linux for the files its build generates, and checked by clang-cl's preprocessing of its 1,107 compiles
+with MinGW-w64's headers: no Windows C library is built), with `-DPEDANTIC -D__STDC_NO_ATOMICS__` added:
 
 - `no-asm`: OpenSSL's C code everywhere, none of its assembly (AES-NI, its SHA and bignum assembly): slower than an
   `openssl` built with its assembly, the same results.
@@ -80,24 +89,36 @@ for Linux and for FreeBSD 14.3 (clang for x86_64-unknown-freebsd14 with kpp's Fr
 - `__STDC_NO_ATOMICS__`: refcount.h and tsan_assist.h take the GCC `__atomic_*` branch, which kpp compiles; its
   `GET_REF` is a relaxed load where the C11 branch's is an acquire load.
 - `--openssldir=/etc/ssl`, where Linux and FreeBSD keep their certificates; `ENGINESDIR` and `MODULESDIR` are
-  Configure's defaults for Linux (`/usr/local/lib64/engines-3`, `/usr/local/lib64/ossl-modules`) on both platforms
-  (FreeBSD's build has `lib`), unused here: no engines or modules are loaded.
+  Configure's defaults for Linux (`/usr/local/lib64/engines-3`, `/usr/local/lib64/ossl-modules`) on every platform
+  (FreeBSD's build has `lib`), unused here: no engines or modules are loaded. The three are one text on every
+  platform, Windows' too: the converter writes a macro of a string out at its uses, as it is, where the platforms'
+  texts could not differ.
+- `no-capieng no-winstore` on Windows: the CryptoAPI engine and the Windows certificate store, which need wincrypt.h,
+  whose MinGW-w64 version defines X509_NAME, X509_EXTENSIONS, PKCS7_SIGNER_INFO, OCSP_REQUEST and OCSP_RESPONSE as
+  macros, which kpp's C import makes the whole program's names beside OpenSSL's types of those names. Linux's and
+  FreeBSD's builds have neither.
 
 ### The recipe, `convert/`
 
 - `defines.txt`: the builds' defines (above, and `OPENSSL_BUILDING_OPENSSL`, `NDEBUG`, `L_ENDIAN`, `OPENSSL_PIC`);
   `defines-linux.txt` Linux's own (`OPENSSL_USE_NODELETE`), `defines-freebsd.txt` FreeBSD's (`_THREAD_SAFE`,
-  `_REENTRANT`, its configuration's).
+  `_REENTRANT`, its configuration's), `defines-windows.txt` Windows' (VC-WIN64A's `OPENSSL_SYS_WIN32`,
+  `WIN32_LEAN_AND_MEAN`, `UNICODE`, `_UNICODE`, `_CRT_SECURE_NO_DEPRECATE`, `_WINSOCK_DEPRECATED_NO_WARNINGS`).
 - `generated/`: the 50 files the build generates that the conversion reads, as `make` made them from upstream's
   templates (`include/openssl/*.h` from their `.h.in`, `configuration.h`, `opensslv.h`, the DER and parameter tables),
   except `crypto/buildinf.h`, the port's own: util/mkbuildinf.pl's output for the platform `kpp`, the compiler flags
   `kpp` and the release's date (`SOURCE_DATE_EPOCH` of 1 Dec 2026), so that `OpenSSL_version()` names no build machine.
-  Each platform's `configuration.h` is in `generated-linux/` and `generated-freebsd/`: they differ in the engine each
-  builds, `OPENSSL_NO_DEVCRYPTOENG` on Linux, `OPENSSL_NO_AFALGENG` on FreeBSD.
+  Each platform's `configuration.h` is in `generated-linux/`, `generated-freebsd/` and `generated-windows/`: they
+  differ in the engines each builds, `OPENSSL_NO_DEVCRYPTOENG` on Linux, `OPENSSL_NO_AFALGENG` on FreeBSD, both and
+  `OPENSSL_NO_CAPIENG` on Windows, which has `OPENSSL_SYS_WIN64A` too; so do their `crypto/dso_conf.h`, whose
+  `DSO_EXTENSION` is `.so` or `.dll`. The bignums' word is `SIXTY_FOUR_BIT`, `unsigned long long`, on every platform
+  (`crypto/bn_conf.h` and configuration.h's lines), Windows' word, where Linux's and FreeBSD's builds have
+  `SIXTY_FOUR_BIT_LONG`, `unsigned long`, 64 bits there too: the converter writes `BN_ULONG` out at its uses, where
+  the platforms' texts could not differ.
 - `undefined.txt`: the names the `#if` lines test that no build of OpenSSL here defines (other compilers, systems and
   assembly, debug switches), and those one platform's build alone defines, in a section each; each was checked against
-  the C builds' preprocessing of their 1,108 compiles, Linux's and FreeBSD's. The conversion fails on any other
-  undefined name.
+  the C builds' preprocessing of their compiles, Linux's and FreeBSD's 1,108 and Windows' 1,107. The conversion fails
+  on any other undefined name.
 - `interface.txt`: the public headers, the library's scope.
 - `written-out-macros.txt`: OpenSSL's macros written out at each use before the converter reads the code, as C expands
   them there: types and declarations a parse cannot read through a macro (`STACK_OF(X509) *chain;`, the ASN.1
@@ -105,11 +126,12 @@ for Linux and for FreeBSD 14.3 (clang for x86_64-unknown-freebsd14 with kpp's Fr
 - `in-place-includes.txt`: the files that include another as their own code (the `.inc` files of the providers, des's
   ncbc_enc.c, o_dir.c's LPdir_unix.c).
 - `includer-headers.txt`: headers whose `#if` lines test a macro of a header their includers include first.
-- `system-macros-linux.txt` and `system-macros-freebsd.txt`: OpenSSL's system headers on each platform as its C
-  build finds them (kpp's programs/factorio/system-macros.py), and `import-differences-linux.txt`, the calls of
-  functions kpp's C import declares otherwise than Linux's build (it reads glibc with `_GNU_SOURCE`), each with what
-  the converted code does.
-- `source-edits.txt`: 42 hand edits of upstream's C before the converter reads it, each with its reason. In short:
+- `system-macros-linux.txt`, `system-macros-freebsd.txt` and `system-macros-windows.txt`: OpenSSL's system headers
+  on each platform as its C build finds them (kpp's programs/factorio/system-macros.py; MinGW-w64's on Windows), and
+  `import-differences-linux.txt` and `import-differences-windows.txt`, the calls of functions kpp's C import declares
+  otherwise than the platform's build (it reads glibc with `_GNU_SOURCE`; Windows' memcpy and memmove name a
+  parameter otherwise), each with what the converted code does.
+- `source-edits.txt`: 74 hand edits of upstream's C before the converter reads it, each with its reason. In short:
   - the AF_ALG engine (e_afalg.c and its header, e_afalg.h, which names Linux's AIO types), Linux's, and the
     /dev/crypto engine (e_devcrypto.c), FreeBSD's, each empty on the other platform, whose configuration.h has its
     `OPENSSL_NO_` macro, and include/crypto/engine.h's declarations of their functions under the same `#if` lines as
@@ -125,7 +147,21 @@ for Linux and for FreeBSD 14.3 (clang for x86_64-unknown-freebsd14 with kpp's Fr
     quic_strm_reas.c asserts, which a C build with `NDEBUG` (this one) neither keeps nor checks, and which kpp's
     always-compiled assert would read; two names the program declares too (LPdir_unix.c's struct, cipher_sm4_xts.h's
     stream type), a cast of a postfix expression written as C reads it (seed_local.h), and two asserts of `NULL` as
-    `0`.
+    `0`;
+  - on Windows, what a header gives where its includer included `<windows.h>` or Winsock first, which the converter
+    reads with the header alone (crypto.h's thread types, async.h's `OSSL_ASYNC_FD`, rand.h's `RAND_screen` and
+    `RAND_event`, bio_sock.c's winsock.h after winsock2.h), and e_os.h's MSVC names of POSIX's file functions
+    (`_open`, `_stat`), which the code calls by their POSIX names, as OpenSSL's MinGW build does (MinGW-w64's headers,
+    which kpp's C import reads, declare them so); MSVC's `__int64` and `UI64` as the generic `long long` and `ULL`;
+    the CryptoAPI engine's windows.h and wincrypt.h for the engine alone; two casts that C makes and kpp asks for
+    (ioctlsocket's `u_long*`, InterlockedExchange64's `LONG64 volatile*`); LPdir_win.c's struct, as LPdir_unix.c's;
+    and quic_reactor.c's `SIO_UDP_NETRESET`, which MinGW-w64's headers have not;
+  - where Windows' text and Linux's and FreeBSD's are made one: a name that is OpenSSL's macro on one platform and a
+    function or a system header's macro on another (async's fibre operations, quic_reactor.c's `INVALID_SOCKET`), or a
+    macro of a string (info.c's `DSO_EXTENSION`), made one name or an `#if` group on every platform; hashtable.c's
+    `__CLANG__`, which no compiler defines, as clang's `__clang__`; and three statements that the merge cuts wrong
+    around an `#if` group (bio_addr.c's `else if` link of AF_UNIX and its AI_PASSIVE group across two blocks,
+    rio_notifier.c's two do-whiles whose condition is each platform's), each written as C reads it.
 
 ## Tests
 
@@ -145,20 +181,30 @@ They pass on Linux and on FreeBSD 14.3, debug and release: 2,421 tests. On FreeB
 (`.github/workflows/freebsd.yml`): kpp's latest release builds them for FreeBSD on Linux, and a FreeBSD 14.3 virtual
 machine runs them from the checkout, as kpp's own CI runs its libraries' tests there.
 
+On Windows the tests are KnownAnswers.kpp's: OpenSSL's tests' runner starts its runs' processes with fork and execv and
+talks to them through pipes, and tests/OpenSSLTests.kpp and tests/Programs.kpp are Linux's and FreeBSD's (their
+`requires`). They build for windows-gnu (llvm-mingw, on Linux), debug and release, and the repository's CI runs them on
+Windows (`.github/workflows/windows.yml`, with kpp's latest release, which must be kpp 0.2.2424 or later:
+build.kpp's `minimumKpp`).
+
 ### OpenSSL's tests
 
 - `convert/tests/`: the recipe of their conversion, which convert.py runs after the library's, with the library's
   sources: `sources.txt`, its 272 files (the programs, testutil, `test/helpers/` and the headers they include, with
   apps/lib's opt.c, apps_ui.c and cmp_mock_srv.c, which testutil and the CMP tests use); `private-names.txt`, the
-  functions each program defines (`setup_tests`, `cleanup_tests`, `global_init`, `test_get_options`), renamed with
-  its file's name, so that the 214 programs are one kpp program; `written-out-macros.txt`, testutil's `TEST_` macros,
-  which stringize their arguments, and the tests' macros whose expansions the conversion reads (tables' braces,
-  switches, functions' heads, and the strings radix's scripts give as a `void*`); `source-edits.txt`, 13 edits, each
-  with its reason (testutil's driver.c gains the functions the kpp tests run one program's tests with, GCC's format
-  checks go, and a few lines that C never reads or reads otherwise); `defines.txt`, the `-D` flags C's build gives
-  provider_test's files (its test provider built in); and `undefined.txt`, `in-place-includes.txt` and
-  `includes.txt`. The same passes follow: 554 literal `0`s written `nullptr`, 580 names kept with `[[maybe_unused]]`;
-  the tests build with `src/`, debug and release.
+  functions each program defines (`setup_tests`, `cleanup_tests`, `global_init`, `test_get_options`), renamed with its
+  file's name, so that the 214 programs are one kpp program; `written-out-macros.txt`, testutil's `TEST_` macros, which
+  stringize their arguments, and the tests' macros whose expansions the conversion reads (tables' braces, switches,
+  functions' heads, and the strings radix's scripts give as a `void*`); `source-edits.txt`, 28 edits, each with its
+  reason (testutil's driver.c gains the functions the kpp tests run one program's tests with, GCC's format checks go, a
+  few lines that C never reads or reads otherwise, three for Windows' build: driver.c's arguments as the run's own, not
+  the process's command line again, helper.c's `_timezone` through the C runtime's function, and opt.c's wide name to
+  `GetFileAttributesW`, and the rest so that Windows' text is one with Linux's and FreeBSD's: `chdir` and `strdup` by
+  their POSIX names, conf_include_test.c's `DIRSEP` an array of each platform's, quictestlib.c's two do-whiles with
+  their conditions computed in their bodies, and rio_poll_builder_test.c's result returned after its `#if` group, where
+  Windows' branch returned it); `defines.txt`, the `-D` flags C's build gives provider_test's files (its test provider
+  built in); and `undefined.txt`, `in-place-includes.txt` and `includes.txt`. The same passes follow: 557 literal `0`s
+  written `nullptr`, 587 names kept with `[[maybe_unused]]`; the tests build with `src/`, debug and release.
 - `tests/Programs.kpp`: the runs as C's `make test` makes them (from its log, `make test V=1`, and the environment
   each run had): each run's program, its directory below the build tree, its arguments and its environment where it
   is its own; then a suite for each run, a kpp test for each test of its program, as the C build lists them
@@ -265,5 +311,12 @@ Seed 909's survivors:
 - `OpenSSL_version(OPENSSL_PLATFORM)` is `platform: kpp`, and the compiler flags it reports are `kpp`.
 - On FreeBSD, `OpenSSL_version(OPENSSL_ENGINES_DIR)` and `OPENSSL_MODULES_DIR` name Linux's `lib64` directories, where
   FreeBSD's C build names `/usr/local/lib/engines-3` and `/usr/local/lib/ossl-modules`: the converted code has one text
-  of them (no engine or module is loaded from them here).
+  of them (no engine or module is loaded from them here). So does Windows', and its `OPENSSLDIR`, where OpenSSL looks
+  for openssl.cnf and the default certificates, is `/etc/ssl` too.
 - The differential harness runs on Linux: on FreeBSD the tests run, and no run is compared with C's there.
+- On Windows, OpenSSL's tests do not run (above), the harness neither, and no Windows C build is compared: the port
+  builds there, and its known-answer tests are all that runs. The CryptoAPI engine and the Windows certificate store
+  are left out (`no-capieng no-winstore`).
+- `include/openssl/configuration.h` is Linux's, as a release's C headers are one set: C code built with a program for
+  FreeBSD or Windows reads Linux's engine macros, `OPENSSL_NO_DEVCRYPTOENG` and not `OPENSSL_NO_AFALGENG` (nor
+  Windows' `OPENSSL_NO_CAPIENG` and `OPENSSL_SYS_WIN64A`).

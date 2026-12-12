@@ -696,6 +696,7 @@ extern "C" int qtest_create_quic_connection_ex(QUIC_TSERVER *qtserv, SSL *client
 {
     int retc = -1, rets = 0, abortctr = 0, ret = 0;
     int clienterr = 0, servererr = 0;
+    int again;
 
     /*
      * Pointless initialisation to avoid bogus compiler warnings about using
@@ -715,7 +716,7 @@ extern "C" int qtest_create_quic_connection_ex(QUIC_TSERVER *qtserv, SSL *client
         ossl_crypto_mutex_unlock(client_ready_mutex);
     }
 
-    if (!test_ptr("quictestlib.c", 546, "qtserv", qtserv)) {
+    if (!test_ptr("quictestlib.c", 547, "qtserv", qtserv)) {
         goto err;
     } else if (clientssl == nullptr) {
         retc = 1;
@@ -725,7 +726,7 @@ extern "C" int qtest_create_quic_connection_ex(QUIC_TSERVER *qtserv, SSL *client
          * connection
          */
         globtserv = qtserv;
-        if (!test_true("quictestlib.c", 557, "run_thread(&t, run_server_thread)", (run_thread(&t, run_server_thread)) != 0))
+        if (!test_true("quictestlib.c", 558, "run_thread(&t, run_server_thread)", (run_thread(&t, run_server_thread)) != 0))
             goto err;
 
         qtserv = nullptr;
@@ -746,14 +747,24 @@ extern "C" int qtest_create_quic_connection_ex(QUIC_TSERVER *qtserv, SSL *client
 
                 if (err == wanterr) {
                     retc = 1;
-                    if (qtserv == nullptr && rets > 0)
-                        __atomic_store_n((&abortserverthread), (1), __ATOMIC_RELAXED);
-                    else
-                        rets = 1;
+if constexpr (config::platform == Platform::Windows)
+{
+                      if (qtserv == nullptr && rets > 0)
+                          (*(&abortserverthread) = (1));
+                      else
+                          rets = 1;
+}
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+                      if (qtserv == nullptr && rets > 0)
+                          __atomic_store_n((&abortserverthread), (1), __ATOMIC_RELAXED);
+                      else
+                          rets = 1;
+}
                 } else {
                     if (err != 2
                         && err != 3) {
-                        test_info("quictestlib.c", 593, "SSL_connect() failed %d, %d", retc, err);
+                        test_info("quictestlib.c", 594, "SSL_connect() failed %d, %d", retc, err);
                         test_openssl_errors();
                         clienterr = 1;
                     }
@@ -785,7 +796,7 @@ extern "C" int qtest_create_quic_connection_ex(QUIC_TSERVER *qtserv, SSL *client
             goto err;
 
         if (clientssl != nullptr && ++abortctr == MAXLOOPS) {
-            test_info("quictestlib.c", 627, "No progress made");
+            test_info("quictestlib.c", 628, "No progress made");
             goto err;
         }
 
@@ -793,10 +804,21 @@ extern "C" int qtest_create_quic_connection_ex(QUIC_TSERVER *qtserv, SSL *client
             if (!qtest_wait_for_timeout(clientssl, qtserv))
                 goto err;
         }
-    } while ((retc <= 0 && !clienterr)
-        || (rets <= 0 && !servererr
-            && !__atomic_load_n((&abortserverthread), __ATOMIC_RELAXED)
-                ));
+        if constexpr (config::platform == Platform::Windows)
+        {
+          again = (retc <= 0 && !clienterr)
+              || (rets <= 0 && !servererr
+                  && !(*(&abortserverthread))
+                      );
+        }
+        if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+        {
+          again = (retc <= 0 && !clienterr)
+              || (rets <= 0 && !servererr
+                  && !__atomic_load_n((&abortserverthread), __ATOMIC_RELAXED)
+                      );
+        }
+    } while (again);
 
     if (qtserv == nullptr && rets > 0) {
         /*
@@ -807,7 +829,7 @@ extern "C" int qtest_create_quic_connection_ex(QUIC_TSERVER *qtserv, SSL *client
         client_ready = 1;
         ossl_crypto_condvar_broadcast(client_ready_cond);
         ossl_crypto_mutex_unlock(client_ready_mutex);
-        if (!test_true("quictestlib.c", 652, "wait_for_thread(t)", (wait_for_thread(t)) != 0) || !test_true("quictestlib.c", 652, "globserverret", (globserverret) != 0))
+        if (!test_true("quictestlib.c", 654, "wait_for_thread(t)", (wait_for_thread(t)) != 0) || !test_true("quictestlib.c", 654, "globserverret", (globserverret) != 0))
             goto err;
     }
 
@@ -826,6 +848,8 @@ private volatile int shutdowndone;
 
 private void run_server_shutdown_thread(void)
 {
+    int done;
+
     /*
      * This will operate in a busy loop because the server does not block,
      * but should be acceptable because it is local and we expect this to be
@@ -833,7 +857,11 @@ private void run_server_shutdown_thread(void)
      */
     do {
         ossl_quic_tserver_tick(globtserv);
-    } while (!__atomic_load_n((&shutdowndone), __ATOMIC_RELAXED));
+        if constexpr (config::platform == Platform::Windows)
+          done = (*(&shutdowndone));
+        if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+          done = __atomic_load_n((&shutdowndone), __ATOMIC_RELAXED);
+    } while (!done);
 }
 
 extern "C" int qtest_shutdown(QUIC_TSERVER *qtserv, SSL *clientssl)
@@ -858,7 +886,7 @@ extern "C" int qtest_shutdown(QUIC_TSERVER *qtserv, SSL *clientssl)
          */
         globtserv = qtserv;
         shutdowndone = 0;
-        if (!test_true("quictestlib.c", 712, "run_thread(&t, run_server_shutdown_thread)", (run_thread(&t, run_server_shutdown_thread)) != 0))
+        if (!test_true("quictestlib.c", 717, "run_thread(&t, run_server_shutdown_thread)", (run_thread(&t, run_server_shutdown_thread)) != 0))
             return 0;
 
         tickserver = 0;
@@ -880,9 +908,9 @@ extern "C" int qtest_shutdown(QUIC_TSERVER *qtserv, SSL *clientssl)
             ossl_quic_tserver_tick(qtserv);
     }
 
-    __atomic_store_n((&shutdowndone), (1), __ATOMIC_RELAXED);
+    if constexpr (config::platform == Platform::Windows) { (*(&shutdowndone) = (1)); } else { __atomic_store_n((&shutdowndone), (1), __ATOMIC_RELAXED); }
     if (!tickserver) {
-        if (!test_true("quictestlib.c", 741, "wait_for_thread(t)", (wait_for_thread(t)) != 0))
+        if (!test_true("quictestlib.c", 746, "wait_for_thread(t)", (wait_for_thread(t)) != 0))
             ret = 0;
     }
 
@@ -898,14 +926,14 @@ extern "C" int qtest_check_server_transport_err(QUIC_TSERVER *qtserv, uint64_t c
     /*
      * Check that the server has closed with the specified code from the client
      */
-    if (!test_true("quictestlib.c", 758, "ossl_quic_tserver_is_term_any(qtserv)", (ossl_quic_tserver_is_term_any(qtserv)) != 0))
+    if (!test_true("quictestlib.c", 763, "ossl_quic_tserver_is_term_any(qtserv)", (ossl_quic_tserver_is_term_any(qtserv)) != 0))
         return 0;
 
     cause = ossl_quic_tserver_get_terminate_cause(qtserv);
-    if (!test_ptr("quictestlib.c", 762, "cause", cause)
-        || !test_true("quictestlib.c", 763, "cause->remote", (cause->remote) != 0)
-        || !test_false("quictestlib.c", 764, "cause->app", (cause->app) != 0)
-        || !test_uint64_t_eq("quictestlib.c", 765, "cause->error_code", "code", cause->error_code, code))
+    if (!test_ptr("quictestlib.c", 767, "cause", cause)
+        || !test_true("quictestlib.c", 768, "cause->remote", (cause->remote) != 0)
+        || !test_false("quictestlib.c", 769, "cause->app", (cause->app) != 0)
+        || !test_uint64_t_eq("quictestlib.c", 770, "cause->error_code", "code", cause->error_code, code))
         return 0;
 
     return 1;
@@ -929,7 +957,7 @@ extern "C" void qtest_fault_free(QTEST_FAULT *fault)
     packet_plain_finish(fault);
     handshake_finish(fault);
 
-    CRYPTO_free(fault, "quictestlib.c", 789);
+    CRYPTO_free(fault, "quictestlib.c", 794);
 }
 
 private int packet_plain_mutate(const QUIC_PKT_HDR *hdrin,
@@ -965,7 +993,7 @@ private int packet_plain_mutate(const QUIC_PKT_HDR *hdrin,
     assert(grow_allowance >= 0);
     bufsz += grow_allowance;
 
-    fault->pplainio.buf = cur = (unsigned char*)CRYPTO_malloc(bufsz, "quictestlib.c", 825);
+    fault->pplainio.buf = cur = (unsigned char*)CRYPTO_malloc(bufsz, "quictestlib.c", 830);
     if (cur == nullptr) {
         fault->pplainio.buf_len = 0;
         return 0;
@@ -1004,7 +1032,7 @@ private void packet_plain_finish(void *arg)
     QTEST_FAULT *fault = (QTEST_FAULT*)arg;
 
     /* Cast below is safe because we allocated the buffer */
-    CRYPTO_free((unsigned char *)fault->pplainio.buf, "quictestlib.c", 864);
+    CRYPTO_free((unsigned char *)fault->pplainio.buf, "quictestlib.c", 869);
     fault->pplainio.buf_len = 0;
     fault->pplainbuf_alloc = 0;
     fault->pplainio.buf = nullptr;
@@ -1077,7 +1105,7 @@ extern "C" int qtest_fault_prepend_frame(QTEST_FAULT *fault, const unsigned char
     old_len = fault->pplainio.buf_len;
 
     /* Extend the size of the packet by the size of the new frame */
-    if (!test_true("quictestlib.c", 938, "qtest_fault_resize_plain_packet(fault, old_len + frame_len)", (qtest_fault_resize_plain_packet(fault, old_len + frame_len)) != 0)
+    if (!test_true("quictestlib.c", 943, "qtest_fault_resize_plain_packet(fault, old_len + frame_len)", (qtest_fault_resize_plain_packet(fault, old_len + frame_len)) != 0)
 )
         return 0;
 
@@ -1097,7 +1125,7 @@ private int handshake_mutate(const unsigned char *msgin, size_t msginlen,
     unsigned int msgtype;
     PACKET pkt;
 
-    buf = (unsigned char*)CRYPTO_malloc(msginlen + GROWTH_ALLOWANCE, "quictestlib.c", 957);
+    buf = (unsigned char*)CRYPTO_malloc(msginlen + GROWTH_ALLOWANCE, "quictestlib.c", 962);
     if (buf == nullptr)
         return 0;
 
@@ -1150,7 +1178,7 @@ private void handshake_finish(void *arg)
 {
     QTEST_FAULT *fault = (QTEST_FAULT*)arg;
 
-    CRYPTO_free(fault->handbuf, "quictestlib.c", 1010);
+    CRYPTO_free(fault->handbuf, "quictestlib.c", 1015);
     fault->handbuf = nullptr;
 }
 
@@ -1313,7 +1341,8 @@ private int pcipher_sendmmsg(BIO *b, BIO_MSG *msg, size_t stride,
     size_t *num_processed)
 {
     BIO *next = BIO_next(b);
-    ssize_t ret = 0;
+    when (config::platform == Platform::Windows) long long ret = 0;
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) ssize_t ret = 0;
     size_t i = 0, tmpnump;
     QUIC_PKT_HDR hdr;
     PACKET pkt;
@@ -1337,7 +1366,7 @@ private int pcipher_sendmmsg(BIO *b, BIO_MSG *msg, size_t stride,
         bdata->fault->msg = (*(BIO_MSG *)((char *)(msg) + (i) * (stride)));
 
         /* Take a copy of the data so that callbacks can modify it */
-        tmpdata = (unsigned char*)CRYPTO_malloc(bdata->fault->msg.data_len + GROWTH_ALLOWANCE, "quictestlib.c", 1199);
+        tmpdata = (unsigned char*)CRYPTO_malloc(bdata->fault->msg.data_len + GROWTH_ALLOWANCE, "quictestlib.c", 1204);
         if (tmpdata == nullptr)
             return 0;
         memcpy(tmpdata, bdata->fault->msg.data, bdata->fault->msg.data_len);
@@ -1383,7 +1412,7 @@ private int pcipher_sendmmsg(BIO *b, BIO_MSG *msg, size_t stride,
             goto out;
         }
 
-        CRYPTO_free(bdata->fault->msg.data, "quictestlib.c", 1245);
+        CRYPTO_free(bdata->fault->msg.data, "quictestlib.c", 1250);
         bdata->fault->msg.data = nullptr;
         bdata->fault->msgalloc = 0;
     }
@@ -1391,7 +1420,7 @@ private int pcipher_sendmmsg(BIO *b, BIO_MSG *msg, size_t stride,
     *num_processed = i;
 out:
     ret = i > 0;
-    CRYPTO_free(bdata->fault->msg.data, "quictestlib.c", 1253);
+    CRYPTO_free(bdata->fault->msg.data, "quictestlib.c", 1258);
     bdata->fault->msg.data = nullptr;
     return ret;
 }
@@ -1408,7 +1437,7 @@ private long pcipher_ctrl(BIO *b, int cmd, long larg, void *parg)
 
 private int pcipher_destroy(BIO *b)
 {
-    CRYPTO_free(BIO_get_data(b), "quictestlib.c", 1270);
+    CRYPTO_free(BIO_get_data(b), "quictestlib.c", 1275);
     return 1;
 }
 
@@ -1421,12 +1450,12 @@ extern "C" BIO_METHOD *qtest_get_bio_method(void)
 
     tmp = BIO_meth_new(BIO_TYPE_CIPHER_PACKET_FILTER, "Cipher Packet Filter");
 
-    if (!test_ptr("quictestlib.c", 1283, "tmp", tmp))
+    if (!test_ptr("quictestlib.c", 1288, "tmp", tmp))
         return nullptr;
 
-    if (!test_true("quictestlib.c", 1286, "BIO_meth_set_sendmmsg(tmp, pcipher_sendmmsg)", (BIO_meth_set_sendmmsg(tmp, pcipher_sendmmsg)) != 0)
-        || !test_true("quictestlib.c", 1287, "BIO_meth_set_ctrl(tmp, pcipher_ctrl)", (BIO_meth_set_ctrl(tmp, pcipher_ctrl)) != 0)
-        || !test_true("quictestlib.c", 1288, "BIO_meth_set_destroy(tmp, pcipher_destroy)", (BIO_meth_set_destroy(tmp, pcipher_destroy)) != 0))
+    if (!test_true("quictestlib.c", 1291, "BIO_meth_set_sendmmsg(tmp, pcipher_sendmmsg)", (BIO_meth_set_sendmmsg(tmp, pcipher_sendmmsg)) != 0)
+        || !test_true("quictestlib.c", 1292, "BIO_meth_set_ctrl(tmp, pcipher_ctrl)", (BIO_meth_set_ctrl(tmp, pcipher_ctrl)) != 0)
+        || !test_true("quictestlib.c", 1293, "BIO_meth_set_destroy(tmp, pcipher_destroy)", (BIO_meth_set_destroy(tmp, pcipher_destroy)) != 0))
         goto err;
 
     pcipherbiometh = tmp;
@@ -1478,18 +1507,18 @@ extern "C" int qtest_fault_set_bw_limit(QTEST_FAULT *fault,
     BIO *sbio = fault->noiseargs.sbio;
     BIO *cbio = fault->noiseargs.cbio;
 
-    if (!test_ptr("quictestlib.c", 1340, "sbio", sbio) || !test_ptr("quictestlib.c", 1340, "cbio", cbio))
+    if (!test_ptr("quictestlib.c", 1345, "sbio", sbio) || !test_ptr("quictestlib.c", 1345, "cbio", cbio))
         return 0;
-    if (!test_int_eq("quictestlib.c", 1342, "BIO_ctrl(sbio, BIO_CTRL_NOISE_RATE, noise_rate, NULL)", "1", BIO_ctrl(sbio, 1002, noise_rate, nullptr), 1))
+    if (!test_int_eq("quictestlib.c", 1347, "BIO_ctrl(sbio, BIO_CTRL_NOISE_RATE, noise_rate, NULL)", "1", BIO_ctrl(sbio, 1002, noise_rate, nullptr), 1))
         return 0;
-    if (!test_int_eq("quictestlib.c", 1344, "BIO_ctrl(cbio, BIO_CTRL_NOISE_RATE, noise_rate, NULL)", "1", BIO_ctrl(cbio, 1002, noise_rate, nullptr), 1))
+    if (!test_int_eq("quictestlib.c", 1349, "BIO_ctrl(cbio, BIO_CTRL_NOISE_RATE, noise_rate, NULL)", "1", BIO_ctrl(cbio, 1002, noise_rate, nullptr), 1))
         return 0;
     /* We set the bandwidth limit on the sending side */
-    if (!test_int_eq("quictestlib.c", 1349, "BIO_ctrl(cbio, BIO_CTRL_NOISE_SEND_BANDWIDTH, (long)ctos_bw, NULL)", "1", BIO_ctrl(cbio, 1004, (long)ctos_bw, nullptr), 1)
+    if (!test_int_eq("quictestlib.c", 1354, "BIO_ctrl(cbio, BIO_CTRL_NOISE_SEND_BANDWIDTH, (long)ctos_bw, NULL)", "1", BIO_ctrl(cbio, 1004, (long)ctos_bw, nullptr), 1)
 
 )
         return 0;
-    if (!test_int_eq("quictestlib.c", 1353, "BIO_ctrl(sbio, BIO_CTRL_NOISE_SEND_BANDWIDTH, (long)stoc_bw, NULL)", "1", BIO_ctrl(sbio, 1004, (long)stoc_bw, nullptr), 1)
+    if (!test_int_eq("quictestlib.c", 1358, "BIO_ctrl(sbio, BIO_CTRL_NOISE_SEND_BANDWIDTH, (long)stoc_bw, NULL)", "1", BIO_ctrl(sbio, 1004, (long)stoc_bw, nullptr), 1)
 
 )
         return 0;
@@ -1507,13 +1536,13 @@ extern "C" int bio_msg_copy(BIO_MSG *dst, BIO_MSG *src)
     dst->flags = src->flags;
     if (dst->local != nullptr) {
         if (src->local != nullptr) {
-            if (!test_true("quictestlib.c", 1369, "BIO_ADDR_copy(dst->local, src->local)", (BIO_ADDR_copy(dst->local, src->local)) != 0))
+            if (!test_true("quictestlib.c", 1374, "BIO_ADDR_copy(dst->local, src->local)", (BIO_ADDR_copy(dst->local, src->local)) != 0))
                 return 0;
         } else {
             BIO_ADDR_clear(dst->local);
         }
     }
-    if (!test_true("quictestlib.c", 1375, "BIO_ADDR_copy(dst->peer, src->peer)", (BIO_ADDR_copy(dst->peer, src->peer)) != 0))
+    if (!test_true("quictestlib.c", 1380, "BIO_ADDR_copy(dst->peer, src->peer)", (BIO_ADDR_copy(dst->peer, src->peer)) != 0))
         return 0;
 
     return 1;
@@ -1542,27 +1571,27 @@ extern "C" int create_quic_ctx_pair(OSSL_LIB_CTX *libctx, SSL_CTX **c_sctx_p, SS
     c_sctx = nullptr;
     s_sctx = nullptr;
     c_sctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_client_method());
-    if (!test_ptr("quictestlib.c", 1404, "c_sctx", c_sctx)) {
-        test_info("quictestlib.c", 1405, "%s SSL_CTX_new_ex(OSSL_QUIC_client_method()) failed", "create_quic_ctx_pair");
+    if (!test_ptr("quictestlib.c", 1409, "c_sctx", c_sctx)) {
+        test_info("quictestlib.c", 1410, "%s SSL_CTX_new_ex(OSSL_QUIC_client_method()) failed", "create_quic_ctx_pair");
         goto done;
     }
 
     s_sctx = SSL_CTX_new_ex(libctx, nullptr, OSSL_QUIC_server_method());
-    if (!test_ptr("quictestlib.c", 1410, "s_sctx", s_sctx)) {
-        test_info("quictestlib.c", 1411, "%s SSL_CTX_new_ex(OSSL_QUIC_server_method()) failed", "create_quic_ctx_pair");
+    if (!test_ptr("quictestlib.c", 1415, "s_sctx", s_sctx)) {
+        test_info("quictestlib.c", 1416, "%s SSL_CTX_new_ex(OSSL_QUIC_server_method()) failed", "create_quic_ctx_pair");
         goto done;
     }
 
     ok = SSL_CTX_use_certificate_file(s_sctx, certfile, 1);
     if (ok != 1) {
-        test_info("quictestlib.c", 1417, "%s SSL_CTX_use_certificate_file(%s) failed", "create_quic_ctx_pair", certfile);
+        test_info("quictestlib.c", 1422, "%s SSL_CTX_use_certificate_file(%s) failed", "create_quic_ctx_pair", certfile);
         ok = 0;
         goto done;
     }
 
     ok = SSL_CTX_use_PrivateKey_file(s_sctx, keyfile, 1);
     if (ok != 1) {
-        test_info("quictestlib.c", 1424, "%s SSL_CTX_use_PrivateKey_file(%s) failed", "create_quic_ctx_pair", keyfile);
+        test_info("quictestlib.c", 1429, "%s SSL_CTX_use_PrivateKey_file(%s) failed", "create_quic_ctx_pair", keyfile);
         ok = 0;
         goto done;
     }
@@ -1589,7 +1618,10 @@ private int create_dgram_pair(BIO **c_bio_p, BIO **s_bio_p)
     int ok;
     size_t ring_buf_size = 1500;
 
-    ina.s_addr = htonl(0x7f000001);
+    if constexpr (config::platform == Platform::Windows)
+      ina.S_un.S_addr = htonl(0x7f000001);
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+      ina.s_addr = htonl(0x7f000001);
     bio_flags |= (1U << 1)
         | (1U << 0)
         | (1U << 3)
@@ -1599,64 +1631,64 @@ private int create_dgram_pair(BIO **c_bio_p, BIO **s_bio_p)
     s_bio = nullptr;
     ok = BIO_new_bio_dgram_pair(&c_bio, ring_buf_size, &s_bio, ring_buf_size);
     if (ok == 0) {
-        test_info("quictestlib.c", 1470, "%s BIO_new_bio_dgram_pair() error", "create_dgram_pair");
+        test_info("quictestlib.c", 1475, "%s BIO_new_bio_dgram_pair() error", "create_dgram_pair");
         goto done;
     }
 
     ok = (int)BIO_ctrl((c_bio), 87, (long)(bio_flags), nullptr);
     if (ok == 0) {
-        test_info("quictestlib.c", 1476, "%s BIO_dgram_set_caps(c_bio, bio_flags) failed", "create_dgram_pair");
+        test_info("quictestlib.c", 1481, "%s BIO_dgram_set_caps(c_bio, bio_flags) failed", "create_dgram_pair");
         goto done;
     }
 
     ok = (int)BIO_ctrl((s_bio), 87, (long)(bio_flags), nullptr);
     if (ok == 0) {
-        test_info("quictestlib.c", 1482, "%s BIO_dgram_set_caps(s_bio, bio_flags) failed", "create_dgram_pair");
+        test_info("quictestlib.c", 1487, "%s BIO_dgram_set_caps(s_bio, bio_flags) failed", "create_dgram_pair");
         goto done;
     }
 
     ok = (int)BIO_ctrl((c_bio), 42, (1500), nullptr);
     if (ok == 0) {
-        test_info("quictestlib.c", 1488, "%s BIO_dgram_set_mtu(c_bio) error", "create_dgram_pair");
+        test_info("quictestlib.c", 1493, "%s BIO_dgram_set_mtu(c_bio) error", "create_dgram_pair");
         goto done;
     }
 
     ok = (int)BIO_ctrl((s_bio), 42, (1500), nullptr);
     if (ok == 0) {
-        test_info("quictestlib.c", 1494, "%s BIO_dgram_set_mtu(s_bio) error", "create_dgram_pair");
+        test_info("quictestlib.c", 1499, "%s BIO_dgram_set_mtu(s_bio) error", "create_dgram_pair");
         goto done;
     }
 
     localaddr = BIO_ADDR_new();
-    if (!test_ptr("quictestlib.c", 1499, "localaddr", localaddr)) {
-        test_info("quictestlib.c", 1500, "%s BIO_ADDR_new() error", "create_dgram_pair");
+    if (!test_ptr("quictestlib.c", 1504, "localaddr", localaddr)) {
+        test_info("quictestlib.c", 1505, "%s BIO_ADDR_new() error", "create_dgram_pair");
         goto done;
     }
     ok = BIO_ADDR_rawmake(localaddr, AF_INET, &ina, sizeof(ina), htons(4080));
     if (ok == 0) {
-        test_info("quictestlib.c", 1505, "%s BIO_ADDR_rawmake(4080) error", "create_dgram_pair");
+        test_info("quictestlib.c", 1510, "%s BIO_ADDR_rawmake(4080) error", "create_dgram_pair");
         goto done;
     }
     ok = (int)BIO_ctrl((c_bio), 94, 0, (localaddr));
     if (ok != 1) {
-        test_info("quictestlib.c", 1510, "%s BIO_dgram_set0_local_addr(c_bio)", "create_dgram_pair");
+        test_info("quictestlib.c", 1515, "%s BIO_dgram_set0_local_addr(c_bio)", "create_dgram_pair");
         ok = 0;
         goto done;
     }
 
     localaddr = BIO_ADDR_new();
-    if (!test_ptr("quictestlib.c", 1516, "localaddr", localaddr)) {
-        test_info("quictestlib.c", 1517, "%s BIO_ADDR_new() error", "create_dgram_pair");
+    if (!test_ptr("quictestlib.c", 1521, "localaddr", localaddr)) {
+        test_info("quictestlib.c", 1522, "%s BIO_ADDR_new() error", "create_dgram_pair");
         goto done;
     }
     ok = BIO_ADDR_rawmake(localaddr, AF_INET, &ina, sizeof(ina), htons(8040));
     if (ok == 0) {
-        test_info("quictestlib.c", 1522, "%s BIO_ADDR_rawmake(8040) error", "create_dgram_pair");
+        test_info("quictestlib.c", 1527, "%s BIO_ADDR_rawmake(8040) error", "create_dgram_pair");
         goto done;
     }
     ok = (int)BIO_ctrl((s_bio), 94, 0, (localaddr));
     if (ok != 1) {
-        test_info("quictestlib.c", 1527, "%s BIO_dgram_set0_local_addr(c_bio)", "create_dgram_pair");
+        test_info("quictestlib.c", 1532, "%s BIO_dgram_set0_local_addr(c_bio)", "create_dgram_pair");
         ok = 0;
         goto done;
     }
@@ -1664,13 +1696,13 @@ private int create_dgram_pair(BIO **c_bio_p, BIO **s_bio_p)
 
     ok = (int)BIO_ctrl((c_bio), 84, (1), nullptr);
     if (ok == 0) {
-        test_info("quictestlib.c", 1535, "%s BIO_dgram_set_local_addr_enable(c_bio)", "create_dgram_pair");
+        test_info("quictestlib.c", 1540, "%s BIO_dgram_set_local_addr_enable(c_bio)", "create_dgram_pair");
         goto done;
     }
 
     ok = (int)BIO_ctrl((s_bio), 84, (1), nullptr);
     if (ok == 0) {
-        test_info("quictestlib.c", 1541, "%s BIO_dgram_set_local_addr_enable(s_bio)", "create_dgram_pair");
+        test_info("quictestlib.c", 1546, "%s BIO_dgram_set_local_addr_enable(s_bio)", "create_dgram_pair");
         goto done;
     }
 
@@ -1694,47 +1726,50 @@ private int init_client(SSL *c_ssl)
     int ok = 0;
     SSL_CONNECTION *sc;
 
-    ina.s_addr = htonl(0x7f000001);
+    if constexpr (config::platform == Platform::Windows)
+      ina.S_un.S_addr = htonl(0x7f000001);
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+      ina.s_addr = htonl(0x7f000001);
 
     ok = SSL_ctrl(c_ssl, 55, 0, (void *)"localhost");
     if (ok == 0) {
-        test_info("quictestlib.c", 1569, "%s SSL_set_tlsext_host_name()", "init_client");
+        test_info("quictestlib.c", 1574, "%s SSL_set_tlsext_host_name()", "init_client");
         goto done;
     }
 
     sc = ((c_ssl) == nullptr ? nullptr : ((c_ssl)->type == 0 ? ( SSL_CONNECTION *)(c_ssl) : (((((c_ssl)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(c_ssl)) : nullptr)));
     if (sc == nullptr || !X509_VERIFY_PARAM_set1_host(sc->param, "localhost", 0)) {
         ok = 0;
-        test_info("quictestlib.c", 1576, "%s SSL_set1_dnsname()", "init_client");
+        test_info("quictestlib.c", 1581, "%s SSL_set1_dnsname()", "init_client");
         goto done;
     }
 
     ok = SSL_set_alpn_protos(c_ssl, alpn, sizeof(alpn));
     if (ok != 0) {
-        test_info("quictestlib.c", 1582, "%s SSL_set_alpn_protos() failed", "init_client");
+        test_info("quictestlib.c", 1587, "%s SSL_set_alpn_protos() failed", "init_client");
         ok = 0;
         goto done;
     }
 
     ok = SSL_set_blocking_mode(c_ssl, 0);
     if (ok == 0) {
-        test_info("quictestlib.c", 1589, "%s SSL_set_block_mode() failed", "init_client");
+        test_info("quictestlib.c", 1594, "%s SSL_set_block_mode() failed", "init_client");
         goto done;
     }
 
     peer_addr = BIO_ADDR_new();
-    if (!test_ptr("quictestlib.c", 1594, "peer_addr", peer_addr)) {
-        test_info("quictestlib.c", 1595, "%s BIO_ADDR_new() failed", "init_client");
+    if (!test_ptr("quictestlib.c", 1599, "peer_addr", peer_addr)) {
+        test_info("quictestlib.c", 1600, "%s BIO_ADDR_new() failed", "init_client");
         goto done;
     }
     ok = BIO_ADDR_rawmake(peer_addr, AF_INET, &ina, sizeof(ina), htons(8040));
     if (ok == 0) {
-        test_info("quictestlib.c", 1600, "%s BIO_ADDR_rawmake() failed", "init_client");
+        test_info("quictestlib.c", 1605, "%s BIO_ADDR_rawmake() failed", "init_client");
         goto done;
     }
     ok = SSL_set1_initial_peer_addr(c_ssl, peer_addr);
     if (ok == 0) {
-        test_info("quictestlib.c", 1605, "%s SSL_set1_initial_peer_addr() failed", "init_client");
+        test_info("quictestlib.c", 1610, "%s SSL_set1_initial_peer_addr() failed", "init_client");
         goto done;
     }
 
@@ -1755,8 +1790,8 @@ extern "C" int create_quic_conn_objects(SSL_CTX *c_sctx, SSL_CTX *s_sctx, SSL **
         goto done;
 
     c_ssl = SSL_new(c_sctx);
-    if (!test_ptr("quictestlib.c", 1626, "c_ssl", c_ssl)) {
-        test_info("quictestlib.c", 1627, "%s SSL_new(c_sctx) failed", "create_quic_conn_objects");
+    if (!test_ptr("quictestlib.c", 1631, "c_ssl", c_ssl)) {
+        test_info("quictestlib.c", 1632, "%s SSL_new(c_sctx) failed", "create_quic_conn_objects");
         ok = 0;
         goto done;
     }
@@ -1766,8 +1801,8 @@ extern "C" int create_quic_conn_objects(SSL_CTX *c_sctx, SSL_CTX *s_sctx, SSL **
         goto done;
 
     s_ssl = SSL_new_listener(s_sctx, 0);
-    if (!test_ptr("quictestlib.c", 1637, "s_ssl", s_ssl)) {
-        test_info("quictestlib.c", 1638, "%s SSL_new_listener() failed", "create_quic_conn_objects");
+    if (!test_ptr("quictestlib.c", 1642, "s_ssl", s_ssl)) {
+        test_info("quictestlib.c", 1643, "%s SSL_new_listener() failed", "create_quic_conn_objects");
         ok = 0;
         goto done;
     }
@@ -1779,7 +1814,7 @@ extern "C" int create_quic_conn_objects(SSL_CTX *c_sctx, SSL_CTX *s_sctx, SSL **
 
     ok = SSL_set_blocking_mode(s_ssl, 0);
     if (ok == 0) {
-        test_info("quictestlib.c", 1650, "%s SSL_set_blocking_mode() failed", "create_quic_conn_objects");
+        test_info("quictestlib.c", 1655, "%s SSL_set_blocking_mode() failed", "create_quic_conn_objects");
         ok = 0;
         goto done;
     }
@@ -1802,17 +1837,17 @@ extern "C" SSL *create_quic_client(SSL_CTX *c_sctx, BIO *c_bio)
 {
     SSL *c_ssl;
 
-    if (!test_ptr("quictestlib.c", 1673, "c_bio", c_bio))
+    if (!test_ptr("quictestlib.c", 1678, "c_bio", c_bio))
         return nullptr;
 
     c_ssl = SSL_new(c_sctx);
-    if (!test_ptr("quictestlib.c", 1677, "c_ssl", c_ssl)) {
-        test_info("quictestlib.c", 1678, "%s SSL_new(c_sctx) failed", "create_quic_client");
+    if (!test_ptr("quictestlib.c", 1682, "c_ssl", c_ssl)) {
+        test_info("quictestlib.c", 1683, "%s SSL_new(c_sctx) failed", "create_quic_client");
         return nullptr;
     }
 
     if (BIO_up_ref(c_bio) == 0) {
-        test_info("quictestlib.c", 1683, "%s BIO_up_ref() failed)", "create_quic_client");
+        test_info("quictestlib.c", 1688, "%s BIO_up_ref() failed)", "create_quic_client");
         goto error;
     }
     SSL_set_bio(c_ssl, c_bio, c_bio);
@@ -1821,7 +1856,7 @@ extern "C" SSL *create_quic_client(SSL_CTX *c_sctx, BIO *c_bio)
         goto error;
 
     if (SSL_set_blocking_mode(c_ssl, 0) == 0) {
-        test_info("quictestlib.c", 1692, "%s SSL_set_blocking_mode() failed", "create_quic_client");
+        test_info("quictestlib.c", 1697, "%s SSL_set_blocking_mode() failed", "create_quic_client");
         goto error;
     }
 

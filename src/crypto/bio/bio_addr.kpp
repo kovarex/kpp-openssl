@@ -19,7 +19,16 @@
  */
 
 extern "C" CRYPTO_RWLOCK *bio_lookup_lock = {};
-private CRYPTO_ONCE bio_lookup_init = PTHREAD_ONCE_INIT;
+
+if constexpr (config::platform == Platform::Windows)
+{
+  private CRYPTO_ONCE bio_lookup_init = 0;
+}
+
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+  private CRYPTO_ONCE bio_lookup_init = PTHREAD_ONCE_INIT;
+}
 
 /*
  * Throughout this file and bio_local.h, the existence of the macro
@@ -99,9 +108,13 @@ extern "C" int BIO_ADDR_make(BIO_ADDR *ap, const struct sockaddr *sa)
         memcpy(&(ap->s_in6), sa, sizeof(struct sockaddr_in6));
         return 1;
     }
-    if (sa->sa_family == AF_UNIX) {
-        memcpy(&(ap->s_un), sa, sizeof(struct sockaddr_un));
-        return 1;
+
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (sa->sa_family == AF_UNIX) {
+          memcpy(&(ap->s_un), sa, sizeof(struct sockaddr_un));
+          return 1;
+      }
     }
 
     return 0;
@@ -111,14 +124,18 @@ extern "C" int BIO_ADDR_rawmake(BIO_ADDR *ap, int family,
                const void *where, size_t wherelen,
                unsigned short port)
 {
-    if (family == AF_UNIX) {
-        if (wherelen + 1 > sizeof(ap->s_un.sun_path))
-            return 0;
-        memset(&ap->s_un, 0, sizeof(ap->s_un));
-        ap->s_un.sun_family = family;
-        strncpy(ap->s_un.sun_path, (const char*)where, sizeof(ap->s_un.sun_path) - 1);
-        return 1;
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (family == AF_UNIX) {
+          if (wherelen + 1 > sizeof(ap->s_un.sun_path))
+              return 0;
+          memset(&ap->s_un, 0, sizeof(ap->s_un));
+          ap->s_un.sun_family = family;
+          strncpy(ap->s_un.sun_path, (const char*)where, sizeof(ap->s_un.sun_path) - 1);
+          return 1;
+      }
     }
+
     if (family == AF_INET) {
         if (wherelen != sizeof(struct in_addr))
             return 0;
@@ -159,9 +176,13 @@ extern "C" int BIO_ADDR_rawaddress(const BIO_ADDR *ap, void *p, size_t *l)
         len = sizeof(ap->s_in6.sin6_addr);
         addrptr = &ap->s_in6.sin6_addr;
     }
-    else if (ap->sa.sa_family == AF_UNIX) {
-        len = strlen(ap->s_un.sun_path);
-        addrptr = &ap->s_un.sun_path;
+
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (ap->sa.sa_family == AF_UNIX) {
+          len = strlen(ap->s_un.sun_path);
+          addrptr = &ap->s_un.sun_path;
+      }
     }
 
     if (addrptr == nullptr)
@@ -205,46 +226,86 @@ private int addr_strings(const BIO_ADDR *ap, int numeric,
         return 0;
 
     if (1) {
-        int ret = 0;
-        char host[NI_MAXHOST] = "", serv[NI_MAXSERV] = "";
-        int flags = 0;
+        when (config::platform == Platform::Windows) int ret = 0;
+        when (config::platform == Platform::Windows) char host[NI_MAXHOST] = "", serv[NI_MAXSERV] = "";
+        when (config::platform == Platform::Windows) int flags = 0;
+if constexpr (config::platform == Platform::Windows)
+{
+          if (numeric)
+              flags |= NI_NUMERICHOST | NI_NUMERICSERV;
 
-        if (numeric)
-            flags |= NI_NUMERICHOST | NI_NUMERICSERV;
+          if ((ret = getnameinfo(BIO_ADDR_sockaddr(ap),
+                   BIO_ADDR_sockaddr_size(ap),
+                   host, sizeof(host), serv, sizeof(serv),
+                   flags))
+              != 0) {
+              {
+                  (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 256, "addr_strings"),          ERR_set_error)(32, (2         | (0x2 << 18L)), gai_strerror(ret));
+              }
+              return 0;
+          }
 
-        if ((ret = getnameinfo(BIO_ADDR_sockaddr(ap),
-                 BIO_ADDR_sockaddr_size(ap),
-                 host, sizeof(host), serv, sizeof(serv),
-                 flags))
-            != 0) {
-            if (ret == EAI_SYSTEM) {
-                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 251, "addr_strings"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
-                    "calling getnameinfo()");
-            } else
-            {
-                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 256, "addr_strings"),          ERR_set_error)(32, (2         | (0x2 << 18L)), gai_strerror(ret));
-            }
-            return 0;
-        }
+          /* VMS getnameinfo() has a bug, it doesn't fill in serv, which
+           * leaves it with whatever garbage that happens to be there.
+           * However, we initialise serv with the empty string (serv[0]
+           * is therefore NUL), so it gets real easy to detect when things
+           * didn't go the way one might expect.
+           */
+          if (serv[0] == '\0') {
+              BIO_snprintf(serv, sizeof(serv), "%d",
+                  ntohs(BIO_ADDR_rawport(ap)));
+          }
 
-        /* VMS getnameinfo() has a bug, it doesn't fill in serv, which
-         * leaves it with whatever garbage that happens to be there.
-         * However, we initialise serv with the empty string (serv[0]
-         * is therefore NUL), so it gets real easy to detect when things
-         * didn't go the way one might expect.
-         */
-        if (serv[0] == '\0') {
-            BIO_snprintf(serv, sizeof(serv), "%d",
-                ntohs(BIO_ADDR_rawport(ap)));
-        }
+          if (hostname != nullptr)
+              *hostname = CRYPTO_strdup(host, "bio_addr.c", 273);
+          if (service != nullptr)
+              *service = CRYPTO_strdup(serv, "bio_addr.c", 275);
+      } else {
+          if (hostname != nullptr)
+              *hostname = CRYPTO_strdup(inet_ntoa(ap->s_in.sin_addr), "bio_addr.c", 279);
+}
+        when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) int ret = 0;
+        when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) char host[NI_MAXHOST] = "", serv[NI_MAXSERV] = "";
+        when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) int flags = 0;
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+          if (numeric)
+              flags |= NI_NUMERICHOST | NI_NUMERICSERV;
 
-        if (hostname != nullptr)
-            *hostname = CRYPTO_strdup(host, "bio_addr.c", 273);
-        if (service != nullptr)
-            *service = CRYPTO_strdup(serv, "bio_addr.c", 275);
-    } else {
-        if (hostname != nullptr)
-            *hostname = CRYPTO_strdup(inet_ntoa(ap->s_in.sin_addr), "bio_addr.c", 279);
+          if ((ret = getnameinfo(BIO_ADDR_sockaddr(ap),
+                   BIO_ADDR_sockaddr_size(ap),
+                   host, sizeof(host), serv, sizeof(serv),
+                   flags))
+              != 0) {
+              if (ret == EAI_SYSTEM) {
+                  (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 251, "addr_strings"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+                      "calling getnameinfo()");
+              } else
+              {
+                  (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 256, "addr_strings"),          ERR_set_error)(32, (2         | (0x2 << 18L)), gai_strerror(ret));
+              }
+              return 0;
+          }
+
+          /* VMS getnameinfo() has a bug, it doesn't fill in serv, which
+           * leaves it with whatever garbage that happens to be there.
+           * However, we initialise serv with the empty string (serv[0]
+           * is therefore NUL), so it gets real easy to detect when things
+           * didn't go the way one might expect.
+           */
+          if (serv[0] == '\0') {
+              BIO_snprintf(serv, sizeof(serv), "%d",
+                  ntohs(BIO_ADDR_rawport(ap)));
+          }
+
+          if (hostname != nullptr)
+              *hostname = CRYPTO_strdup(host, "bio_addr.c", 273);
+          if (service != nullptr)
+              *service = CRYPTO_strdup(serv, "bio_addr.c", 275);
+      } else {
+          if (hostname != nullptr)
+              *hostname = CRYPTO_strdup(inet_ntoa(ap->s_in.sin_addr), "bio_addr.c", 279);
+}
         if (service != nullptr) {
             char serv[6]; /* port is 16 bits => max 5 decimal digits */
             BIO_snprintf(serv, sizeof(serv), "%d", ntohs(ap->s_in.sin_port));
@@ -290,8 +351,12 @@ extern "C" char *BIO_ADDR_service_string(const BIO_ADDR *ap, int numeric)
 
 extern "C" char *BIO_ADDR_path_string(const BIO_ADDR *ap)
 {
-    if (ap->sa.sa_family == AF_UNIX)
-        return CRYPTO_strdup(ap->s_un.sun_path, "bio_addr.c", 327);
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (ap->sa.sa_family == AF_UNIX)
+          return CRYPTO_strdup(ap->s_un.sun_path, "bio_addr.c", 327);
+    }
+
     return nullptr;
 }
 
@@ -328,8 +393,13 @@ extern "C" socklen_t BIO_ADDR_sockaddr_size(const BIO_ADDR *ap)
         return sizeof(ap->s_in);
     if (ap->sa.sa_family == AF_INET6)
         return sizeof(ap->s_in6);
-    if (ap->sa.sa_family == AF_UNIX)
-        return sizeof(ap->s_un);
+
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (ap->sa.sa_family == AF_UNIX)
+          return sizeof(ap->s_un);
+    }
+
     return sizeof(*ap);
 }
 
@@ -366,8 +436,11 @@ extern "C" int BIO_ADDRINFO_protocol(const BIO_ADDRINFO *bai)
         if (bai->ai_protocol != 0)
             return bai->ai_protocol;
 
-        if (bai->ai_family == AF_UNIX)
-            return 0;
+        if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+        {
+          if (bai->ai_family == AF_UNIX)
+              return 0;
+        }
 
         switch (bai->ai_socktype) {
         case SOCK_STREAM:
@@ -415,9 +488,20 @@ extern "C" void BIO_ADDRINFO_free(BIO_ADDRINFO *bai)
         return;
 
 // TODO(kpp) macro: #define _cond bai->bai_family != AF_UNIX
-    if (bai->ai_family != AF_UNIX) {
-        freeaddrinfo(bai);
-        return;
+    if constexpr (config::platform == Platform::Windows)
+    {
+      if (1) {
+          freeaddrinfo(bai);
+          return;
+      }
+    }
+
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (bai->ai_family != AF_UNIX) {
+          freeaddrinfo(bai);
+          return;
+      }
     }
 
     /* Free manually when we know that addrinfo_wrap() was used.
@@ -570,8 +654,11 @@ private int addrinfo_wrap(int family, int socktype,
         (*bai)->ai_protocol = IPPROTO_TCP;
     if (socktype == SOCK_DGRAM)
         (*bai)->ai_protocol = IPPROTO_UDP;
-    if (family == AF_UNIX)
-        (*bai)->ai_protocol = 0;
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (family == AF_UNIX)
+          (*bai)->ai_protocol = 0;
+    }
     {
         /* Magic: We know that BIO_ADDR_sockaddr_noconst is really
            just an advanced cast of BIO_ADDR* to struct sockaddr *
@@ -641,22 +728,40 @@ extern "C" int BIO_lookup_ex(const char *host, const char *service, int lookup_t
 {
     int ret = 0; /* Assume failure */
 
-    switch (family) {
-    case AF_INET: fallthrough;
-    case AF_INET6: fallthrough;
-    case AF_UNIX: fallthrough;
-    case AF_UNSPEC:
-    default:
-        (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 703, "BIO_lookup_ex"),          ERR_set_error)((32), (131), nullptr);
-        return 0;
+    if constexpr (config::platform == Platform::Windows)
+    {
+      switch (family) {
+      case AF_INET: fallthrough;
+      case AF_INET6: fallthrough;
+      case AF_UNSPEC:
+      default:
+          (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 703, "BIO_lookup_ex"),          ERR_set_error)((32), (131), nullptr);
+          return 0;
+      }
     }
 
-    if (family == AF_UNIX) {
-        if (addrinfo_wrap(family, socktype, host, strlen(host), 0, res))
-            return 1;
-        else
-            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 712, "BIO_lookup_ex"),          ERR_set_error)((32), ((32          | (0x2 << 18L))), nullptr);
-        return 0;
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      switch (family) {
+      case AF_INET: fallthrough;
+      case AF_INET6: fallthrough;
+      case AF_UNIX: fallthrough;
+      case AF_UNSPEC:
+      default:
+          (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 703, "BIO_lookup_ex"),          ERR_set_error)((32), (131), nullptr);
+          return 0;
+      }
+    }
+
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (family == AF_UNIX) {
+          if (addrinfo_wrap(family, socktype, host, strlen(host), 0, res))
+              return 1;
+          else
+              (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 712, "BIO_lookup_ex"),          ERR_set_error)((32), ((32          | (0x2 << 18L))), nullptr);
+          return 0;
+      }
     }
 
     if (BIO_sock_init() != 1)
@@ -680,27 +785,50 @@ extern "C" int BIO_lookup_ex(const char *host, const char *service, int lookup_t
         /* Note that |res| SHOULD be a 'struct addrinfo **' thanks to
          * macro magic in bio_local.h
          */
-    retry:
-        switch ((gai_ret = getaddrinfo(host, service, &hints, res))) {
-        case EAI_SYSTEM:
-            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 749, "BIO_lookup_ex"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
-                "calling getaddrinfo()");
-            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 751, "BIO_lookup_ex"),          ERR_set_error)((32), ((2         | (0x2 << 18L))), nullptr);
-        case EAI_MEMORY:
-            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 756, "BIO_lookup_ex"),          ERR_set_error)(32, (2         | (0x2 << 18L)),
-                gai_strerror(old_ret ? old_ret : gai_ret));
-        case 0:
-            ret = 1; /* Success */
-        default:
-            if (hints.ai_flags & AI_ADDRCONFIG) {
-                hints.ai_flags &= ~AI_ADDRCONFIG;
-                hints.ai_flags |= AI_NUMERICHOST;
-                old_ret = gai_ret;
-                goto retry;
-            }
-            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 772, "BIO_lookup_ex"),          ERR_set_error)(32, (2         | (0x2 << 18L)),
-                gai_strerror(old_ret ? old_ret : gai_ret));
-        }
+if constexpr (config::platform == Platform::Windows)
+{
+      retry:
+          switch ((gai_ret = getaddrinfo(host, service, &hints, res))) {
+          case EAI_MEMORY:
+              (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 755, "BIO_lookup_ex"),          ERR_set_error)(32, (2         | (0x2 << 18L)),
+                  gai_strerror(old_ret ? old_ret : gai_ret));
+          case 0:
+              ret = 1; /* Success */
+          default:
+              if (hints.ai_flags & AI_ADDRCONFIG) {
+                  hints.ai_flags &= ~AI_ADDRCONFIG;
+                  hints.ai_flags |= AI_NUMERICHOST;
+                  old_ret = gai_ret;
+                  goto retry;
+              }
+              (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 771, "BIO_lookup_ex"),          ERR_set_error)(32, (2         | (0x2 << 18L)),
+                  gai_strerror(old_ret ? old_ret : gai_ret));
+          }
+}
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+      retry:
+          switch ((gai_ret = getaddrinfo(host, service, &hints, res))) {
+          case EAI_SYSTEM:
+              (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 748, "BIO_lookup_ex"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+                  "calling getaddrinfo()");
+              (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 750, "BIO_lookup_ex"),          ERR_set_error)((32), ((2         | (0x2 << 18L))), nullptr);
+          case EAI_MEMORY:
+              (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 755, "BIO_lookup_ex"),          ERR_set_error)(32, (2         | (0x2 << 18L)),
+                  gai_strerror(old_ret ? old_ret : gai_ret));
+          case 0:
+              ret = 1; /* Success */
+          default:
+              if (hints.ai_flags & AI_ADDRCONFIG) {
+                  hints.ai_flags &= ~AI_ADDRCONFIG;
+                  hints.ai_flags |= AI_NUMERICHOST;
+                  old_ret = gai_ret;
+                  goto retry;
+              }
+              (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 771, "BIO_lookup_ex"),          ERR_set_error)(32, (2         | (0x2 << 18L)),
+                  gai_strerror(old_ret ? old_ret : gai_ret));
+          }
+}
     } else {
         const struct hostent *he;
 /*
@@ -709,8 +837,12 @@ extern "C" int BIO_lookup_ex(const char *host, const char *service, int lookup_t
  * '&he_fallback_addresses' are 32-bit pointers
  */
         /* Windows doesn't seem to have in_addr_t */
-        static in_addr_t he_fallback_address;
-        static const char *he_fallback_addresses[] = {
+        when (config::platform == Platform::Windows) static uint32_t he_fallback_address;
+        when (config::platform == Platform::Windows) static const char *he_fallback_addresses[] = {
+            (char *)&he_fallback_address, nullptr
+        };
+        when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) static in_addr_t he_fallback_address;
+        when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) static const char *he_fallback_addresses[] = {
             (char *)&he_fallback_address, nullptr
         };
         static const struct hostent he_fallback = {
@@ -720,11 +852,12 @@ extern "C" int BIO_lookup_ex(const char *host, const char *service, int lookup_t
 
         struct servent *se;
         /* Apparently, on WIN64, s_proto and s_port have traded places... */
-        struct servent se_fallback = { nullptr, nullptr, 0, nullptr };
+        when (config::platform == Platform::Windows) struct servent se_fallback = { nullptr, nullptr, nullptr, 0 };
+        when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) struct servent se_fallback = { nullptr, nullptr, 0, nullptr };
 
         if (!(CRYPTO_THREAD_run_once(&bio_lookup_init, do_bio_lookup_init_ossl_) ? do_bio_lookup_init_ossl_ret_ : 0)) {
             /* Should this be raised inside do_bio_lookup_init()? */
-            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 818, "BIO_lookup_ex"),          ERR_set_error)((32), ((15          | (0x2 << 18L))), nullptr);
+            (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 816, "BIO_lookup_ex"),          ERR_set_error)((32), ((15          | (0x2 << 18L))), nullptr);
             return 0;
         }
 
@@ -742,7 +875,7 @@ extern "C" int BIO_lookup_ex(const char *host, const char *service, int lookup_t
             default:
                 /* We forgot to handle a lookup type! */
                 assert("We forgot to handle a lookup type!" == nullptr);
-                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 838, "BIO_lookup_ex"),          ERR_set_error)((32), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
+                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 836, "BIO_lookup_ex"),          ERR_set_error)((32), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
                 ret = 0;
                 goto err;
             }
@@ -750,6 +883,11 @@ extern "C" int BIO_lookup_ex(const char *host, const char *service, int lookup_t
             he = gethostbyname(host);
 
             if (he == nullptr) {
+                if constexpr (config::platform == Platform::Windows)
+                {
+                  (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 865, "BIO_lookup_ex"),          ERR_set_error)(2, WSAGetLastError(),
+                      "calling gethostbyname()");
+                }
                 /*
                  * This might be misleading, because h_errno is used as if
                  * it was errno. To minimize mixup add 1000. Underlying
@@ -763,12 +901,12 @@ extern "C" int BIO_lookup_ex(const char *host, const char *service, int lookup_t
                  */
                 if constexpr (config::platform == Platform::Linux)
                 {
-                  (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 863, "BIO_lookup_ex"),          ERR_set_error)(2, 1000 + (*__h_errno_location ()),
+                  (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 861, "BIO_lookup_ex"),          ERR_set_error)(2, 1000 + (*__h_errno_location ()),
                       "calling gethostbyname()");
                 }
                 if constexpr (config::platform == Platform::FreeBSD)
                 {
-                  (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 863, "BIO_lookup_ex"),          ERR_set_error)(2, 1000 + (*__h_errno()),
+                  (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 861, "BIO_lookup_ex"),          ERR_set_error)(2, 1000 + (*__h_errno()),
                       "calling gethostbyname()");
                 }
                 ret = 0;
@@ -806,12 +944,20 @@ extern "C" int BIO_lookup_ex(const char *host, const char *service, int lookup_t
                 se = getservbyname(service, proto);
 
                 if (se == nullptr) {
-                    (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 914, "BIO_lookup_ex"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
-                        "calling getservbyname()");
+                    if constexpr (config::platform == Platform::Windows)
+                    {
+                      (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 912, "BIO_lookup_ex"),          ERR_set_error)(2, WSAGetLastError(),
+                          "calling getservbyname()");
+                    }
+                    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+                    {
+                      (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 912, "BIO_lookup_ex"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+                          "calling getservbyname()");
+                    }
                     goto err;
                 }
             } else {
-                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 919, "BIO_lookup_ex"),          ERR_set_error)((32), (130), nullptr);
+                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 917, "BIO_lookup_ex"),          ERR_set_error)((32), (130), nullptr);
                 goto err;
             }
         }
@@ -846,7 +992,7 @@ extern "C" int BIO_lookup_ex(const char *host, const char *service, int lookup_t
             addrinfo_wrap_err:
                 BIO_ADDRINFO_free(*res);
                 *res = nullptr;
-                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 961, "BIO_lookup_ex"),          ERR_set_error)((32), ((32          | (0x2 << 18L))), nullptr);
+                (ERR_new(),                                                           ERR_set_debug("bio_addr.c", 959, "BIO_lookup_ex"),          ERR_set_error)((32), ((32          | (0x2 << 18L))), nullptr);
                 ret = 0;
                 goto err;
             }

@@ -16,8 +16,22 @@
  * "SECURE HEAP IMPLEMENTATION").
  */
 
-private const auto MAP_CONCEAL = 0;
-private const auto HAVE_MADVISE = 1;
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+  private const auto MAP_CONCEAL = 0;
+}
+
+if constexpr (config::platform == Platform::Windows)
+{
+  private const auto HAVE_MADVISE = 0;
+}
+
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+  private const auto HAVE_MADVISE = 1;
+}
+
+// macro written out at its uses: NO_MADVISE
 
 private const auto PAGE_SIZE = 4096;
 
@@ -207,7 +221,8 @@ private typedef struct sh_st {
     char *arena;
     size_t arena_size;
     char **freelist;
-    ssize_t freelist_size;
+    when (config::platform == Platform::Windows) long long freelist_size;
+    when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) ssize_t freelist_size;
     size_t minsize;
     unsigned char *bittable;
     unsigned char *bitmalloc;
@@ -218,7 +233,8 @@ private SH sh;
 
 private size_t sh_getlist(char *ptr)
 {
-    ssize_t list = sh.freelist_size - 1;
+  when (config::platform == Platform::Windows) long long list = sh.freelist_size - 1;
+  when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) ssize_t list = sh.freelist_size - 1;
     size_t bit = (sh.arena_size + ptr - sh.arena) / sh.minsize;
 
     for (; bit; bit >>= 1, list--) {
@@ -306,6 +322,8 @@ private int sh_init(size_t size, size_t minsize)
     size_t i;
     size_t pgsize;
     size_t aligned;
+    when (config::platform == Platform::Windows) DWORD flOldProtect;
+    when (config::platform == Platform::Windows) SYSTEM_INFO systemInfo;
 
     memset(&sh, 0, sizeof(sh));
 
@@ -365,19 +383,37 @@ private int sh_init(size_t size, size_t minsize)
         goto err;
 
     /* Allocate space for heap, and two extra pages as guards */
+    if constexpr (config::platform == Platform::Windows)
     {
-        long tmppgsize = sysconf(_SC_PAGE_SIZE);
-        if (tmppgsize < 1)
-            pgsize = PAGE_SIZE;
-        else
-            pgsize = (size_t)tmppgsize;
+      GetSystemInfo(&systemInfo);
+      pgsize = (size_t)systemInfo.dwPageSize;
+    }
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      {
+          long tmppgsize = sysconf(_SC_PAGE_SIZE);
+          if (tmppgsize < 1)
+              pgsize = PAGE_SIZE;
+          else
+              pgsize = (size_t)tmppgsize;
+      }
     }
     sh.map_size = pgsize + sh.arena_size + pgsize;
 
-    sh.map_result = (char*)mmap(nullptr, sh.map_size,
-        PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_CONCEAL, -1, 0);
-    if (sh.map_result == MAP_FAILED)
-        goto err;
+    if constexpr (config::platform == Platform::Windows)
+    {
+      sh.map_result = (char*)VirtualAlloc(nullptr, sh.map_size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+
+      if (sh.map_result == nullptr)
+          goto err;
+    }
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      sh.map_result = (char*)mmap(nullptr, sh.map_size,
+          PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_CONCEAL, -1, 0);
+      if (sh.map_result == MAP_FAILED)
+          goto err;
+    }
 
     sh.arena = (char *)(sh.map_result + pgsize);
     sh_setbit(sh.arena, 0, sh.bittable);
@@ -386,15 +422,36 @@ private int sh_init(size_t size, size_t minsize)
     /* Now try to add guard pages and lock into memory. */
     ret = 1;
 
-    /* Starting guard is already aligned from mmap. */
-    if (mprotect(sh.map_result, pgsize, PROT_NONE) < 0)
-        ret = 2;
+    if constexpr (config::platform == Platform::Windows)
+    {
+      if (VirtualProtect(sh.map_result, pgsize, PAGE_NOACCESS, &flOldProtect) == FALSE)
+          ret = 2;
+    }
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      /* Starting guard is already aligned from mmap. */
+      if (mprotect(sh.map_result, pgsize, PROT_NONE) < 0)
+          ret = 2;
+    }
 
     /* Ending guard page - need to round up to page boundary */
     aligned = (pgsize + sh.arena_size + (pgsize - 1)) & ~(pgsize - 1);
-    if (mprotect(sh.map_result + aligned, pgsize, PROT_NONE) < 0)
-        ret = 2;
+    if constexpr (config::platform == Platform::Windows)
+    {
+      if (VirtualProtect(sh.map_result + aligned, pgsize, PAGE_NOACCESS, &flOldProtect) == FALSE)
+          ret = 2;
+    }
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (mprotect(sh.map_result + aligned, pgsize, PROT_NONE) < 0)
+          ret = 2;
+    }
 
+    if constexpr (config::platform == Platform::Windows)
+    {
+      if (VirtualLock(sh.arena, sh.arena_size) == FALSE)
+          ret = 2;
+    }
     if constexpr (config::platform == Platform::Linux)
     {
       if (syscall(SYS_mlock2, sh.arena, sh.arena_size, MLOCK_ONFAULT) < 0) {
@@ -434,8 +491,16 @@ private void sh_done(void)
     CRYPTO_free(sh.freelist, "mem_sec.c", 595);
     CRYPTO_free(sh.bittable, "mem_sec.c", 596);
     CRYPTO_free(sh.bitmalloc, "mem_sec.c", 597);
-    if (sh.map_result != MAP_FAILED && sh.map_size)
-        munmap(sh.map_result, sh.map_size);
+    if constexpr (config::platform == Platform::Windows)
+    {
+      if (sh.map_result != nullptr && sh.map_size)
+          VirtualFree(sh.map_result, 0, MEM_RELEASE);
+    }
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if (sh.map_result != MAP_FAILED && sh.map_size)
+          munmap(sh.map_result, sh.map_size);
+    }
     memset(&sh, 0, sizeof(sh));
 }
 
@@ -460,7 +525,8 @@ private char *sh_find_my_buddy(char *ptr, int list)
 
 private void *sh_malloc(size_t size)
 {
-    ssize_t list, slist;
+  when (config::platform == Platform::Windows) long long list, slist;
+  when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) ssize_t list, slist;
     size_t i;
     char *chunk;
 

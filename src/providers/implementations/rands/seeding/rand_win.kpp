@@ -1,3 +1,4 @@
+requires config::platform == Platform::Windows;
 /*
  * Copyright 1995-2021 The OpenSSL Project Authors. All Rights Reserved.
  *
@@ -6,3 +7,66 @@
  * in the file LICENSE in the source distribution or at
  * https://www.openssl.org/source/license.html
  */
+
+/* On Windows Vista or higher use BCrypt instead of the legacy CryptoAPI */
+// macro written out at its uses: USE_BCRYPTGENRANDOM
+
+extern "C" size_t ossl_pool_acquire_entropy(RAND_POOL *pool)
+{
+    unsigned char *buffer;
+    size_t bytes_needed;
+    size_t entropy_available = 0;
+
+    bytes_needed = ossl_rand_pool_bytes_needed(pool, 1 /*entropy_factor*/);
+    buffer = ossl_rand_pool_add_begin(pool, bytes_needed);
+    if (buffer != nullptr) {
+        size_t bytes = 0;
+        if (BCryptGenRandom(nullptr, buffer, bytes_needed,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+            == ((NTSTATUS)0x00000000L))
+            bytes = bytes_needed;
+
+        ossl_rand_pool_add_end(pool, bytes, 8 * bytes);
+        entropy_available = ossl_rand_pool_entropy_available(pool);
+    }
+    if (entropy_available > 0)
+        return entropy_available;
+
+    return ossl_rand_pool_entropy_available(pool);
+}
+
+extern "C" int ossl_pool_add_nonce_data(RAND_POOL *pool)
+{
+    struct {
+        DWORD pid;
+        DWORD tid;
+        FILETIME time;
+    } data;
+
+    /* Erase the entire structure including any padding */
+    memset(&data, 0, sizeof(data));
+
+    /*
+     * Add process id, thread id, and a high resolution timestamp to
+     * ensure that the nonce is unique with high probability for
+     * different process instances.
+     */
+    data.pid = GetCurrentProcessId();
+    data.tid = GetCurrentThreadId();
+    GetSystemTimeAsFileTime(&data.time);
+
+    return ossl_rand_pool_add(pool, (unsigned char *)&data, sizeof(data), 0);
+}
+
+extern "C" int ossl_rand_pool_init(void)
+{
+    return 1;
+}
+
+extern "C" void ossl_rand_pool_cleanup(void)
+{
+}
+
+extern "C" void ossl_rand_pool_keep_random_devices_open(int keep)
+{
+}

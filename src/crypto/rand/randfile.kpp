@@ -41,19 +41,26 @@ extern "C" int RAND_load_file(const char *file, long bytes)
         return 0;
 
     if ((in = openssl_fopen(file, "rb")) == nullptr) {
-        (ERR_new(),                                                           ERR_set_debug("randfile.c", 106, "RAND_load_file"),          ERR_set_error)(36, 121,
+        (ERR_new(),                                                           ERR_set_debug("randfile.c", 101, "RAND_load_file"),          ERR_set_error)(36, 121,
             "Filename=%s", file);
         return -1;
     }
 
     if (fstat(fileno(in), &sb) < 0) {
-        (ERR_new(),                                                           ERR_set_debug("randfile.c", 113, "RAND_load_file"),          ERR_set_error)(36, 113,
+        (ERR_new(),                                                           ERR_set_debug("randfile.c", 108, "RAND_load_file"),          ERR_set_error)(36, 113,
             "Filename=%s", file);
         fclose(in);
         return -1;
     }
 
     if (bytes < 0) {
+        if constexpr (config::platform == Platform::Windows)
+        {
+          if ((((sb.st_mode) & _S_IFMT) == S_IFREG))
+              bytes = sb.st_size;
+          else
+              bytes = 256;
+        }
         if constexpr (config::platform == Platform::Linux)
         {
           if (((((sb.st_mode)) & __S_IFMT) == (__S_IFREG)))
@@ -112,7 +119,7 @@ extern "C" int RAND_load_file(const char *file, long bytes)
     OPENSSL_cleanse(buf, sizeof(buf));
     fclose(in);
     if (!RAND_status()) {
-        (ERR_new(),                                                           ERR_set_debug("randfile.c", 178, "RAND_load_file"),          ERR_set_error)(36, 118, "Filename=%s", file);
+        (ERR_new(),                                                           ERR_set_debug("randfile.c", 173, "RAND_load_file"),          ERR_set_error)(36, 118, "Filename=%s", file);
         return -1;
     }
 
@@ -126,10 +133,19 @@ extern "C" int RAND_write_file(const char *file)
     FILE *out = nullptr;
     struct stat sb;
 
+    if constexpr (config::platform == Platform::Windows)
+    {
+      if (stat(file, &sb) >= 0 && !(((sb.st_mode) & _S_IFMT) == S_IFREG)) {
+          (ERR_new(),                                                           ERR_set_debug("randfile.c", 189, "RAND_write_file"),          ERR_set_error)(36, 122,
+              "Filename=%s", file);
+          return -1;
+      }
+    }
+
     if constexpr (config::platform == Platform::Linux)
     {
       if (stat(file, &sb) >= 0 && !((((sb.st_mode)) & __S_IFMT) == (__S_IFREG))) {
-          (ERR_new(),                                                           ERR_set_debug("randfile.c", 194, "RAND_write_file"),          ERR_set_error)(36, 122,
+          (ERR_new(),                                                           ERR_set_debug("randfile.c", 189, "RAND_write_file"),          ERR_set_error)(36, 122,
               "Filename=%s", file);
           return -1;
       }
@@ -138,7 +154,7 @@ extern "C" int RAND_write_file(const char *file)
     if constexpr (config::platform == Platform::FreeBSD)
     {
       if (stat(file, &sb) >= 0 && !(((sb.st_mode) & 0170000) == 0100000)) {
-          (ERR_new(),                                                           ERR_set_debug("randfile.c", 194, "RAND_write_file"),          ERR_set_error)(36, 122,
+          (ERR_new(),                                                           ERR_set_debug("randfile.c", 189, "RAND_write_file"),          ERR_set_error)(36, 122,
               "Filename=%s", file);
           return -1;
       }
@@ -148,28 +164,31 @@ extern "C" int RAND_write_file(const char *file)
     if (RAND_priv_bytes(buf, (int)sizeof(buf)) != 1)
         return -1;
 
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
     {
-        /*
-         * chmod(..., 0600) is too late to protect the file, permissions
-         * should be restrictive from the start
-         */
-        int fd = open(file, O_WRONLY | O_CREAT | 0, 0600);
+      {
+          /*
+           * chmod(..., 0600) is too late to protect the file, permissions
+           * should be restrictive from the start
+           */
+          int fd = open(file, O_WRONLY | O_CREAT | 0, 0600);
 
-        if (fd != -1) {
-            out = fdopen(fd, "wb");
-            if (out == nullptr) {
-                close(fd);
-                (ERR_new(),                                                           ERR_set_debug("randfile.c", 219, "RAND_write_file"),          ERR_set_error)(36, 121,
-                    "Filename=%s", file);
-                return -1;
-            }
-        }
+          if (fd != -1) {
+              out = fdopen(fd, "wb");
+              if (out == nullptr) {
+                  close(fd);
+                  (ERR_new(),                                                           ERR_set_debug("randfile.c", 214, "RAND_write_file"),          ERR_set_error)(36, 121,
+                      "Filename=%s", file);
+                  return -1;
+              }
+          }
+      }
     }
 
     if (out == nullptr)
         out = openssl_fopen(file, "wb");
     if (out == nullptr) {
-        (ERR_new(),                                                           ERR_set_debug("randfile.c", 251, "RAND_write_file"),          ERR_set_error)(36, 121,
+        (ERR_new(),                                                           ERR_set_debug("randfile.c", 246, "RAND_write_file"),          ERR_set_error)(36, 121,
             "Filename=%s", file);
         return -1;
     }
@@ -191,9 +210,51 @@ extern "C" const char *RAND_file_name(char *buf, size_t size)
     size_t len;
     int use_randfile = 1;
 
-    if ((s = ossl_safe_getenv("RANDFILE")) == nullptr || *s == '\0') {
-        use_randfile = 0;
-        s = ossl_safe_getenv("HOME");
+    when (config::platform == Platform::Windows) DWORD envlen;
+    when (config::platform == Platform::Windows) WCHAR *var;
+
+    if constexpr (config::platform == Platform::Windows)
+    {
+      /* Look up various environment variables. */
+      if ((envlen = GetEnvironmentVariableW(var = (WCHAR*)L"RANDFILE", nullptr, 0)) == 0) {
+          use_randfile = 0;
+          if ((envlen = GetEnvironmentVariableW(var = (WCHAR*)L"HOME", nullptr, 0)) == 0
+              && (envlen = GetEnvironmentVariableW(var = (WCHAR*)L"USERPROFILE",
+                      nullptr, 0))
+                  == 0)
+              envlen = GetEnvironmentVariableW(var = (WCHAR*)L"SYSTEMROOT", nullptr, 0);
+      }
+
+      /* If we got a value, allocate space to hold it and then get it. */
+      if (envlen != 0) {
+          int sz;
+          WCHAR *val = (WCHAR*)__builtin_alloca((envlen * sizeof(WCHAR)));
+
+          if (GetEnvironmentVariableW(var, val, envlen) < envlen
+              && (sz = WideCharToMultiByte(CP_UTF8, 0, val, -1, nullptr, 0,
+                      nullptr, nullptr))
+                  != 0) {
+              s = (char*)__builtin_alloca((sz));
+              if (WideCharToMultiByte(CP_UTF8, 0, val, -1, s, sz,
+                      nullptr, nullptr)
+                  == 0)
+                  s = nullptr;
+          }
+      }
+    }
+
+    if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+    {
+      if ((s = ossl_safe_getenv("RANDFILE")) == nullptr || *s == '\0') {
+          use_randfile = 0;
+          s = ossl_safe_getenv("HOME");
+      }
+    }
+
+    if constexpr (config::platform == Platform::Windows)
+    {
+      if (!use_randfile && s == nullptr)
+          s = (char*)"C:";
     }
 
     if (s == nullptr || *s == '\0')
