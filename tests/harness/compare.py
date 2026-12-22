@@ -1,9 +1,9 @@
 """The harness's comparison (run.sh): each run's output and exit code from C's program and from the port's.
 
-    python3 compare.py OUT
+    python3 compare.py OUT KPP_RUNS
 
 OUT/runs.txt names the runs; OUT/c-runs/RUN.out, .err and .exit are C's (and .out2, .err2, .exit2 a second time),
-OUT/kpp-runs/RUN.out, .err and .exit the port's. Their texts are compared as they are, but for what differs from one
+OUT/KPP_RUNS/RUN.out, .err and .exit the port's. Their texts are compared as they are, but for what differs from one
 process to the next, in C as in kpp:
 - the directories of the source files that OpenSSL's messages name (C's `@ ../openssl-3.5.10/test/evp_test.c:1025` is
   kpp's `@ evp_test.c:1025`: its converter writes __FILE__ as the file's name);
@@ -50,7 +50,7 @@ def outputs(directory, run, suffix=''):
 def main():
     out = sys.argv[1]
     runs = open(os.path.join(out, 'runs.txt')).read().split()
-    c_runs, kpp_runs = os.path.join(out, 'c-runs'), os.path.join(out, 'kpp-runs')
+    c_runs, kpp_runs = os.path.join(out, 'c-runs'), os.path.join(out, sys.argv[2])
     same = varying = 0
     differ = []
     lines = 0

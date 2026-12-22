@@ -1,0 +1,75 @@
+// SHA-256 by the processor's instructions (SHA), on a processor that has them, else by sha256.c's code: what OpenSSL's
+// crypto/sha/asm/sha512-x86_64.pl chooses among.
+requires config::arch == Arch::X86_64;
+
+// FIPS 180-4's constants, the first 32 bits of the fractional parts of the cube roots of the first 64 primes
+private const u32 SHA256_CONSTANTS[64] = {
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+
+// The next four rounds, the first the round-th
+private [[gnu::target("sha,sse4.1")]] void sha256Rounds(__m128i& abef, __m128i& cdgh, __m128i words, usize round)
+{
+  const __m128i sum = _mm_add_epi32(words, _mm_loadu_si128((const __m128i*)(SHA256_CONSTANTS + round)));
+  cdgh = _mm_sha256rnds2_epu32(cdgh, abef, sum);
+  abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32(sum, 0x0E));
+}
+
+// The message schedule's next four words, from the 16 before them
+private [[gnu::target("sha,sse4.1")]] __m128i sha256Words(__m128i a, __m128i b, __m128i c, __m128i d)
+{
+  return _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(a, b), _mm_alignr_epi8(d, c, 4)), d);
+}
+
+private [[gnu::target("sha,sse4.1")]] void sha256Blocks(u32* state, const u8* blocks, usize count)
+{
+  const __m128i BIG_ENDIAN = _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3);
+  // The instructions take the state as A, B, E and F in one register and C, D, G and H in the other.
+  const __m128i cdab = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i*)state), 0xB1);
+  const __m128i efgh = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i*)(state + 4)), 0x1B);
+  __m128i abef = _mm_alignr_epi8(cdab, efgh, 8);
+  __m128i cdgh = _mm_blend_epi16(efgh, cdab, 0xF0);
+  for (; count != 0; --count, blocks += SHA256_CBLOCK)
+  {
+    const __m128i abefBefore = abef;
+    const __m128i cdghBefore = cdgh;
+    __m128i a = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)blocks), BIG_ENDIAN);
+    __m128i b = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)blocks + 1), BIG_ENDIAN);
+    __m128i c = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)blocks + 2), BIG_ENDIAN);
+    __m128i d = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)blocks + 3), BIG_ENDIAN);
+    for (usize round = 0; round < 64; round += 16)
+    {
+      if (round != 0)
+      {
+        a = sha256Words(a, b, c, d);
+        b = sha256Words(b, c, d, a);
+        c = sha256Words(c, d, a, b);
+        d = sha256Words(d, a, b, c);
+      }
+      sha256Rounds(abef, cdgh, a, round);
+      sha256Rounds(abef, cdgh, b, round + 4);
+      sha256Rounds(abef, cdgh, c, round + 8);
+      sha256Rounds(abef, cdgh, d, round + 12);
+    }
+    abef = _mm_add_epi32(abef, abefBefore);
+    cdgh = _mm_add_epi32(cdgh, cdghBefore);
+  }
+  const __m128i feba = _mm_shuffle_epi32(abef, 0x1B);
+  const __m128i dchg = _mm_shuffle_epi32(cdgh, 0xB1);
+  _mm_storeu_si128((__m128i*)state, _mm_blend_epi16(feba, dchg, 0xF0));
+  _mm_storeu_si128((__m128i*)(state + 4), _mm_alignr_epi8(dchg, feba, 8));
+}
+
+void sha256_block_data_order(SHA256_CTX* ctx, const void* in, usize num)
+{
+  if ((OPENSSL_ia32cap_P[2] & 1u << 29) != 0)
+    sha256Blocks(ctx->h, (const u8*)in, num);
+  else
+    sha256_block_data_order_c(ctx, in, num);
+}

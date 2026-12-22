@@ -1,0 +1,132 @@
+// The code by the processor's instructions (instructions/) beside OpenSSL's own C code for the same: each gives what the
+// other gives, for every length up to some blocks more than the instructions' code takes at once. On a processor without
+// the instructions both are the C code.
+
+suite Instructions
+{
+  // OpenSSL without the instructions while it lives: OPENSSL_ia32cap_P's words that name them are empty
+  class WithoutInstructions
+  {
+  public:
+    WithoutInstructions() { OPENSSL_ia32cap_P[1] = OPENSSL_ia32cap_P[2] = 0; }
+
+    ~WithoutInstructions()
+    {
+      OPENSSL_ia32cap_P[1] = this.word1;
+      OPENSSL_ia32cap_P[2] = this.word2;
+    }
+
+  private:
+    u32 word1 = OPENSSL_ia32cap_P[1];
+    u32 word2 = OPENSSL_ia32cap_P[2];
+  };
+
+  std::Vector<u8> pattern(usize length, u32 seed)
+  {
+    std::Vector<u8> bytes(length);
+    for (u8& byte : bytes)
+    {
+      seed = seed * 1103515245 + 12345;
+      byte = u8(seed >> 16);
+    }
+    return bytes;
+  }
+
+  std::Vector<u8> sha256(const std::Vector<u8>& bytes)
+  {
+    std::Vector<u8> digest(SHA256_DIGEST_LENGTH);
+    require(EVP_Digest(bytes.data(), bytes.size(), digest.data(), nullptr, EVP_sha256(), nullptr) == 1);
+    return digest;
+  }
+
+  // `text` enciphered or deciphered in place, its last block padded in a mode of whole blocks, and GCM's tag after it
+  std::Vector<u8> aes(const char* cipherName, const std::Vector<u8>& text, bool encrypt)
+  {
+    EVP_CIPHER* cipher = EVP_CIPHER_fetch(nullptr, cipherName, nullptr);
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    require(cipher && ctx);
+    const bool hasTag = EVP_CIPHER_get_mode(cipher) == EVP_CIPH_GCM_MODE;
+    const usize length = text.size() - (hasTag && !encrypt ? EVP_GCM_TLS_TAG_LEN : 0);
+    const std::Vector<u8> key = pattern(usize(EVP_CIPHER_get_key_length(cipher)), 1);
+    const std::Vector<u8> iv(EVP_MAX_IV_LENGTH, 0xff); // (a counter that wraps at once)
+    const std::Vector<u8> associated = pattern(length * 7 % 300, 2);
+    std::Vector<u8> bytes = text;
+    bytes.resize(length + EVP_MAX_BLOCK_LENGTH);
+    i32 made = 0;
+    i32 last = 0;
+    require(EVP_CipherInit_ex2(ctx, cipher, key.data(), iv.data(), encrypt ? 1 : 0, nullptr) == 1);
+    if (hasTag)
+    {
+      if (!encrypt)
+        require(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, EVP_GCM_TLS_TAG_LEN, (void*)(text.data() + length)) == 1);
+      require(EVP_CipherUpdate(ctx, nullptr, &made, associated.data(), i32(associated.size())) == 1);
+    }
+    require(EVP_CipherUpdate(ctx, bytes.data(), &made, bytes.data(), i32(length)) == 1);
+    require(EVP_CipherFinal_ex(ctx, bytes.data() + made, &last) == 1);
+    bytes.resize(usize(made + last));
+    if (hasTag && encrypt)
+    {
+      bytes.resize(bytes.size() + EVP_GCM_TLS_TAG_LEN);
+      require(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, EVP_GCM_TLS_TAG_LEN, bytes.data() + length) == 1);
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    EVP_CIPHER_free(cipher);
+    return bytes;
+  }
+
+  test Sha256
+  {
+    for (usize length = 0; length < 700; ++length)
+    {
+      const std::Vector<u8> bytes = pattern(length, u32(length));
+      const std::Vector<u8> digest = sha256(bytes);
+      const WithoutInstructions without;
+      check(digest == sha256(bytes), length, " bytes");
+    }
+  }
+
+  test Aes
+  {
+    for (const char* cipher : {"AES-128-ECB", "AES-192-ECB", "AES-256-ECB", "AES-128-CBC", "AES-192-CBC", "AES-256-CBC",
+                               "AES-128-CTR", "AES-192-CTR", "AES-256-CTR", "AES-128-GCM", "AES-192-GCM", "AES-256-GCM"})
+      for (usize length = 0; length < 300; ++length)
+      {
+        const std::Vector<u8> text = pattern(length, u32(length));
+        const std::Vector<u8> encrypted = aes(cipher, text, true);
+        check(text == aes(cipher, encrypted, false), cipher, ", ", length, " bytes");
+        const WithoutInstructions without;
+        check(encrypted == aes(cipher, text, true), cipher, ", ", length, " bytes without the instructions");
+        check(text == aes(cipher, encrypted, false), cipher, ", ", length, " bytes deciphered without them");
+      }
+  }
+
+  // The low-level interface's schedules are the same made either way, so a key set before OpenSSL knows the processor's
+  // instructions serves after it does.
+  test AesKeys
+  {
+    for (const i32 bits : {128, 192, 256})
+    {
+      const std::Vector<u8> key = pattern(usize(bits) / 8, u32(bits));
+      const std::Vector<u8> text = pattern(AES_BLOCK_SIZE, 3);
+      AES_KEY keys[4];
+      u8 blocks[4][AES_BLOCK_SIZE];
+      require(AES_set_encrypt_key(key.data(), bits, &keys[0]) == 0 && AES_set_decrypt_key(key.data(), bits, &keys[1]) == 0);
+      {
+        const WithoutInstructions without;
+        require(AES_set_encrypt_key(key.data(), bits, &keys[2]) == 0 && AES_set_decrypt_key(key.data(), bits, &keys[3]) == 0);
+        AES_encrypt(text.data(), blocks[0], &keys[0]);
+        AES_decrypt(blocks[0], blocks[1], &keys[1]);
+      }
+      AES_encrypt(text.data(), blocks[2], &keys[2]);
+      AES_decrypt(blocks[2], blocks[3], &keys[3]);
+      check(sameBytes(blocks[0], blocks[2], AES_BLOCK_SIZE));
+      check(sameBytes(blocks[1], text.data(), AES_BLOCK_SIZE));
+      check(sameBytes(blocks[3], text.data(), AES_BLOCK_SIZE));
+      for (usize word = 0; word < usize(4 * (keys[0].rounds + 1)); ++word)
+        check(keys[0].rd_key[word] == keys[2].rd_key[word] && keys[1].rd_key[word] == keys[3].rd_key[word]);
+    }
+  }
+
+  // What the processor has, by the bits of OPENSSL_ia32cap(3)
+  test AreTold { check(std::StringView(OpenSSL_version(OPENSSL_CPU_INFO)).startsWith("CPUINFO: OPENSSL_ia32cap=0x")); }
+}

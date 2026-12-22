@@ -11,8 +11,10 @@ that a program that uses it builds for each of its targets, but there only its o
 each platform's where OpenSSL's `#if` lines choose by platform. On Windows a program that uses it links bcrypt
 (build.kpp's `systemLibrary`), whose BCryptGenRandom gives OpenSSL its entropy there, as C's build links it.
 
-**It is OpenSSL's C code, without its assembly**: as fast as the same C built by clang, but much slower than an OpenSSL
-with its assembly (AES 100 times), and how long AES takes depends on its key ([Speed and timing](#speed-and-timing)).
+**It is OpenSSL's C code, without its assembly.** For AES, AES-GCM and SHA-256 the port has code of its own in the
+assembly's place, by the instructions that processors have for them ([instructions/](#instructions)): SHA-256 is as fast
+as with the assembly, AES-GCM a third as fast, and how long AES takes does not depend on its key. The rest is as fast as
+the same C built by clang, and slower than with the assembly ([Speed and timing](#speed-and-timing)).
 
 ```kpp
 // build.kpp
@@ -50,32 +52,38 @@ OpenSSL's headers: a number's or a string's is a constant (`openssl::SSL_VERIFY_
 
 | | the port | C, the same build | C with its assembly |
 |---|---|---|---|
-| SHA-256 | 253 MB/s | 236 MB/s | 1329 MB/s |
-| AES-128-GCM | 127 MB/s | 126 MB/s | 13081 MB/s |
-| ChaCha20-Poly1305 | 360 MB/s | 333 MB/s | 1605 MB/s |
-| X25519 | 8864 /s | 21484 /s | 26318 /s |
-| ECDSA P-256, sign | 1733 /s | 1406 /s | 37221 /s |
-| ECDSA P-256, verify | 2165 /s | 1722 /s | 12016 /s |
-| RSA-2048, sign | 362 /s | 359 /s | 2561 /s |
-| TLS 1.3 handshake | 463 /s | 505 /s | 1208 /s |
+| SHA-256 | 1343 MB/s | 240 MB/s | 1319 MB/s |
+| AES-128-GCM | 4683 MB/s | 127 MB/s | 12500 MB/s |
+| ChaCha20-Poly1305 | 363 MB/s | 364 MB/s | 1617 MB/s |
+| X25519 | 9061 /s | 25227 /s | 23105 /s |
+| ECDSA P-256, sign | 1706 /s | 1615 /s | 29561 /s |
+| ECDSA P-256, verify | 2106 /s | 1884 /s | 11497 /s |
+| RSA-2048, sign | 377 /s | 363 /s | 2492 /s |
+| TLS 1.3 handshake | 499 /s | 482 /s | 1127 /s |
 
 `speed/run.sh` makes this table: one thread, blocks of 16 KB, a handshake's client and server together; here on a cloud
-machine's Xeon at 2.1 GHz, with kpp 0.2.3284 (`--release`) and clang 19. The C columns are upstream's C, built as the
+machine's Xeon at 2.1 GHz, with kpp 0.2.3289 (`--release`) and clang 19. The C columns are upstream's C, built as the
 port's is ([below](#the-c-build-it-mirrors)) and as Configure builds it by default.
 
-- The port is as fast as the same C, but for X25519, whose C code uses 128-bit integers, which kpp does not have yet.
-- **How long AES takes depends on its key and data**, as in OpenSSL's default build without assembly: it reads tables,
-  and another program on the same processor can learn of the key from what they leave in the cache. OpenSSL's C code
-  without tables (`OPENSSL_AES_CONST_TIME`, which the port does not have) is slower still, 16 MB/s for AES-128-GCM.
-  ChaCha20-Poly1305 has no tables and is faster here: a TLS 1.3 program offers it first with
-  `openssl::SSL_CTX_set_ciphersuites`, naming `TLS_CHACHA20_POLY1305_SHA256` before the AES ones.
+- AES, AES-GCM and SHA-256 use the processor's instructions where it has them: AES's (AES-NI and PCLMULQDQ) are in
+  nearly every x86-64 processor, SHA-256's in newer ones (AMD's since Zen, Intel's since Ice Lake). Where it has not,
+  they are OpenSSL's C code, as fast as the C beside them. `openssl::OpenSSL_version(openssl::OPENSSL_CPU_INFO)` tells
+  what the port found, by the bits of [OPENSSL_ia32cap](https://docs.openssl.org/3.5/man3/OPENSSL_ia32cap/), and the
+  environment's variable of that name takes instructions away, as it does in OpenSSL:
+  `OPENSSL_ia32cap='~0x200000200000000:~0x20000000'` takes all of these.
+- **How long AES takes does not depend on its key and data** with the instructions. Without them it does, as in
+  OpenSSL's default build without assembly: the C code reads tables, and another program on the same processor can learn
+  of the key from what they leave in the cache. For such a processor a TLS 1.3 program offers ChaCha20-Poly1305 first,
+  which has no tables, with `openssl::SSL_CTX_set_ciphersuites`, naming `TLS_CHACHA20_POLY1305_SHA256` before the AES
+  ones.
+- The rest is as fast as the same C, but for X25519, whose C code uses 128-bit integers, which kpp does not have yet.
 
 ## What a release holds, and this repository
 
-A release (`kpp publish`) holds build.kpp, `src/` (the converted kpp), `include/openssl/` (OpenSSL's 142 public
-headers as `make install` installs them on Linux: upstream's 114 and the 28 its build generates, unchanged but for
-configuration.h's word of the bignums, `SIXTY_FOUR_BIT`, as `src/` has it on every platform: [the
-recipe](#the-recipe-convert)), this README, LICENSE and LICENSE-kpp. The repository also keeps:
+A release (`kpp publish`) holds build.kpp, `src/` (the converted kpp), `instructions/` ([below](#instructions)),
+`include/openssl/` (OpenSSL's 142 public headers as `make install` installs them on Linux: upstream's 114 and the 28 its
+build generates, unchanged but for configuration.h's word of the bignums, `SIXTY_FOUR_BIT`, as `src/` has it on every
+platform: [the recipe](#the-recipe-convert)), this README, LICENSE and LICENSE-kpp. The repository also keeps:
 
 - `upstream/`: the files of upstream's release that the conversion and the tests read (the library's 1,589, the
   tests' 906, their sources and the data files their runs name, and its LICENSE.txt and README.md), unchanged, and
@@ -92,7 +100,7 @@ recipe](#the-recipe-convert)), this README, LICENSE and LICENSE-kpp. The reposit
 ## How src/ was made
 
 kpp's [tools/ports/convert.py](https://github.com/kovarex/kpp/blob/master/tools/ports/README.md) made it from
-`upstream/` and `convert/`, with kpp 0.2.3284 (the version build.kpp's `converter` names), run in kpp's repository
+`upstream/` and `convert/`, with kpp 0.2.3289 (the version build.kpp's `converter` names), run in kpp's repository
 on Linux, for build.kpp's targets, Linux, FreeBSD and Windows (FreeBSD's builds with kpp's FreeBSD sysroot, Windows'
 for windows-gnu with llvm-mingw's clang, `MINGW` the root that kpp's `sh tools/sysroot/llvm-mingw.sh` prints):
 
@@ -105,7 +113,7 @@ compiles them for each platform (x86-64), the 1,630 files `convert/sources.txt` 
 Linux's build compiles engines/e_afalg.c, FreeBSD's engines/e_devcrypto.c, which the other platforms read empty). It
 reads Windows as clang-cl does, MSVC's C (`_MSC_VER`, no `__MINGW32__`), and kpp's C import reads MinGW-w64's headers
 there. The three conversions are one text, `src/`'s 1,697 files: Linux's and FreeBSD's first, which differ in
-55 places inside OpenSSL's `#if` lines, then Windows' and theirs, which differ in 461. Where they
+55 places inside OpenSSL's `#if` lines, then Windows' and theirs, which differ in 462. Where they
 differ, an `if constexpr (config::platform == ...)` holds each platform's code, and the C headers that some of the
 platforms alone import are in their own files (`c-imports-windows.kpp`, `c-imports-linux-freebsd.kpp`,
 `c-imports-linux.kpp`, `c-imports-freebsd.kpp`). Then two passes, from builds for the three: each literal `0` that is
@@ -127,8 +135,8 @@ for Linux, for FreeBSD 14.3 (clang for x86_64-unknown-freebsd14 with kpp's FreeB
 (configured on Linux for the files its build generates, and checked by clang-cl's preprocessing of its 1,107 compiles
 with MinGW-w64's headers: no Windows C library is built), with `-DPEDANTIC -D__STDC_NO_ATOMICS__` added:
 
-- `no-asm`: OpenSSL's C code everywhere, none of its assembly (AES-NI, its SHA and bignum assembly): slower than an
-  `openssl` built with its assembly ([Speed and timing](#speed-and-timing)), the same results.
+- `no-asm`: OpenSSL's C code everywhere, none of its assembly (AES-NI, its SHA and bignum assembly), the same results.
+  What `src/` has besides that build's code is the calls of `instructions/`, below.
 - `no-shared no-dso no-module`: one static library, the legacy provider built in (`STATIC_LEGACY`), no engines or
   providers loaded from files.
 - `PEDANTIC`: no GNU inline assembly and no unaligned-access shortcuts (kpp has no type aligned below its members).
@@ -144,9 +152,26 @@ with MinGW-w64's headers: no Windows C library is built), with `-DPEDANTIC -D__S
   macros, which kpp's C import makes the whole program's names beside OpenSSL's types of those names. Linux's and
   FreeBSD's builds have neither.
 
+### instructions/
+
+What OpenSSL's assembly does on x86-64 for AES (crypto/aes/asm/aesni-x86_64.pl), GCM's checksum (ghash-x86_64.pl) and
+SHA-256 (sha512-x86_64.pl), and to find what the processor has (x86_64cpuid.pl), written in kpp by the processor's
+instructions as functions (`_mm_aesenc_si128`): the port's own code, not a conversion, in the library's scope beside
+`src/` (build.kpp's second `root()`). OpenSSL's code calls it where it has a place for such code: for AES through the
+names it calls other processors' AES instructions by (aes_platform.h's `HWAES_`), for GCM gcm128.c's `gcm_init_clmul`
+and its kin, sha256.c's `sha256_block_data_order`, and cpuid.c's `OPENSSL_ia32_cpuid`. aes_core.c's four functions,
+which the key wrap and the low-level interface (`AES_encrypt`) call, use the instructions too. 11 of the recipe's edits
+make these calls, under a define of the port's own, `KPP_INSTRUCTIONS`, which no C build has: the
+[harness](#the-differential-harness)'s C is OpenSSL's C.
+
+`OtherProcessors.kpp` has the same functions for a processor that is not x86-64, for which the library builds
+(linux-arm64), untested: OpenSSL's C code, as no such processor has the instructions.
+
 ### The recipe, `convert/`
 
-- `defines.txt`: the builds' defines (above, and `OPENSSL_BUILDING_OPENSSL`, `NDEBUG`, `L_ENDIAN`, `OPENSSL_PIC`);
+- `defines.txt`: the builds' defines (above, and `OPENSSL_BUILDING_OPENSSL`, `NDEBUG`, `L_ENDIAN`, `OPENSSL_PIC`) and
+  those that call [instructions/](#instructions): `KPP_INSTRUCTIONS`, and sha256.c's own `SHA256_ASM` and
+  `INCLUDE_C_SHA256`, with which its C code is `sha256_block_data_order_c`;
   `defines-linux.txt` Linux's own (`OPENSSL_USE_NODELETE`), `defines-freebsd.txt` FreeBSD's (`_THREAD_SAFE`,
   `_REENTRANT`, its configuration's), `defines-windows.txt` Windows' (VC-WIN64A's `OPENSSL_SYS_WIN32`,
   `WIN32_LEAN_AND_MEAN`, `UNICODE`, `_UNICODE`, `_CRT_SECURE_NO_DEPRECATE`, `_WINSOCK_DEPRECATED_NO_WARNINGS`).
@@ -178,7 +203,8 @@ with MinGW-w64's headers: no Windows C library is built), with `-DPEDANTIC -D__S
   `import-differences-linux.txt` and `import-differences-windows.txt`, the calls of functions kpp's C import declares
   otherwise than the platform's build (it reads glibc with `_GNU_SOURCE`; Windows' memcpy and memmove name a
   parameter otherwise), each with what the converted code does.
-- `source-edits.txt`: 74 hand edits of upstream's C before the converter reads it, each with its reason. In short:
+- `source-edits.txt`: 85 hand edits of upstream's C before the converter reads it, each with its reason. In short:
+  - the 11 that call [instructions/](#instructions), under `KPP_INSTRUCTIONS`;
   - the AF_ALG engine (e_afalg.c and its header, e_afalg.h, which names Linux's AIO types), Linux's, and the
     /dev/crypto engine (e_devcrypto.c), FreeBSD's, each empty on the other platform, whose configuration.h has its
     `OPENSSL_NO_` macro, and include/crypto/engine.h's declarations of their functions under the same `#if` lines as
@@ -218,6 +244,10 @@ with MinGW-w64's headers: no Windows C library is built), with `-DPEDANTIC -D__S
   SHA-256 and SHA-512 of "abc" (FIPS 180-2), HMAC-SHA-256 (RFC 4231's test case 2) and AES-128 (FIPS-197's appendix
   C.1); and its headers' macros by their names: constants, a TLS context's settings, a memory BIO, a raised error's
   place and a stack of names.
+- `tests/Instructions.kpp`: the code of [instructions/](#instructions) beside OpenSSL's C code for the same, which it
+  runs by taking the instructions away: AES in ECB, CBC, CTR and GCM, with keys of the three sizes and every length up
+  to 300 bytes, SHA-256 of every length up to 700, and the schedules of AES's keys. On a processor without the
+  instructions both are the C code.
 - OpenSSL's own tests: its test programs (upstream's `test/*.c`) converted to kpp with testutil, its test framework,
   each test that a program's `setup_tests` registers a kpp test (`ADD_TEST`'s, and `ADD_ALL_TESTS`', whose kpp test
   runs all its cases), in a suite for each run of a program. So far 398 runs of 214 programs, 2,416 tests: the runs
@@ -225,16 +255,17 @@ with MinGW-w64's headers: no Windows C library is built), with `-DPEDANTIC -D__S
   `test/recipes/30-test_evp_data/` files, with the environment their recipe gives them (`TEST_CERTS_DIR`, an
   `OPENSSL_CONF` of their own).
 
-They pass on Linux and on FreeBSD 14.3, debug and release: 2,426 tests. The repository's CI runs them with kpp's latest
-release: on Linux (`.github/workflows/linux.yml`), where `kpp publish` then writes the release into a store of the run's
-own, and on FreeBSD (`.github/workflows/freebsd.yml`), for which kpp builds them on Linux and a FreeBSD 14.3 virtual
-machine runs them from the checkout, as kpp's own CI runs its libraries' tests there.
+They pass on Linux and on FreeBSD 14.3, debug and release: 2,430 tests. The repository's CI runs them with kpp's latest
+release. On Linux (`.github/workflows/linux.yml`) the release build runs them a second time without the processor's
+instructions, and `kpp publish` writes the release into a store of the run's own. For FreeBSD
+(`.github/workflows/freebsd.yml`) kpp builds them on Linux and a FreeBSD 14.3 virtual machine runs them from the
+checkout, as kpp's own CI runs its libraries' tests there.
 
-On Windows the tests are KnownAnswers.kpp's: OpenSSL's tests' runner starts its runs' processes with fork and execv and
-talks to them through pipes, and tests/OpenSSLTests.kpp and tests/Programs.kpp are Linux's and FreeBSD's (their
-`requires`). They build for windows-gnu (llvm-mingw, on Linux), debug and release, and the repository's CI runs them on
-Windows (`.github/workflows/windows.yml`, with kpp's latest release, which must be kpp 0.2.2424 or later:
-build.kpp's `minimumKpp`).
+On Windows the tests are KnownAnswers.kpp's and Instructions.kpp's: OpenSSL's tests' runner starts its runs' processes
+with fork and execv and talks to them through pipes, and tests/OpenSSLTests.kpp and tests/Programs.kpp are Linux's and
+FreeBSD's (their `requires`). They build for windows-gnu (llvm-mingw, on Linux), debug and release, and the repository's
+CI runs them on Windows (`.github/workflows/windows.yml`, with kpp's latest release, which must be kpp 0.2.3289 or
+later: build.kpp's `minimumKpp`).
 
 ### OpenSSL's tests
 
@@ -293,16 +324,17 @@ stdout, their stderr and their exit codes. The C is upstream's release with the 
 (`tests/harness/c-edits.txt`), built by OpenSSL's own build as above (linux-x86_64-clang, no-asm no-shared no-dso
 no-module, `-DPEDANTIC -D__STDC_NO_ATOMICS__`, and `_GNU_SOURCE`, as kpp's import reads glibc). The kpp tests' program
 makes each run both ways, in the same scratch tree, directory and environment and with the same arguments:
-`--openssl-program RUN` with the converted program, and with `--openssl-c DIR` the C build's. The outputs must be the
-same but for what differs from one process to the next in C too (`tests/harness/compare.py`): the directories of the
-source files that messages name (the conversion's `__FILE__` is the file's name), the scratch tree's name, the
-thread's number that starts each line of OpenSSL's error output, and the addresses that some tests print. The runs
-have one seed of testutil's `test_random` (`OPENSSL_TEST_RAND_SEED`), and the C runs are made twice: a run whose C
-output varies from one time to the next (its random keys and nonces, its threads' order) is compared by its TAP
-results and its exit code.
+`--openssl-program RUN` with the converted program, and with `--openssl-c DIR` the C build's. The port makes each run
+twice: with the processor's instructions, [instructions/](#instructions), and without them, the converted C code in
+their place. The outputs must be the same as C's but for what differs from one process to the next in C too
+(`tests/harness/compare.py`): the directories of the source files that messages name (the conversion's `__FILE__` is
+the file's name), the scratch tree's name, the thread's number that starts each line of OpenSSL's error output, and the
+addresses that some tests print. The runs have one seed of testutil's `test_random` (`OPENSSL_TEST_RAND_SEED`), and the
+C runs are made twice: a run whose C output varies from one time to the next (its random keys and nonces, its threads'
+order) is compared by its TAP results and its exit code.
 
-On Linux, debug and release, all 398 runs give C's output, 71,485 lines, and C's exit codes; 7 of them vary in C and
-are compared by their results. The harness runs on Linux.
+On Linux, debug and release, with the instructions and without, all 398 runs give C's output, about 71,500 lines, and
+C's exit codes; 7 of them vary in C and are compared by their results. The harness runs on Linux.
 
 `OUT/c-harness` (`build/harness/` by default) is the C build's libcrypto and libssl whole, the program whose coverage
 tools/ports/plant.py reads.

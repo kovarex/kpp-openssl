@@ -9,11 +9,303 @@
 
 extern unsigned int OPENSSL_ia32cap_P[10];
 
-extern "C" unsigned int OPENSSL_ia32cap_P[10] = {};
-
-extern "C" void OPENSSL_cpuid_setup(void)
+if constexpr (config::platform == Platform::Windows)
 {
+  /*
+   * Purpose of these minimalistic and character-type-agnostic subroutines
+   * is to break dependency on MSVCRT (on Windows) and locale. This makes
+   * OPENSSL_cpuid_setup safe to use as "constructor". "Character-type-
+   * agnostic" means that they work with either wide or 8-bit characters,
+   * exploiting the fact that first 127 characters can be simply casted
+   * between the sets, while the rest would be simply rejected by ossl_is*
+   * subroutines.
+   */
+  private typedef WCHAR variant_char;
+  private const auto OPENSSL_IA32CAP_P_MAX_CHAR_SIZE = 256;
+  private variant_char *ossl_getenv([[maybe_unused]] const char *name)
+  {
+      /*
+       * Since we pull only one environment variable, it's simpler to
+       * just ignore |name| and use equivalent wide-char L-literal.
+       * As well as to ignore excessively long values...
+       */
+      static WCHAR value[OPENSSL_IA32CAP_P_MAX_CHAR_SIZE];
+      DWORD len = GetEnvironmentVariableW(L"OPENSSL_ia32cap", value, OPENSSL_IA32CAP_P_MAX_CHAR_SIZE);
+
+      return (len > 0 && len < OPENSSL_IA32CAP_P_MAX_CHAR_SIZE) ? value : nullptr;
+  }
+
+  private int todigit(variant_char c)
+  {
+      if (ossl_isdigit(c))
+          return c - '0';
+      else if ((ossl_ctype_check((c), 0x10)))
+          return ossl_tolower(c) - 'a' + 10;
+
+      /* return largest base value to make caller terminate the loop */
+      return 16;
+  }
+
+  private uint64_t ossl_strtouint64(const variant_char *str)
+  {
+      uint64_t ret = 0;
+      unsigned int digit, base = 10;
+
+      if (*str == '0') {
+          base = 8, str++;
+          if (ossl_tolower(*str) == 'x')
+              base = 16, str++;
+      }
+
+      while ((digit = todigit(*str++)) < base)
+          ret = ret * base + digit;
+
+      return ret;
+  }
+
+  private variant_char *ossl_strchr(const variant_char *str, char srch)
+  {
+      variant_char c;
+
+      while ((c = *str)) {
+          if (c == srch)
+              return (variant_char *)str;
+          str++;
+      }
+
+      return nullptr;
+  }
+
+  // macro written out at its uses: OPENSSL_CPUID_SETUP
+  private typedef uint64_t IA32CAP;
 }
+
+when (config::platform == Platform::Windows) IA32CAP OPENSSL_ia32_cpuid(unsigned int *);
+
+if constexpr (config::platform == Platform::Windows)
+{
+  extern "C" void OPENSSL_cpuid_setup(void)
+  {
+      static int trigger = 0;
+      IA32CAP vec;
+      const variant_char *env;
+      int index = 2;
+
+      if (trigger)
+          return;
+
+      trigger = 1;
+      if ((env = ossl_getenv("OPENSSL_ia32cap")) != nullptr) {
+          int off = (env[0] == '~') ? 1 : 0;
+
+          vec = ossl_strtouint64(env + off);
+
+          if (off) {
+              IA32CAP mask = vec;
+              vec = OPENSSL_ia32_cpuid(OPENSSL_ia32cap_P) & ~mask;
+              if (mask & (1 << 24)) {
+                  /*
+                   * User disables FXSR bit, mask even other capabilities
+                   * that operate exclusively on XMM, so we don't have to
+                   * double-check all the time. We mask PCLMULQDQ, AMD XOP,
+                   * AES-NI and AVX. Formally speaking we don't have to
+                   * do it in x86_64 case, but we can safely assume that
+                   * x86_64 users won't actually flip this flag.
+                   */
+                  vec &= ~((IA32CAP)(1 << 1 | 1 << 11 | 1 << 25 | 1 << 28) << 32);
+              }
+          } else if (env[0] == ':') {
+              vec = OPENSSL_ia32_cpuid(OPENSSL_ia32cap_P);
+          }
+
+          /* Processed indexes 0, 1 */
+          if ((env = ossl_strchr(env, ':')) != nullptr)
+              env++;
+          for (; index < 10; index += 2) {
+              if ((env != nullptr) && (env[0] != '\0')) {
+                  /* if env[0] == ':' current index is skipped */
+                  if (env[0] != ':') {
+                      IA32CAP vecx;
+
+                      off = (env[0] == '~') ? 1 : 0;
+                      vecx = ossl_strtouint64(env + off);
+                      if (off) {
+                          OPENSSL_ia32cap_P[index] &= ~(unsigned int)vecx;
+                          OPENSSL_ia32cap_P[index + 1] &= ~(unsigned int)(vecx >> 32);
+                      } else {
+                          OPENSSL_ia32cap_P[index] = (unsigned int)vecx;
+                          OPENSSL_ia32cap_P[index + 1] = (unsigned int)(vecx >> 32);
+                      }
+                  }
+                  /* skip delimiter */
+                  if ((env = ossl_strchr(env, ':')) != nullptr)
+                      env++;
+              } else { /* zeroize the next two indexes */
+                  OPENSSL_ia32cap_P[index] = 0;
+                  OPENSSL_ia32cap_P[index + 1] = 0;
+              }
+          }
+
+          /* If AVX10 is disabled, zero out its detailed cap bits */
+          if (!(OPENSSL_ia32cap_P[6] & (1 << 19)))
+              OPENSSL_ia32cap_P[9] = 0;
+      } else {
+          vec = OPENSSL_ia32_cpuid(OPENSSL_ia32cap_P);
+      }
+
+      /*
+       * |(1<<10) sets a reserved bit to signal that variable
+       * was initialized already... This is to avoid interference
+       * with cpuid snippets in ELF .init segment.
+       */
+      OPENSSL_ia32cap_P[0] = (unsigned int)vec | (1 << 10);
+      OPENSSL_ia32cap_P[1] = (unsigned int)(vec >> 32);
+  }
+}
+
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+  /*
+   * Purpose of these minimalistic and character-type-agnostic subroutines
+   * is to break dependency on MSVCRT (on Windows) and locale. This makes
+   * OPENSSL_cpuid_setup safe to use as "constructor". "Character-type-
+   * agnostic" means that they work with either wide or 8-bit characters,
+   * exploiting the fact that first 127 characters can be simply casted
+   * between the sets, while the rest would be simply rejected by ossl_is*
+   * subroutines.
+   */
+  private typedef char variant_char;
+  // macro written out at its uses: ossl_getenv
+
+  private int todigit(variant_char c)
+  {
+      if (ossl_isdigit(c))
+          return c - '0';
+      else if ((ossl_ctype_check((c), 0x10)))
+          return ossl_tolower(c) - 'a' + 10;
+
+      /* return largest base value to make caller terminate the loop */
+      return 16;
+  }
+
+  private uint64_t ossl_strtouint64(const variant_char *str)
+  {
+      uint64_t ret = 0;
+      unsigned int digit, base = 10;
+
+      if (*str == '0') {
+          base = 8, str++;
+          if (ossl_tolower(*str) == 'x')
+              base = 16, str++;
+      }
+
+      while ((digit = todigit(*str++)) < base)
+          ret = ret * base + digit;
+
+      return ret;
+  }
+
+  private variant_char *ossl_strchr(const variant_char *str, char srch)
+  {
+      variant_char c;
+
+      while ((c = *str)) {
+          if (c == srch)
+              return (variant_char *)str;
+          str++;
+      }
+
+      return nullptr;
+  }
+
+  // macro written out at its uses: OPENSSL_CPUID_SETUP
+  private typedef uint64_t IA32CAP;
+}
+
+when (config::platform == Platform::Linux || config::platform == Platform::FreeBSD) IA32CAP OPENSSL_ia32_cpuid(unsigned int *);
+
+if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
+{
+  extern "C" void OPENSSL_cpuid_setup(void)
+  {
+      static int trigger = 0;
+      IA32CAP vec;
+      const variant_char *env;
+      int index = 2;
+
+      if (trigger)
+          return;
+
+      trigger = 1;
+      if ((env = getenv("OPENSSL_ia32cap")) != nullptr) {
+          int off = (env[0] == '~') ? 1 : 0;
+
+          vec = ossl_strtouint64(env + off);
+
+          if (off) {
+              IA32CAP mask = vec;
+              vec = OPENSSL_ia32_cpuid(OPENSSL_ia32cap_P) & ~mask;
+              if (mask & (1 << 24)) {
+                  /*
+                   * User disables FXSR bit, mask even other capabilities
+                   * that operate exclusively on XMM, so we don't have to
+                   * double-check all the time. We mask PCLMULQDQ, AMD XOP,
+                   * AES-NI and AVX. Formally speaking we don't have to
+                   * do it in x86_64 case, but we can safely assume that
+                   * x86_64 users won't actually flip this flag.
+                   */
+                  vec &= ~((IA32CAP)(1 << 1 | 1 << 11 | 1 << 25 | 1 << 28) << 32);
+              }
+          } else if (env[0] == ':') {
+              vec = OPENSSL_ia32_cpuid(OPENSSL_ia32cap_P);
+          }
+
+          /* Processed indexes 0, 1 */
+          if ((env = ossl_strchr(env, ':')) != nullptr)
+              env++;
+          for (; index < 10; index += 2) {
+              if ((env != nullptr) && (env[0] != '\0')) {
+                  /* if env[0] == ':' current index is skipped */
+                  if (env[0] != ':') {
+                      IA32CAP vecx;
+
+                      off = (env[0] == '~') ? 1 : 0;
+                      vecx = ossl_strtouint64(env + off);
+                      if (off) {
+                          OPENSSL_ia32cap_P[index] &= ~(unsigned int)vecx;
+                          OPENSSL_ia32cap_P[index + 1] &= ~(unsigned int)(vecx >> 32);
+                      } else {
+                          OPENSSL_ia32cap_P[index] = (unsigned int)vecx;
+                          OPENSSL_ia32cap_P[index + 1] = (unsigned int)(vecx >> 32);
+                      }
+                  }
+                  /* skip delimiter */
+                  if ((env = ossl_strchr(env, ':')) != nullptr)
+                      env++;
+              } else { /* zeroize the next two indexes */
+                  OPENSSL_ia32cap_P[index] = 0;
+                  OPENSSL_ia32cap_P[index + 1] = 0;
+              }
+          }
+
+          /* If AVX10 is disabled, zero out its detailed cap bits */
+          if (!(OPENSSL_ia32cap_P[6] & (1 << 19)))
+              OPENSSL_ia32cap_P[9] = 0;
+      } else {
+          vec = OPENSSL_ia32_cpuid(OPENSSL_ia32cap_P);
+      }
+
+      /*
+       * |(1<<10) sets a reserved bit to signal that variable
+       * was initialized already... This is to avoid interference
+       * with cpuid snippets in ELF .init segment.
+       */
+      OPENSSL_ia32cap_P[0] = (unsigned int)vec | (1 << 10);
+      OPENSSL_ia32cap_P[1] = (unsigned int)(vec >> 32);
+  }
+}
+
+extern "C" unsigned int OPENSSL_ia32cap_P[10] = {};
 
 /*
  * The rest are functions that are defined in the same assembler files as

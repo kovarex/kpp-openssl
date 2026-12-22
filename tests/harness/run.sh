@@ -6,10 +6,11 @@
 # _GNU_SOURCE, as kpp reads glibc); the port's is kpp --test's program, src/ and tests/converted/. That program makes
 # each run both ways, in the same scratch tree, directory and environment and with the same arguments:
 # `--openssl-program RUN` with the converted program, and with `--openssl-c DIR` the C build's (tests/OpenSSLTests.kpp).
-# The runs have one seed of test_random (OPENSSL_TEST_RAND_SEED), and C's are made twice. compare.py compares each
-# run's stdout, stderr and exit code, but for what differs from one process to the next (the source files' directories,
-# the scratch tree's name, threads' numbers, addresses); a run whose C output varies from one time to the next (random
-# data, threads' order) is compared by its results.
+# The runs have one seed of test_random (OPENSSL_TEST_RAND_SEED), and C's are made twice. So are the port's: with the
+# processor's instructions, instructions/'s code, and without them (OPENSSL_ia32cap), the converted C code in its place.
+# compare.py compares each run's stdout, stderr and exit code, but for what differs from one process to the next (the
+# source files' directories, the scratch tree's name, threads' numbers, addresses); a run whose C output varies from one
+# time to the next (random data, threads' order) is compared by its results.
 #   tests/harness/run.sh [OUT]   (OUT: build/harness; KPP: kpp, else the one on PATH; CC: clang, else KPP_CLANG;
 #   OPENSSL_TARBALL: upstream's release archive, else downloaded from upstream/upstream.json's URL; RELEASE=1: kpp
 #   --release; JOBS: runs at once, else the processors')
@@ -77,7 +78,7 @@ program=$(sed -n 's/^kpp --test: built \(.*\) (not run: --no-run)$/\1/p' "$OUT/k
 (cd "$port" && "$program" --openssl-runs) > "$OUT/runs.txt" && [ -s "$OUT/runs.txt" ] ||
   { echo "openssl: the tests' program lists no runs"; exit 1; }
 
-# The runs, each made both ways (C's twice); C's outputs are made again only when the C build or the runs change.
+# The runs, each made both ways, twice; C's outputs are made again only when the C build or the runs change.
 export OPENSSL_TEST_RAND_SEED=1
 runs=$({ echo "$OPENSSL_TEST_RAND_SEED"; cat "$OUT/c-stamp" "$port/tests/Programs.kpp" "$port/tests/OpenSSLTests.kpp"
   cat "$port/upstream/upstream.json";
@@ -87,7 +88,7 @@ if [ "$(cat "$OUT/c-runs/stamp" 2> /dev/null)" != "$runs" ]; then
 else
   again=0
 fi
-rm -rf "$OUT/kpp-runs"; mkdir -p "$OUT/kpp-runs"
+rm -rf "$OUT/kpp-runs" "$OUT/kpp-c-code-runs"; mkdir -p "$OUT/kpp-runs" "$OUT/kpp-c-code-runs"
 make_run() {
   cd "$port" || exit 1
   if [ "$again" = 1 ]; then
@@ -99,11 +100,16 @@ make_run() {
   fi
   "$program" --openssl-program "$1" > "$OUT/kpp-runs/$1.out" 2> "$OUT/kpp-runs/$1.err"
   echo $? > "$OUT/kpp-runs/$1.exit"
+  OPENSSL_ia32cap='~0x200000200000000:~0x20000000' "$program" --openssl-program "$1" \
+    > "$OUT/kpp-c-code-runs/$1.out" 2> "$OUT/kpp-c-code-runs/$1.err"
+  echo $? > "$OUT/kpp-c-code-runs/$1.exit"
 }
 export -f make_run
 export port program OUT again
 xargs -P "$JOBS" -n 1 bash -c 'make_run "$1"' make_run < "$OUT/runs.txt"
 [ "$again" = 1 ] && echo "$runs" > "$OUT/c-runs/stamp"
 
-# The comparison.
-python3 "$here/compare.py" "$OUT"
+# The comparisons.
+python3 "$here/compare.py" "$OUT" kpp-runs; with=$?
+echo "without the processor's instructions:"
+python3 "$here/compare.py" "$OUT" kpp-c-code-runs && [ $with = 0 ]

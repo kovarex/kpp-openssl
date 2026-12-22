@@ -1,7 +1,8 @@
 # The port's tests on Linux, and its release as kpp.net would get it: with freebsd.yml, windows.yml and conversion.yml the
 # port's CI that kpp's docs/library-registry.md plans ("builds and tests it with kpp's Latest on Windows, Linux and
 # FreeBSD"). Debug's tests are the ones that `kpp publish` runs before it makes a release: here into a store in a
-# directory, laid out as kpp.net's and signed with a key made for this run. Nothing is sent to kpp.net.
+# directory, laid out as kpp.net's and signed with a key made for this run. Nothing is sent to kpp.net. Release's tests
+# run twice: with the processor's instructions, which instructions/ has code by, and with OpenSSL's C code in its place.
 name: Linux tests
 
 on:
@@ -46,17 +47,27 @@ jobs:
         run: |
           "$KPP" --no-server --release --test 2>&1 | tee "$RUNNER_TEMP/tests.log"
 
-      # The step fails unless the tests say "N tests, 0 failed".
+      - name: Tests without the processor's instructions
+        if: matrix.configuration == 'release'
+        env:
+          OPENSSL_ia32cap: '~0x200000200000000:~0x20000000' # AES-NI, PCLMULQDQ and SHA (OPENSSL_ia32cap(3))
+        run: |
+          "$KPP" --no-server --release --test 2>&1 | tee "$RUNNER_TEMP/tests-without-instructions.log"
+
+      # The step fails unless the tests say "N tests, 0 failed", each time they ran.
       - name: Summary
         if: always()
         run: |
-          log="$RUNNER_TEMP/tests.log"
-          last=$(grep -E '^[0-9]+ tests?, [0-9]+ failed' "$log" | tail -n 1)
-          {
-            echo "### Linux, ${{ matrix.configuration }}: ${last:-no summary line}"
-            grep '^kpp: .*published' "$log" || true
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "$last" | grep -Eq ', 0 failed$'
+          failed=0
+          for log in "$RUNNER_TEMP"/tests*.log; do
+            last=$(grep -E '^[0-9]+ tests?, [0-9]+ failed' "$log" | tail -n 1 || true)
+            {
+              echo "### Linux, ${{ matrix.configuration }}, $(basename "$log" .log): ${last:-no summary line}"
+              grep '^kpp: .*published' "$log" || true
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "$last" | grep -Eq ', 0 failed$' || failed=1
+          done
+          exit $failed
 
       - uses: actions/upload-artifact@v4
         if: matrix.configuration == 'debug'

@@ -1,0 +1,254 @@
+// AES by the processor's instructions (AES-NI), which take the same time for every key and every text: the functions of
+// OpenSSL's crypto/aes/asm/aesni-x86_64.pl that the port calls on a processor that has them (aes_platform.h's
+// HWAES_CAPABLE), and aes_core.c's.
+requires config::arch == Arch::X86_64;
+
+// The blocks that a mode does at once, where it can: a round of one starts before that of another has ended
+private const usize AES_GROUP = 8;
+
+private enum class AesDirection : u8 { Encrypt, Decrypt };
+
+// How a key's schedule holds a round key: as its bytes, or as aes_core.c has it, each word in the processor's order
+private enum class AesSchedule : u8 { Bytes, Words };
+
+private __m128i loadBlock(const void* blocks, usize index = 0) { return _mm_loadu_si128((const __m128i*)blocks + index); }
+private void storeBlock(void* blocks, usize index, __m128i block) { _mm_storeu_si128((__m128i*)blocks + index, block); }
+
+private template<AesDirection DIRECTION>
+[[gnu::target("aes,ssse3")]] __m128i aesRound(__m128i block, __m128i key)
+{
+  if constexpr (DIRECTION == AesDirection::Encrypt)
+    return _mm_aesenc_si128(block, key);
+  return _mm_aesdec_si128(block, key);
+}
+
+private template<AesDirection DIRECTION>
+[[gnu::target("aes,ssse3")]] __m128i lastAesRound(__m128i block, __m128i key)
+{
+  if constexpr (DIRECTION == AesDirection::Encrypt)
+    return _mm_aesenclast_si128(block, key);
+  return _mm_aesdeclast_si128(block, key);
+}
+
+private template<AesSchedule SCHEDULE>
+[[gnu::target("aes,ssse3")]] __m128i roundKey(const AES_KEY* key, i32 round)
+{
+  const __m128i stored = loadBlock(key->rd_key, usize(round));
+  if constexpr (SCHEDULE == AesSchedule::Words)
+    return _mm_shuffle_epi8(stored, _mm_set_epi8(12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3));
+  return stored;
+}
+
+private template<AesDirection DIRECTION, AesSchedule SCHEDULE = AesSchedule::Bytes>
+[[gnu::target("aes,ssse3")]] __m128i aes(__m128i block, const AES_KEY* key)
+{
+  block = _mm_xor_si128(block, roundKey<SCHEDULE>(key, 0));
+  for (i32 round = 1; round < key->rounds; ++round)
+    block = aesRound<DIRECTION>(block, roundKey<SCHEDULE>(key, round));
+  return lastAesRound<DIRECTION>(block, roundKey<SCHEDULE>(key, key->rounds));
+}
+
+// Inlined, so that the group stays in registers. (It has no target attribute, unlike its callers: kpp always inlines only
+// a function that every processor can run.)
+private template<AesDirection DIRECTION>
+[[forceinline]] void aesGroup(__m128i* group, const AES_KEY* key)
+{
+  const __m128i first = loadBlock(key->rd_key);
+  for (usize i = 0; i < AES_GROUP; ++i)
+    group[i] = _mm_xor_si128(group[i], first);
+  for (i32 round = 1; round < key->rounds; ++round)
+  {
+    const __m128i current = loadBlock(key->rd_key, usize(round));
+    for (usize i = 0; i < AES_GROUP; ++i)
+      group[i] = aesRound<DIRECTION>(group[i], current);
+  }
+  const __m128i last = loadBlock(key->rd_key, usize(key->rounds));
+  for (usize i = 0; i < AES_GROUP; ++i)
+    group[i] = lastAesRound<DIRECTION>(group[i], last);
+}
+
+private template<AesDirection DIRECTION>
+[[gnu::target("aes,ssse3")]] void aesEcb(const u8* in, u8* out, usize blocks, const AES_KEY* key)
+{
+  for (; blocks >= AES_GROUP; blocks -= AES_GROUP)
+  {
+    __m128i group[AES_GROUP];
+    for (usize i = 0; i < AES_GROUP; ++i)
+      group[i] = loadBlock(in, i);
+    aesGroup<DIRECTION>(group, key);
+    for (usize i = 0; i < AES_GROUP; ++i)
+      storeBlock(out, i, group[i]);
+    in += AES_GROUP * sizeof(__m128i);
+    out += AES_GROUP * sizeof(__m128i);
+  }
+  for (usize i = 0; i < blocks; ++i)
+    storeBlock(out, i, aes<DIRECTION>(loadBlock(in, i), key));
+}
+
+// FIPS 197's SubWord: its S-box is an instruction's too
+private [[gnu::target("aes,ssse3")]] u32 substituted(u32 word)
+{
+  return u32(_mm_cvtsi128_si32(_mm_aeskeygenassist_si128(_mm_set1_epi32(i32(word)), 0)));
+}
+
+// FIPS 197's KeyExpansion
+i32 aesni_set_encrypt_key(const u8* userKey, i32 bits, AES_KEY* key)
+{
+  if (!userKey || !key)
+    return -1;
+  if (bits != 128 && bits != 192 && bits != 256)
+    return -2;
+  const i32 words = bits / 32;
+  key->rounds = words + 6;
+  memcpy(key->rd_key, userKey, usize(bits) / 8);
+  u32 constant = 1;
+  for (i32 i = words; i < 4 * (key->rounds + 1); ++i)
+  {
+    u32 word = key->rd_key[i - 1];
+    if (i % words == 0)
+    {
+      word = std::rotr(substituted(word), 8) ^ constant;
+      constant = constant << 1 ^ (constant >> 7) * 0x11b;
+    }
+    else if (words == 8 && i % words == 4)
+      word = substituted(word);
+    key->rd_key[i] = key->rd_key[i - words] ^ word;
+  }
+  return 0;
+}
+
+// Its Equivalent Inverse Cipher's schedule: the round keys from the last to the first, those between as InvMixColumns
+// makes them
+[[gnu::target("aes,ssse3")]] i32 aesni_set_decrypt_key(const u8* userKey, i32 bits, AES_KEY* key)
+{
+  const i32 status = aesni_set_encrypt_key(userKey, bits, key);
+  if (status != 0)
+    return status;
+  for (usize first = 0, last = usize(key->rounds); first < last; ++first, --last)
+  {
+    const __m128i swapped = loadBlock(key->rd_key, first);
+    storeBlock(key->rd_key, first, loadBlock(key->rd_key, last));
+    storeBlock(key->rd_key, last, swapped);
+  }
+  for (usize round = 1; round < usize(key->rounds); ++round)
+    storeBlock(key->rd_key, round, _mm_aesimc_si128(loadBlock(key->rd_key, round)));
+  return 0;
+}
+
+[[gnu::target("aes,ssse3")]] void aesni_encrypt(const u8* in, u8* out, const AES_KEY* key)
+{
+  storeBlock(out, 0, aes<AesDirection::Encrypt>(loadBlock(in), key));
+}
+
+[[gnu::target("aes,ssse3")]] void aesni_decrypt(const u8* in, u8* out, const AES_KEY* key)
+{
+  storeBlock(out, 0, aes<AesDirection::Decrypt>(loadBlock(in), key));
+}
+
+void aesni_ecb_encrypt(const u8* in, u8* out, usize length, const AES_KEY* key, i32 enc)
+{
+  if (enc != 0)
+    aesEcb<AesDirection::Encrypt>(in, out, length / sizeof(__m128i), key);
+  else
+    aesEcb<AesDirection::Decrypt>(in, out, length / sizeof(__m128i), key);
+}
+
+[[gnu::target("aes,ssse3")]] void aesni_cbc_encrypt(const u8* in, u8* out, usize length, const AES_KEY* key, u8* ivec, i32 enc)
+{
+  usize blocks = length / sizeof(__m128i);
+  __m128i chain = loadBlock(ivec);
+  if (enc != 0)
+  {
+    for (usize i = 0; i < blocks; ++i)
+    {
+      chain = aes<AesDirection::Encrypt>(_mm_xor_si128(loadBlock(in, i), chain), key);
+      storeBlock(out, i, chain);
+    }
+    storeBlock(ivec, 0, chain);
+    return;
+  }
+  for (; blocks >= AES_GROUP; blocks -= AES_GROUP)
+  {
+    __m128i encrypted[AES_GROUP]; // (read before the first is written, as `out` may be `in`)
+    __m128i group[AES_GROUP];
+    for (usize i = 0; i < AES_GROUP; ++i)
+      group[i] = encrypted[i] = loadBlock(in, i);
+    aesGroup<AesDirection::Decrypt>(group, key);
+    for (usize i = 0; i < AES_GROUP; ++i)
+    {
+      storeBlock(out, i, _mm_xor_si128(group[i], chain));
+      chain = encrypted[i];
+    }
+    in += AES_GROUP * sizeof(__m128i);
+    out += AES_GROUP * sizeof(__m128i);
+  }
+  for (usize i = 0; i < blocks; ++i)
+  {
+    const __m128i encrypted = loadBlock(in, i);
+    storeBlock(out, i, _mm_xor_si128(aes<AesDirection::Decrypt>(encrypted, key), chain));
+    chain = encrypted;
+  }
+  storeBlock(ivec, 0, chain);
+}
+
+// Counter mode, the counter the last four bytes of `ivec`: it wraps there, and `ivec` stays as it is
+[[gnu::target("aes,ssse3")]] void aesni_ctr32_encrypt_blocks(const u8* in, u8* out, usize blocks, const void* key, const u8* ivec)
+{
+  const __m128i ORDER = _mm_set_epi8(12, 13, 14, 15, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+  const __m128i ONE = _mm_set_epi32(1, 0, 0, 0);
+  __m128i counter = _mm_shuffle_epi8(loadBlock(ivec), ORDER); // (in the processor's order, to add to)
+  for (; blocks >= AES_GROUP; blocks -= AES_GROUP)
+  {
+    __m128i group[AES_GROUP];
+    for (usize i = 0; i < AES_GROUP; ++i)
+    {
+      group[i] = _mm_shuffle_epi8(counter, ORDER);
+      counter = _mm_add_epi32(counter, ONE);
+    }
+    aesGroup<AesDirection::Encrypt>(group, (const AES_KEY*)key);
+    for (usize i = 0; i < AES_GROUP; ++i)
+      storeBlock(out, i, _mm_xor_si128(loadBlock(in, i), group[i]));
+    in += AES_GROUP * sizeof(__m128i);
+    out += AES_GROUP * sizeof(__m128i);
+  }
+  for (usize i = 0; i < blocks; ++i)
+  {
+    const __m128i stream = aes<AesDirection::Encrypt>(_mm_shuffle_epi8(counter, ORDER), (const AES_KEY*)key);
+    storeBlock(out, i, _mm_xor_si128(loadBlock(in, i), stream));
+    counter = _mm_add_epi32(counter, ONE);
+  }
+}
+
+// aes_core.c's four functions, its schedule: a key made without the instructions encrypts with them, and the other way
+
+private void toWords(AES_KEY* key)
+{
+  for (i32 i = 0; i < 4 * (key->rounds + 1); ++i)
+    key->rd_key[i] = std::byteswap(key->rd_key[i]);
+}
+
+i32 aesni_core_set_encrypt_key(const u8* userKey, i32 bits, AES_KEY* key)
+{
+  const i32 status = aesni_set_encrypt_key(userKey, bits, key);
+  if (status == 0)
+    toWords(key);
+  return status;
+}
+
+i32 aesni_core_set_decrypt_key(const u8* userKey, i32 bits, AES_KEY* key)
+{
+  const i32 status = aesni_set_decrypt_key(userKey, bits, key);
+  if (status == 0)
+    toWords(key);
+  return status;
+}
+
+[[gnu::target("aes,ssse3")]] void aesni_core_encrypt(const u8* in, u8* out, const AES_KEY* key)
+{
+  storeBlock(out, 0, aes<AesDirection::Encrypt, AesSchedule::Words>(loadBlock(in), key));
+}
+
+[[gnu::target("aes,ssse3")]] void aesni_core_decrypt(const u8* in, u8* out, const AES_KEY* key)
+{
+  storeBlock(out, 0, aes<AesDirection::Decrypt, AesSchedule::Words>(loadBlock(in), key));
+}
