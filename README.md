@@ -47,7 +47,7 @@ recipe](#the-recipe-convert)), this README, LICENSE and LICENSE-kpp. The reposit
 ## How src/ was made
 
 kpp's [tools/ports/convert.py](https://github.com/kovarex/kpp/blob/master/tools/ports/README.md) made it from
-`upstream/` and `convert/`, with kpp 0.2.2424 (the version build.kpp's `converter` names), run in kpp's repository
+`upstream/` and `convert/`, with kpp 0.2.3143 (the version build.kpp's `converter` names), run in kpp's repository
 on Linux, for build.kpp's targets, Linux, FreeBSD and Windows (FreeBSD's builds with kpp's FreeBSD sysroot, Windows'
 for windows-gnu with llvm-mingw's clang, `MINGW` the root that kpp's `sh tools/sysroot/llvm-mingw.sh` prints):
 
@@ -60,7 +60,7 @@ compiles them for each platform (x86-64), the 1,630 files `convert/sources.txt` 
 Linux's build compiles engines/e_afalg.c, FreeBSD's engines/e_devcrypto.c, which the other platforms read empty). It
 reads Windows as clang-cl does, MSVC's C (`_MSC_VER`, no `__MINGW32__`), and kpp's C import reads MinGW-w64's headers
 there. The three conversions are one text, `src/`'s 1,697 files: Linux's and FreeBSD's first, which differ in
-53 places inside OpenSSL's `#if` lines, then Windows' and theirs, which differ in 515. Where they
+53 places inside OpenSSL's `#if` lines, then Windows' and theirs, which differ in 501. Where they
 differ, an `if constexpr (config::platform == ...)` holds each platform's code, and the C headers that some of the
 platforms alone import are in their own files (`c-imports-windows.kpp`, `c-imports-linux-freebsd.kpp`,
 `c-imports-linux.kpp`, `c-imports-freebsd.kpp`). Then two passes, from builds for the three: each literal `0` that is
