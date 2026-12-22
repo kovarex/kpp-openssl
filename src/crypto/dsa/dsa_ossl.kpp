@@ -24,7 +24,7 @@ private DSA_METHOD openssl_dsa_meth = {
     nullptr, /* dsa_bn_mod_exp, */
     dsa_init,
     dsa_finish,
-    0x0400,
+    DSA_FLAG_FIPS_METHOD,
     nullptr,
     nullptr,
     nullptr
@@ -54,7 +54,7 @@ extern "C" DSA_SIG *ossl_dsa_do_sign_int(const unsigned char *dgst, int dlen, DS
     BIGNUM *kinv = nullptr;
     BIGNUM *m, *blind, *blindm, *tmp;
     BN_CTX *ctx = nullptr;
-    int reason = (3         | (0x2 << 18L));
+    int reason = ERR_R_BN_LIB;
     DSA_SIG *ret = nullptr;
     int rv = 0;
     int retries = 0;
@@ -62,11 +62,11 @@ extern "C" DSA_SIG *ossl_dsa_do_sign_int(const unsigned char *dgst, int dlen, DS
     if (dsa->params.p == nullptr
         || dsa->params.q == nullptr
         || dsa->params.g == nullptr) {
-        reason = 101;
+        reason = DSA_R_MISSING_PARAMETERS;
         goto err;
     }
     if (dsa->priv_key == nullptr) {
-        reason = 111;
+        reason = DSA_R_MISSING_PRIVATE_KEY;
         goto err;
     }
 
@@ -119,12 +119,12 @@ redo:
      */
     do {
         if (!BN_priv_rand_ex(blind, BN_num_bits(dsa->params.q) - 1,
-                -1, 0, 0, ctx))
+                BN_RAND_TOP_ANY, BN_RAND_BOTTOM_ANY, 0, ctx))
             goto err;
     } while (BN_is_zero(blind));
-    BN_set_flags(blind, 0x04);
-    BN_set_flags(blindm, 0x04);
-    BN_set_flags(tmp, 0x04);
+    BN_set_flags(blind, BN_FLG_CONSTTIME);
+    BN_set_flags(blindm, BN_FLG_CONSTTIME);
+    BN_set_flags(tmp, BN_FLG_CONSTTIME);
 
     /* tmp := blind * priv_key * r mod q */
     if (!BN_mod_mul(tmp, blind, dsa->priv_key, dsa->params.q, ctx))
@@ -158,7 +158,7 @@ redo:
      */
     if (BN_is_zero(ret->r) || BN_is_zero(ret->s)) {
         if (retries++ > MAX_DSA_SIGN_RETRIES) {
-            reason = 116;
+            reason = DSA_R_TOO_MANY_RETRIES;
             goto err;
         }
         goto redo;
@@ -263,10 +263,10 @@ private int dsa_sign_setup(DSA *dsa, BN_CTX *ctx_in,
             goto err;
     } while (ossl_bn_is_word_fixed_top(k, 0));
 
-    BN_set_flags(k, 0x04);
-    BN_set_flags(l, 0x04);
+    BN_set_flags(k, BN_FLG_CONSTTIME);
+    BN_set_flags(l, BN_FLG_CONSTTIME);
 
-    if (dsa->flags & 0x01) {
+    if (dsa->flags & DSA_FLAG_CACHE_MONT_P) {
         if (!BN_MONT_CTX_set_locked(&dsa->method_mont_p,
                 dsa->lock, dsa->params.p, ctx))
             goto err;
@@ -347,7 +347,7 @@ private int dsa_do_verify(const unsigned char *dgst, int dgst_len,
         return -1;
     }
 
-    if (BN_num_bits(dsa->params.p) > 10000) {
+    if (BN_num_bits(dsa->params.p) > OPENSSL_DSA_MAX_MODULUS_BITS) {
         (ERR_new(),                                                           ERR_set_debug("dsa_ossl.c", 379, "dsa_do_verify"),          ERR_set_error)((10), (103), nullptr);
         return -1;
     }
@@ -394,7 +394,7 @@ private int dsa_do_verify(const unsigned char *dgst, int dgst_len,
     if (!BN_mod_mul(u2, r, u2, dsa->params.q, ctx))
         goto err;
 
-    if (dsa->flags & 0x01) {
+    if (dsa->flags & DSA_FLAG_CACHE_MONT_P) {
         mont = BN_MONT_CTX_set_locked(&dsa->method_mont_p,
             dsa->lock, dsa->params.p, ctx);
         if (!mont)
@@ -432,7 +432,7 @@ err:
 
 private int dsa_init(DSA *dsa)
 {
-    dsa->flags |= 0x01;
+    dsa->flags |= DSA_FLAG_CACHE_MONT_P;
     dsa->dirty_cnt++;
     return 1;
 }

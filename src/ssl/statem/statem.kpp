@@ -132,7 +132,7 @@ extern "C" void ossl_statem_send_fatal(SSL_CONNECTION *s, int al)
     ossl_statem_set_in_init(s, 1);
     s->statem.state = MSG_FLOW_ERROR;
     if (al != -1 && s->rlayer.wrlmethod != nullptr)
-        ssl3_send_alert(s, 2, al);
+        ssl3_send_alert(s, SSL3_AL_FATAL, al);
 }
 
 /*
@@ -147,7 +147,7 @@ extern "C" void ossl_statem_fatal(SSL_CONNECTION *s, int al, int reason,
     va_list args;
 
     va_start(args, fmt);
-    ERR_vset_error(20, reason, fmt, args);
+    ERR_vset_error(ERR_LIB_SSL, reason, fmt, args);
     va_end(args);
 
     ossl_statem_send_fatal(s, al);
@@ -197,7 +197,7 @@ extern "C" void ossl_statem_set_in_handshake(SSL_CONNECTION *s, int inhand)
 /* Are we in a sensible state to skip over unreadable early data? */
 extern "C" int ossl_statem_skip_early_data(SSL_CONNECTION *s)
 {
-    if (s->ext.early_data != 1)
+    if (s->ext.early_data != SSL_EARLY_DATA_REJECTED)
         return 0;
 
     if (!s->server
@@ -352,7 +352,7 @@ private int state_machine(SSL_CONNECTION *s, int server)
          * If we are stateless then we already called SSL_clear() - don't do
          * it again and clear the STATELESS flag itself.
          */
-        if ((s->s3.flags & 0x0800) == 0 && !SSL_clear(ssl))
+        if ((s->s3.flags & TLS1_FLAGS_STATELESS) == 0 && !SSL_clear(ssl))
             return -1;
     }
 
@@ -367,7 +367,7 @@ private int state_machine(SSL_CONNECTION *s, int server)
         s->server = server;
         if (cb != nullptr) {
             if (((s)->s3.tmp.finish_md_len == 0 || (s)->s3.tmp.peer_finish_md_len == 0) || !(!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000))
-                cb(ussl, 0x10, 1);
+                cb(ussl, SSL_CB_HANDSHAKE_START, 1);
         }
 
         /*
@@ -377,18 +377,18 @@ private int state_machine(SSL_CONNECTION *s, int server)
          */
 
         if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
-            if ((s->version & 0xff00) != (0xFEFF & 0xff00) && (server || (s->version & 0xff00) != (0x0100 & 0xff00))) {
+            if ((s->version & 0xff00) != (DTLS1_VERSION & 0xff00) && (server || (s->version & 0xff00) != (DTLS1_BAD_VER & 0xff00))) {
                 (ERR_new(),                                                           ERR_set_debug("statem.c", 417, "state_machine"),          ossl_statem_fatal)((s), (-1), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
                 goto end;
             }
         } else {
-            if ((s->version >> 8) != 0x03) {
+            if ((s->version >> 8) != SSL3_VERSION_MAJOR) {
                 (ERR_new(),                                                           ERR_set_debug("statem.c", 422, "state_machine"),          ossl_statem_fatal)((s), (-1), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
                 goto end;
             }
         }
 
-        if (!ssl_security(s, (9 | 0), 0, s->version, nullptr)) {
+        if (!ssl_security(s, SSL_SECOP_VERSION, 0, s->version, nullptr)) {
             (ERR_new(),                                                           ERR_set_debug("statem.c", 428, "state_machine"),          ossl_statem_fatal)((s), (-1), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
             goto end;
         }
@@ -398,7 +398,7 @@ private int state_machine(SSL_CONNECTION *s, int server)
                 (ERR_new(),                                                           ERR_set_debug("statem.c", 434, "state_machine"),          ossl_statem_fatal)((s), (-1), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
                 goto end;
             }
-            if (!BUF_MEM_grow(buf, 16384)) {
+            if (!BUF_MEM_grow(buf, SSL3_RT_MAX_PLAIN_LENGTH)) {
                 (ERR_new(),                                                           ERR_set_debug("statem.c", 438, "state_machine"),          ossl_statem_fatal)((s), (-1), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
                 goto end;
             }
@@ -474,9 +474,9 @@ end:
     BUF_MEM_free(buf);
     if (cb != nullptr) {
         if (server)
-            cb(ussl, (0x2000 | 0x02), ret);
+            cb(ussl, SSL_CB_ACCEPT_EXIT, ret);
         else
-            cb(ussl, (0x1000 | 0x02), ret);
+            cb(ussl, SSL_CB_CONNECT_EXIT, ret);
     }
     return ret;
 }
@@ -570,9 +570,9 @@ private SUB_STATE_RETURN read_state_machine(SSL_CONNECTION *s)
             if (cb != nullptr) {
                 /* Notify callback of an impending state change */
                 if (s->server)
-                    cb(ssl, (0x2000 | 0x01), 1);
+                    cb(ssl, SSL_CB_ACCEPT_LOOP, 1);
                 else
-                    cb(ssl, (0x1000 | 0x01), 1);
+                    cb(ssl, SSL_CB_CONNECT_LOOP, 1);
             }
             /*
              * Validate that we are allowed to move to the new state and move
@@ -672,9 +672,9 @@ private int statem_do_write(SSL_CONNECTION *s)
     if (st->hand_state == TLS_ST_CW_CHANGE
         || st->hand_state == TLS_ST_SW_CHANGE) {
         if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8))
-            return dtls1_do_write(s, 20);
+            return dtls1_do_write(s, SSL3_RT_CHANGE_CIPHER_SPEC);
         else
-            return ssl3_do_write(s, 20);
+            return ssl3_do_write(s, SSL3_RT_CHANGE_CIPHER_SPEC);
     } else {
         return (&(s)->ssl)->method->ssl3_enc->do_write(s);
     }
@@ -758,9 +758,9 @@ private SUB_STATE_RETURN write_state_machine(SSL_CONNECTION *s)
             if (cb != nullptr) {
                 /* Notify callback of an impending state change */
                 if (s->server)
-                    cb(ssl, (0x2000 | 0x01), 1);
+                    cb(ssl, SSL_CB_ACCEPT_LOOP, 1);
                 else
-                    cb(ssl, (0x1000 | 0x01), 1);
+                    cb(ssl, SSL_CB_CONNECT_LOOP, 1);
             }
             switch (transition(s)) {
             case WRITE_TRAN_CONTINUE:
@@ -882,11 +882,11 @@ private SUB_STATE_RETURN write_state_machine(SSL_CONNECTION *s)
  */
 extern "C" int statem_flush(SSL_CONNECTION *s)
 {
-    s->rwstate = 2;
+    s->rwstate = SSL_WRITING;
     if ((int)BIO_ctrl(s->wbio, 11, 0, nullptr) <= 0) {
         return 0;
     }
-    s->rwstate = 1;
+    s->rwstate = SSL_NOTHING;
 
     return 1;
 }
@@ -950,6 +950,6 @@ extern "C" int ossl_statem_export_early_allowed(SSL_CONNECTION *s)
      * have accepted early_data. It is present on the client as long
      * as we have sent early_data.
      */
-    return s->ext.early_data == 2
-        || (!s->server && s->ext.early_data != 0);
+    return s->ext.early_data == SSL_EARLY_DATA_ACCEPTED
+        || (!s->server && s->ext.early_data != SSL_EARLY_DATA_NOT_SENT);
 }

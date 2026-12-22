@@ -35,7 +35,7 @@ private int tls13_set_crypto_state(methods_ossl_record_layer_st *rl, [[maybe_unu
     memcpy(rl->iv, iv, ivlen);
 
     /* Integrity only */
-    if (EVP_CIPHER_is_a(ciph, "NULL") && mactype == 855 && md != nullptr) {
+    if (EVP_CIPHER_is_a(ciph, "NULL") && mactype == NID_hmac && md != nullptr) {
         mac = EVP_MAC_fetch(rl->libctx, "HMAC", rl->propq);
         if (mac == nullptr
             || (mac_ctx = rl->mac_ctx = EVP_MAC_CTX_new(mac)) == nullptr) {
@@ -63,11 +63,11 @@ private int tls13_set_crypto_state(methods_ossl_record_layer_st *rl, [[maybe_unu
     mode = EVP_CIPHER_get_mode(ciph);
 
     if (EVP_CipherInit_ex(ciph_ctx, ciph, nullptr, nullptr, nullptr, enc) <= 0
-        || EVP_CIPHER_CTX_ctrl(ciph_ctx, 0x9, ivlen,
+        || EVP_CIPHER_CTX_ctrl(ciph_ctx, EVP_CTRL_AEAD_SET_IVLEN, ivlen,
                nullptr)
             <= 0
-        || (mode == 0x7
-            && EVP_CIPHER_CTX_ctrl(ciph_ctx, 0x11, taglen,
+        || (mode == EVP_CIPH_CCM_MODE
+            && EVP_CIPHER_CTX_ctrl(ciph_ctx, EVP_CTRL_AEAD_SET_TAG, taglen,
                    nullptr)
                 <= 0)
         || EVP_CipherInit_ex(ciph_ctx, nullptr, nullptr, key, nullptr, enc) <= 0) {
@@ -83,8 +83,8 @@ private int tls13_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
     [[maybe_unused]] size_t macsize)
 {
     EVP_CIPHER_CTX *enc_ctx;
-    unsigned char recheader[5];
-    unsigned char tag[64];
+    unsigned char recheader[SSL3_RT_HEADER_LENGTH];
+    unsigned char tag[EVP_MAX_MD_SIZE];
     size_t nonce_len, offset, loop, hdrlen, taglen;
     unsigned char *staticiv;
     unsigned char *nonce;
@@ -117,7 +117,7 @@ private int tls13_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
      * plaintext alerts at certain points in the handshake. If we've got this
      * far then we have already validated that a plaintext alert is ok here.
      */
-    if (rec->type == 21) {
+    if (rec->type == SSL3_RT_ALERT) {
         memmove(rec->data, rec->input, rec->length);
         rec->input = rec->data;
         return 1;
@@ -169,7 +169,7 @@ private int tls13_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
         || !WPACKET_put_bytes__((&wpkt), (rec->rec_version), 2)
         || !WPACKET_put_bytes__((&wpkt), (rec->length + rl->taglen), 2)
         || !WPACKET_get_total_written(&wpkt, &hdrlen)
-        || hdrlen != 5
+        || hdrlen != SSL3_RT_HEADER_LENGTH
         || !WPACKET_finish(&wpkt)) {
         (ERR_new(),                                                           ERR_set_debug("tls13_meth.c", 180, "tls13_cipher"),          ossl_rlayer_fatal)((rl), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         WPACKET_cleanup(&wpkt);
@@ -210,7 +210,7 @@ private int tls13_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
     mode = EVP_CIPHER_get_mode(cipher);
 
     if (EVP_CipherInit_ex(enc_ctx, nullptr, nullptr, nullptr, nonce, sending) <= 0
-        || (!sending && EVP_CIPHER_CTX_ctrl(enc_ctx, 0x11, rl->taglen, rec->data + rec->length) <= 0)) {
+        || (!sending && EVP_CIPHER_CTX_ctrl(enc_ctx, EVP_CTRL_AEAD_SET_TAG, rl->taglen, rec->data + rec->length) <= 0)) {
         (ERR_new(),                                                           ERR_set_debug("tls13_meth.c", 220, "tls13_cipher"),          ossl_rlayer_fatal)((rl), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         return 0;
     }
@@ -219,7 +219,7 @@ private int tls13_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
      * For CCM we must explicitly set the total plaintext length before we add
      * any AAD.
      */
-    if ((mode == 0x7
+    if ((mode == EVP_CIPH_CCM_MODE
             && EVP_CipherUpdate(enc_ctx, nullptr, &lenu, nullptr,
                    (unsigned int)rec->length)
                 <= 0)
@@ -235,7 +235,7 @@ private int tls13_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
     }
     if (sending) {
         /* Add the tag */
-        if (EVP_CIPHER_CTX_ctrl(enc_ctx, 0x10, rl->taglen,
+        if (EVP_CIPHER_CTX_ctrl(enc_ctx, EVP_CTRL_AEAD_GET_TAG, rl->taglen,
                 rec->data + rec->length)
             <= 0) {
             (ERR_new(),                                                           ERR_set_debug("tls13_meth.c", 247, "tls13_cipher"),          ossl_rlayer_fatal)((rl), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -250,20 +250,20 @@ private int tls13_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
 private int tls13_validate_record_header(methods_ossl_record_layer_st *rl,
     TLS_RL_RECORD *rec)
 {
-    if (rec->type != 23
-        && (rec->type != 20
+    if (rec->type != SSL3_RT_APPLICATION_DATA
+        && (rec->type != SSL3_RT_CHANGE_CIPHER_SPEC
             || !rl->is_first_handshake)
-        && (rec->type != 21 || !rl->allow_plain_alerts)) {
+        && (rec->type != SSL3_RT_ALERT || !rl->allow_plain_alerts)) {
         (ERR_new(),                                                           ERR_set_debug("tls13_meth.c", 263, "tls13_validate_record_header"),          ossl_rlayer_fatal)((rl), (10), (443), nullptr);
         return 0;
     }
 
-    if (rec->rec_version != 0x0303) {
+    if (rec->rec_version != TLS1_2_VERSION) {
         (ERR_new(),                                                           ERR_set_debug("tls13_meth.c", 268, "tls13_validate_record_header"),          ossl_rlayer_fatal)((rl), (50), (267), nullptr);
         return 0;
     }
 
-    if (rec->length > (16384 + 256)) {
+    if (rec->length > SSL3_RT_MAX_TLS13_ENCRYPTED_LENGTH) {
         (ERR_new(),                                                           ERR_set_debug("tls13_meth.c", 274, "tls13_validate_record_header"),          ossl_rlayer_fatal)((rl), (22), (150), nullptr);
         return 0;
     }
@@ -273,11 +273,11 @@ private int tls13_validate_record_header(methods_ossl_record_layer_st *rl,
 private int tls13_post_process_record(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *rec)
 {
     /* Skip this if we've received a plaintext alert */
-    if (rec->type != 21) {
+    if (rec->type != SSL3_RT_ALERT) {
         size_t end;
 
         if (rec->length == 0
-            || rec->type != 23) {
+            || rec->type != SSL3_RT_APPLICATION_DATA) {
             (ERR_new(),                                                           ERR_set_debug("tls13_meth.c", 289, "tls13_post_process_record"),          ossl_rlayer_fatal)((rl), (10), (443), nullptr);
             return 0;
         }
@@ -290,7 +290,7 @@ private int tls13_post_process_record(methods_ossl_record_layer_st *rl, TLS_RL_R
         rec->type = rec->data[end];
     }
 
-    if (rec->length > 16384) {
+    if (rec->length > SSL3_RT_MAX_PLAIN_LENGTH) {
         (ERR_new(),                                                           ERR_set_debug("tls13_meth.c", 302, "tls13_post_process_record"),          ossl_rlayer_fatal)((rl), (22), (146), nullptr);
         return 0;
     }
@@ -306,15 +306,15 @@ private int tls13_post_process_record(methods_ossl_record_layer_st *rl, TLS_RL_R
 private uint8_t tls13_get_record_type(methods_ossl_record_layer_st *rl,
     OSSL_RECORD_TEMPLATE *template_)
 {
-    if (rl->allow_plain_alerts && template_->type == 21)
-        return 21;
+    if (rl->allow_plain_alerts && template_->type == SSL3_RT_ALERT)
+        return SSL3_RT_ALERT;
 
     /*
      * Aside from the above case we always use the application data record type
      * when encrypting in TLSv1.3. The "inner" record type encodes the "real"
      * record type from the template.
      */
-    return 23;
+    return SSL3_RT_APPLICATION_DATA;
 }
 
 private int tls13_add_record_padding(methods_ossl_record_layer_st *rl,
@@ -325,7 +325,7 @@ private int tls13_add_record_padding(methods_ossl_record_layer_st *rl,
     size_t rlen;
 
     /* Nothing to be done in the case of a plaintext alert */
-    if (rl->allow_plain_alerts && thistempl->type != 21)
+    if (rl->allow_plain_alerts && thistempl->type != SSL3_RT_ALERT)
         return 1;
 
     if (!WPACKET_put_bytes__((thispkt), (thistempl->type), 1)) {
@@ -365,11 +365,11 @@ private int tls13_add_record_padding(methods_ossl_record_layer_st *rl,
              * pad handshake or alert messages based on |hs_padding|
              * but application data based on |block_padding|
              */
-            if (thistempl->type == 22 && rl->hs_padding > 0)
+            if (thistempl->type == SSL3_RT_HANDSHAKE && rl->hs_padding > 0)
                 bp = rl->hs_padding;
-            else if (thistempl->type == 21 && rl->hs_padding > 0)
+            else if (thistempl->type == SSL3_RT_ALERT && rl->hs_padding > 0)
                 bp = rl->hs_padding;
-            else if (thistempl->type == 23
+            else if (thistempl->type == SSL3_RT_APPLICATION_DATA
                 && rl->block_padding > 0)
                 bp = rl->block_padding;
             if (bp > 0) {

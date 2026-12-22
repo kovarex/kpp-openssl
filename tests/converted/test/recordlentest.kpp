@@ -21,7 +21,7 @@ private const auto TOTAL_RECORD_OVERFLOW_TESTS = 6;
 
 private int write_record(BIO *b, size_t len, uint8_t rectype, int recversion)
 {
-    unsigned char header[5];
+    unsigned char header[SSL3_RT_HEADER_LENGTH];
     size_t written;
     unsigned char buf[256];
 
@@ -33,8 +33,8 @@ private int write_record(BIO *b, size_t len, uint8_t rectype, int recversion)
     header[3] = (len >> 8) & 0xff;
     header[4] = len & 0xff;
 
-    if (!BIO_write_ex(b, header, 5, &written)
-        || written != 5)
+    if (!BIO_write_ex(b, header, SSL3_RT_HEADER_LENGTH, &written)
+        || written != SSL3_RT_HEADER_LENGTH)
         return 0;
 
     while (len > 0) {
@@ -58,10 +58,10 @@ private int write_record(BIO *b, size_t len, uint8_t rectype, int recversion)
 private int write_dtls_record(BIO *b, size_t len, uint8_t rectype,
     int recversion, uint16_t epoch, uint64_t seq)
 {
-    unsigned char record[13 + 256] = { 0 };
+    unsigned char record[DTLS1_RT_HEADER_LENGTH + 256] = { 0 };
     size_t written, i;
 
-    if (len > sizeof(record) - 13)
+    if (len > sizeof(record) - DTLS1_RT_HEADER_LENGTH)
         return 0;
 
     record[0] = rectype;
@@ -74,8 +74,8 @@ private int write_dtls_record(BIO *b, size_t len, uint8_t rectype,
     record[11] = (len >> 8) & 0xff;
     record[12] = len & 0xff;
 
-    return BIO_write_ex(b, record, 13 + len, &written)
-        && written == 13 + len;
+    return BIO_write_ex(b, record, DTLS1_RT_HEADER_LENGTH + len, &written)
+        && written == DTLS1_RT_HEADER_LENGTH + len;
 }
 
 private int fail_due_to_record_overflow(int enc)
@@ -84,11 +84,11 @@ private int fail_due_to_record_overflow(int enc)
     int reason;
 
     if (enc)
-        reason = 150;
+        reason = SSL_R_ENCRYPTED_LENGTH_TOO_LONG;
     else
-        reason = 146;
+        reason = SSL_R_DATA_LENGTH_TOO_LONG;
 
-    if (ERR_GET_LIB(err) == 20
+    if (ERR_GET_LIB(err) == ERR_LIB_SSL
         && ERR_GET_REASON(err) == reason)
         return 1;
 
@@ -107,19 +107,19 @@ private int test_record_overflow(int idx)
     BIO *serverbio;
     int recversion;
 
-    if (!test_true("recordlentest.c", 134, "create_ssl_ctx_pair(NULL, TLS_server_method(), TLS_client_method(), TLS1_VERSION, 0, &sctx, &cctx, cert, privkey)", (create_ssl_ctx_pair(nullptr, TLS_server_method(), TLS_client_method(), 0x0301, 0, &sctx, &cctx, cert, privkey)) != 0)
+    if (!test_true("recordlentest.c", 134, "create_ssl_ctx_pair(NULL, TLS_server_method(), TLS_client_method(), TLS1_VERSION, 0, &sctx, &cctx, cert, privkey)", (create_ssl_ctx_pair(nullptr, TLS_server_method(), TLS_client_method(), TLS1_VERSION, 0, &sctx, &cctx, cert, privkey)) != 0)
 
 )
         goto end;
 
     if (idx == TEST_ENCRYPTED_OVERFLOW_TLS1_2_OK
         || idx == TEST_ENCRYPTED_OVERFLOW_TLS1_2_NOT_OK) {
-        len = ((256 + 64) + (16384 + 1024));
-        len -= 1024;
+        len = SSL3_RT_MAX_ENCRYPTED_LENGTH;
+        len -= SSL3_RT_MAX_COMPRESSED_OVERHEAD;
         SSL_CTX_ctrl(sctx, 124, 0x0303, nullptr);
     } else if (idx == TEST_ENCRYPTED_OVERFLOW_TLS1_3_OK
         || idx == TEST_ENCRYPTED_OVERFLOW_TLS1_3_NOT_OK) {
-        len = (16384 + 256);
+        len = SSL3_RT_MAX_TLS13_ENCRYPTED_LENGTH;
     }
 
     if (!test_true("recordlentest.c", 150, "create_ssl_objects(sctx, cctx, &serverssl, &clientssl, NULL, NULL)", (create_ssl_objects(sctx, cctx, &serverssl, &clientssl, nullptr, nullptr)) != 0)
@@ -130,12 +130,12 @@ private int test_record_overflow(int idx)
 
     if (idx == TEST_PLAINTEXT_OVERFLOW_OK
         || idx == TEST_PLAINTEXT_OVERFLOW_NOT_OK) {
-        len = 16384;
+        len = SSL3_RT_MAX_PLAIN_LENGTH;
 
         if (idx == TEST_PLAINTEXT_OVERFLOW_NOT_OK)
             len++;
 
-        if (!test_true("recordlentest.c", 163, "write_record(serverbio, len, SSL3_RT_HANDSHAKE, TLS1_VERSION)", (write_record(serverbio, len, 22, 0x0301)) != 0)
+        if (!test_true("recordlentest.c", 163, "write_record(serverbio, len, SSL3_RT_HANDSHAKE, TLS1_VERSION)", (write_record(serverbio, len, SSL3_RT_HANDSHAKE, TLS1_VERSION)) != 0)
 )
             goto end;
 
@@ -149,7 +149,7 @@ private int test_record_overflow(int idx)
         goto success;
     }
 
-    if (!test_true("recordlentest.c", 177, "create_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE)", (create_ssl_connection(serverssl, clientssl, 0)) != 0)
+    if (!test_true("recordlentest.c", 177, "create_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE)", (create_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE)) != 0)
 )
         goto end;
 
@@ -161,9 +161,9 @@ private int test_record_overflow(int idx)
         overf_expected = 0;
     }
 
-    recversion = 0x0303;
+    recversion = TLS1_2_VERSION;
 
-    if (!test_true("recordlentest.c", 191, "write_record(serverbio, len, SSL3_RT_APPLICATION_DATA, recversion)", (write_record(serverbio, len, 23, recversion)) != 0)
+    if (!test_true("recordlentest.c", 191, "write_record(serverbio, len, SSL3_RT_APPLICATION_DATA, recversion)", (write_record(serverbio, len, SSL3_RT_APPLICATION_DATA, recversion)) != 0)
 )
         goto end;
 
@@ -213,19 +213,19 @@ private typedef struct {
 private const SHORT_AEAD_RECORD_TEST short_aead_record_tests[] = {
     { "AES128-CCM", 0, SHORT_AEAD_RECORD_AES },
     { "AES128-CCM",
-        8 + 16 - 1,
+        EVP_CCM_TLS_EXPLICIT_IV_LEN + EVP_CCM_TLS_TAG_LEN - 1,
         SHORT_AEAD_RECORD_AES },
     { "AES128-CCM8",
-        8 + 8 - 1,
+        EVP_CCM_TLS_EXPLICIT_IV_LEN + EVP_CCM8_TLS_TAG_LEN - 1,
         SHORT_AEAD_RECORD_AES },
     { "AES128-GCM-SHA256",
-        8 + 16 - 1,
+        EVP_GCM_TLS_EXPLICIT_IV_LEN + EVP_GCM_TLS_TAG_LEN - 1,
         SHORT_AEAD_RECORD_AES },
     { "ARIA128-GCM-SHA256",
-        8 + 16 - 1,
+        EVP_GCM_TLS_EXPLICIT_IV_LEN + EVP_GCM_TLS_TAG_LEN - 1,
         SHORT_AEAD_RECORD_ARIA },
     { "ECDHE-RSA-CHACHA20-POLY1305",
-        16 - 1, SHORT_AEAD_RECORD_CHACHA },
+        EVP_CHACHAPOLY_TLS_TAG_LEN - 1, SHORT_AEAD_RECORD_CHACHA },
 };
 
 private void alert_cb(int write_p, [[maybe_unused]] int version, int content_type,
@@ -234,7 +234,7 @@ private void alert_cb(int write_p, [[maybe_unused]] int version, int content_typ
     unsigned char *alert = (unsigned char*)arg;
     const unsigned char *alert_data = (const unsigned char*)buf;
 
-    if (write_p && content_type == 21 && len == 2) {
+    if (write_p && content_type == SSL3_RT_ALERT && len == 2) {
         alert[0] = alert_data[0];
         alert[1] = alert_data[1];
     }
@@ -249,7 +249,7 @@ private int test_tls12_short_aead_record(int idx)
     size_t readbytes;
     unsigned char buf, alert[2] = { 0 };
 
-    if (!test_true("recordlentest.c", 295, "create_ssl_ctx_pair(NULL, TLS_server_method(), TLS_client_method(), TLS1_2_VERSION, TLS1_2_VERSION, &sctx, &cctx, cert, privkey)", (create_ssl_ctx_pair(nullptr, TLS_server_method(), TLS_client_method(), 0x0303, 0x0303, &sctx, &cctx, cert, privkey)) != 0)
+    if (!test_true("recordlentest.c", 295, "create_ssl_ctx_pair(NULL, TLS_server_method(), TLS_client_method(), TLS1_2_VERSION, TLS1_2_VERSION, &sctx, &cctx, cert, privkey)", (create_ssl_ctx_pair(nullptr, TLS_server_method(), TLS_client_method(), TLS1_2_VERSION, TLS1_2_VERSION, &sctx, &cctx, cert, privkey)) != 0)
 
 )
         goto end;
@@ -267,14 +267,14 @@ private int test_tls12_short_aead_record(int idx)
     SSL_set_msg_callback(serverssl, alert_cb);
     SSL_ctrl((serverssl), 16, 0, (&alert));
 
-    if (!test_true("recordlentest.c", 312, "create_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE)", (create_ssl_connection(serverssl, clientssl, 0)) != 0)
+    if (!test_true("recordlentest.c", 312, "create_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE)", (create_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE)) != 0)
 
         || !test_true("recordlentest.c", 313, "write_and_read_app_data(serverssl, clientssl)", (write_and_read_app_data(serverssl, clientssl)) != 0)
-        || !test_true("recordlentest.c", 315, "write_record(SSL_get_rbio(serverssl), test->record_len, SSL3_RT_APPLICATION_DATA, TLS1_2_VERSION)", (write_record(SSL_get_rbio(serverssl), test->record_len, 23, 0x0303)) != 0)
+        || !test_true("recordlentest.c", 315, "write_record(SSL_get_rbio(serverssl), test->record_len, SSL3_RT_APPLICATION_DATA, TLS1_2_VERSION)", (write_record(SSL_get_rbio(serverssl), test->record_len, SSL3_RT_APPLICATION_DATA, TLS1_2_VERSION)) != 0)
 
         || !test_false("recordlentest.c", 316, "SSL_read_ex(serverssl, &buf, sizeof(buf), &readbytes)", (SSL_read_ex(serverssl, &buf, sizeof(buf), &readbytes)) != 0)
-        || !test_uchar_eq("recordlentest.c", 317, "alert[0]", "SSL3_AL_FATAL", alert[0], 2)
-        || !test_uchar_eq("recordlentest.c", 318, "alert[1]", "SSL_AD_BAD_RECORD_MAC", alert[1], 20))
+        || !test_uchar_eq("recordlentest.c", 317, "alert[0]", "SSL3_AL_FATAL", alert[0], SSL3_AL_FATAL)
+        || !test_uchar_eq("recordlentest.c", 318, "alert[1]", "SSL_AD_BAD_RECORD_MAC", alert[1], SSL_AD_BAD_RECORD_MAC))
         goto end;
 
     testresult = 1;
@@ -294,7 +294,7 @@ private int test_dtls12_short_aead_record(void)
     size_t readbytes = 0;
     unsigned char buf = 0, alert[2] = { 0 };
 
-    if (!test_true("recordlentest.c", 346, "create_ssl_ctx_pair(NULL, DTLS_server_method(), DTLS_client_method(), DTLS1_2_VERSION, DTLS1_2_VERSION, &sctx, &cctx, cert, privkey)", (create_ssl_ctx_pair(nullptr, DTLS_server_method(), DTLS_client_method(), 0xFEFD, 0xFEFD, &sctx, &cctx, cert, privkey)) != 0)
+    if (!test_true("recordlentest.c", 346, "create_ssl_ctx_pair(NULL, DTLS_server_method(), DTLS_client_method(), DTLS1_2_VERSION, DTLS1_2_VERSION, &sctx, &cctx, cert, privkey)", (create_ssl_ctx_pair(nullptr, DTLS_server_method(), DTLS_client_method(), DTLS1_2_VERSION, DTLS1_2_VERSION, &sctx, &cctx, cert, privkey)) != 0)
 
 )
         goto end;
@@ -317,9 +317,9 @@ private int test_dtls12_short_aead_record(void)
      * The forged record uses the first application-data sequence number. A
      * valid client write after this must still be accepted.
      */
-    if (!test_true("recordlentest.c", 368, "create_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE)", (create_ssl_connection(serverssl, clientssl, 0)) != 0)
+    if (!test_true("recordlentest.c", 368, "create_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE)", (create_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE)) != 0)
 
-        || !test_true("recordlentest.c", 371, "write_dtls_record(SSL_get_rbio(serverssl), EVP_GCM_TLS_EXPLICIT_IV_LEN + EVP_GCM_TLS_TAG_LEN - 1, SSL3_RT_APPLICATION_DATA, DTLS1_2_VERSION, 1, 1)", (write_dtls_record(SSL_get_rbio(serverssl), 8 + 16 - 1, 23, 0xFEFD, 1, 1)) != 0)
+        || !test_true("recordlentest.c", 371, "write_dtls_record(SSL_get_rbio(serverssl), EVP_GCM_TLS_EXPLICIT_IV_LEN + EVP_GCM_TLS_TAG_LEN - 1, SSL3_RT_APPLICATION_DATA, DTLS1_2_VERSION, 1, 1)", (write_dtls_record(SSL_get_rbio(serverssl), EVP_GCM_TLS_EXPLICIT_IV_LEN + EVP_GCM_TLS_TAG_LEN - 1, SSL3_RT_APPLICATION_DATA, DTLS1_2_VERSION, 1, 1)) != 0)
 
 )
         goto end;
@@ -327,7 +327,7 @@ private int test_dtls12_short_aead_record(void)
     ERR_clear_error();
     ret = SSL_read_ex(serverssl, &buf, sizeof(buf), &readbytes);
     if (!test_false("recordlentest.c", 376, "ret", (ret) != 0)
-        || !test_int_eq("recordlentest.c", 377, "SSL_get_error(serverssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(serverssl, ret), 2)
+        || !test_int_eq("recordlentest.c", 377, "SSL_get_error(serverssl, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(serverssl, ret), SSL_ERROR_WANT_READ)
         || !test_uchar_eq("recordlentest.c", 378, "alert[0]", "0", alert[0], 0)
         || !test_uchar_eq("recordlentest.c", 379, "alert[1]", "0", alert[1], 0)
         || !test_true("recordlentest.c", 380, "write_and_read_app_data(serverssl, clientssl)", (write_and_read_app_data(serverssl, clientssl)) != 0))

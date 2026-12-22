@@ -17,10 +17,10 @@ extern "C" void ossl_gcm_initctx(void *provctx, PROV_GCM_CTX *ctx, size_t keybit
     const PROV_GCM_HW *hw)
 {
     ctx->pad = 1;
-    ctx->mode = 0x6;
+    ctx->mode = EVP_CIPH_GCM_MODE;
     ctx->taglen = ((size_t)-1);
     ctx->tls_aad_len = ((size_t)-1);
-    ctx->ivlen = (4 + 8);
+    ctx->ivlen = (EVP_GCM_TLS_FIXED_IV_LEN + EVP_GCM_TLS_EXPLICIT_IV_LEN);
     ctx->keylen = keybits / 8;
     ctx->hw = hw;
     ctx->libctx = ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx));
@@ -189,7 +189,7 @@ extern "C" int ossl_gcm_get_ctx_params(void *vctx, OSSL_PARAM *params)
         case 37:
             sz = p->data_size;
             if (sz == 0
-                || sz > 16
+                || sz > EVP_GCM_TLS_TAG_LEN
                 || !ctx->enc
                 || ctx->taglen == ((size_t)-1)) {
                 (ERR_new(),                                                           ERR_set_debug("ciphercommon_gcm.c", 233, "ossl_gcm_get_ctx_params"),          ERR_set_error)((57), (110), nullptr);
@@ -202,7 +202,7 @@ extern "C" int ossl_gcm_get_ctx_params(void *vctx, OSSL_PARAM *params)
 
         case 41:
             if (p->data == nullptr
-                || p->data_type != 5
+                || p->data_type != OSSL_PARAM_OCTET_STRING
                 || !getivgen(ctx, (unsigned char*)p->data, p->data_size))
                 return 0;
         case 35:
@@ -231,7 +231,7 @@ extern "C" int ossl_gcm_set_ctx_params(void *vctx, const OSSL_PARAM *params)
 
         case 37:
             vp = ctx->buf;
-            if (!OSSL_PARAM_get_octet_string(p, &vp, 16, &sz)) {
+            if (!OSSL_PARAM_get_octet_string(p, &vp, EVP_GCM_TLS_TAG_LEN, &sz)) {
                 (ERR_new(),                                                           ERR_set_debug("ciphercommon_gcm.c", 283, "ossl_gcm_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
                 return 0;
             }
@@ -258,7 +258,7 @@ extern "C" int ossl_gcm_set_ctx_params(void *vctx, const OSSL_PARAM *params)
             }
 
         case 39:
-            if (p->data_type != 5) {
+            if (p->data_type != OSSL_PARAM_OCTET_STRING) {
                 (ERR_new(),                                                           ERR_set_debug("ciphercommon_gcm.c", 312, "ossl_gcm_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
                 return 0;
             }
@@ -270,7 +270,7 @@ extern "C" int ossl_gcm_set_ctx_params(void *vctx, const OSSL_PARAM *params)
             ctx->tls_aad_pad_sz = sz;
 
         case 42:
-            if (p->data_type != 5) {
+            if (p->data_type != OSSL_PARAM_OCTET_STRING) {
                 (ERR_new(),                                                           ERR_set_debug("ciphercommon_gcm.c", 325, "ossl_gcm_set_ctx_params"),          ERR_set_error)((57), (103), nullptr);
                 return 0;
             }
@@ -281,7 +281,7 @@ extern "C" int ossl_gcm_set_ctx_params(void *vctx, const OSSL_PARAM *params)
 
         case 43:
             if (p->data == nullptr
-                || p->data_type != 5
+                || p->data_type != OSSL_PARAM_OCTET_STRING
                 || !setivinv(ctx, (unsigned char*)p->data, p->data_size))
                 return 0;
         }
@@ -437,7 +437,7 @@ private int gcm_tls_init(PROV_GCM_CTX *dat, unsigned char *aad, size_t aad_len)
     unsigned char *buf;
     size_t len;
 
-    if (!ossl_prov_is_running() || aad_len != 13)
+    if (!ossl_prov_is_running() || aad_len != EVP_AEAD_TLS1_AAD_LEN)
         return 0;
 
     /* Save the aad for later use. */
@@ -447,20 +447,20 @@ private int gcm_tls_init(PROV_GCM_CTX *dat, unsigned char *aad, size_t aad_len)
 
     len = buf[aad_len - 2] << 8 | buf[aad_len - 1];
     /* Correct length for explicit iv. */
-    if (len < 8)
+    if (len < EVP_GCM_TLS_EXPLICIT_IV_LEN)
         return 0;
-    len -= 8;
+    len -= EVP_GCM_TLS_EXPLICIT_IV_LEN;
 
     /* If decrypting correct for tag too. */
     if (!dat->enc) {
-        if (len < 16)
+        if (len < EVP_GCM_TLS_TAG_LEN)
             return 0;
-        len -= 16;
+        len -= EVP_GCM_TLS_TAG_LEN;
     }
     buf[aad_len - 2] = (unsigned char)(len >> 8);
     buf[aad_len - 1] = (unsigned char)(len & 0xff);
     /* Extra padding: tag appended to record. */
-    return 16;
+    return EVP_GCM_TLS_TAG_LEN;
 }
 
 private int gcm_tls_iv_set_fixed(PROV_GCM_CTX *ctx, unsigned char *iv,
@@ -475,8 +475,8 @@ private int gcm_tls_iv_set_fixed(PROV_GCM_CTX *ctx, unsigned char *iv,
         return 1;
     }
     /* Fixed field must be at least 4 bytes and invocation field at least 8 */
-    if ((len < 4)
-        || (ctx->ivlen - (int)len) < 8)
+    if ((len < EVP_GCM_TLS_FIXED_IV_LEN)
+        || (ctx->ivlen - (int)len) < EVP_GCM_TLS_EXPLICIT_IV_LEN)
         return 0;
     if (len > 0)
         memcpy(ctx->iv, iv, len);
@@ -500,7 +500,7 @@ private int gcm_tls_cipher(PROV_GCM_CTX *ctx, unsigned char *out, size_t *padlen
     const unsigned char *in, size_t len)
 {
     int rv = 0;
-    size_t arg = 8;
+    size_t arg = EVP_GCM_TLS_EXPLICIT_IV_LEN;
     size_t plen = 0;
     unsigned char *tag = nullptr;
 
@@ -508,7 +508,7 @@ private int gcm_tls_cipher(PROV_GCM_CTX *ctx, unsigned char *out, size_t *padlen
         goto err;
 
     /* Encrypt/decrypt must be performed in place */
-    if (out != in || len < (8 + 16))
+    if (out != in || len < (EVP_GCM_TLS_EXPLICIT_IV_LEN + EVP_GCM_TLS_TAG_LEN))
         goto err;
 
     /*
@@ -535,19 +535,19 @@ private int gcm_tls_cipher(PROV_GCM_CTX *ctx, unsigned char *out, size_t *padlen
     }
 
     /* Fix buffer and length to point to payload */
-    in += 8;
-    out += 8;
-    len -= 8 + 16;
+    in += EVP_GCM_TLS_EXPLICIT_IV_LEN;
+    out += EVP_GCM_TLS_EXPLICIT_IV_LEN;
+    len -= EVP_GCM_TLS_EXPLICIT_IV_LEN + EVP_GCM_TLS_TAG_LEN;
 
     tag = ctx->enc ? out + len : (unsigned char *)in + len;
     if (!ctx->hw->oneshot(ctx, ctx->buf, ctx->tls_aad_len, in, len, out, tag,
-            16)) {
+            EVP_GCM_TLS_TAG_LEN)) {
         if (!ctx->enc)
             OPENSSL_cleanse(out, len);
         goto err;
     }
     if (ctx->enc)
-        plen = len + 8 + 16;
+        plen = len + EVP_GCM_TLS_EXPLICIT_IV_LEN + EVP_GCM_TLS_TAG_LEN;
     else
         plen = len;
 

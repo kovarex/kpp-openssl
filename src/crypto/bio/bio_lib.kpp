@@ -32,7 +32,7 @@ private long bio_call_callback(BIO *b, int oper, const char *argp, size_t len,
         return b->callback_ex(b, oper, argp, len, argi, argl, inret, processed);
 
     /* Strip off any BIO_CB_RETURN flag */
-    bareoper = oper & ~0x80;
+    bareoper = oper & ~BIO_CB_RETURN;
 
     /*
      * We have an old style callback, so we will have to do nasty casts and
@@ -46,7 +46,7 @@ private long bio_call_callback(BIO *b, int oper, const char *argp, size_t len,
         argi = (int)len;
     }
 
-    if (inret > 0 && (oper & 0x80) && bareoper != 0x06) {
+    if (inret > 0 && (oper & BIO_CB_RETURN) && bareoper != BIO_CB_CTRL) {
         if (*processed > INT_MAX)
             return -1;
         inret = *processed;
@@ -54,7 +54,7 @@ private long bio_call_callback(BIO *b, int oper, const char *argp, size_t len,
 
     ret = b->callback(b, oper, argp, argi, argl, inret);
 
-    if (ret > 0 && (oper & 0x80) && bareoper != 0x06) {
+    if (ret > 0 && (oper & BIO_CB_RETURN) && bareoper != BIO_CB_CTRL) {
         *processed = (size_t)ret;
         ret = 1;
     }
@@ -75,12 +75,12 @@ extern "C" BIO *BIO_new_ex(OSSL_LIB_CTX *libctx, const BIO_METHOD *method)
     if (!CRYPTO_NEW_REF(&bio->references, 1))
         goto err;
 
-    if (!CRYPTO_new_ex_data(12, bio, &bio->ex_data))
+    if (!CRYPTO_new_ex_data(CRYPTO_EX_INDEX_BIO, bio, &bio->ex_data))
         goto err;
 
     if (method->create != nullptr && !method->create(bio)) {
         (ERR_new(),                                                           ERR_set_debug("bio_lib.c", 99, "BIO_new_ex"),          ERR_set_error)((32), ((261 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
-        CRYPTO_free_ex_data(12, bio, &bio->ex_data);
+        CRYPTO_free_ex_data(CRYPTO_EX_INDEX_BIO, bio, &bio->ex_data);
         goto err;
     }
     if (method->create == nullptr)
@@ -114,7 +114,7 @@ extern "C" int BIO_free(BIO *a)
         return 1;
 
     if (((a)->callback != nullptr || (a)->callback_ex != nullptr)) {
-        ret = (int)bio_call_callback(a, 0x01, nullptr, 0, 0, 0L, 1L, nullptr);
+        ret = (int)bio_call_callback(a, BIO_CB_FREE, nullptr, 0, 0, 0L, 1L, nullptr);
         if (ret <= 0)
             return 0;
     }
@@ -122,7 +122,7 @@ extern "C" int BIO_free(BIO *a)
     if ((a->method != nullptr) && (a->method->destroy != nullptr))
         a->method->destroy(a);
 
-    CRYPTO_free_ex_data(12, a, &a->ex_data);
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_BIO, a, &a->ex_data);
 
     CRYPTO_FREE_REF(&a->references);
 
@@ -251,7 +251,7 @@ private int bio_read_intern(BIO *b, void *data, size_t dlen, size_t *readbytes)
         return -2;
     }
 
-    if (((b)->callback != nullptr || (b)->callback_ex != nullptr) && ((ret = (int)bio_call_callback(b, 0x02, (const char*)data, dlen, 0, 0L, 1L, nullptr)) <= 0))
+    if (((b)->callback != nullptr || (b)->callback_ex != nullptr) && ((ret = (int)bio_call_callback(b, BIO_CB_READ, (const char*)data, dlen, 0, 0L, 1L, nullptr)) <= 0))
         return ret;
 
     if (!b->init) {
@@ -265,7 +265,7 @@ private int bio_read_intern(BIO *b, void *data, size_t dlen, size_t *readbytes)
         b->num_read += (uint64_t)*readbytes;
 
     if (((b)->callback != nullptr || (b)->callback_ex != nullptr))
-        ret = (int)bio_call_callback(b, 0x02 | 0x80, (const char*)data,
+        ret = (int)bio_call_callback(b, BIO_CB_READ | BIO_CB_RETURN, (const char*)data,
             dlen, 0, 0L, ret, readbytes);
 
     /* Shouldn't happen */
@@ -320,7 +320,7 @@ private int bio_write_intern(BIO *b, const void *data, size_t dlen,
         return -2;
     }
 
-    if (((b)->callback != nullptr || (b)->callback_ex != nullptr) && ((ret = (int)bio_call_callback(b, 0x03, (const char*)data, dlen, 0, 0L, 1L, nullptr)) <= 0))
+    if (((b)->callback != nullptr || (b)->callback_ex != nullptr) && ((ret = (int)bio_call_callback(b, BIO_CB_WRITE, (const char*)data, dlen, 0, 0L, 1L, nullptr)) <= 0))
         return ret;
 
     if (!b->init) {
@@ -334,7 +334,7 @@ private int bio_write_intern(BIO *b, const void *data, size_t dlen,
         b->num_write += (uint64_t)local_written;
 
     if (((b)->callback != nullptr || (b)->callback_ex != nullptr))
-        ret = (int)bio_call_callback(b, 0x03 | 0x80, (const char*)data,
+        ret = (int)bio_call_callback(b, BIO_CB_WRITE | BIO_CB_RETURN, (const char*)data,
             dlen, 0, 0L, ret, &local_written);
 
     if (written != nullptr)
@@ -392,7 +392,7 @@ extern "C" int BIO_sendmmsg(BIO *b, BIO_MSG *msg,
         args.flags = flags;
         args.msgs_processed = msgs_processed;
 
-        ret = (size_t)bio_call_callback(b, 0x08, (const char*)((void *)&args),
+        ret = (size_t)bio_call_callback(b, BIO_CB_SENDMMSG, (const char*)((void *)&args),
             0, 0, 0, 1, nullptr);
         if (ret <= 0)
             return 0;
@@ -407,7 +407,7 @@ extern "C" int BIO_sendmmsg(BIO *b, BIO_MSG *msg,
     ret = b->method->bsendmmsg(b, msg, stride, num_msg, flags, msgs_processed);
 
     if (((b)->callback != nullptr || (b)->callback_ex != nullptr))
-        ret = (size_t)bio_call_callback(b, 0x08 | 0x80,
+        ret = (size_t)bio_call_callback(b, BIO_CB_SENDMMSG | BIO_CB_RETURN,
             (const char*)((void *)&args), ret, 0, 0, (long)ret, msgs_processed);
 
     return ret;
@@ -439,7 +439,7 @@ extern "C" int BIO_recvmmsg(BIO *b, BIO_MSG *msg,
         args.flags = flags;
         args.msgs_processed = msgs_processed;
 
-        ret = bio_call_callback(b, 0x07, (const char*)((void *)&args),
+        ret = bio_call_callback(b, BIO_CB_RECVMMSG, (const char*)((void *)&args),
             0, 0, 0, 1, nullptr);
         if (ret <= 0)
             return 0;
@@ -454,7 +454,7 @@ extern "C" int BIO_recvmmsg(BIO *b, BIO_MSG *msg,
     ret = b->method->brecvmmsg(b, msg, stride, num_msg, flags, msgs_processed);
 
     if (((b)->callback != nullptr || (b)->callback_ex != nullptr))
-        ret = (size_t)bio_call_callback(b, 0x07 | 0x80,
+        ret = (size_t)bio_call_callback(b, BIO_CB_RECVMMSG | BIO_CB_RETURN,
             (const char*)((void *)&args), ret, 0, 0, (long)ret, msgs_processed);
 
     return ret;
@@ -462,12 +462,12 @@ extern "C" int BIO_recvmmsg(BIO *b, BIO_MSG *msg,
 
 extern "C" int BIO_get_rpoll_descriptor(BIO *b, BIO_POLL_DESCRIPTOR *desc)
 {
-    return BIO_ctrl(b, 91, 0, desc);
+    return BIO_ctrl(b, BIO_CTRL_GET_RPOLL_DESCRIPTOR, 0, desc);
 }
 
 extern "C" int BIO_get_wpoll_descriptor(BIO *b, BIO_POLL_DESCRIPTOR *desc)
 {
-    return BIO_ctrl(b, 92, 0, desc);
+    return BIO_ctrl(b, BIO_CTRL_GET_WPOLL_DESCRIPTOR, 0, desc);
 }
 
 extern "C" int BIO_puts(BIO *b, const char *buf)
@@ -485,7 +485,7 @@ extern "C" int BIO_puts(BIO *b, const char *buf)
     }
 
     if (((b)->callback != nullptr || (b)->callback_ex != nullptr)) {
-        ret = (int)bio_call_callback(b, 0x04, buf, 0, 0, 0L, 1L, nullptr);
+        ret = (int)bio_call_callback(b, BIO_CB_PUTS, buf, 0, 0, 0L, 1L, nullptr);
         if (ret <= 0)
             return ret;
     }
@@ -504,7 +504,7 @@ extern "C" int BIO_puts(BIO *b, const char *buf)
     }
 
     if (((b)->callback != nullptr || (b)->callback_ex != nullptr))
-        ret = (int)bio_call_callback(b, 0x04 | 0x80, buf, 0, 0,
+        ret = (int)bio_call_callback(b, BIO_CB_PUTS | BIO_CB_RETURN, buf, 0, 0,
             0L, ret, &written);
 
     if (ret > 0) {
@@ -539,7 +539,7 @@ extern "C" int BIO_gets(BIO *b, char *buf, int size)
     }
 
     if (((b)->callback != nullptr || (b)->callback_ex != nullptr)) {
-        ret = (int)bio_call_callback(b, 0x05, buf, size, 0, 0L, 1, nullptr);
+        ret = (int)bio_call_callback(b, BIO_CB_GETS, buf, size, 0, 0L, 1, nullptr);
         if (ret <= 0)
             return ret;
     }
@@ -557,7 +557,7 @@ extern "C" int BIO_gets(BIO *b, char *buf, int size)
     }
 
     if (((b)->callback != nullptr || (b)->callback_ex != nullptr))
-        ret = (int)bio_call_callback(b, 0x05 | 0x80, buf, size,
+        ret = (int)bio_call_callback(b, BIO_CB_GETS | BIO_CB_RETURN, buf, size,
             0, 0L, ret, &readbytes);
 
     if (ret > 0) {
@@ -644,7 +644,7 @@ extern "C" long BIO_ctrl(BIO *b, int cmd, long larg, void *parg)
     }
 
     if (((b)->callback != nullptr || (b)->callback_ex != nullptr)) {
-        ret = bio_call_callback(b, 0x06, (const char*)parg, 0, cmd, larg, 1L, nullptr);
+        ret = bio_call_callback(b, BIO_CB_CTRL, (const char*)parg, 0, cmd, larg, 1L, nullptr);
         if (ret <= 0)
             return ret;
     }
@@ -652,7 +652,7 @@ extern "C" long BIO_ctrl(BIO *b, int cmd, long larg, void *parg)
     ret = b->method->ctrl(b, cmd, larg, parg);
 
     if (((b)->callback != nullptr || (b)->callback_ex != nullptr))
-        ret = bio_call_callback(b, 0x06 | 0x80, (const char*)parg, 0, cmd,
+        ret = bio_call_callback(b, BIO_CB_CTRL | BIO_CB_RETURN, (const char*)parg, 0, cmd,
             larg, ret, nullptr);
 
     return ret;
@@ -665,13 +665,13 @@ extern "C" long BIO_callback_ctrl(BIO *b, int cmd, BIO_info_cb *fp)
     if (b == nullptr)
         return -2;
     if (b->method == nullptr || b->method->callback_ctrl == nullptr
-        || cmd != 14) {
+        || cmd != BIO_CTRL_SET_CALLBACK) {
         (ERR_new(),                                                           ERR_set_debug("bio_lib.c", 690, "BIO_callback_ctrl"),          ERR_set_error)((32), (121), nullptr);
         return -2;
     }
 
     if (((b)->callback != nullptr || (b)->callback_ex != nullptr)) {
-        ret = bio_call_callback(b, 0x06, (const char*)((void *)&fp), 0, cmd, 0, 1L,
+        ret = bio_call_callback(b, BIO_CB_CTRL, (const char*)((void *)&fp), 0, cmd, 0, 1L,
             nullptr);
         if (ret <= 0)
             return ret;
@@ -680,7 +680,7 @@ extern "C" long BIO_callback_ctrl(BIO *b, int cmd, BIO_info_cb *fp)
     ret = b->method->callback_ctrl(b, cmd, fp);
 
     if (((b)->callback != nullptr || (b)->callback_ex != nullptr))
-        ret = bio_call_callback(b, 0x06 | 0x80, (const char*)((void *)&fp), 0,
+        ret = bio_call_callback(b, BIO_CB_CTRL | BIO_CB_RETURN, (const char*)((void *)&fp), 0,
             cmd, 0, ret, nullptr);
 
     return ret;
@@ -693,7 +693,7 @@ extern "C" long BIO_callback_ctrl(BIO *b, int cmd, BIO_info_cb *fp)
  */
 extern "C" size_t BIO_ctrl_pending(BIO *bio)
 {
-    long ret = BIO_ctrl(bio, 10, 0, nullptr);
+    long ret = BIO_ctrl(bio, BIO_CTRL_PENDING, 0, nullptr);
 
     if (ret < 0)
         ret = 0;
@@ -702,7 +702,7 @@ extern "C" size_t BIO_ctrl_pending(BIO *bio)
 
 extern "C" size_t BIO_ctrl_wpending(BIO *bio)
 {
-    long ret = BIO_ctrl(bio, 13, 0, nullptr);
+    long ret = BIO_ctrl(bio, BIO_CTRL_WPENDING, 0, nullptr);
 
     if (ret < 0)
         ret = 0;
@@ -723,7 +723,7 @@ extern "C" BIO *BIO_push(BIO *b, BIO *bio)
     if (bio != nullptr)
         bio->prev_bio = lb;
     /* called to do internal processing */
-    BIO_ctrl(b, 6, 0, lb);
+    BIO_ctrl(b, BIO_CTRL_PUSH, 0, lb);
     return b;
 }
 
@@ -736,7 +736,7 @@ extern "C" BIO *BIO_pop(BIO *b)
         return nullptr;
     ret = b->next_bio;
 
-    BIO_ctrl(b, 7, 0, b);
+    BIO_ctrl(b, BIO_CTRL_POP, 0, b);
 
     if (b->prev_bio != nullptr)
         b->prev_bio->next_bio = b->next_bio;
@@ -784,7 +784,7 @@ extern "C" BIO *BIO_find_type(BIO *bio, int type)
         (ERR_new(),                                                           ERR_set_debug("bio_lib.c", 813, "BIO_find_type"),          ERR_set_error)((32), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         return nullptr;
     }
-    mask = type & 0xFF;
+    mask = type & BIO_TYPE_MASK;
     do {
         if (bio->method != nullptr) {
             mt = bio->method->type;
@@ -852,7 +852,7 @@ extern "C" BIO *BIO_dup_chain(BIO *in)
         }
 
         /* copy app data */
-        if (!CRYPTO_dup_ex_data(12, &new_bio->ex_data,
+        if (!CRYPTO_dup_ex_data(CRYPTO_EX_INDEX_BIO, &new_bio->ex_data,
                 &bio->ex_data)) {
             BIO_free(new_bio);
             goto err;
@@ -905,7 +905,7 @@ extern "C" uint64_t BIO_number_written(BIO *bio)
 
 extern "C" void bio_free_ex_data(BIO *bio)
 {
-    CRYPTO_free_ex_data(12, bio, &bio->ex_data);
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_BIO, bio, &bio->ex_data);
 }
 
 extern "C" void bio_cleanup(void)
@@ -998,7 +998,7 @@ retry:
         int reason = ERR_GET_REASON(err);
         int do_retry = BIO_test_flags(bio, 0x08); /* may be 1 only if !blocking */
 
-        if (ERR_GET_LIB(err) == 32) {
+        if (ERR_GET_LIB(err) == ERR_LIB_BIO) {
             switch (reason) {
             /*
                  * likely retryable system error occurred, which may be
@@ -1006,7 +1006,7 @@ retry:
                  * calling getaddrinfo(): Temporary failure in name resolution
                  * or a premature ETIMEDOUT, some 30 seconds after connect()
                  */
-            case (2         | (0x2 << 18L)), 103, 110:
+            case ERR_R_SYS_LIB, BIO_R_CONNECT_ERROR, BIO_R_NBIO_CONNECT_ERROR:
                 /* some likely retryable connection error occurred */
                 (void)(int)BIO_ctrl(bio, 1, 0, nullptr); /* often needed to avoid retry failure */
                 do_retry = 1;

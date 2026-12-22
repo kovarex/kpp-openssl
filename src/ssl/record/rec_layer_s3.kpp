@@ -61,21 +61,21 @@ extern "C" int RECORD_LAYER_reset(RECORD_LAYER *rl)
     /* We try and reset both record layers even if one fails */
     ret &= ssl_set_new_record_layer(rl->s,
         ((&(rl->s)->ssl)->method->ssl3_enc->enc_flags & 0x8)
-            ? 0x1FFFF
-            : 0x10000,
+            ? DTLS_ANY_VERSION
+            : TLS_ANY_VERSION,
         0,
-        0, nullptr, 0,
+        OSSL_RECORD_PROTECTION_LEVEL_NONE, nullptr, 0,
         nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
-        0, nullptr, nullptr, nullptr);
+        NID_undef, nullptr, nullptr, nullptr);
 
     ret &= ssl_set_new_record_layer(rl->s,
         ((&(rl->s)->ssl)->method->ssl3_enc->enc_flags & 0x8)
-            ? 0x1FFFF
-            : 0x10000,
+            ? DTLS_ANY_VERSION
+            : TLS_ANY_VERSION,
         1,
-        0, nullptr, 0,
+        OSSL_RECORD_PROTECTION_LEVEL_NONE, nullptr, 0,
         nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
-        0, nullptr, nullptr, nullptr);
+        NID_undef, nullptr, nullptr, nullptr);
 
     /* SSLfatal already called in the event of failure */
     return ret;
@@ -120,7 +120,7 @@ private uint32_t ossl_get_max_early_data(SSL_CONNECTION *s)
 
     if (!s->server)
         max_early_data = sess->ext.max_early_data;
-    else if (s->ext.early_data != 2)
+    else if (s->ext.early_data != SSL_EARLY_DATA_ACCEPTED)
         max_early_data = s->recv_max_early_data;
     else
         max_early_data = s->recv_max_early_data < sess->ext.max_early_data
@@ -174,7 +174,7 @@ extern "C" size_t ssl3_pending(const SSL *s)
     }
 
     for (i = 0; i < sc->rlayer.num_recs; i++) {
-        if (sc->rlayer.tlsrecs[i].type != 23)
+        if (sc->rlayer.tlsrecs[i].type != SSL3_RT_APPLICATION_DATA)
             return num;
         num += sc->rlayer.tlsrecs[i].length;
     }
@@ -238,7 +238,7 @@ private int tls_write_check_pending(SSL_CONNECTION *s, uint8_t type,
 
     /* We have pending data, so do some sanity checks */
     if ((s->rlayer.wpend_tot > len)
-        || (!(s->mode & 0x00000002U)
+        || (!(s->mode & SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER)
             && (s->rlayer.wpend_buf != buf))
         || (s->rlayer.wpend_type != type)) {
         (ERR_new(),                                                           ERR_set_debug("rec_layer_s3.c", 263, "tls_write_check_pending"),          ossl_statem_fatal)((s), (80), (127), nullptr);
@@ -259,13 +259,13 @@ extern "C" int ssl3_write_bytes(SSL *ssl, uint8_t type, const void *buf_, size_t
     size_t n, max_send_fragment, split_send_fragment, maxpipes;
     int i;
     SSL_CONNECTION *s = ((ssl) == nullptr ? nullptr : ((ssl)->type == 0 ? ( SSL_CONNECTION *)(ssl) : nullptr));
-    OSSL_RECORD_TEMPLATE tmpls[32];
+    OSSL_RECORD_TEMPLATE tmpls[SSL_MAX_PIPELINES];
     unsigned int recversion;
 
     if (s == nullptr)
         return -1;
 
-    s->rwstate = 1;
+    s->rwstate = SSL_NOTHING;
     tot = s->rlayer.wnum;
     /*
      * ensure that if we end up with a smaller value of data to write out
@@ -296,7 +296,7 @@ extern "C" int ssl3_write_bytes(SSL *ssl, uint8_t type, const void *buf_, size_t
      * into init unless we have writes pending - in which case we should finish
      * doing that first.
      */
-    if (s->rlayer.wpend_tot == 0 && (s->key_update != -1 || s->ext.extra_tickets_expected > 0))
+    if (s->rlayer.wpend_tot == 0 && (s->key_update != SSL_KEY_UPDATE_NONE || s->ext.extra_tickets_expected > 0))
         ossl_statem_set_in_init(s, 1);
 
     /*
@@ -377,12 +377,12 @@ extern "C" int ssl3_write_bytes(SSL *ssl, uint8_t type, const void *buf_, size_t
      * Some servers hang if initial client hello is larger than 256 bytes
      * and record version number > TLS 1.0
      */
-    recversion = (s->version == 0x0304) ? 0x0303 : s->version;
+    recversion = (s->version == TLS1_3_VERSION) ? TLS1_2_VERSION : s->version;
     if (SSL_get_state(ssl) == TLS_ST_CW_CLNT_HELLO
         && !s->renegotiate
-        && ((SSL_version(ssl) >> 8) == 0x03 ? SSL_version(ssl) : 0) > 0x0301
+        && ((SSL_version(ssl) >> 8) == 0x03 ? SSL_version(ssl) : 0) > TLS1_VERSION
         && s->hello_retry_request == ssl_connection_st::SSL_HRR_NONE)
-        recversion = 0x0301;
+        recversion = TLS1_VERSION;
 
     for (;;) {
         size_t tmppipelen, remain;
@@ -404,8 +404,8 @@ extern "C" int ssl3_write_bytes(SSL *ssl, uint8_t type, const void *buf_, size_t
         if (s->max_pipelines > 0 && maxpipes > s->max_pipelines)
             maxpipes = s->max_pipelines;
 
-        if (maxpipes > 32)
-            maxpipes = 32;
+        if (maxpipes > SSL_MAX_PIPELINES)
+            maxpipes = SSL_MAX_PIPELINES;
 
         if (split_send_fragment > max_send_fragment) {
             (ERR_new(),                                                           ERR_set_debug("rec_layer_s3.c", 430, "ssl3_write_bytes"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -457,8 +457,8 @@ extern "C" int ssl3_write_bytes(SSL *ssl, uint8_t type, const void *buf_, size_t
         }
 
         if (s->rlayer.wpend_tot == n
-            || (type == 23
-                && (s->mode & 0x00000001U) != 0)) {
+            || (type == SSL3_RT_APPLICATION_DATA
+                && (s->mode & SSL_MODE_ENABLE_PARTIAL_WRITE) != 0)) {
             *written = tot + s->rlayer.wpend_tot;
             s->rlayer.wpend_tot = 0;
             return 1;
@@ -475,10 +475,10 @@ extern "C" int ossl_tls_handle_rlayer_return(SSL_CONNECTION *s, int writing, int
     SSL *ssl = (&(s)->ssl);
 
     if (ret == 0) {
-        s->rwstate = writing ? 2 : 3;
+        s->rwstate = writing ? SSL_WRITING : SSL_READING;
         ret = -1;
     } else {
-        s->rwstate = 1;
+        s->rwstate = SSL_NOTHING;
         if (ret == -3) {
             if (writing) {
                 /*
@@ -487,12 +487,12 @@ extern "C" int ossl_tls_handle_rlayer_return(SSL_CONNECTION *s, int writing, int
                  */
                 ERR_new();
                 ERR_set_debug(file, line, nullptr);
-                ossl_statem_fatal(s, 80,
-                    (259 | ((0x1 << 18L) | (0x2 << 18L))), nullptr);
+                ossl_statem_fatal(s, SSL_AD_INTERNAL_ERROR,
+                    ERR_R_INTERNAL_ERROR, nullptr);
                 ret = -2;
             } else if ((s->options & ((uint64_t)1 << (uint64_t)7)) != 0) {
-                SSL_set_shutdown(ssl, 2);
-                s->s3.warn_alert = 0;
+                SSL_set_shutdown(ssl, SSL_RECEIVED_SHUTDOWN);
+                s->s3.warn_alert = SSL_AD_CLOSE_NOTIFY;
             } else {
                 ERR_new();
                 ERR_set_debug(file, line, nullptr);
@@ -500,8 +500,8 @@ extern "C" int ossl_tls_handle_rlayer_return(SSL_CONNECTION *s, int writing, int
                  * This reason code is part of the API and may be used by
                  * applications for control flow decisions.
                  */
-                ossl_statem_fatal(s, 50,
-                    294, nullptr);
+                ossl_statem_fatal(s, SSL_AD_DECODE_ERROR,
+                    SSL_R_UNEXPECTED_EOF_WHILE_READING, nullptr);
             }
         } else if (ret == -2) {
             int al = s->rlayer.rrlmethod->get_alert_code(s->rlayer.rrl);
@@ -509,7 +509,7 @@ extern "C" int ossl_tls_handle_rlayer_return(SSL_CONNECTION *s, int writing, int
             if (al != -1) {
                 ERR_new();
                 ERR_set_debug(file, line, nullptr);
-                ossl_statem_fatal(s, al, 313, nullptr);
+                ossl_statem_fatal(s, al, SSL_R_RECORD_LAYER_FAILURE, nullptr);
             }
             /*
              * else some failure but there is no alert code. We don't log an
@@ -612,14 +612,14 @@ extern "C" int ssl3_read_bytes(SSL *ssl, uint8_t type, uint8_t *recvd_type,
     is_tls13 = (!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000);
 
     if ((type != 0
-            && (type != 23)
-            && (type != 22))
-        || (peek && (type != 23))) {
+            && (type != SSL3_RT_APPLICATION_DATA)
+            && (type != SSL3_RT_HANDSHAKE))
+        || (peek && (type != SSL3_RT_APPLICATION_DATA))) {
         (ERR_new(),                                                           ERR_set_debug("rec_layer_s3.c", 639, "ssl3_read_bytes"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         return -1;
     }
 
-    if ((type == 22) && (s->rlayer.handshake_fragment_len > 0))
+    if ((type == SSL3_RT_HANDSHAKE) && (s->rlayer.handshake_fragment_len > 0))
     /* (partially) satisfy request from storage */
     {
         unsigned char *src = s->rlayer.handshake_fragment;
@@ -639,7 +639,7 @@ extern "C" int ssl3_read_bytes(SSL *ssl, uint8_t type, uint8_t *recvd_type,
             s->rlayer.handshake_fragment[k] = *src++;
 
         if (recvd_type != nullptr)
-            *recvd_type = 22;
+            *recvd_type = SSL3_RT_HANDSHAKE;
 
         *readbytes = n;
         return 1;
@@ -659,7 +659,7 @@ extern "C" int ssl3_read_bytes(SSL *ssl, uint8_t type, uint8_t *recvd_type,
             return -1;
     }
 start:
-    s->rwstate = 1;
+    s->rwstate = SSL_NOTHING;
 
     /*-
      * For each record 'i' up to |num_recs]
@@ -684,12 +684,12 @@ start:
             rr->off = 0;
             s->rlayer.num_recs++;
         } while (s->rlayer.rrlmethod->processed_read_pending(s->rlayer.rrl)
-            && s->rlayer.num_recs < 32);
+            && s->rlayer.num_recs < SSL_MAX_PIPELINES);
     }
     rr = &s->rlayer.tlsrecs[s->rlayer.curr_rec];
 
     if (s->rlayer.handshake_fragment_len > 0
-        && rr->type != 22
+        && rr->type != SSL3_RT_HANDSHAKE
         && (!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)) {
         (ERR_new(),                                                           ERR_set_debug("rec_layer_s3.c", 719, "ssl3_read_bytes"),          ossl_statem_fatal)((s), (10), (293), nullptr);
         return -1;
@@ -699,14 +699,14 @@ start:
      * Reset the count of consecutive warning alerts if we've got a non-empty
      * record that isn't an alert.
      */
-    if (rr->type != 21 && rr->length != 0)
+    if (rr->type != SSL3_RT_ALERT && rr->length != 0)
         s->rlayer.alert_count = 0;
 
     /* we now have a packet which can be read and processed */
 
     if (s->s3.change_cipher_spec /* set when we receive ChangeCipherSpec,
                                   * reset by ssl3_get_finished */
-        && (rr->type != 22)) {
+        && (rr->type != SSL3_RT_HANDSHAKE)) {
         (ERR_new(),                                                           ERR_set_debug("rec_layer_s3.c", 736, "ssl3_read_bytes"),          ossl_statem_fatal)((s), (10), (145), nullptr);
         return -1;
     }
@@ -715,15 +715,15 @@ start:
      * If the other end has shut down, throw anything we read away (even in
      * 'peek' mode)
      */
-    if (s->shutdown & 2) {
+    if (s->shutdown & SSL_RECEIVED_SHUTDOWN) {
         s->rlayer.curr_rec++;
-        s->rwstate = 1;
+        s->rwstate = SSL_NOTHING;
         return 0;
     }
 
     if (type == rr->type
-        || (rr->type == 20
-            && type == 22 && recvd_type != nullptr
+        || (rr->type == SSL3_RT_CHANGE_CIPHER_SPEC
+            && type == SSL3_RT_HANDSHAKE && recvd_type != nullptr
             && !is_tls13)) {
         /*
          * SSL3_RT_APPLICATION_DATA or
@@ -734,14 +734,14 @@ start:
          * make sure that we are not getting application data when we are
          * doing a handshake for the first time
          */
-        if (SSL_in_init(ssl) && type == 23
+        if (SSL_in_init(ssl) && type == SSL3_RT_APPLICATION_DATA
             && ((s)->s3.tmp.finish_md_len == 0 || (s)->s3.tmp.peer_finish_md_len == 0)) {
             (ERR_new(),                                                           ERR_set_debug("rec_layer_s3.c", 765, "ssl3_read_bytes"),          ossl_statem_fatal)((s), (10), (100), nullptr);
             return -1;
         }
 
-        if (type == 22
-            && rr->type == 20
+        if (type == SSL3_RT_HANDSHAKE
+            && rr->type == SSL3_RT_CHANGE_CIPHER_SPEC
             && s->rlayer.handshake_fragment_len > 0) {
             (ERR_new(),                                                           ERR_set_debug("rec_layer_s3.c", 772, "ssl3_read_bytes"),          ossl_statem_fatal)((s), (10), (133), nullptr);
             return -1;
@@ -786,7 +786,7 @@ start:
                 curr_rec++;
             }
             totalbytes += n;
-        } while (type == 23
+        } while (type == SSL3_RT_APPLICATION_DATA
             && curr_rec < s->rlayer.num_recs
             && totalbytes < len);
         if (totalbytes == 0) {
@@ -806,7 +806,7 @@ start:
     /*
      * Lets just double check that we've not got an SSLv2 record
      */
-    if (rr->version == 0x0002) {
+    if (rr->version == SSL2_VERSION) {
         /*
          * Should never happen. ssl3_get_record() should only give us an SSLv2
          * record back if this is the first packet and we are looking for an
@@ -817,8 +817,8 @@ start:
         return -1;
     }
 
-    if (ssl->method->version == 0x10000
-        && (s->server || rr->type != 21)) {
+    if (ssl->method->version == TLS_ANY_VERSION
+        && (s->server || rr->type != SSL3_RT_ALERT)) {
         /*
          * If we've got this far and still haven't decided on what version
          * we're using then this must be a client side alert we're dealing
@@ -835,7 +835,7 @@ start:
      * (Possibly rr is 'empty' now, i.e. rr->length may be 0.)
      */
 
-    if (rr->type == 21) {
+    if (rr->type == SSL3_RT_ALERT) {
         unsigned int alert_level, alert_descr;
         const unsigned char *alert_bytes = rr->data + rr->off;
         PACKET alert;
@@ -849,7 +849,7 @@ start:
         }
 
         if (s->msg_callback)
-            s->msg_callback(0, s->version, 21, alert_bytes, 2, ssl,
+            s->msg_callback(0, s->version, SSL3_RT_ALERT, alert_bytes, 2, ssl,
                 s->msg_callback_arg);
 
         if (s->info_callback != nullptr)
@@ -859,11 +859,11 @@ start:
 
         if (cb != nullptr) {
             j = (alert_level << 8) | alert_descr;
-            cb(ssl, (0x4000 | 0x04), j);
+            cb(ssl, SSL_CB_READ_ALERT, j);
         }
 
-        if ((!is_tls13 && alert_level == 1)
-            || (is_tls13 && alert_descr == 90)) {
+        if ((!is_tls13 && alert_level == SSL3_AL_WARNING)
+            || (is_tls13 && alert_descr == SSL_AD_USER_CANCELLED)) {
             s->s3.warn_alert = alert_descr;
             if (!ssl_release_record(s, rr, 0))
                 return -1;
@@ -879,24 +879,24 @@ start:
          * Apart from close_notify the only other warning alert in TLSv1.3
          * is user_cancelled - which we just ignore.
          */
-        if (is_tls13 && alert_descr == 90) {
+        if (is_tls13 && alert_descr == SSL_AD_USER_CANCELLED) {
             goto start;
-        } else if (alert_descr == 0
-            && (is_tls13 || alert_level == 1)) {
-            s->shutdown |= 2;
+        } else if (alert_descr == SSL_AD_CLOSE_NOTIFY
+            && (is_tls13 || alert_level == SSL3_AL_WARNING)) {
+            s->shutdown |= SSL_RECEIVED_SHUTDOWN;
             return 0;
-        } else if (alert_level == 2 || is_tls13) {
-            s->rwstate = 1;
+        } else if (alert_level == SSL3_AL_FATAL || is_tls13) {
+            s->rwstate = SSL_NOTHING;
             s->s3.fatal_alert = alert_descr;
             (ERR_new(),                                                           ERR_set_debug("rec_layer_s3.c", 918, "ssl3_read_bytes"),          ossl_statem_fatal)(s, -1,
-                1000 + alert_descr,
+                SSL_AD_REASON_OFFSET + alert_descr,
                 "SSL alert number %d", alert_descr);
-            s->shutdown |= 2;
+            s->shutdown |= SSL_RECEIVED_SHUTDOWN;
             if (!ssl_release_record(s, rr, 0))
                 return -1;
             SSL_CTX_remove_session(s->session_ctx, s->session);
             return 0;
-        } else if (alert_descr == 100) {
+        } else if (alert_descr == SSL_AD_NO_RENEGOTIATION) {
             /*
              * This is a warning but we receive it if we requested
              * renegotiation and the peer denied it. Terminate with a fatal
@@ -907,7 +907,7 @@ start:
              */
             (ERR_new(),                                                           ERR_set_debug("rec_layer_s3.c", 935, "ssl3_read_bytes"),          ossl_statem_fatal)((s), (40), (339), nullptr);
             return -1;
-        } else if (alert_level == 1) {
+        } else if (alert_level == SSL3_AL_WARNING) {
             /* We ignore any other warning alert in TLSv1.2 and below */
             goto start;
         }
@@ -916,8 +916,8 @@ start:
         return -1;
     }
 
-    if ((s->shutdown & 1) != 0) {
-        if (rr->type == 22) {
+    if ((s->shutdown & SSL_SENT_SHUTDOWN) != 0) {
+        if (rr->type == SSL3_RT_HANDSHAKE) {
             BIO *rbio;
 
             /*
@@ -931,10 +931,10 @@ start:
                 if (!ssl_release_record(s, rr, 0))
                     return -1;
 
-                if ((s->mode & 0x00000004U) != 0)
+                if ((s->mode & SSL_MODE_AUTO_RETRY) != 0)
                     goto start;
 
-                s->rwstate = 3;
+                s->rwstate = SSL_READING;
                 rbio = SSL_get_rbio(ssl);
                 BIO_clear_flags(rbio, ((0x01 | 0x02 | 0x04) | 0x08));
                 BIO_set_flags(rbio, (0x01 | 0x08));
@@ -961,7 +961,7 @@ start:
      * "SHUTDOWN" code above to avoid filling the fragment storage with data
      * that we're just going to discard.
      */
-    if (rr->type == 22) {
+    if (rr->type == SSL3_RT_HANDSHAKE) {
         size_t dest_maxlen = sizeof(s->rlayer.handshake_fragment);
         unsigned char *dest = s->rlayer.handshake_fragment;
         size_t *dest_len = &s->rlayer.handshake_fragment_len;
@@ -986,7 +986,7 @@ start:
             goto start; /* fragment was too small */
     }
 
-    if (rr->type == 20) {
+    if (rr->type == SSL3_RT_CHANGE_CIPHER_SPEC) {
         (ERR_new(),                                                           ERR_set_debug("rec_layer_s3.c", 1018, "ssl3_read_bytes"),          ossl_statem_fatal)((s), (10), (133), nullptr);
         return -1;
     }
@@ -1018,7 +1018,7 @@ start:
         if (ined)
             return -1;
 
-        if (!(s->mode & 0x00000004U)) {
+        if (!(s->mode & SSL_MODE_AUTO_RETRY)) {
             if (!RECORD_LAYER_read_pending(&s->rlayer)) {
                 BIO *bio;
                 /*
@@ -1027,7 +1027,7 @@ start:
                  * option set.  Otherwise renegotiation may cause nasty
                  * problems in the blocking world
                  */
-                s->rwstate = 3;
+                s->rwstate = SSL_READING;
                 bio = SSL_get_rbio(ssl);
                 BIO_clear_flags(bio, ((0x01 | 0x02 | 0x04) | 0x08));
                 BIO_set_flags(bio, (0x01 | 0x08));
@@ -1048,7 +1048,7 @@ start:
          */
         (ERR_new(),                                                           ERR_set_debug("rec_layer_s3.c", 1077, "ssl3_read_bytes"),          ossl_statem_fatal)((s), (10), (245), nullptr);
         return -1;
-    case 20, 21, 22:
+    case SSL3_RT_CHANGE_CIPHER_SPEC, SSL3_RT_ALERT, SSL3_RT_HANDSHAKE:
         /*
          * we already handled all of these, with the possible exception of
          * SSL3_RT_HANDSHAKE when ossl_statem_get_in_handshake(s) is true, but
@@ -1056,7 +1056,7 @@ start:
          */
         (ERR_new(),                                                           ERR_set_debug("rec_layer_s3.c", 1087, "ssl3_read_bytes"),          ossl_statem_fatal)((s), (10), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         return -1;
-    case 23:
+    case SSL3_RT_APPLICATION_DATA:
         /*
          * At this point, we were expecting handshake data, but have
          * application data.  If the library was running inside ssl3_read()
@@ -1100,7 +1100,7 @@ extern "C" int RECORD_LAYER_is_sslv2_record(RECORD_LAYER *rl)
 {
     if (((&(rl->s)->ssl)->method->ssl3_enc->enc_flags & 0x8))
         return 0;
-    return rl->tlsrecs[0].version == 0x0002;
+    return rl->tlsrecs[0].version == SSL2_VERSION;
 }
 
 private void rlayer_msg_callback_wrapper(int write_p, int version,
@@ -1155,7 +1155,7 @@ private const OSSL_RECORD_METHOD *ssl_select_next_record_layer(SSL_CONNECTION *s
     if (s->rlayer.custom_rlmethod != nullptr)
         return s->rlayer.custom_rlmethod;
 
-    if (level == 0) {
+    if (level == OSSL_RECORD_PROTECTION_LEVEL_NONE) {
         if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8))
             return &ossl_dtls_record_method;
 
@@ -1209,7 +1209,7 @@ extern "C" int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
     int use_etm, stream_mac = 0, tlstree = 0;
     unsigned int maxfrag = (direction == 1)
         ? ssl_get_max_send_fragment(s)
-        : 16384;
+        : SSL3_RT_MAX_PLAIN_LENGTH;
     int use_early_data = 0;
     uint32_t max_early_data;
     COMP_METHOD *compm = (comp == nullptr) ? nullptr : comp->method;
@@ -1255,17 +1255,17 @@ extern "C" int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
     /* Parameters that *must* be supported by a record layer if passed */
     if (direction == 0) {
         use_etm = (s->s3.flags & 0x0100) ? 1 : 0;
-        if ((s->mac_flags & 1) != 0)
+        if ((s->mac_flags & SSL_MAC_FLAG_READ_MAC_STREAM) != 0)
             stream_mac = 1;
 
-        if ((s->mac_flags & 4) != 0)
+        if ((s->mac_flags & SSL_MAC_FLAG_READ_MAC_TLSTREE) != 0)
             tlstree = 1;
     } else {
         use_etm = (s->s3.flags & 0x0400) ? 1 : 0;
-        if ((s->mac_flags & 2) != 0)
+        if ((s->mac_flags & SSL_MAC_FLAG_WRITE_MAC_STREAM) != 0)
             stream_mac = 1;
 
-        if ((s->mac_flags & 8) != 0)
+        if ((s->mac_flags & SSL_MAC_FLAG_WRITE_MAC_TLSTREE) != 0)
             tlstree = 1;
     }
 
@@ -1290,7 +1290,7 @@ extern "C" int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
         && (((s->session->ext.max_fragment_len_mode) >= 1) && ((s->session->ext.max_fragment_len_mode) <= 4)))
         maxfrag = (512U << (s->session->ext.max_fragment_len_mode - 1));
 
-    if (maxfrag != 16384)
+    if (maxfrag != SSL3_RT_MAX_PLAIN_LENGTH)
         *set++ = OSSL_PARAM_construct_uint("max_frag_len",
             &maxfrag);
 
@@ -1300,10 +1300,10 @@ extern "C" int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
      * data that might arrive when the handshake keys are in force.
      */
     if (s->server && direction == 0) {
-        use_early_data = (level == 1
-            || level == 2);
+        use_early_data = (level == OSSL_RECORD_PROTECTION_LEVEL_EARLY
+            || level == OSSL_RECORD_PROTECTION_LEVEL_HANDSHAKE);
     } else if (!s->server && direction == 1) {
-        use_early_data = (level == 1);
+        use_early_data = (level == OSSL_RECORD_PROTECTION_LEVEL_EARLY);
     }
     if (use_early_data) {
         max_early_data = ossl_get_max_early_data(s);
@@ -1326,8 +1326,8 @@ extern "C" int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
         if (direction == 0) {
             prev = s->rlayer.rrlnext;
             if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)
-                && level != 0)
-                epoch = dtls1_get_epoch(s, 0x001); /* new epoch */
+                && level != OSSL_RECORD_PROTECTION_LEVEL_NONE)
+                epoch = dtls1_get_epoch(s, SSL3_CC_READ); /* new epoch */
 
             if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8))
                 next = BIO_new(BIO_s_dgram_mem());
@@ -1341,8 +1341,8 @@ extern "C" int ssl_set_new_record_layer(SSL_CONNECTION *s, int version,
             s->rlayer.rrlnext = next;
         } else {
             if (((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8)
-                && level != 0)
-                epoch = dtls1_get_epoch(s, 0x002); /* new epoch */
+                && level != OSSL_RECORD_PROTECTION_LEVEL_NONE)
+                epoch = dtls1_get_epoch(s, SSL3_CC_WRITE); /* new epoch */
         }
 
         /*

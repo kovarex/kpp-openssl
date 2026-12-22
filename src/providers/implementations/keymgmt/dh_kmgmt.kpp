@@ -12,8 +12,6 @@
  * internal use.
  */
 
-private const auto DH_POSSIBLE_SELECTIONS = ((0x01 | 0x02) | 0x04);
-
 private struct dh_gen_ctx {
     OSSL_LIB_CTX *libctx;
 
@@ -43,10 +41,10 @@ private struct dh_gen_ctx {
 private int dh_gen_type_name2id_w_default(const char *name, int type)
 {
     if (strcmp(name, "default") == 0) {
-        if (type == 0x1000)
-            return 1;
+        if (type == DH_FLAG_TYPE_DHX)
+            return DH_PARAMGEN_TYPE_FIPS_186_2;
 
-        return 0;
+        return DH_PARAMGEN_TYPE_GENERATOR;
     }
 
     return ossl_dh_gen_type_name2id(name, type);
@@ -59,8 +57,8 @@ private void *dh_newdata(void *provctx)
     if (ossl_prov_is_running()) {
         dh = ossl_dh_new_ex(ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx)));
         if (dh != nullptr) {
-            DH_clear_flags(dh, 0xF000);
-            DH_set_flags(dh, 0x0000);
+            DH_clear_flags(dh, DH_FLAG_TYPE_MASK);
+            DH_set_flags(dh, DH_FLAG_TYPE_DH);
         }
     }
     return dh;
@@ -72,8 +70,8 @@ private void *dhx_newdata(void *provctx)
 
     dh = ossl_dh_new_ex(ossl_prov_ctx_get0_libctx((PROV_CTX*)(provctx)));
     if (dh != nullptr) {
-        DH_clear_flags(dh, 0xF000);
-        DH_set_flags(dh, 0x1000);
+        DH_clear_flags(dh, DH_FLAG_TYPE_MASK);
+        DH_set_flags(dh, DH_FLAG_TYPE_DHX);
     }
     return dh;
 }
@@ -87,14 +85,14 @@ private int dh_has(const void *keydata, int selection)
 
     if (!ossl_prov_is_running() || dh == nullptr)
         return 0;
-    if ((selection & DH_POSSIBLE_SELECTIONS) == 0)
+    if ((selection & ((0x01 | 0x02) | 0x04)) == 0)
         return 1; /* the selection is not missing */
 
-    if ((selection & 0x02) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_PUBLIC_KEY) != 0)
         ok = ok && (DH_get0_pub_key(dh) != nullptr);
-    if ((selection & 0x01) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0)
         ok = ok && (DH_get0_priv_key(dh) != nullptr);
-    if ((selection & 0x04) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_DOMAIN_PARAMETERS) != 0)
         ok = ok && (DH_get0_p(dh) != nullptr && DH_get0_g(dh) != nullptr);
     return ok;
 }
@@ -108,10 +106,10 @@ private int dh_match(const void *keydata1, const void *keydata2, int selection)
     if (!ossl_prov_is_running())
         return 0;
 
-    if ((selection & (0x01 | 0x02)) != 0) {
+    if ((selection & OSSL_KEYMGMT_SELECT_KEYPAIR) != 0) {
         int key_checked = 0;
 
-        if ((selection & 0x02) != 0) {
+        if ((selection & OSSL_KEYMGMT_SELECT_PUBLIC_KEY) != 0) {
             const BIGNUM *pa = DH_get0_pub_key(dh1);
             const BIGNUM *pb = DH_get0_pub_key(dh2);
 
@@ -121,7 +119,7 @@ private int dh_match(const void *keydata1, const void *keydata2, int selection)
             }
         }
         if (!key_checked
-            && (selection & 0x01) != 0) {
+            && (selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0) {
             const BIGNUM *pa = DH_get0_priv_key(dh1);
             const BIGNUM *pb = DH_get0_priv_key(dh2);
 
@@ -132,7 +130,7 @@ private int dh_match(const void *keydata1, const void *keydata2, int selection)
         }
         ok = ok && key_checked;
     }
-    if ((selection & 0x04) != 0) {
+    if ((selection & OSSL_KEYMGMT_SELECT_DOMAIN_PARAMETERS) != 0) {
         FFC_PARAMS *dhparams1 = ossl_dh_get0_params((DH *)dh1);
         FFC_PARAMS *dhparams2 = ossl_dh_get0_params((DH *)dh2);
 
@@ -149,14 +147,14 @@ private int dh_import(void *keydata, int selection, const OSSL_PARAM *params)
     if (!ossl_prov_is_running() || dh == nullptr)
         return 0;
 
-    if ((selection & DH_POSSIBLE_SELECTIONS) == 0)
+    if ((selection & ((0x01 | 0x02) | 0x04)) == 0)
         return 0;
 
     /* a key without parameters is meaningless */
     ok = ok && ossl_dh_params_fromdata(dh, params);
 
-    if ((selection & (0x01 | 0x02)) != 0) {
-        int include_private = selection & 0x01 ? 1 : 0;
+    if ((selection & OSSL_KEYMGMT_SELECT_KEYPAIR) != 0) {
+        int include_private = selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY ? 1 : 0;
 
         ok = ok && ossl_dh_key_fromdata(dh, params, include_private);
     }
@@ -175,18 +173,18 @@ private int dh_export(void *keydata, int selection, OSSL_CALLBACK *param_cb,
     if (!ossl_prov_is_running() || dh == nullptr)
         return 0;
 
-    if ((selection & DH_POSSIBLE_SELECTIONS) == 0)
+    if ((selection & ((0x01 | 0x02) | 0x04)) == 0)
         return 0;
 
     tmpl = OSSL_PARAM_BLD_new();
     if (tmpl == nullptr)
         return 0;
 
-    if ((selection & (0x04          | 0x80)) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_ALL_PARAMETERS) != 0)
         ok = ok && ossl_dh_params_todata(dh, tmpl, nullptr);
 
-    if ((selection & (0x01 | 0x02)) != 0) {
-        int include_private = selection & 0x01 ? 1 : 0;
+    if ((selection & OSSL_KEYMGMT_SELECT_KEYPAIR) != 0) {
+        int include_private = selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY ? 1 : 0;
 
         ok = ok && ossl_dh_key_todata(dh, tmpl, nullptr, include_private);
     }
@@ -233,9 +231,9 @@ private const OSSL_PARAM *dh_imexport_types(int selection)
 {
     int type_select = 0;
 
-    if ((selection & (0x04          | 0x80)) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_ALL_PARAMETERS) != 0)
         type_select += 1;
-    if ((selection & (0x01 | 0x02)) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_KEYPAIR) != 0)
         type_select += 2;
     return dh_types[type_select];
 }
@@ -258,7 +256,7 @@ private inline int dh_get_params(void *key, OSSL_PARAM *params)
         && !OSSL_PARAM_set_int(p, DH_size(dh)))
         return 0;
     if ((p = OSSL_PARAM_locate(params, "encoded-pub-key")) != nullptr) {
-        if (p->data_type != 5)
+        if (p->data_type != OSSL_PARAM_OCTET_STRING)
             return 0;
         p->return_size = ossl_dh_key2buf(dh, (unsigned char **)&p->data,
             p->data_size, 0);
@@ -297,7 +295,7 @@ private int dh_set_params(void *key, const OSSL_PARAM *params)
 
     p = OSSL_PARAM_locate_const(params, "encoded-pub-key");
     if (p != nullptr
-        && (p->data_type != 5
+        && (p->data_type != OSSL_PARAM_OCTET_STRING
             || !ossl_dh_buf2key(dh, (const unsigned char*)p->data, p->data_size)))
         return 0;
 
@@ -342,29 +340,29 @@ private int dh_validate(const void *keydata, int selection, int checktype)
     if (!ossl_prov_is_running())
         return 0;
 
-    if ((selection & DH_POSSIBLE_SELECTIONS) == 0)
+    if ((selection & ((0x01 | 0x02) | 0x04)) == 0)
         return 1; /* nothing to validate */
 
-    if ((selection & 0x04) != 0) {
+    if ((selection & OSSL_KEYMGMT_SELECT_DOMAIN_PARAMETERS) != 0) {
         /*
          * Both of these functions check parameters. DH_check_params_ex()
          * performs a lightweight check (e.g. it does not check that p is a
          * safe prime)
          */
-        if (checktype == 1)
+        if (checktype == OSSL_KEYMGMT_VALIDATE_QUICK_CHECK)
             ok = ok && DH_check_params_ex(dh);
         else
             ok = ok && DH_check_ex(dh);
     }
 
-    if ((selection & 0x02) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_PUBLIC_KEY) != 0)
         ok = ok && dh_validate_public(dh, checktype);
 
-    if ((selection & 0x01) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0)
         ok = ok && dh_validate_private(dh);
 
-    if ((selection & (0x01 | 0x02))
-        == (0x01 | 0x02))
+    if ((selection & OSSL_KEYMGMT_SELECT_KEYPAIR)
+        == OSSL_KEYMGMT_SELECT_KEYPAIR)
         ok = ok && ossl_dh_check_pairwise(dh, 0);
     return ok;
 }
@@ -378,7 +376,7 @@ private void *dh_gen_init_base(void *provctx, int selection,
     if (!ossl_prov_is_running())
         return nullptr;
 
-    if ((selection & ((0x01 | 0x02) | 0x04)) == 0)
+    if ((selection & (OSSL_KEYMGMT_SELECT_KEYPAIR | OSSL_KEYMGMT_SELECT_DOMAIN_PARAMETERS)) == 0)
         return nullptr;
 
     if ((gctx = (dh_gen_ctx*)CRYPTO_zalloc(sizeof(*gctx), "dh_kmgmt.c", 460)) != nullptr) {
@@ -387,13 +385,13 @@ private void *dh_gen_init_base(void *provctx, int selection,
         gctx->pbits = 2048;
         gctx->qbits = 224;
         gctx->mdname = nullptr;
-        gctx->gen_type = (type == 0x1000)
-            ? 1
-            : 0;
+        gctx->gen_type = (type == DH_FLAG_TYPE_DHX)
+            ? DH_PARAMGEN_TYPE_FIPS_186_2
+            : DH_PARAMGEN_TYPE_GENERATOR;
         gctx->gindex = -1;
         gctx->hindex = 0;
         gctx->pcounter = -1;
-        gctx->generator = 2;
+        gctx->generator = DH_GENERATOR_2;
         gctx->dh_type = type;
     }
     if (!dh_gen_set_params(gctx, params)) {
@@ -404,10 +402,10 @@ private void *dh_gen_init_base(void *provctx, int selection,
 }
 
 private void *dh_gen_init(void *provctx, int selection,
-    const OSSL_PARAM *params) { return dh_gen_init_base(provctx, selection, params, 0x0000); }
+    const OSSL_PARAM *params) { return dh_gen_init_base(provctx, selection, params, DH_FLAG_TYPE_DH); }
 
 private void *dhx_gen_init(void *provctx, int selection,
-    const OSSL_PARAM *params) { return dh_gen_init_base(provctx, selection, params, 0x1000); }
+    const OSSL_PARAM *params) { return dh_gen_init_base(provctx, selection, params, DH_FLAG_TYPE_DHX); }
 
 private int dh_gen_set_template(void *genctx, void *templ)
 {
@@ -448,7 +446,7 @@ private int dh_gen_common_set_params(void *genctx, const OSSL_PARAM *params)
 
     p = OSSL_PARAM_locate_const(params, "type");
     if (p != nullptr) {
-        if (p->data_type != 4
+        if (p->data_type != OSSL_PARAM_UTF8_STRING
             || ((gen_type = dh_gen_type_name2id_w_default((const char*)p->data, gctx->dh_type)) == -1)) {
             (ERR_new(),                                                           ERR_set_debug("dh_kmgmt.c", 541, "dh_gen_common_set_params"),          ERR_set_error)((57), ((262 | (0x2 << 18L))), nullptr);
             return 0;
@@ -460,10 +458,10 @@ private int dh_gen_common_set_params(void *genctx, const OSSL_PARAM *params)
     if (p != nullptr) {
         const DH_NAMED_GROUP *group = nullptr;
 
-        if (p->data_type != 4
+        if (p->data_type != OSSL_PARAM_UTF8_STRING
             || p->data == nullptr
             || (group = ossl_ffc_name_to_dh_named_group((const char*)p->data)) == nullptr
-            || ((gctx->group_nid = ossl_ffc_named_group_get_uid(group)) == 0)) {
+            || ((gctx->group_nid = ossl_ffc_named_group_get_uid(group)) == NID_undef)) {
             (ERR_new(),                                                           ERR_set_debug("dh_kmgmt.c", 555, "dh_gen_common_set_params"),          ERR_set_error)((57), ((262 | (0x2 << 18L))), nullptr);
             return 0;
         }
@@ -531,7 +529,7 @@ private int dhx_gen_set_params(void *genctx, const OSSL_PARAM *params)
         return 0;
     p = OSSL_PARAM_locate_const(params, "seed");
     if (p != nullptr
-        && (p->data_type != 5
+        && (p->data_type != OSSL_PARAM_OCTET_STRING
             || !dh_set_gen_seed(gctx, (unsigned char*)p->data, p->data_size)))
         return 0;
     if ((p = OSSL_PARAM_locate_const(params, "qbits")) != nullptr
@@ -539,7 +537,7 @@ private int dhx_gen_set_params(void *genctx, const OSSL_PARAM *params)
         return 0;
     p = OSSL_PARAM_locate_const(params, "digest");
     if (p != nullptr) {
-        if (p->data_type != 4)
+        if (p->data_type != OSSL_PARAM_UTF8_STRING)
             return 0;
         CRYPTO_free(gctx->mdname, "dh_kmgmt.c", 632);
         gctx->mdname = CRYPTO_strdup((const char*)p->data, "dh_kmgmt.c", 633);
@@ -548,7 +546,7 @@ private int dhx_gen_set_params(void *genctx, const OSSL_PARAM *params)
     }
     p = OSSL_PARAM_locate_const(params, "properties");
     if (p != nullptr) {
-        if (p->data_type != 4)
+        if (p->data_type != OSSL_PARAM_UTF8_STRING)
             return 0;
         CRYPTO_free(gctx->mdprops, "dh_kmgmt.c", 641);
         gctx->mdprops = CRYPTO_strdup((const char*)p->data, "dh_kmgmt.c", 642);
@@ -620,8 +618,8 @@ private void *dh_gen(void *genctx, OSSL_CALLBACK *osslcb, void *cbarg)
      * the user selected. This overrides rather than errors for backwards
      * compatibility.
      */
-    if (gctx->group_nid != 0)
-        gctx->gen_type = 3;
+    if (gctx->group_nid != NID_undef)
+        gctx->gen_type = DH_PARAMGEN_TYPE_GROUP;
 
     /*
      * Do a bounds check on context gen_type. Must be in range:
@@ -631,18 +629,18 @@ private void *dh_gen(void *genctx, OSSL_CALLBACK *osslcb, void *cbarg)
      */
     if (!__builtin_expect(!!(((gctx->gen_type >= 0)
             && (gctx->gen_type <= 3)) != 0), 1)) {
-        (ERR_new(),                                                           ERR_set_debug("dh_kmgmt.c", 722, "dh_gen"),          ERR_set_error)(57, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+        (ERR_new(),                                                           ERR_set_debug("dh_kmgmt.c", 722, "dh_gen"),          ERR_set_error)(ERR_LIB_PROV, ERR_R_INTERNAL_ERROR,
             "gen_type set to unsupported value %d", gctx->gen_type);
         return nullptr;
     }
 
     /* For parameter generation - If there is a group name just create it */
-    if (gctx->gen_type == 3
+    if (gctx->gen_type == DH_PARAMGEN_TYPE_GROUP
         && gctx->ffc_params == nullptr) {
         /* Select a named group if there is not one already */
-        if (gctx->group_nid == 0)
+        if (gctx->group_nid == NID_undef)
             gctx->group_nid = ossl_dh_get_named_group_uid_from_size(gctx->pbits);
-        if (gctx->group_nid == 0)
+        if (gctx->group_nid == NID_undef)
             return nullptr;
         dh = ossl_dh_new_by_nid_ex(gctx->libctx, gctx->group_nid);
         if (dh == nullptr)
@@ -676,13 +674,13 @@ private void *dh_gen(void *genctx, OSSL_CALLBACK *osslcb, void *cbarg)
         if (gencb != nullptr)
             BN_GENCB_set(gencb, dh_gencb, genctx);
 
-        if ((gctx->selection & 0x04) != 0) {
+        if ((gctx->selection & OSSL_KEYMGMT_SELECT_DOMAIN_PARAMETERS) != 0) {
             /*
              * NOTE: The old safe prime generator code is not used in fips mode,
              * (i.e internally it ignores the generator and chooses a named
              * group based on pbits.
              */
-            if (gctx->gen_type == 0)
+            if (gctx->gen_type == DH_PARAMGEN_TYPE_GENERATOR)
                 ret = DH_generate_parameters_ex(dh, gctx->pbits,
                     gctx->generator, gencb);
             else
@@ -694,17 +692,17 @@ private void *dh_gen(void *genctx, OSSL_CALLBACK *osslcb, void *cbarg)
         }
     }
 
-    if ((gctx->selection & (0x01 | 0x02)) != 0) {
+    if ((gctx->selection & OSSL_KEYMGMT_SELECT_KEYPAIR) != 0) {
         if (ffc->p == nullptr || ffc->g == nullptr)
             goto end;
         if (gctx->priv_len > 0)
             DH_set_length(dh, (long)gctx->priv_len);
         ossl_ffc_params_enable_flags(ffc, 0x04,
-            gctx->gen_type == 1);
+            gctx->gen_type == DH_PARAMGEN_TYPE_FIPS_186_2);
         if (DH_generate_key(dh) <= 0)
             goto end;
     }
-    DH_clear_flags(dh, 0xF000);
+    DH_clear_flags(dh, DH_FLAG_TYPE_MASK);
     DH_set_flags(dh, gctx->dh_type);
 
     ret = 1;
@@ -752,28 +750,28 @@ private void *dh_dup(const void *keydata_from, int selection)
 }
 
 extern "C" const OSSL_DISPATCH ossl_dh_keymgmt_functions[] = {
-    { 1, (void (*)(void))dh_newdata },
-    { 2, (void (*)(void))dh_gen_init },
-    { 3, (void (*)(void))dh_gen_set_template },
-    { 4, (void (*)(void))dh_gen_set_params },
-    { 5,
+    { OSSL_FUNC_KEYMGMT_NEW, (void (*)(void))dh_newdata },
+    { OSSL_FUNC_KEYMGMT_GEN_INIT, (void (*)(void))dh_gen_init },
+    { OSSL_FUNC_KEYMGMT_GEN_SET_TEMPLATE, (void (*)(void))dh_gen_set_template },
+    { OSSL_FUNC_KEYMGMT_GEN_SET_PARAMS, (void (*)(void))dh_gen_set_params },
+    { OSSL_FUNC_KEYMGMT_GEN_SETTABLE_PARAMS,
         (void (*)(void))dh_gen_settable_params },
-    { 6, (void (*)(void))dh_gen },
-    { 7, (void (*)(void))dh_gen_cleanup },
-    { 8, (void (*)(void))dh_load },
-    { 10, (void (*)(void))dh_freedata },
-    { 11, (void (*)(void))dh_get_params },
-    { 12, (void (*)(void))dh_gettable_params },
-    { 13, (void (*)(void))dh_set_params },
-    { 14, (void (*)(void))dh_settable_params },
-    { 21, (void (*)(void))dh_has },
-    { 23, (void (*)(void))dh_match },
-    { 22, (void (*)(void))dh_validate },
-    { 40, (void (*)(void))dh_import },
-    { 41, (void (*)(void))dh_import_types },
-    { 42, (void (*)(void))dh_export },
-    { 43, (void (*)(void))dh_export_types },
-    { 44, (void (*)(void))dh_dup },
+    { OSSL_FUNC_KEYMGMT_GEN, (void (*)(void))dh_gen },
+    { OSSL_FUNC_KEYMGMT_GEN_CLEANUP, (void (*)(void))dh_gen_cleanup },
+    { OSSL_FUNC_KEYMGMT_LOAD, (void (*)(void))dh_load },
+    { OSSL_FUNC_KEYMGMT_FREE, (void (*)(void))dh_freedata },
+    { OSSL_FUNC_KEYMGMT_GET_PARAMS, (void (*)(void))dh_get_params },
+    { OSSL_FUNC_KEYMGMT_GETTABLE_PARAMS, (void (*)(void))dh_gettable_params },
+    { OSSL_FUNC_KEYMGMT_SET_PARAMS, (void (*)(void))dh_set_params },
+    { OSSL_FUNC_KEYMGMT_SETTABLE_PARAMS, (void (*)(void))dh_settable_params },
+    { OSSL_FUNC_KEYMGMT_HAS, (void (*)(void))dh_has },
+    { OSSL_FUNC_KEYMGMT_MATCH, (void (*)(void))dh_match },
+    { OSSL_FUNC_KEYMGMT_VALIDATE, (void (*)(void))dh_validate },
+    { OSSL_FUNC_KEYMGMT_IMPORT, (void (*)(void))dh_import },
+    { OSSL_FUNC_KEYMGMT_IMPORT_TYPES, (void (*)(void))dh_import_types },
+    { OSSL_FUNC_KEYMGMT_EXPORT, (void (*)(void))dh_export },
+    { OSSL_FUNC_KEYMGMT_EXPORT_TYPES, (void (*)(void))dh_export_types },
+    { OSSL_FUNC_KEYMGMT_DUP, (void (*)(void))dh_dup },
 
         { 0, nullptr }
            };
@@ -782,30 +780,30 @@ extern "C" const OSSL_DISPATCH ossl_dh_keymgmt_functions[] = {
 private const char *dhx_query_operation_name([[maybe_unused]] int operation_id) { return "DH"; }
 
 extern "C" const OSSL_DISPATCH ossl_dhx_keymgmt_functions[] = {
-    { 1, (void (*)(void))dhx_newdata },
-    { 2, (void (*)(void))dhx_gen_init },
-    { 3, (void (*)(void))dh_gen_set_template },
-    { 4, (void (*)(void))dhx_gen_set_params },
-    { 5,
+    { OSSL_FUNC_KEYMGMT_NEW, (void (*)(void))dhx_newdata },
+    { OSSL_FUNC_KEYMGMT_GEN_INIT, (void (*)(void))dhx_gen_init },
+    { OSSL_FUNC_KEYMGMT_GEN_SET_TEMPLATE, (void (*)(void))dh_gen_set_template },
+    { OSSL_FUNC_KEYMGMT_GEN_SET_PARAMS, (void (*)(void))dhx_gen_set_params },
+    { OSSL_FUNC_KEYMGMT_GEN_SETTABLE_PARAMS,
         (void (*)(void))dhx_gen_settable_params },
-    { 6, (void (*)(void))dh_gen },
-    { 7, (void (*)(void))dh_gen_cleanup },
-    { 8, (void (*)(void))dh_load },
-    { 10, (void (*)(void))dh_freedata },
-    { 11, (void (*)(void))dh_get_params },
-    { 12, (void (*)(void))dh_gettable_params },
-    { 13, (void (*)(void))dh_set_params },
-    { 14, (void (*)(void))dh_settable_params },
-    { 21, (void (*)(void))dh_has },
-    { 23, (void (*)(void))dh_match },
-    { 22, (void (*)(void))dh_validate },
-    { 40, (void (*)(void))dh_import },
-    { 41, (void (*)(void))dh_import_types },
-    { 42, (void (*)(void))dh_export },
-    { 43, (void (*)(void))dh_export_types },
-    { 20,
+    { OSSL_FUNC_KEYMGMT_GEN, (void (*)(void))dh_gen },
+    { OSSL_FUNC_KEYMGMT_GEN_CLEANUP, (void (*)(void))dh_gen_cleanup },
+    { OSSL_FUNC_KEYMGMT_LOAD, (void (*)(void))dh_load },
+    { OSSL_FUNC_KEYMGMT_FREE, (void (*)(void))dh_freedata },
+    { OSSL_FUNC_KEYMGMT_GET_PARAMS, (void (*)(void))dh_get_params },
+    { OSSL_FUNC_KEYMGMT_GETTABLE_PARAMS, (void (*)(void))dh_gettable_params },
+    { OSSL_FUNC_KEYMGMT_SET_PARAMS, (void (*)(void))dh_set_params },
+    { OSSL_FUNC_KEYMGMT_SETTABLE_PARAMS, (void (*)(void))dh_settable_params },
+    { OSSL_FUNC_KEYMGMT_HAS, (void (*)(void))dh_has },
+    { OSSL_FUNC_KEYMGMT_MATCH, (void (*)(void))dh_match },
+    { OSSL_FUNC_KEYMGMT_VALIDATE, (void (*)(void))dh_validate },
+    { OSSL_FUNC_KEYMGMT_IMPORT, (void (*)(void))dh_import },
+    { OSSL_FUNC_KEYMGMT_IMPORT_TYPES, (void (*)(void))dh_import_types },
+    { OSSL_FUNC_KEYMGMT_EXPORT, (void (*)(void))dh_export },
+    { OSSL_FUNC_KEYMGMT_EXPORT_TYPES, (void (*)(void))dh_export_types },
+    { OSSL_FUNC_KEYMGMT_QUERY_OPERATION_NAME,
         (void (*)(void))dhx_query_operation_name },
-    { 44, (void (*)(void))dh_dup },
+    { OSSL_FUNC_KEYMGMT_DUP, (void (*)(void))dh_dup },
 
         { 0, nullptr }
            };

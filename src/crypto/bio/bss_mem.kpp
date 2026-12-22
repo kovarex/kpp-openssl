@@ -8,7 +8,7 @@
  */
 
 private const BIO_METHOD mem_method = {
-    (1 | 0x0400),
+    BIO_TYPE_MEM,
     (char*)"memory buffer",
     bwrite_conv,
     mem_write,
@@ -23,7 +23,7 @@ private const BIO_METHOD mem_method = {
 };
 
 private const BIO_METHOD secmem_method = {
-    (1 | 0x0400),
+    BIO_TYPE_MEM,
     (char*)"secure memory buffer",
     bwrite_conv,
     mem_write,
@@ -84,7 +84,7 @@ extern "C" BIO *BIO_new_mem_buf(const void *buf, int len)
     b->length = sz;
     b->max = sz;
     *bb->readp = *bb->buf;
-    ret->flags |= 0x200;
+    ret->flags |= BIO_FLAGS_MEM_RDONLY;
     /* Since this is static data retrying won't help */
     ret->num = 0;
     return ret;
@@ -114,7 +114,7 @@ private int mem_init(BIO *bi, unsigned long flags)
 }
 
 private int mem_new(BIO *bi) { return mem_init(bi, 0L); }
-private int secmem_new(BIO *bi) { return mem_init(bi, 0x01); }
+private int secmem_new(BIO *bi) { return mem_init(bi, BUF_MEM_FLAG_SECURE); }
 
 private int mem_free(BIO *a)
 {
@@ -140,7 +140,7 @@ private int mem_buf_free(BIO *a)
         BIO_BUF_MEM *bb = (BIO_BUF_MEM *)a->ptr;
         BUF_MEM *b = bb->buf;
 
-        if (a->flags & 0x200)
+        if (a->flags & BIO_FLAGS_MEM_RDONLY)
             b->data = nullptr;
         BUF_MEM_free(b);
     }
@@ -171,7 +171,7 @@ private int mem_read(BIO *b, char *out, int outl)
     BIO_BUF_MEM *bbm = (BIO_BUF_MEM *)b->ptr;
     BUF_MEM *bm = bbm->readp;
 
-    if (b->flags & 0x200)
+    if (b->flags & BIO_FLAGS_MEM_RDONLY)
         bm = bbm->buf;
     BIO_clear_flags(b, ((0x01 | 0x02 | 0x04) | 0x08));
     ret = (outl >= 0 && (size_t)outl > bm->length) ? (int)bm->length : outl;
@@ -194,7 +194,7 @@ private int mem_write(BIO *b, const char *in, int inl)
     int blen;
     BIO_BUF_MEM *bbm = (BIO_BUF_MEM *)b->ptr;
 
-    if (b->flags & 0x200) {
+    if (b->flags & BIO_FLAGS_MEM_RDONLY) {
         (ERR_new(),                                                           ERR_set_debug("bss_mem.c", 221, "mem_write"),          ERR_set_error)((32), (126), nullptr);
         goto end;
     }
@@ -224,7 +224,7 @@ private long mem_ctrl(BIO *b, int cmd, long num, void *ptr)
     BUF_MEM *bm, *bo; /* bio_mem, bio_other */
     long off, remain;
 
-    if (b->flags & 0x200) {
+    if (b->flags & BIO_FLAGS_MEM_RDONLY) {
         bm = bbm->buf;
         bo = bbm->readp;
     } else {
@@ -235,11 +235,11 @@ private long mem_ctrl(BIO *b, int cmd, long num, void *ptr)
     remain = bm->length;
 
     switch (cmd) {
-    case 1:
+    case BIO_CTRL_RESET:
         bm = bbm->buf;
         if (bm->data != nullptr) {
-            if (!(b->flags & 0x200)) {
-                if (!(b->flags & 0x400)) {
+            if (!(b->flags & BIO_FLAGS_MEM_RDONLY)) {
+                if (!(b->flags & BIO_FLAGS_NONCLEAR_RST)) {
                     memset(bm->data, 0, bm->max);
                     bm->length = 0;
                 }
@@ -249,7 +249,7 @@ private long mem_ctrl(BIO *b, int cmd, long num, void *ptr)
                 *bbm->buf = *bbm->readp;
             }
         }
-    case 128:
+    case BIO_C_FILE_SEEK:
         if (num < 0 || num > off + remain)
             return -1; /* Can't see outside of the current buffer */
 
@@ -259,42 +259,42 @@ private long mem_ctrl(BIO *b, int cmd, long num, void *ptr)
         off = num;
         /* FALLTHRU */
         fallthrough;
-    case 133:
+    case BIO_C_FILE_TELL:
         ret = off;
-    case 2:
+    case BIO_CTRL_EOF:
         ret = (long)(bm->length == 0);
-    case 130:
+    case BIO_C_SET_BUF_MEM_EOF_RETURN:
         b->num = (int)num;
-    case 3:
+    case BIO_CTRL_INFO:
         ret = (long)bm->length;
         if (ptr != nullptr) {
             pptr = (char **)ptr;
             *pptr = (char *)(bm->data);
         }
-    case 114:
+    case BIO_C_SET_BUF_MEM:
         mem_buf_free(b);
         b->shutdown = (int)num;
         bbm->buf = (buf_mem_st*)ptr;
         *bbm->readp = *bbm->buf;
-    case 115:
+    case BIO_C_GET_BUF_MEM_PTR:
         if (ptr != nullptr) {
-            if (!(b->flags & 0x200))
+            if (!(b->flags & BIO_FLAGS_MEM_RDONLY))
                 mem_buf_sync(b);
             bm = bbm->buf;
             pptr = (char **)ptr;
             *pptr = (char *)bm;
         }
-    case 8:
+    case BIO_CTRL_GET_CLOSE:
         ret = (long)b->shutdown;
-    case 9:
+    case BIO_CTRL_SET_CLOSE:
         b->shutdown = (int)num;
-    case 13:
+    case BIO_CTRL_WPENDING:
         ret = 0L;
-    case 10:
+    case BIO_CTRL_PENDING:
         ret = (long)bm->length;
-    case 12, 11:
+    case BIO_CTRL_DUP, BIO_CTRL_FLUSH:
         ret = 1;
-    case 6, 7:
+    case BIO_CTRL_PUSH, BIO_CTRL_POP:
         fallthrough;
     default:
         ret = 0;
@@ -310,7 +310,7 @@ private int mem_gets(BIO *bp, char *buf, int size)
     BIO_BUF_MEM *bbm = (BIO_BUF_MEM *)bp->ptr;
     BUF_MEM *bm = bbm->readp;
 
-    if (bp->flags & 0x200)
+    if (bp->flags & BIO_FLAGS_MEM_RDONLY)
         bm = bbm->buf;
     BIO_clear_flags(bp, ((0x01 | 0x02 | 0x04) | 0x08));
     j = bm->length;

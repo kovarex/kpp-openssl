@@ -12,8 +12,6 @@
  * internal use.
  */
 
-private const auto RSA_POSSIBLE_SELECTIONS = ((0x01 | 0x02) | 0x80);
-
 private typedef int (*sk_BIGNUM_compfuncOfrsa_kmgmt)(const BIGNUM *const *a, const BIGNUM *const *b);
 private typedef void (*sk_BIGNUM_freefuncOfrsa_kmgmt)(BIGNUM * a);
 private typedef BIGNUM *(*sk_BIGNUM_copyfuncOfrsa_kmgmt)(const BIGNUM *a);
@@ -243,7 +241,7 @@ private int pss_params_fromdata(RSA_PSS_PARAMS_30 *pss_params, int *defaults_set
         return 0;
 
     /* If not a PSS type RSA, sending us PSS parameters is wrong */
-    if (rsa_type != 0x1000
+    if (rsa_type != RSA_FLAG_TYPE_RSASSAPSS
         && !ossl_rsa_pss_params_30_is_unrestricted(pss_params))
         return 0;
 
@@ -260,8 +258,8 @@ private void *rsa_newdata(void *provctx)
 
     rsa = ossl_rsa_new_with_ctx(libctx);
     if (rsa != nullptr) {
-        RSA_clear_flags(rsa, 0xF000);
-        RSA_set_flags(rsa, 0x0000);
+        RSA_clear_flags(rsa, RSA_FLAG_TYPE_MASK);
+        RSA_set_flags(rsa, RSA_FLAG_TYPE_RSA);
     }
     return rsa;
 }
@@ -276,8 +274,8 @@ private void *rsapss_newdata(void *provctx)
 
     rsa = ossl_rsa_new_with_ctx(libctx);
     if (rsa != nullptr) {
-        RSA_clear_flags(rsa, 0xF000);
-        RSA_set_flags(rsa, 0x1000);
+        RSA_clear_flags(rsa, RSA_FLAG_TYPE_MASK);
+        RSA_set_flags(rsa, RSA_FLAG_TYPE_RSASSAPSS);
     }
     return rsa;
 }
@@ -291,15 +289,15 @@ private int rsa_has(const void *keydata, int selection)
 
     if (rsa == nullptr || !ossl_prov_is_running())
         return 0;
-    if ((selection & RSA_POSSIBLE_SELECTIONS) == 0)
+    if ((selection & ((0x01 | 0x02) | 0x80)) == 0)
         return 1; /* the selection is not missing */
 
     /* OSSL_KEYMGMT_SELECT_OTHER_PARAMETERS are always available even if empty */
-    if ((selection & (0x01 | 0x02)) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_KEYPAIR) != 0)
         ok = ok && (RSA_get0_n(rsa) != nullptr);
-    if ((selection & 0x02) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_PUBLIC_KEY) != 0)
         ok = ok && (RSA_get0_e(rsa) != nullptr);
-    if ((selection & 0x01) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0)
         ok = ok && (RSA_get0_d(rsa) != nullptr);
     return ok;
 }
@@ -315,10 +313,10 @@ private int rsa_match(const void *keydata1, const void *keydata2, int selection)
 
     /* There is always an |e| */
     ok = ok && BN_cmp(RSA_get0_e(rsa1), RSA_get0_e(rsa2)) == 0;
-    if ((selection & (0x01 | 0x02)) != 0) {
+    if ((selection & OSSL_KEYMGMT_SELECT_KEYPAIR) != 0) {
         int key_checked = 0;
 
-        if ((selection & 0x02) != 0) {
+        if ((selection & OSSL_KEYMGMT_SELECT_PUBLIC_KEY) != 0) {
             const BIGNUM *pa = RSA_get0_n(rsa1);
             const BIGNUM *pb = RSA_get0_n(rsa2);
 
@@ -328,7 +326,7 @@ private int rsa_match(const void *keydata1, const void *keydata2, int selection)
             }
         }
         if (!key_checked
-            && (selection & 0x01) != 0) {
+            && (selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0) {
             const BIGNUM *pa = RSA_get0_d(rsa1);
             const BIGNUM *pb = RSA_get0_d(rsa2);
 
@@ -352,15 +350,15 @@ private int rsa_import(void *keydata, int selection, const OSSL_PARAM *params)
     if (!ossl_prov_is_running() || rsa == nullptr)
         return 0;
 
-    if ((selection & RSA_POSSIBLE_SELECTIONS) == 0)
+    if ((selection & ((0x01 | 0x02) | 0x80)) == 0)
         return 0;
 
-    rsa_type = RSA_test_flags(rsa, 0xF000);
+    rsa_type = RSA_test_flags(rsa, RSA_FLAG_TYPE_MASK);
 
-    if ((selection & 0x80) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_OTHER_PARAMETERS) != 0)
         ok = ok && pss_params_fromdata(ossl_rsa_get0_pss_params_30(rsa), &pss_defaults_set, params, rsa_type, ossl_rsa_get0_libctx(rsa));
-    if ((selection & (0x01 | 0x02)) != 0) {
-        int include_private = selection & 0x01 ? 1 : 0;
+    if ((selection & OSSL_KEYMGMT_SELECT_KEYPAIR) != 0) {
+        int include_private = selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY ? 1 : 0;
 
         ok = ok && ossl_rsa_fromdata(rsa, params, include_private);
     }
@@ -380,17 +378,17 @@ private int rsa_export(void *keydata, int selection,
     if (!ossl_prov_is_running() || rsa == nullptr)
         return 0;
 
-    if ((selection & RSA_POSSIBLE_SELECTIONS) == 0)
+    if ((selection & ((0x01 | 0x02) | 0x80)) == 0)
         return 0;
 
     tmpl = OSSL_PARAM_BLD_new();
     if (tmpl == nullptr)
         return 0;
 
-    if ((selection & 0x80) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_OTHER_PARAMETERS) != 0)
         ok = ok && (ossl_rsa_pss_params_30_is_unrestricted(pss_params) || ossl_rsa_pss_params_30_todata(pss_params, tmpl, nullptr));
-    if ((selection & (0x01 | 0x02)) != 0) {
-        int include_private = selection & 0x01 ? 1 : 0;
+    if ((selection & OSSL_KEYMGMT_SELECT_KEYPAIR) != 0) {
+        int include_private = selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY ? 1 : 0;
 
         ok = ok && ossl_rsa_todata(rsa, tmpl, nullptr, include_private);
     }
@@ -432,7 +430,7 @@ private const OSSL_PARAM rsa_key_types[] = {
 
 private const OSSL_PARAM *rsa_imexport_types(int selection)
 {
-    if ((selection & (0x01 | 0x02)) != 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_KEYPAIR) != 0)
         return rsa_key_types;
     return nullptr;
 }
@@ -444,7 +442,7 @@ private int rsa_get_params(void *key, OSSL_PARAM *params)
 {
     RSA *rsa = (RSA*)key;
     const RSA_PSS_PARAMS_30 *pss_params = ossl_rsa_get0_pss_params_30(rsa);
-    int rsa_type = RSA_test_flags(rsa, 0xF000);
+    int rsa_type = RSA_test_flags(rsa, RSA_FLAG_TYPE_MASK);
     OSSL_PARAM *p;
     int empty = RSA_get0_n(rsa) == nullptr;
 
@@ -463,7 +461,7 @@ private int rsa_get_params(void *key, OSSL_PARAM *params)
      * With RSA-OAEP keys, this may need to be amended.
      */
     if ((p = OSSL_PARAM_locate(params, "default-digest")) != nullptr
-        && (rsa_type != 0x1000
+        && (rsa_type != RSA_FLAG_TYPE_RSASSAPSS
             || ossl_rsa_pss_params_30_is_unrestricted(pss_params))) {
         if (!OSSL_PARAM_set_utf8_string(p, "SHA256"))
             return 0;
@@ -476,14 +474,14 @@ private int rsa_get_params(void *key, OSSL_PARAM *params)
     if ((p = OSSL_PARAM_locate(params,
              "mandatory-digest"))
             != nullptr
-        && rsa_type == 0x1000
+        && rsa_type == RSA_FLAG_TYPE_RSASSAPSS
         && !ossl_rsa_pss_params_30_is_unrestricted(pss_params)) {
         const char *mdname = ossl_rsa_oaeppss_nid2name(ossl_rsa_pss_params_30_hashalg(pss_params));
 
         if (mdname == nullptr || !OSSL_PARAM_set_utf8_string(p, mdname))
             return 0;
     }
-    return (rsa_type != 0x1000
+    return (rsa_type != RSA_FLAG_TYPE_RSASSAPSS
                || ossl_rsa_pss_params_30_todata(pss_params, nullptr, params))
         && ossl_rsa_todata(rsa, nullptr, params, 1);
 }
@@ -507,17 +505,17 @@ private int rsa_validate(const void *keydata, int selection, [[maybe_unused]] in
     if (!ossl_prov_is_running())
         return 0;
 
-    if ((selection & RSA_POSSIBLE_SELECTIONS) == 0)
+    if ((selection & ((0x01 | 0x02) | 0x80)) == 0)
         return 1; /* nothing to validate */
 
     /* If the whole key is selected, we do a pairwise validation */
-    if ((selection & (0x01 | 0x02))
-        == (0x01 | 0x02)) {
+    if ((selection & OSSL_KEYMGMT_SELECT_KEYPAIR)
+        == OSSL_KEYMGMT_SELECT_KEYPAIR) {
         ok = ok && ossl_rsa_validate_pairwise(rsa);
     } else {
-        if ((selection & 0x01) != 0)
+        if ((selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0)
             ok = ok && ossl_rsa_validate_private(rsa);
-        if ((selection & 0x02) != 0)
+        if ((selection & OSSL_KEYMGMT_SELECT_PUBLIC_KEY) != 0)
             ok = ok && ossl_rsa_validate_public(rsa);
     }
     return ok;
@@ -561,17 +559,17 @@ private void *gen_init(void *provctx, int selection, int rsa_type,
     if (!ossl_prov_is_running())
         return nullptr;
 
-    if ((selection & (0x01 | 0x02)) == 0)
+    if ((selection & OSSL_KEYMGMT_SELECT_KEYPAIR) == 0)
         return nullptr;
 
     if ((gctx = (rsa_gen_ctx*)CRYPTO_zalloc(sizeof(*gctx), "rsa_kmgmt.c", 460)) != nullptr) {
         gctx->libctx = libctx;
         if ((gctx->pub_exp = BN_new()) == nullptr
-            || !BN_set_word(gctx->pub_exp, 0x10001L)) {
+            || !BN_set_word(gctx->pub_exp, RSA_F4)) {
             goto err;
         }
         gctx->nbits = 2048;
-        gctx->primes = 2;
+        gctx->primes = RSA_DEFAULT_PRIME_NUM;
         gctx->rsa_type = rsa_type;
     } else {
         goto err;
@@ -589,10 +587,10 @@ err:
 }
 
 private void *rsa_gen_init(void *provctx, int selection,
-    const OSSL_PARAM *params) { return gen_init(provctx, selection, 0x0000, params); }
+    const OSSL_PARAM *params) { return gen_init(provctx, selection, RSA_FLAG_TYPE_RSA, params); }
 
 private void *rsapss_gen_init(void *provctx, int selection,
-    const OSSL_PARAM *params) { return gen_init(provctx, selection, 0x1000, params); }
+    const OSSL_PARAM *params) { return gen_init(provctx, selection, RSA_FLAG_TYPE_RSASSAPSS, params); }
 
 /*
  * This function is common for all RSA sub-types, to detect possible
@@ -622,7 +620,7 @@ private int rsa_gen_set_params(void *genctx, const OSSL_PARAM *params)
         && !OSSL_PARAM_get_BN(p, &gctx->pub_exp))
         return 0;
     /* Only attempt to get PSS parameters when generating an RSA-PSS key */
-    if (gctx->rsa_type == 0x1000
+    if (gctx->rsa_type == RSA_FLAG_TYPE_RSASSAPSS
         && !pss_params_fromdata(&gctx->pss_params, &gctx->pss_defaults_set, params,
             gctx->rsa_type, gctx->libctx))
         return 0;
@@ -670,11 +668,11 @@ private void *rsa_gen(void *genctx, OSSL_CALLBACK *osslcb, void *cbarg)
         return nullptr;
 
     switch (gctx->rsa_type) {
-    case 0x0000:
+    case RSA_FLAG_TYPE_RSA:
         /* For plain RSA keys, PSS parameters must not be set */
         if (!ossl_rsa_pss_params_30_is_unrestricted(&gctx->pss_params))
             goto err;
-    case 0x1000:
+    case RSA_FLAG_TYPE_RSASSAPSS:
         /*
          * For plain RSA-PSS keys, PSS parameters may be set but don't have
          * to, so not check.
@@ -702,7 +700,7 @@ private void *rsa_gen(void *genctx, OSSL_CALLBACK *osslcb, void *cbarg)
             &gctx->pss_params))
         goto err;
 
-    RSA_clear_flags(rsa_tmp, 0xF000);
+    RSA_clear_flags(rsa_tmp, RSA_FLAG_TYPE_MASK);
     RSA_set_flags(rsa_tmp, gctx->rsa_type);
 
     rsa = rsa_tmp;
@@ -732,7 +730,7 @@ private void *common_load(const void *reference, size_t reference_sz,
         /* The contents of the reference is the address to our object */
         rsa = *(RSA **)reference;
 
-        if (RSA_test_flags(rsa, 0xF000) != expected_rsa_type)
+        if (RSA_test_flags(rsa, RSA_FLAG_TYPE_MASK) != expected_rsa_type)
             return nullptr;
 
         /* We grabbed, so we detach it */
@@ -742,14 +740,21 @@ private void *common_load(const void *reference, size_t reference_sz,
     return nullptr;
 }
 
-private void *rsa_load(const void *reference, size_t reference_sz) { return common_load(reference, reference_sz, 0x0000); }
-private void *rsapss_load(const void *reference, size_t reference_sz) { return common_load(reference, reference_sz, 0x1000); }
+private void *rsa_load(const void *reference, size_t reference_sz)
+{
+    return common_load(reference, reference_sz, RSA_FLAG_TYPE_RSA);
+}
+
+private void *rsapss_load(const void *reference, size_t reference_sz)
+{
+    return common_load(reference, reference_sz, RSA_FLAG_TYPE_RSASSAPSS);
+}
 
 private void *rsa_dup(const void *keydata_from, int selection)
 {
     if (ossl_prov_is_running()
         /* do not allow creating empty keys by duplication */
-        && (selection & (0x01 | 0x02)) != 0)
+        && (selection & OSSL_KEYMGMT_SELECT_KEYPAIR) != 0)
         return ossl_rsa_dup((const RSA*)keydata_from, selection);
     return nullptr;
 }
@@ -758,52 +763,52 @@ private void *rsa_dup(const void *keydata_from, int selection)
 private const char *rsa_query_operation_name([[maybe_unused]] int operation_id) { return "RSA"; }
 
 extern "C" const OSSL_DISPATCH ossl_rsa_keymgmt_functions[] = {
-    { 1, (void (*)(void))rsa_newdata },
-    { 2, (void (*)(void))rsa_gen_init },
-    { 4,
+    { OSSL_FUNC_KEYMGMT_NEW, (void (*)(void))rsa_newdata },
+    { OSSL_FUNC_KEYMGMT_GEN_INIT, (void (*)(void))rsa_gen_init },
+    { OSSL_FUNC_KEYMGMT_GEN_SET_PARAMS,
         (void (*)(void))rsa_gen_set_params },
-    { 5,
+    { OSSL_FUNC_KEYMGMT_GEN_SETTABLE_PARAMS,
         (void (*)(void))rsa_gen_settable_params },
-    { 6, (void (*)(void))rsa_gen },
-    { 7, (void (*)(void))rsa_gen_cleanup },
-    { 8, (void (*)(void))rsa_load },
-    { 10, (void (*)(void))rsa_freedata },
-    { 11, (void (*)(void))rsa_get_params },
-    { 12, (void (*)(void))rsa_gettable_params },
-    { 21, (void (*)(void))rsa_has },
-    { 23, (void (*)(void))rsa_match },
-    { 22, (void (*)(void))rsa_validate },
-    { 40, (void (*)(void))rsa_import },
-    { 41, (void (*)(void))rsa_import_types },
-    { 42, (void (*)(void))rsa_export },
-    { 43, (void (*)(void))rsa_export_types },
-    { 44, (void (*)(void))rsa_dup },
+    { OSSL_FUNC_KEYMGMT_GEN, (void (*)(void))rsa_gen },
+    { OSSL_FUNC_KEYMGMT_GEN_CLEANUP, (void (*)(void))rsa_gen_cleanup },
+    { OSSL_FUNC_KEYMGMT_LOAD, (void (*)(void))rsa_load },
+    { OSSL_FUNC_KEYMGMT_FREE, (void (*)(void))rsa_freedata },
+    { OSSL_FUNC_KEYMGMT_GET_PARAMS, (void (*)(void))rsa_get_params },
+    { OSSL_FUNC_KEYMGMT_GETTABLE_PARAMS, (void (*)(void))rsa_gettable_params },
+    { OSSL_FUNC_KEYMGMT_HAS, (void (*)(void))rsa_has },
+    { OSSL_FUNC_KEYMGMT_MATCH, (void (*)(void))rsa_match },
+    { OSSL_FUNC_KEYMGMT_VALIDATE, (void (*)(void))rsa_validate },
+    { OSSL_FUNC_KEYMGMT_IMPORT, (void (*)(void))rsa_import },
+    { OSSL_FUNC_KEYMGMT_IMPORT_TYPES, (void (*)(void))rsa_import_types },
+    { OSSL_FUNC_KEYMGMT_EXPORT, (void (*)(void))rsa_export },
+    { OSSL_FUNC_KEYMGMT_EXPORT_TYPES, (void (*)(void))rsa_export_types },
+    { OSSL_FUNC_KEYMGMT_DUP, (void (*)(void))rsa_dup },
 
         { 0, nullptr }
            };
 
 extern "C" const OSSL_DISPATCH ossl_rsapss_keymgmt_functions[] = {
-    { 1, (void (*)(void))rsapss_newdata },
-    { 2, (void (*)(void))rsapss_gen_init },
-    { 4, (void (*)(void))rsa_gen_set_params },
-    { 5,
+    { OSSL_FUNC_KEYMGMT_NEW, (void (*)(void))rsapss_newdata },
+    { OSSL_FUNC_KEYMGMT_GEN_INIT, (void (*)(void))rsapss_gen_init },
+    { OSSL_FUNC_KEYMGMT_GEN_SET_PARAMS, (void (*)(void))rsa_gen_set_params },
+    { OSSL_FUNC_KEYMGMT_GEN_SETTABLE_PARAMS,
         (void (*)(void))rsapss_gen_settable_params },
-    { 6, (void (*)(void))rsa_gen },
-    { 7, (void (*)(void))rsa_gen_cleanup },
-    { 8, (void (*)(void))rsapss_load },
-    { 10, (void (*)(void))rsa_freedata },
-    { 11, (void (*)(void))rsa_get_params },
-    { 12, (void (*)(void))rsa_gettable_params },
-    { 21, (void (*)(void))rsa_has },
-    { 23, (void (*)(void))rsa_match },
-    { 22, (void (*)(void))rsa_validate },
-    { 40, (void (*)(void))rsa_import },
-    { 41, (void (*)(void))rsa_import_types },
-    { 42, (void (*)(void))rsa_export },
-    { 43, (void (*)(void))rsa_export_types },
-    { 20,
+    { OSSL_FUNC_KEYMGMT_GEN, (void (*)(void))rsa_gen },
+    { OSSL_FUNC_KEYMGMT_GEN_CLEANUP, (void (*)(void))rsa_gen_cleanup },
+    { OSSL_FUNC_KEYMGMT_LOAD, (void (*)(void))rsapss_load },
+    { OSSL_FUNC_KEYMGMT_FREE, (void (*)(void))rsa_freedata },
+    { OSSL_FUNC_KEYMGMT_GET_PARAMS, (void (*)(void))rsa_get_params },
+    { OSSL_FUNC_KEYMGMT_GETTABLE_PARAMS, (void (*)(void))rsa_gettable_params },
+    { OSSL_FUNC_KEYMGMT_HAS, (void (*)(void))rsa_has },
+    { OSSL_FUNC_KEYMGMT_MATCH, (void (*)(void))rsa_match },
+    { OSSL_FUNC_KEYMGMT_VALIDATE, (void (*)(void))rsa_validate },
+    { OSSL_FUNC_KEYMGMT_IMPORT, (void (*)(void))rsa_import },
+    { OSSL_FUNC_KEYMGMT_IMPORT_TYPES, (void (*)(void))rsa_import_types },
+    { OSSL_FUNC_KEYMGMT_EXPORT, (void (*)(void))rsa_export },
+    { OSSL_FUNC_KEYMGMT_EXPORT_TYPES, (void (*)(void))rsa_export_types },
+    { OSSL_FUNC_KEYMGMT_QUERY_OPERATION_NAME,
         (void (*)(void))rsa_query_operation_name },
-    { 44, (void (*)(void))rsa_dup },
+    { OSSL_FUNC_KEYMGMT_DUP, (void (*)(void))rsa_dup },
 
         { 0, nullptr }
            };

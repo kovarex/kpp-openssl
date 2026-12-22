@@ -46,7 +46,7 @@ if constexpr (config::platform == Platform::Windows)
   private const auto BIO_CONN_S_CONNECT_ERROR = 7;
 
   private const BIO_METHOD methods_connectp = {
-      (12 | 0x0400 | 0x0100),
+      BIO_TYPE_CONNECT,
       (char*)"socket connect",
       bwrite_conv,
       conn_write,
@@ -90,8 +90,8 @@ if constexpr (config::platform == Platform::Windows)
           switch (c->state) {
           case BIO_CONN_S_BEFORE:
               if (c->param_hostname == nullptr && c->param_service == nullptr) {
-                  (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 123, "conn_state"),          ERR_set_error)(32,
-                      144,
+                  (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 123, "conn_state"),          ERR_set_error)(ERR_LIB_BIO,
+                      BIO_R_NO_HOSTNAME_OR_SERVICE_SPECIFIED,
                       "hostname=%s service=%s",
                       c->param_hostname, c->param_service);
                   goto exit_loop;
@@ -101,7 +101,7 @@ if constexpr (config::platform == Platform::Windows)
           case BIO_CONN_S_GET_ADDR: {
               int family = AF_UNSPEC;
               switch (c->connect_family) {
-              case 6:
+              case BIO_FAMILY_IPV6:
                   if (1) { /* This is a trick we use to avoid bit rot.
                             * at least the "else" part will always be
                             * compiled.
@@ -111,9 +111,9 @@ if constexpr (config::platform == Platform::Windows)
                       (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 144, "conn_state"),          ERR_set_error)((32), (145), nullptr);
                       goto exit_loop;
                   }
-              case 4:
+              case BIO_FAMILY_IPV4:
                   family = AF_INET;
-              case 256:
+              case BIO_FAMILY_IPANY:
                   family = AF_UNSPEC;
               default:
                   (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 155, "conn_state"),          ERR_set_error)((32), (146), nullptr);
@@ -138,7 +138,7 @@ if constexpr (config::platform == Platform::Windows)
                   BIO_ADDRINFO_socktype(c->addr_iter),
                   BIO_ADDRINFO_protocol(c->addr_iter), 0);
               if (ret == (int)INVALID_SOCKET) {
-                  (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 178, "conn_state"),          ERR_set_error)(2, WSAGetLastError(),
+                  (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 178, "conn_state"),          ERR_set_error)(ERR_LIB_SYS, WSAGetLastError(),
                       "calling socket(%s, %s)",
                       c->param_hostname, c->param_service);
                   (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 181, "conn_state"),          ERR_set_error)((32), (118), nullptr);
@@ -153,7 +153,7 @@ if constexpr (config::platform == Platform::Windows)
 
               opts = c->connect_mode;
               if (BIO_ADDRINFO_socktype(c->addr_iter) == SOCK_STREAM)
-                  opts |= 0x04;
+                  opts |= BIO_SOCK_KEEPALIVE;
 
               ret = BIO_connect(b->num, BIO_ADDRINFO_address(c->addr_iter), opts);
               b->retry_reason = 0;
@@ -161,7 +161,7 @@ if constexpr (config::platform == Platform::Windows)
                   if (BIO_sock_should_retry(ret)) {
                       BIO_set_flags(b, (0x04 | 0x08));
                       c->state = BIO_CONN_S_BLOCKED_CONNECT;
-                      b->retry_reason = 0x02;
+                      b->retry_reason = BIO_RR_CONNECT;
                       ERR_pop_to_mark();
                   } else if ((c->addr_iter = BIO_ADDRINFO_next(c->addr_iter))
                       != nullptr) {
@@ -174,7 +174,7 @@ if constexpr (config::platform == Platform::Windows)
                       break;
                   } else {
                       ERR_clear_last_mark();
-                      (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 215, "conn_state"),          ERR_set_error)(2, WSAGetLastError(),
+                      (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 215, "conn_state"),          ERR_set_error)(ERR_LIB_SYS, WSAGetLastError(),
                           "calling connect(%s, %s)",
                           c->param_hostname, c->param_service);
                       c->state = BIO_CONN_S_CONNECT_ERROR;
@@ -203,7 +203,7 @@ if constexpr (config::platform == Platform::Windows)
                       c->state = BIO_CONN_S_CREATE_SOCKET;
                       break;
                   }
-                  (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 245, "conn_state"),          ERR_set_error)(2, i,
+                  (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 245, "conn_state"),          ERR_set_error)(ERR_LIB_SYS, i,
                       "calling connect(%s, %s)",
                       c->param_hostname, c->param_service);
                   (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 248, "conn_state"),          ERR_set_error)((32), (110), nullptr);
@@ -249,7 +249,7 @@ if constexpr (config::platform == Platform::Windows)
       if ((ret = (BIO_CONNECT*)CRYPTO_zalloc(sizeof(*ret), "bss_conn.c", 289)) == nullptr)
           return nullptr;
       ret->state = BIO_CONN_S_BEFORE;
-      ret->connect_family = 256;
+      ret->connect_family = BIO_FAMILY_IPANY;
       ret->connect_sock_type = SOCK_STREAM;
       return ret;
   }
@@ -341,7 +341,7 @@ if constexpr (config::platform == Platform::Windows)
               if (BIO_sock_should_retry(ret))
                   BIO_set_flags(b, (0x01 | 0x08));
               else if (ret == 0)
-                  b->flags |= 0x800;
+                  b->flags |= BIO_FLAGS_IN_EOF;
           }
       }
       return ret;
@@ -388,7 +388,7 @@ if constexpr (config::platform == Platform::Windows)
       data = (BIO_CONNECT *)b->ptr;
 
       switch (cmd) {
-      case 1:
+      case BIO_CTRL_RESET:
           ret = 0;
           data->state = BIO_CONN_S_BEFORE;
           conn_close_socket(b);
@@ -396,13 +396,13 @@ if constexpr (config::platform == Platform::Windows)
           data->addr_first = nullptr;
           data->addr_iter = nullptr;
           b->flags = 0;
-      case 101:
+      case BIO_C_DO_STATE_MACHINE:
           /* use this one to start the connection */
           if (data->state != BIO_CONN_S_OK)
               ret = (long)conn_state(b, data);
           else
               ret = 1;
-      case 123:
+      case BIO_C_GET_CONNECT:
           if (ptr != nullptr) {
               pptr = (const char **)ptr;
               if (num == 0) {
@@ -414,9 +414,9 @@ if constexpr (config::platform == Platform::Windows)
               } else if (num == 3) {
                   switch (BIO_ADDRINFO_family(data->addr_iter)) {
                   case AF_INET6:
-                      ret = 6;
+                      ret = BIO_FAMILY_IPV6;
                   case AF_INET:
-                      ret = 4;
+                      ret = BIO_FAMILY_IPV4;
                   case 0:
                       ret = data->connect_family;
                   default:
@@ -430,7 +430,7 @@ if constexpr (config::platform == Platform::Windows)
           } else {
               ret = 0;
           }
-      case 100:
+      case BIO_C_SET_CONNECT:
           if (ptr != nullptr) {
               b->init = 1;
               if (num == 0) { /* BIO_set_conn_hostname */
@@ -476,7 +476,7 @@ if constexpr (config::platform == Platform::Windows)
                   ret = 0;
               }
           }
-      case 157:
+      case BIO_C_SET_SOCK_TYPE:
           if ((num != SOCK_STREAM && num != SOCK_DGRAM)
               || data->state >= BIO_CONN_S_GET_ADDR) {
               ret = 0;
@@ -485,16 +485,16 @@ if constexpr (config::platform == Platform::Windows)
 
           data->connect_sock_type = (int)num;
           ret = 1;
-      case 158:
+      case BIO_C_GET_SOCK_TYPE:
           ret = data->connect_sock_type;
-      case 159:
+      case BIO_C_GET_DGRAM_BIO:
           if (data->dgram_bio != nullptr) {
               *(BIO **)ptr = data->dgram_bio;
               ret = 1;
           } else {
               ret = 0;
           }
-      case 46, 93:
+      case BIO_CTRL_DGRAM_GET_PEER, BIO_CTRL_DGRAM_DETECT_PEER_ADDR:
           if (data->state != BIO_CONN_S_OK)
               conn_state(b, data); /* best effort */
 
@@ -511,35 +511,35 @@ if constexpr (config::platform == Platform::Windows)
               ret = 0;
           }
 
-      case 91, 92: {
+      case BIO_CTRL_GET_RPOLL_DESCRIPTOR, BIO_CTRL_GET_WPOLL_DESCRIPTOR: {
           BIO_POLL_DESCRIPTOR *pd = (BIO_POLL_DESCRIPTOR*)ptr;
 
           if (data->state != BIO_CONN_S_OK)
               conn_state(b, data); /* best effort */
 
           if (data->state >= BIO_CONN_S_CREATE_SOCKET) {
-              pd->type = 1;
+              pd->type = BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD;
               pd->value.fd = b->num;
           } else {
               ret = 0;
           }
       }
-      case 102:
+      case BIO_C_SET_NBIO:
           if (num != 0)
-              data->connect_mode |= 0x08;
+              data->connect_mode |= BIO_SOCK_NONBLOCK;
           else
-              data->connect_mode &= ~0x08;
+              data->connect_mode &= ~BIO_SOCK_NONBLOCK;
 
           if (data->dgram_bio != nullptr)
               ret = BIO_ctrl(data->dgram_bio, 102, (num), nullptr);
 
-      case 155:
+      case BIO_C_SET_CONNECT_MODE:
           data->connect_mode = (int)num;
-          if (num & 0x20)
+          if (num & BIO_SOCK_TFO)
               data->tfo_first = 1;
           else
               data->tfo_first = 0;
-      case 105:
+      case BIO_C_GET_FD:
           if (b->init) {
               ip = (int *)ptr;
               if (ip != nullptr)
@@ -547,14 +547,14 @@ if constexpr (config::platform == Platform::Windows)
               ret = b->num;
           } else
               ret = -1;
-      case 8:
+      case BIO_CTRL_GET_CLOSE:
           ret = b->shutdown;
-      case 9:
+      case BIO_CTRL_SET_CLOSE:
           b->shutdown = (int)num;
-      case 10, 13:
+      case BIO_CTRL_PENDING, BIO_CTRL_WPENDING:
           ret = 0;
-      case 11:
-      case 12: {
+      case BIO_CTRL_FLUSH:
+      case BIO_CTRL_DUP: {
           dbio = (BIO *)ptr;
           if (data->param_hostname)
               BIO_ctrl(dbio, 100, 0, (char *)(data->param_hostname));
@@ -568,16 +568,16 @@ if constexpr (config::platform == Platform::Windows)
            */
           (void)(int)BIO_callback_ctrl(dbio, 14, data->info_callback);
       }
-      case 14:
+      case BIO_CTRL_SET_CALLBACK:
           ret = 0; /* use callback ctrl */
-      case 15: {
+      case BIO_CTRL_GET_CALLBACK: {
           BIO_info_cb **fptr;
 
           fptr = (BIO_info_cb **)ptr;
           *fptr = data->info_callback;
       }
-      case 2:
-          ret = (b->flags & 0x800) != 0;
+      case BIO_CTRL_EOF:
+          ret = (b->flags & BIO_FLAGS_IN_EOF) != 0;
       default:
           ret = 0;
       }
@@ -592,7 +592,7 @@ if constexpr (config::platform == Platform::Windows)
       data = (BIO_CONNECT *)b->ptr;
 
       switch (cmd) {
-      case 14: {
+      case BIO_CTRL_SET_CALLBACK: {
           data->info_callback = fp;
       }
       default:
@@ -650,14 +650,14 @@ if constexpr (config::platform == Platform::Windows)
               if (BIO_sock_should_retry(ret))
                   BIO_set_flags(bio, (0x01 | 0x08));
               else if (ret == 0)
-                  bio->flags |= 0x800;
+                  bio->flags |= BIO_FLAGS_IN_EOF;
               break;
           }
           if (*ptr++ == '\n')
               break;
       }
       *ptr = '\0';
-      return ret > 0 || (bio->flags & 0x800) != 0 ? ptr - buf : ret;
+      return ret > 0 || (bio->flags & BIO_FLAGS_IN_EOF) != 0 ? ptr - buf : ret;
   }
 
   private int conn_sendmmsg(BIO *bio, BIO_MSG *msg, size_t stride, size_t num_msgs,
@@ -775,7 +775,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
   private const auto BIO_CONN_S_CONNECT_ERROR = 7;
 
   private const BIO_METHOD methods_connectp = {
-      (12 | 0x0400 | 0x0100),
+      BIO_TYPE_CONNECT,
       (char*)"socket connect",
       bwrite_conv,
       conn_write,
@@ -819,8 +819,8 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
           switch (c->state) {
           case BIO_CONN_S_BEFORE:
               if (c->param_hostname == nullptr && c->param_service == nullptr) {
-                  (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 123, "conn_state"),          ERR_set_error)(32,
-                      144,
+                  (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 123, "conn_state"),          ERR_set_error)(ERR_LIB_BIO,
+                      BIO_R_NO_HOSTNAME_OR_SERVICE_SPECIFIED,
                       "hostname=%s service=%s",
                       c->param_hostname, c->param_service);
                   goto exit_loop;
@@ -830,7 +830,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
           case BIO_CONN_S_GET_ADDR: {
               int family = AF_UNSPEC;
               switch (c->connect_family) {
-              case 6:
+              case BIO_FAMILY_IPV6:
                   if (1) { /* This is a trick we use to avoid bit rot.
                             * at least the "else" part will always be
                             * compiled.
@@ -840,9 +840,9 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
                       (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 144, "conn_state"),          ERR_set_error)((32), (145), nullptr);
                       goto exit_loop;
                   }
-              case 4:
+              case BIO_FAMILY_IPV4:
                   family = AF_INET;
-              case 256:
+              case BIO_FAMILY_IPANY:
                   family = AF_UNSPEC;
               default:
                   (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 155, "conn_state"),          ERR_set_error)((32), (146), nullptr);
@@ -867,7 +867,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
                   BIO_ADDRINFO_socktype(c->addr_iter),
                   BIO_ADDRINFO_protocol(c->addr_iter), 0);
               if (ret == (int)(-1)) {
-                  (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 178, "conn_state"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+                  (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 178, "conn_state"),          ERR_set_error)(ERR_LIB_SYS, (*std::platform::errnoLocation()),
                       "calling socket(%s, %s)",
                       c->param_hostname, c->param_service);
                   (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 181, "conn_state"),          ERR_set_error)((32), (118), nullptr);
@@ -882,7 +882,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
 
               opts = c->connect_mode;
               if (BIO_ADDRINFO_socktype(c->addr_iter) == SOCK_STREAM)
-                  opts |= 0x04;
+                  opts |= BIO_SOCK_KEEPALIVE;
 
               ret = BIO_connect(b->num, BIO_ADDRINFO_address(c->addr_iter), opts);
               b->retry_reason = 0;
@@ -890,7 +890,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
                   if (BIO_sock_should_retry(ret)) {
                       BIO_set_flags(b, (0x04 | 0x08));
                       c->state = BIO_CONN_S_BLOCKED_CONNECT;
-                      b->retry_reason = 0x02;
+                      b->retry_reason = BIO_RR_CONNECT;
                       ERR_pop_to_mark();
                   } else if ((c->addr_iter = BIO_ADDRINFO_next(c->addr_iter))
                       != nullptr) {
@@ -903,7 +903,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
                       break;
                   } else {
                       ERR_clear_last_mark();
-                      (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 215, "conn_state"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+                      (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 215, "conn_state"),          ERR_set_error)(ERR_LIB_SYS, (*std::platform::errnoLocation()),
                           "calling connect(%s, %s)",
                           c->param_hostname, c->param_service);
                       c->state = BIO_CONN_S_CONNECT_ERROR;
@@ -932,7 +932,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
                       c->state = BIO_CONN_S_CREATE_SOCKET;
                       break;
                   }
-                  (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 245, "conn_state"),          ERR_set_error)(2, i,
+                  (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 245, "conn_state"),          ERR_set_error)(ERR_LIB_SYS, i,
                       "calling connect(%s, %s)",
                       c->param_hostname, c->param_service);
                   (ERR_new(),                                                           ERR_set_debug("bss_conn.c", 248, "conn_state"),          ERR_set_error)((32), (110), nullptr);
@@ -978,7 +978,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
       if ((ret = (BIO_CONNECT*)CRYPTO_zalloc(sizeof(*ret), "bss_conn.c", 289)) == nullptr)
           return nullptr;
       ret->state = BIO_CONN_S_BEFORE;
-      ret->connect_family = 256;
+      ret->connect_family = BIO_FAMILY_IPANY;
       ret->connect_sock_type = SOCK_STREAM;
       return ret;
   }
@@ -1070,7 +1070,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
               if (BIO_sock_should_retry(ret))
                   BIO_set_flags(b, (0x01 | 0x08));
               else if (ret == 0)
-                  b->flags |= 0x800;
+                  b->flags |= BIO_FLAGS_IN_EOF;
           }
       }
       return ret;
@@ -1117,7 +1117,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
       data = (BIO_CONNECT *)b->ptr;
 
       switch (cmd) {
-      case 1:
+      case BIO_CTRL_RESET:
           ret = 0;
           data->state = BIO_CONN_S_BEFORE;
           conn_close_socket(b);
@@ -1125,13 +1125,13 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
           data->addr_first = nullptr;
           data->addr_iter = nullptr;
           b->flags = 0;
-      case 101:
+      case BIO_C_DO_STATE_MACHINE:
           /* use this one to start the connection */
           if (data->state != BIO_CONN_S_OK)
               ret = (long)conn_state(b, data);
           else
               ret = 1;
-      case 123:
+      case BIO_C_GET_CONNECT:
           if (ptr != nullptr) {
               pptr = (const char **)ptr;
               if (num == 0) {
@@ -1143,9 +1143,9 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
               } else if (num == 3) {
                   switch (BIO_ADDRINFO_family(data->addr_iter)) {
                   case AF_INET6:
-                      ret = 6;
+                      ret = BIO_FAMILY_IPV6;
                   case AF_INET:
-                      ret = 4;
+                      ret = BIO_FAMILY_IPV4;
                   case 0:
                       ret = data->connect_family;
                   default:
@@ -1159,7 +1159,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
           } else {
               ret = 0;
           }
-      case 100:
+      case BIO_C_SET_CONNECT:
           if (ptr != nullptr) {
               b->init = 1;
               if (num == 0) { /* BIO_set_conn_hostname */
@@ -1205,7 +1205,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
                   ret = 0;
               }
           }
-      case 157:
+      case BIO_C_SET_SOCK_TYPE:
           if ((num != SOCK_STREAM && num != SOCK_DGRAM)
               || data->state >= BIO_CONN_S_GET_ADDR) {
               ret = 0;
@@ -1214,16 +1214,16 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
 
           data->connect_sock_type = (int)num;
           ret = 1;
-      case 158:
+      case BIO_C_GET_SOCK_TYPE:
           ret = data->connect_sock_type;
-      case 159:
+      case BIO_C_GET_DGRAM_BIO:
           if (data->dgram_bio != nullptr) {
               *(BIO **)ptr = data->dgram_bio;
               ret = 1;
           } else {
               ret = 0;
           }
-      case 46, 93:
+      case BIO_CTRL_DGRAM_GET_PEER, BIO_CTRL_DGRAM_DETECT_PEER_ADDR:
           if (data->state != BIO_CONN_S_OK)
               conn_state(b, data); /* best effort */
 
@@ -1240,35 +1240,35 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
               ret = 0;
           }
 
-      case 91, 92: {
+      case BIO_CTRL_GET_RPOLL_DESCRIPTOR, BIO_CTRL_GET_WPOLL_DESCRIPTOR: {
           BIO_POLL_DESCRIPTOR *pd = (BIO_POLL_DESCRIPTOR*)ptr;
 
           if (data->state != BIO_CONN_S_OK)
               conn_state(b, data); /* best effort */
 
           if (data->state >= BIO_CONN_S_CREATE_SOCKET) {
-              pd->type = 1;
+              pd->type = BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD;
               pd->value.fd = b->num;
           } else {
               ret = 0;
           }
       }
-      case 102:
+      case BIO_C_SET_NBIO:
           if (num != 0)
-              data->connect_mode |= 0x08;
+              data->connect_mode |= BIO_SOCK_NONBLOCK;
           else
-              data->connect_mode &= ~0x08;
+              data->connect_mode &= ~BIO_SOCK_NONBLOCK;
 
           if (data->dgram_bio != nullptr)
               ret = BIO_ctrl(data->dgram_bio, 102, (num), nullptr);
 
-      case 155:
+      case BIO_C_SET_CONNECT_MODE:
           data->connect_mode = (int)num;
-          if (num & 0x20)
+          if (num & BIO_SOCK_TFO)
               data->tfo_first = 1;
           else
               data->tfo_first = 0;
-      case 105:
+      case BIO_C_GET_FD:
           if (b->init) {
               ip = (int *)ptr;
               if (ip != nullptr)
@@ -1276,14 +1276,14 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
               ret = b->num;
           } else
               ret = -1;
-      case 8:
+      case BIO_CTRL_GET_CLOSE:
           ret = b->shutdown;
-      case 9:
+      case BIO_CTRL_SET_CLOSE:
           b->shutdown = (int)num;
-      case 10, 13:
+      case BIO_CTRL_PENDING, BIO_CTRL_WPENDING:
           ret = 0;
-      case 11:
-      case 12: {
+      case BIO_CTRL_FLUSH:
+      case BIO_CTRL_DUP: {
           dbio = (BIO *)ptr;
           if (data->param_hostname)
               BIO_ctrl(dbio, 100, 0, (char *)(data->param_hostname));
@@ -1297,16 +1297,16 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
            */
           (void)(int)BIO_callback_ctrl(dbio, 14, data->info_callback);
       }
-      case 14:
+      case BIO_CTRL_SET_CALLBACK:
           ret = 0; /* use callback ctrl */
-      case 15: {
+      case BIO_CTRL_GET_CALLBACK: {
           BIO_info_cb **fptr;
 
           fptr = (BIO_info_cb **)ptr;
           *fptr = data->info_callback;
       }
-      case 2:
-          ret = (b->flags & 0x800) != 0;
+      case BIO_CTRL_EOF:
+          ret = (b->flags & BIO_FLAGS_IN_EOF) != 0;
       default:
           ret = 0;
       }
@@ -1321,7 +1321,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
       data = (BIO_CONNECT *)b->ptr;
 
       switch (cmd) {
-      case 14: {
+      case BIO_CTRL_SET_CALLBACK: {
           data->info_callback = fp;
       }
       default:
@@ -1379,14 +1379,14 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
               if (BIO_sock_should_retry(ret))
                   BIO_set_flags(bio, (0x01 | 0x08));
               else if (ret == 0)
-                  bio->flags |= 0x800;
+                  bio->flags |= BIO_FLAGS_IN_EOF;
               break;
           }
           if (*ptr++ == '\n')
               break;
       }
       *ptr = '\0';
-      return ret > 0 || (bio->flags & 0x800) != 0 ? ptr - buf : ret;
+      return ret > 0 || (bio->flags & BIO_FLAGS_IN_EOF) != 0 ? ptr - buf : ret;
   }
 
   private int conn_sendmmsg(BIO *bio, BIO_MSG *msg, size_t stride, size_t num_msgs,

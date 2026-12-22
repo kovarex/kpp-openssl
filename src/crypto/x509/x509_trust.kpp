@@ -16,20 +16,20 @@ private int (*default_trust)(int id, X509 *x, int flags) = obj_trust;
  */
 
 private X509_TRUST trstandard[] = {
-    { 1, 0, trust_compat, (char*)"compatible", 0, nullptr },
-    { 2, 0, trust_1oidany, (char*)"SSL Client", 130,
+    { X509_TRUST_COMPAT, 0, trust_compat, (char*)"compatible", 0, nullptr },
+    { X509_TRUST_SSL_CLIENT, 0, trust_1oidany, (char*)"SSL Client", NID_client_auth,
         nullptr },
-    { 3, 0, trust_1oidany, (char*)"SSL Server", 129,
+    { X509_TRUST_SSL_SERVER, 0, trust_1oidany, (char*)"SSL Server", NID_server_auth,
         nullptr },
-    { 4, 0, trust_1oidany, (char*)"S/MIME email", 132,
+    { X509_TRUST_EMAIL, 0, trust_1oidany, (char*)"S/MIME email", NID_email_protect,
         nullptr },
-    { 5, 0, trust_1oidany, (char*)"Object Signer", 131,
+    { X509_TRUST_OBJECT_SIGN, 0, trust_1oidany, (char*)"Object Signer", NID_code_sign,
         nullptr },
-    { 6, 0, trust_1oid, (char*)"OCSP responder", 180,
+    { X509_TRUST_OCSP_SIGN, 0, trust_1oid, (char*)"OCSP responder", NID_OCSP_sign,
         nullptr },
-    { 7, 0, trust_1oid, (char*)"OCSP request", 178,
+    { X509_TRUST_OCSP_REQUEST, 0, trust_1oid, (char*)"OCSP request", NID_ad_OCSP,
         nullptr },
-    { 8, 0, trust_1oidany, (char*)"TSA server", 133, nullptr }
+    { X509_TRUST_TSA, 0, trust_1oidany, (char*)"TSA server", NID_time_stamp, nullptr }
 };
 
 private struct stack_st_X509_TRUST *trtable = nullptr;
@@ -52,9 +52,9 @@ extern "C" int X509_check_trust(X509 *x, int id, int flags)
     int idx;
 
     /* We get this as a default value */
-    if (id == 0)
-        return obj_trust(910, x,
-            flags | (1U << 3));
+    if (id == X509_TRUST_DEFAULT)
+        return obj_trust(NID_anyExtendedKeyUsage, x,
+            flags | X509_TRUST_DO_SS_COMPAT);
     idx = X509_TRUST_get_by_id(id);
     if (idx < 0)
         return default_trust(id, x, flags);
@@ -83,8 +83,8 @@ extern "C" int X509_TRUST_get_by_id(int id)
     X509_TRUST tmp;
     int idx;
 
-    if ((id >= 1) && (id <= 8))
-        return id - 1;
+    if ((id >= X509_TRUST_MIN) && (id <= X509_TRUST_MAX))
+        return id - X509_TRUST_MIN;
     if (trtable == nullptr)
         return -1;
     tmp.trust = id;
@@ -114,27 +114,27 @@ extern "C" int X509_TRUST_add(int id, int flags, int (*ck)(X509_TRUST *, X509 *,
     /*
      * This is set according to what we change: application can't set it
      */
-    flags &= ~(1U << 0);
+    flags &= ~X509_TRUST_DYNAMIC;
     /* This will always be set for application modified trust entries */
-    flags |= (1U << 1);
+    flags |= X509_TRUST_DYNAMIC_NAME;
     /* Get existing entry if any */
     idx = X509_TRUST_get_by_id(id);
     /* Need a new entry */
     if (idx < 0) {
         if ((trtmp = (X509_TRUST*)CRYPTO_malloc(sizeof(*trtmp), "x509_trust.c", 142)) == nullptr)
             return 0;
-        trtmp->flags = (1U << 0);
+        trtmp->flags = X509_TRUST_DYNAMIC;
     } else
         trtmp = X509_TRUST_get0(idx);
 
     /* OPENSSL_free existing name if dynamic */
-    if (trtmp->flags & (1U << 1))
+    if (trtmp->flags & X509_TRUST_DYNAMIC_NAME)
         CRYPTO_free(trtmp->name, "x509_trust.c", 150);
     /* dup supplied name */
     if ((trtmp->name = CRYPTO_strdup(name, "x509_trust.c", 152)) == nullptr)
         goto err;
     /* Keep the dynamic flag of existing entry */
-    trtmp->flags &= (1U << 0);
+    trtmp->flags &= X509_TRUST_DYNAMIC;
     /* Set all other flags */
     trtmp->flags |= flags;
 
@@ -168,8 +168,8 @@ private void trtable_free(X509_TRUST *p)
 {
     if (p == nullptr)
         return;
-    if (p->flags & (1U << 0)) {
-        if (p->flags & (1U << 1))
+    if (p->flags & X509_TRUST_DYNAMIC) {
+        if (p->flags & X509_TRUST_DYNAMIC_NAME)
             CRYPTO_free(p->name, "x509_trust.c", 191);
         CRYPTO_free(p, "x509_trust.c", 192);
     }
@@ -204,7 +204,7 @@ private int trust_1oidany(X509_TRUST *trust, X509 *x, int flags)
      * expressly trusted, or else either "anyEKU" is trusted, or the
      * certificate is self-signed and X509_TRUST_NO_SS_COMPAT is not set.
      */
-    flags |= (1U << 3) | (1U << 4);
+    flags |= X509_TRUST_DO_SS_COMPAT | X509_TRUST_OK_ANY_EKU;
     return obj_trust(trust->arg1, x, flags);
 }
 
@@ -215,7 +215,7 @@ private int trust_1oid(X509_TRUST *trust, X509 *x, int flags)
      * rejected and is expressly trusted.  Neither "anyEKU" nor "compat"
      * trust in self-signed certificates apply.
      */
-    flags &= ~((1U << 3) | (1U << 4));
+    flags &= ~(X509_TRUST_DO_SS_COMPAT | X509_TRUST_OK_ANY_EKU);
     return obj_trust(trust->arg1, x, flags);
 }
 
@@ -223,11 +223,11 @@ private int trust_compat([[maybe_unused]] X509_TRUST *trust, X509 *x, int flags)
 {
     /* Call for side-effect of setting EXFLAG_SS for self-signed-certs */
     if (X509_check_purpose(x, -1, 0) != 1)
-        return 3;
-    if ((flags & (1U << 2)) == 0 && (x->ex_flags & 0x2000))
-        return 1;
+        return X509_TRUST_UNTRUSTED;
+    if ((flags & X509_TRUST_NO_SS_COMPAT) == 0 && (x->ex_flags & EXFLAG_SS))
+        return X509_TRUST_TRUSTED;
     else
-        return 3;
+        return X509_TRUST_UNTRUSTED;
 }
 
 private int obj_trust(int id, X509 *x, int flags)
@@ -240,8 +240,8 @@ private int obj_trust(int id, X509 *x, int flags)
             ASN1_OBJECT *obj = ((ASN1_OBJECT *)OPENSSL_sk_value(ossl_check_const_ASN1_OBJECT_sk_type(ax->reject), (i)));
             int nid = OBJ_obj2nid(obj);
 
-            if (nid == id || (nid == 910 && (flags & (1U << 4))))
-                return 2;
+            if (nid == id || (nid == NID_anyExtendedKeyUsage && (flags & X509_TRUST_OK_ANY_EKU)))
+                return X509_TRUST_REJECTED;
         }
     }
 
@@ -250,8 +250,8 @@ private int obj_trust(int id, X509 *x, int flags)
             ASN1_OBJECT *obj = ((ASN1_OBJECT *)OPENSSL_sk_value(ossl_check_const_ASN1_OBJECT_sk_type(ax->trust), (i)));
             int nid = OBJ_obj2nid(obj);
 
-            if (nid == id || (nid == 910 && (flags & (1U << 4))))
-                return 1;
+            if (nid == id || (nid == NID_anyExtendedKeyUsage && (flags & X509_TRUST_OK_ANY_EKU)))
+                return X509_TRUST_TRUSTED;
         }
         /*
          * Reject when explicit trust EKU are set and none match.
@@ -267,11 +267,11 @@ private int obj_trust(int id, X509 *x, int flags)
          * Therefore, failure to match any trusted purpose must trigger an
          * explicit reject.
          */
-        return 2;
+        return X509_TRUST_REJECTED;
     }
 
-    if ((flags & (1U << 3)) == 0)
-        return 3;
+    if ((flags & X509_TRUST_DO_SS_COMPAT) == 0)
+        return X509_TRUST_UNTRUSTED;
 
     /*
      * Not rejected, and there is no list of accepted uses, try compat.

@@ -52,23 +52,23 @@ extern "C" void PEM_proc_type(char *buf, int type)
     const char *str;
     char *p = buf + strlen(buf);
 
-    if (type == 10)
+    if (type == PEM_TYPE_ENCRYPTED)
         str = "ENCRYPTED";
-    else if (type == 30)
+    else if (type == PEM_TYPE_MIC_CLEAR)
         str = "MIC-CLEAR";
-    else if (type == 20)
+    else if (type == PEM_TYPE_MIC_ONLY)
         str = "MIC-ONLY";
     else
         str = "BAD-TYPE";
 
-    BIO_snprintf(p, 1024 - (size_t)(p - buf), "Proc-Type: 4,%s\n", str);
+    BIO_snprintf(p, PEM_BUFSIZE - (size_t)(p - buf), "Proc-Type: 4,%s\n", str);
 }
 
 extern "C" void PEM_dek_info(char *buf, const char *type, int len, const char *str)
 {
     long i;
     char *p = buf + strlen(buf);
-    int j = 1024 - (size_t)(p - buf), n;
+    int j = PEM_BUFSIZE - (size_t)(p - buf), n;
 
     n = BIO_snprintf(p, j, "DEK-Info: %s,", type);
     if (n > 0) {
@@ -196,7 +196,7 @@ private int check_pem(const char *nm, const char *name)
 private void pem_free(void *p, unsigned int flags, size_t num,
     const char *file, int line)
 {
-    if (flags & 0x1)
+    if (flags & PEM_FLAG_SECURE)
         CRYPTO_secure_clear_free(p, num, file, line);
     else
         CRYPTO_free(p, file, line);
@@ -205,7 +205,7 @@ private void pem_free(void *p, unsigned int flags, size_t num,
 private void *pem_malloc(int num, unsigned int flags,
     const char *file, int line)
 {
-    return (flags & 0x1) ? CRYPTO_secure_malloc(num, file, line)
+    return (flags & PEM_FLAG_SECURE) ? CRYPTO_secure_malloc(num, file, line)
                                      : CRYPTO_malloc(num, file, line);
 }
 
@@ -225,7 +225,7 @@ private int pem_bytes_read_bio_flags(unsigned char **pdata, long *plen,
         pem_free((header), (flags), (0), "pem_lib.c", 254);
         pem_free((data), (flags), (len), "pem_lib.c", 255);
         if (!PEM_read_bio_ex(bp, &nm, &header, &data, &len, flags)) {
-            if (ERR_GET_REASON(ERR_peek_error()) == 108)
+            if (ERR_GET_REASON(ERR_peek_error()) == PEM_R_NO_START_LINE)
                 ERR_add_error_data(2, "Expecting: ", name);
             return 0;
         }
@@ -257,7 +257,7 @@ extern "C" int PEM_bytes_read_bio(unsigned char **pdata, long *plen, char **pnm,
                void *u)
 {
     return pem_bytes_read_bio_flags(pdata, plen, pnm, name, bp, cb, u,
-        0x2);
+        PEM_FLAG_EAY_COMPATIBLE);
 }
 
 extern "C" int PEM_bytes_read_bio_secmem(unsigned char **pdata, long *plen, char **pnm,
@@ -265,7 +265,7 @@ extern "C" int PEM_bytes_read_bio_secmem(unsigned char **pdata, long *plen, char
                void *u)
 {
     return pem_bytes_read_bio_flags(pdata, plen, pnm, name, bp, cb, u,
-        0x1 | 0x2);
+        PEM_FLAG_SECURE | PEM_FLAG_EAY_COMPATIBLE);
 }
 
 extern "C" int PEM_ASN1_write(i2d_of_void *i2d, const char *name, FILE *fp,
@@ -296,9 +296,9 @@ PEM_ASN1_write_bio_internal(
     int dsize = 0, i = 0, j = 0, ret = 0;
     unsigned char *p, *data = nullptr;
     const char *objstr = nullptr;
-    char buf[1024];
-    unsigned char key[64];
-    unsigned char iv[16];
+    char buf[PEM_BUFSIZE];
+    unsigned char key[EVP_MAX_KEY_LENGTH];
+    unsigned char iv[EVP_MAX_IV_LENGTH];
 
     if (enc != nullptr) {
         objstr = EVP_CIPHER_get0_name(enc);
@@ -327,7 +327,7 @@ PEM_ASN1_write_bio_internal(
         goto err;
     }
     /* Allocate enough space for one extra cipher block */
-    data = (unsigned char*)CRYPTO_malloc((unsigned int)dsize + 32, "pem_lib.c", 361);
+    data = (unsigned char*)CRYPTO_malloc((unsigned int)dsize + EVP_MAX_BLOCK_LENGTH, "pem_lib.c", 361);
     if (data == nullptr)
         goto err;
     p = data;
@@ -336,9 +336,9 @@ PEM_ASN1_write_bio_internal(
     if (enc != nullptr) {
         if (kstr == nullptr) {
             if (callback == nullptr)
-                klen = PEM_def_callback(buf, 1024, 1, u);
+                klen = PEM_def_callback(buf, PEM_BUFSIZE, 1, u);
             else
-                klen = (*callback)(buf, 1024, 1, u);
+                klen = (*callback)(buf, PEM_BUFSIZE, 1, u);
             if (klen <= 0) {
                 (ERR_new(),                                                           ERR_set_debug("pem_lib.c", 374, "PEM_ASN1_write_bio_internal"),          ERR_set_error)((9), (111), nullptr);
                 goto err;
@@ -356,10 +356,10 @@ PEM_ASN1_write_bio_internal(
             goto err;
 
         if (kstr == (unsigned char *)buf)
-            OPENSSL_cleanse(buf, 1024);
+            OPENSSL_cleanse(buf, PEM_BUFSIZE);
 
         buf[0] = '\0';
-        PEM_proc_type(buf, 10);
+        PEM_proc_type(buf, PEM_TYPE_ENCRYPTED);
         PEM_dek_info(buf, objstr, EVP_CIPHER_get_iv_length(enc), (char *)iv);
         /* k=strlen(buf); */
 
@@ -383,7 +383,7 @@ err:
     OPENSSL_cleanse(key, sizeof(key));
     OPENSSL_cleanse(iv, sizeof(iv));
     EVP_CIPHER_CTX_free(ctx);
-    OPENSSL_cleanse(buf, 1024);
+    OPENSSL_cleanse(buf, PEM_BUFSIZE);
     CRYPTO_clear_free(data, (unsigned int)dsize, "pem_lib.c", 422);
     return ret;
 }
@@ -413,8 +413,8 @@ extern "C" int PEM_do_header(EVP_CIPHER_INFO *cipher, unsigned char *data, long 
     long len = *plen;
     int ilen = (int)len; /* EVP_DecryptUpdate etc. take int lengths */
     EVP_CIPHER_CTX *ctx;
-    unsigned char key[64];
-    char buf[1024];
+    unsigned char key[EVP_MAX_KEY_LENGTH];
+    char buf[PEM_BUFSIZE];
 
     if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
     {
@@ -428,9 +428,9 @@ extern "C" int PEM_do_header(EVP_CIPHER_INFO *cipher, unsigned char *data, long 
     if (cipher->cipher == nullptr)
         return 1;
     if (callback == nullptr)
-        keylen = PEM_def_callback(buf, 1024, 0, u);
+        keylen = PEM_def_callback(buf, PEM_BUFSIZE, 0, u);
     else
-        keylen = callback(buf, 1024, 0, u);
+        keylen = callback(buf, PEM_BUFSIZE, 0, u);
     if (keylen < 0) {
         (ERR_new(),                                                           ERR_set_debug("pem_lib.c", 469, "PEM_do_header"),          ERR_set_error)((9), (104), nullptr);
         return 0;
@@ -599,7 +599,7 @@ extern "C" int PEM_write_bio(BIO *bp, const char *name, const char *header,
     int retval = 0;
 
     if (ctx == nullptr) {
-        reason = (6         | (0x2 << 18L));
+        reason = ERR_R_EVP_LIB;
         goto err;
     }
 
@@ -607,31 +607,31 @@ extern "C" int PEM_write_bio(BIO *bp, const char *name, const char *header,
     nlen = strlen(name);
 
     if ((BIO_write(bp, "-----BEGIN ", 11) != 11) || (BIO_write(bp, name, nlen) != nlen) || (BIO_write(bp, "-----\n", 6) != 6)) {
-        reason = (32          | (0x2 << 18L));
+        reason = ERR_R_BIO_LIB;
         goto err;
     }
 
     i = header != nullptr ? strlen(header) : 0;
     if (i > 0) {
         if ((BIO_write(bp, header, i) != i) || (BIO_write(bp, "\n", 1) != 1)) {
-            reason = (32          | (0x2 << 18L));
+            reason = ERR_R_BIO_LIB;
             goto err;
         }
     }
 
-    buf = (unsigned char*)CRYPTO_malloc(1024 * 8, "pem_lib.c", 663);
+    buf = (unsigned char*)CRYPTO_malloc(PEM_BUFSIZE * 8, "pem_lib.c", 663);
     if (buf == nullptr)
         goto err;
 
     i = j = 0;
     while (len > 0) {
-        n = (int)((len > (1024 * 5)) ? (1024 * 5) : len);
+        n = (int)((len > (PEM_BUFSIZE * 5)) ? (PEM_BUFSIZE * 5) : len);
         if (!EVP_EncodeUpdate(ctx, buf, &outl, &(data[j]), n)) {
-            reason = (6         | (0x2 << 18L));
+            reason = ERR_R_EVP_LIB;
             goto err;
         }
         if ((outl) && (BIO_write(bp, (char *)buf, outl) != outl)) {
-            reason = (32          | (0x2 << 18L));
+            reason = ERR_R_BIO_LIB;
             goto err;
         }
         i += outl;
@@ -640,11 +640,11 @@ extern "C" int PEM_write_bio(BIO *bp, const char *name, const char *header,
     }
     EVP_EncodeFinal(ctx, buf, &outl);
     if ((outl > 0) && (BIO_write(bp, (char *)buf, outl) != outl)) {
-        reason = (32          | (0x2 << 18L));
+        reason = ERR_R_BIO_LIB;
         goto err;
     }
     if ((BIO_write(bp, "-----END ", 9) != 9) || (BIO_write(bp, name, nlen) != nlen) || (BIO_write(bp, "-----\n", 6) != 6)) {
-        reason = (32          | (0x2 << 18L));
+        reason = ERR_R_BIO_LIB;
         goto err;
     }
     retval = i + outl;
@@ -689,13 +689,13 @@ private int sanitize_line(char *linebuf, int len, unsigned int flags, int first_
         }
     }
 
-    if (flags & 0x2) {
+    if (flags & PEM_FLAG_EAY_COMPATIBLE) {
         /* Strip trailing whitespace */
         while ((len >= 0) && (linebuf[len] <= ' '))
             len--;
         /* Go back to whitespace before applying uniform line ending. */
         len++;
-    } else if (flags & 0x4) {
+    } else if (flags & PEM_FLAG_ONLY_B64) {
         for (i = 0; i < len; ++i) {
             if (!(ossl_ctype_check((linebuf[i]), 0x400)) || linebuf[i] == '\n'
                 || linebuf[i] == '\r')
@@ -746,7 +746,7 @@ private int get_name(BIO *bp, char **name, unsigned int flags)
         }
 
         /* Strip trailing garbage and standardize ending. */
-        len = sanitize_line(linebuf, len, flags & ~0x4, first_call);
+        len = sanitize_line(linebuf, len, flags & ~PEM_FLAG_ONLY_B64, first_call);
         first_call = 0;
 
         /* Allow leading empty or non-matching lines. */
@@ -822,7 +822,7 @@ private int get_header_and_data(BIO *bp, BIO **header, BIO **data, char *name,
                 got_header = IN_HEADER;
         }
         if ((strncmp(linebuf, "-----END " "", sizeof("-----END ") - 1) == 0) || got_header == IN_HEADER)
-            flags_mask &= ~0x4;
+            flags_mask &= ~PEM_FLAG_ONLY_B64;
         len = sanitize_line(linebuf, len, flags & flags_mask, 0);
 
         /* Check for end of header. */
@@ -904,12 +904,12 @@ extern "C" int PEM_read_bio_ex(BIO *bp, char **name_out, char **header,
     *len_out = 0;
     *name_out = *header = nullptr;
     *data = nullptr;
-    if ((flags & 0x2) && (flags & 0x4)) {
+    if ((flags & PEM_FLAG_EAY_COMPATIBLE) && (flags & PEM_FLAG_ONLY_B64)) {
         /* These two are mutually incompatible; bail out. */
         (ERR_new(),                                                           ERR_set_debug("pem_lib.c", 957, "PEM_read_bio_ex"),          ERR_set_error)((9), ((262 | (0x2 << 18L))), nullptr);
         goto end;
     }
-    bmeth = (flags & 0x1) ? BIO_s_secmem() : BIO_s_mem();
+    bmeth = (flags & PEM_FLAG_SECURE) ? BIO_s_secmem() : BIO_s_mem();
 
     headerB = BIO_new(bmeth);
     dataB = BIO_new(bmeth);
@@ -979,7 +979,7 @@ end:
 }
 
 extern "C" int PEM_read_bio(BIO *bp, char **name, char **header, unsigned char **data,
-               long *len) { return PEM_read_bio_ex(bp, name, header, data, len, 0x2); }
+               long *len) { return PEM_read_bio_ex(bp, name, header, data, len, PEM_FLAG_EAY_COMPATIBLE); }
 
 /*
  * Check pem string and return prefix length. If for example the pem_str ==

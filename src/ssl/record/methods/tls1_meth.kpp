@@ -21,7 +21,7 @@ private int tls1_set_crypto_state(methods_ossl_record_layer_st *rl, int level,
     EVP_PKEY *mac_key;
     int enc = (rl->direction == 1) ? 1 : 0;
 
-    if (level != 3)
+    if (level != OSSL_RECORD_PROTECTION_LEVEL_APPLICATION)
         return -2;
 
     if ((rl->enc_ctx = EVP_CIPHER_CTX_new()) == nullptr) {
@@ -48,8 +48,8 @@ private int tls1_set_crypto_state(methods_ossl_record_layer_st *rl, int level,
      * If we have an AEAD Cipher, then there is no separate MAC, so we can skip
      * setting up the MAC key.
      */
-    if ((EVP_CIPHER_get_flags(ciph) & 0x200000) == 0) {
-        if (mactype == 855) {
+    if ((EVP_CIPHER_get_flags(ciph) & EVP_CIPH_FLAG_AEAD_CIPHER) == 0) {
+        if (mactype == EVP_PKEY_HMAC) {
             mac_key = EVP_PKEY_new_raw_private_key_ex(rl->libctx, "HMAC",
                 rl->propq, mackey,
                 mackeylen);
@@ -74,23 +74,23 @@ private int tls1_set_crypto_state(methods_ossl_record_layer_st *rl, int level,
         EVP_PKEY_free(mac_key);
     }
 
-    if (EVP_CIPHER_get_mode(ciph) == 0x6) {
+    if (EVP_CIPHER_get_mode(ciph) == EVP_CIPH_GCM_MODE) {
         if (!EVP_CipherInit_ex(ciph_ctx, ciph, nullptr, key, nullptr, enc)
-            || EVP_CIPHER_CTX_ctrl(ciph_ctx, 0x12,
+            || EVP_CIPHER_CTX_ctrl(ciph_ctx, EVP_CTRL_GCM_SET_IV_FIXED,
                    (int)ivlen, iv)
                 <= 0) {
             (ERR_new(),                                                           ERR_set_debug("tls1_meth.c", 93, "tls1_set_crypto_state"),          ERR_set_error)((20), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
             return -2;
         }
-    } else if (EVP_CIPHER_get_mode(ciph) == 0x7) {
+    } else if (EVP_CIPHER_get_mode(ciph) == EVP_CIPH_CCM_MODE) {
         if (!EVP_CipherInit_ex(ciph_ctx, ciph, nullptr, nullptr, nullptr, enc)
-            || EVP_CIPHER_CTX_ctrl(ciph_ctx, 0x9, 12,
+            || EVP_CIPHER_CTX_ctrl(ciph_ctx, EVP_CTRL_AEAD_SET_IVLEN, 12,
                    nullptr)
                 <= 0
-            || EVP_CIPHER_CTX_ctrl(ciph_ctx, 0x11,
+            || EVP_CIPHER_CTX_ctrl(ciph_ctx, EVP_CTRL_AEAD_SET_TAG,
                    (int)taglen, nullptr)
                 <= 0
-            || EVP_CIPHER_CTX_ctrl(ciph_ctx, 0x12,
+            || EVP_CIPHER_CTX_ctrl(ciph_ctx, EVP_CTRL_CCM_SET_IV_FIXED,
                    (int)ivlen, iv)
                 <= 0
             || !EVP_CipherInit_ex(ciph_ctx, nullptr, nullptr, key, nullptr, enc)) {
@@ -104,9 +104,9 @@ private int tls1_set_crypto_state(methods_ossl_record_layer_st *rl, int level,
         }
     }
     /* Needed for "composite" AEADs, such as RC4-HMAC-MD5 */
-    if ((EVP_CIPHER_get_flags(ciph) & 0x200000) != 0
+    if ((EVP_CIPHER_get_flags(ciph) & EVP_CIPH_FLAG_AEAD_CIPHER) != 0
         && mackeylen != 0
-        && EVP_CIPHER_CTX_ctrl(ciph_ctx, 0x17,
+        && EVP_CIPHER_CTX_ctrl(ciph_ctx, EVP_CTRL_AEAD_SET_MAC_KEY,
                (int)mackeylen, mackey)
             <= 0) {
         (ERR_new(),                                                           ERR_set_debug("tls1_meth.c", 123, "tls1_set_crypto_state"),          ERR_set_error)((20), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -128,7 +128,7 @@ private int tls1_set_crypto_state(methods_ossl_record_layer_st *rl, int level,
         int mode = EVP_CIPHER_get_mode(EVP_CIPHER_CTX_get0_cipher(ciph_ctx));
         int eivlen = 0;
 
-        if (mode == 0x2) {
+        if (mode == EVP_CIPH_CBC_MODE) {
             eivlen = EVP_CIPHER_CTX_get_iv_length(ciph_ctx);
             if (eivlen < 0) {
                 (ERR_new(),                                                           ERR_set_debug("tls1_meth.c", 145, "tls1_set_crypto_state"),          ossl_rlayer_fatal)((rl), (80), (274), nullptr);
@@ -136,11 +136,11 @@ private int tls1_set_crypto_state(methods_ossl_record_layer_st *rl, int level,
             }
             if (eivlen <= 1)
                 eivlen = 0;
-        } else if (mode == 0x6) {
+        } else if (mode == EVP_CIPH_GCM_MODE) {
             /* Need explicit part of IV for GCM mode */
-            eivlen = 8;
-        } else if (mode == 0x7) {
-            eivlen = 8;
+            eivlen = EVP_GCM_TLS_EXPLICIT_IV_LEN;
+        } else if (mode == EVP_CIPH_CCM_MODE) {
+            eivlen = EVP_CCM_TLS_EXPLICIT_IV_LEN;
         }
         rl->eivlen = (size_t)eivlen;
     }
@@ -165,9 +165,9 @@ private int tls1_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
     size_t macsize)
 {
     EVP_CIPHER_CTX *ds;
-    size_t reclen[32];
-    unsigned char buf[32][13];
-    unsigned char *data[32];
+    size_t reclen[SSL_MAX_PIPELINES];
+    unsigned char buf[SSL_MAX_PIPELINES][EVP_AEAD_TLS1_AAD_LEN];
+    unsigned char *data[SSL_MAX_PIPELINES];
     int pad = 0, tmpr, provided;
     size_t bs, ctr, padnum, loop;
     unsigned char padval;
@@ -199,7 +199,7 @@ private int tls1_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
 
         /* For TLSv1.1 and later explicit IV */
         if (((rl)->version == 0x0302 || (rl)->version == 0x0303 || (rl)->version == 0x0100 || (rl)->version == 0xFEFF || (rl)->version == 0xFEFD)
-            && EVP_CIPHER_get_mode(enc) == 0x2)
+            && EVP_CIPHER_get_mode(enc) == EVP_CIPH_CBC_MODE)
             ivlen = EVP_CIPHER_get_iv_length(enc);
         else
             ivlen = 0;
@@ -233,7 +233,7 @@ private int tls1_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
 
     if (n_recs > 1) {
         if ((EVP_CIPHER_get_flags(EVP_CIPHER_CTX_get0_cipher(ds))
-                & 0X800000)
+                & EVP_CIPH_FLAG_PIPELINE)
             == 0) {
             /*
              * We shouldn't have been called with pipeline data if the
@@ -247,7 +247,7 @@ private int tls1_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
         reclen[ctr] = recs[ctr].length;
 
         if ((EVP_CIPHER_get_flags(EVP_CIPHER_CTX_get0_cipher(ds))
-                & 0x200000)
+                & EVP_CIPH_FLAG_AEAD_CIPHER)
             != 0) {
             unsigned char *seq;
 
@@ -280,8 +280,8 @@ private int tls1_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
             buf[ctr][10] = (unsigned char)(rl->version);
             buf[ctr][11] = (unsigned char)(recs[ctr].length >> 8);
             buf[ctr][12] = (unsigned char)(recs[ctr].length & 0xff);
-            pad = EVP_CIPHER_CTX_ctrl(ds, 0x16,
-                13, buf[ctr]);
+            pad = EVP_CIPHER_CTX_ctrl(ds, EVP_CTRL_AEAD_TLS1_AAD,
+                EVP_AEAD_TLS1_AAD_LEN, buf[ctr]);
             if (pad <= 0) {
                 (ERR_new(),                                                           ERR_set_debug("tls1_meth.c", 296, "tls1_cipher"),          ossl_rlayer_fatal)((rl), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
                 return 0;
@@ -324,7 +324,7 @@ private int tls1_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
         for (ctr = 0; ctr < n_recs; ctr++)
             data[ctr] = recs[ctr].data;
 
-        if (EVP_CIPHER_CTX_ctrl(ds, 0x22,
+        if (EVP_CIPHER_CTX_ctrl(ds, EVP_CTRL_SET_PIPELINE_OUTPUT_BUFS,
                 (int)n_recs, data)
             <= 0) {
             (ERR_new(),                                                           ERR_set_debug("tls1_meth.c", 340, "tls1_cipher"),          ossl_rlayer_fatal)((rl), (80), (406), nullptr);
@@ -334,10 +334,10 @@ private int tls1_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
         for (ctr = 0; ctr < n_recs; ctr++)
             data[ctr] = recs[ctr].input;
 
-        if (EVP_CIPHER_CTX_ctrl(ds, 0x23,
+        if (EVP_CIPHER_CTX_ctrl(ds, EVP_CTRL_SET_PIPELINE_INPUT_BUFS,
                 (int)n_recs, data)
                 <= 0
-            || EVP_CIPHER_CTX_ctrl(ds, 0x24,
+            || EVP_CIPHER_CTX_ctrl(ds, EVP_CTRL_SET_PIPELINE_INPUT_LENS,
                    (int)n_recs, reclen)
                 <= 0) {
             (ERR_new(),                                                           ERR_set_debug("tls1_meth.c", 353, "tls1_cipher"),          ossl_rlayer_fatal)((rl), (80), (406), nullptr);
@@ -356,7 +356,7 @@ private int tls1_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
         if (sending && !rl->use_etm)
             decrement_seq = 1;
 
-        if (EVP_CIPHER_CTX_ctrl(ds, 0x2A, decrement_seq,
+        if (EVP_CIPHER_CTX_ctrl(ds, EVP_CTRL_TLSTREE, decrement_seq,
                 rl->sequence)
             <= 0) {
             (ERR_new(),                                                           ERR_set_debug("tls1_meth.c", 373, "tls1_cipher"),          ossl_rlayer_fatal)((rl), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -384,12 +384,12 @@ private int tls1_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
          * any explicit IV
          */
         if (!sending) {
-            if (EVP_CIPHER_get_mode(enc) == 0x6) {
-                recs[0].data += 8;
-                recs[0].input += 8;
-            } else if (EVP_CIPHER_get_mode(enc) == 0x7) {
-                recs[0].data += 8;
-                recs[0].input += 8;
+            if (EVP_CIPHER_get_mode(enc) == EVP_CIPH_GCM_MODE) {
+                recs[0].data += EVP_GCM_TLS_EXPLICIT_IV_LEN;
+                recs[0].input += EVP_GCM_TLS_EXPLICIT_IV_LEN;
+            } else if (EVP_CIPHER_get_mode(enc) == EVP_CIPH_CCM_MODE) {
+                recs[0].data += EVP_CCM_TLS_EXPLICIT_IV_LEN;
+                recs[0].input += EVP_CCM_TLS_EXPLICIT_IV_LEN;
             } else if (bs != 1 && ((rl)->version == 0x0302 || (rl)->version == 0x0303 || (rl)->version == 0x0100 || (rl)->version == 0xFEFF || (rl)->version == 0xFEFD)) {
                 recs[0].data += bs;
                 recs[0].input += bs;
@@ -421,7 +421,7 @@ private int tls1_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
         tmpr = EVP_Cipher(ds, recs[0].data, recs[0].input,
             (unsigned int)reclen[0]);
         if ((EVP_CIPHER_get_flags(EVP_CIPHER_CTX_get0_cipher(ds))
-                & 0x100000)
+                & EVP_CIPH_FLAG_CUSTOM_CIPHER)
                     != 0
                 ? (tmpr < 0)
                 : (tmpr == 0)) {
@@ -432,14 +432,14 @@ private int tls1_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
         if (!sending) {
             for (ctr = 0; ctr < n_recs; ctr++) {
                 /* Adjust the record to remove the explicit IV/MAC/Tag */
-                if (EVP_CIPHER_get_mode(enc) == 0x6) {
-                    recs[ctr].data += 8;
-                    recs[ctr].input += 8;
-                    recs[ctr].length -= 8;
-                } else if (EVP_CIPHER_get_mode(enc) == 0x7) {
-                    recs[ctr].data += 8;
-                    recs[ctr].input += 8;
-                    recs[ctr].length -= 8;
+                if (EVP_CIPHER_get_mode(enc) == EVP_CIPH_GCM_MODE) {
+                    recs[ctr].data += EVP_GCM_TLS_EXPLICIT_IV_LEN;
+                    recs[ctr].input += EVP_GCM_TLS_EXPLICIT_IV_LEN;
+                    recs[ctr].length -= EVP_GCM_TLS_EXPLICIT_IV_LEN;
+                } else if (EVP_CIPHER_get_mode(enc) == EVP_CIPH_CCM_MODE) {
+                    recs[ctr].data += EVP_CCM_TLS_EXPLICIT_IV_LEN;
+                    recs[ctr].input += EVP_CCM_TLS_EXPLICIT_IV_LEN;
+                    recs[ctr].length -= EVP_CCM_TLS_EXPLICIT_IV_LEN;
                 } else if (bs != 1 && ((rl)->version == 0x0302 || (rl)->version == 0x0303 || (rl)->version == 0x0100 || (rl)->version == 0xFEFF || (rl)->version == 0xFEFD)) {
                     if (recs[ctr].length < bs)
                         return 0;
@@ -462,7 +462,7 @@ private int tls1_cipher(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *recs,
                         bs,
                         pad ? (size_t)pad : macsize,
                         (EVP_CIPHER_get_flags(enc)
-                            & 0x200000)
+                            & EVP_CIPH_FLAG_AEAD_CIPHER)
                             != 0,
                         rl->libctx))
                     return 0;
@@ -502,7 +502,7 @@ private int tls1_mac(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *rec, unsig
 
     if (!rl->isdtls
         && rl->tlstree
-        && EVP_MD_CTX_ctrl(mac_ctx, 0x4, 0, seq) <= 0)
+        && EVP_MD_CTX_ctrl(mac_ctx, EVP_MD_CTRL_TLSTREE, 0, seq) <= 0)
         goto end;
 
     if (rl->isdtls) {
@@ -523,7 +523,7 @@ private int tls1_mac(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *rec, unsig
     header[12] = (unsigned char)(rec->length & 0xff);
 
     if (!sending && !rl->use_etm
-        && EVP_CIPHER_get_mode(EVP_CIPHER_CTX_get0_cipher(rl->enc_ctx)) == 0x2
+        && EVP_CIPHER_get_mode(EVP_CIPHER_CTX_get0_cipher(rl->enc_ctx)) == EVP_CIPH_CBC_MODE
         && ssl3_cbc_record_digest_supported(mac_ctx)) {
         OSSL_PARAM tls_hmac_params[2], *p = tls_hmac_params;
 
@@ -567,7 +567,7 @@ end:
     return ret;
 }
 
-private const auto MAX_PREFIX_LEN = ((8 - 1)      + (16 + 64)             + 5                           + 1024);
+private const auto MAX_PREFIX_LEN = ((SSL3_ALIGN_PAYLOAD - 1)      + SSL3_RT_SEND_MAX_ENCRYPTED_OVERHEAD             + SSL3_RT_HEADER_LENGTH                           + SSL3_RT_MAX_COMPRESSED_OVERHEAD);
 
 /* This function is also used by the SSLv3 implementation */
 extern "C" int tls1_allocate_write_buffers(methods_ossl_record_layer_st *rl,
@@ -576,7 +576,7 @@ extern "C" int tls1_allocate_write_buffers(methods_ossl_record_layer_st *rl,
 {
     /* Do we need to add an empty record prefix? */
     *prefix = rl->need_empty_fragments
-        && templates[0].type == 23;
+        && templates[0].type == SSL3_RT_APPLICATION_DATA;
 
     /*
      * In the prefix case we can allocate a much smaller buffer. Otherwise we
@@ -606,7 +606,7 @@ extern "C" int tls1_initialise_write_packets(methods_ossl_record_layer_st *rl,
 
     /* Do we need to add an empty record prefix? */
     prefix = rl->need_empty_fragments
-        && templates[0].type == 23;
+        && templates[0].type == SSL3_RT_APPLICATION_DATA;
 
     if (prefix) {
         /*
@@ -616,13 +616,13 @@ extern "C" int tls1_initialise_write_packets(methods_ossl_record_layer_st *rl,
         prefixtempl->buf = nullptr;
         prefixtempl->version = templates[0].version;
         prefixtempl->buflen = 0;
-        prefixtempl->type = 23;
+        prefixtempl->type = SSL3_RT_APPLICATION_DATA;
 
         wb = &bufs[0];
 
-        align = (size_t)((wb)->buf) + 5;
-        align = 8 - 1
-            - ((align - 1) % 8);
+        align = (size_t)((wb)->buf) + SSL3_RT_HEADER_LENGTH;
+        align = SSL3_ALIGN_PAYLOAD - 1
+            - ((align - 1) % SSL3_ALIGN_PAYLOAD);
         ((wb)->offset = (align));
 
         if (!WPACKET_init_static_len(&pkt[0], ((wb)->buf),

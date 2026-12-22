@@ -20,20 +20,20 @@ private int rsa_param_encode(const EVP_PKEY *pkey,
 
     *pstr = nullptr;
     /* If RSA it's just NULL type */
-    if (RSA_test_flags(rsa, 0xF000) != 0x1000) {
-        *pstrtype = 5;
+    if (RSA_test_flags(rsa, RSA_FLAG_TYPE_MASK) != RSA_FLAG_TYPE_RSASSAPSS) {
+        *pstrtype = V_ASN1_NULL;
         return 1;
     }
     /* If no PSS parameters we omit parameters entirely */
     if (rsa->pss == nullptr) {
-        *pstrtype = -1;
+        *pstrtype = V_ASN1_UNDEF;
         return 1;
     }
     /* Encode PSS parameters */
     if (ASN1_item_pack(rsa->pss, (RSA_PSS_PARAMS_it()), pstr) == nullptr)
         return 0;
 
-    *pstrtype = 16;
+    *pstrtype = V_ASN1_SEQUENCE;
     return 1;
 }
 
@@ -77,12 +77,12 @@ private int rsa_pub_decode(EVP_PKEY *pkey, const X509_PUBKEY *pubkey)
         return 0;
     }
 
-    RSA_clear_flags(rsa, 0xF000);
+    RSA_clear_flags(rsa, RSA_FLAG_TYPE_MASK);
     switch (pkey->ameth->pkey_id) {
-    case 6:
-        RSA_set_flags(rsa, 0x0000);
-    case 912:
-        RSA_set_flags(rsa, 0x1000);
+    case EVP_PKEY_RSA:
+        RSA_set_flags(rsa, RSA_FLAG_TYPE_RSA);
+    case EVP_PKEY_RSA_PSS:
+        RSA_set_flags(rsa, RSA_FLAG_TYPE_RSASSAPSS);
     default:
         /* Leave the type bits zero */
     }
@@ -100,8 +100,8 @@ private int rsa_pub_cmp(const EVP_PKEY *a, const EVP_PKEY *b)
      * Don't check the public/private key, this is mostly for smart
      * cards.
      */
-    if (((RSA_flags(a->pkey.rsa) & 0x0001))
-        || (RSA_flags(b->pkey.rsa) & 0x0001)) {
+    if (((RSA_flags(a->pkey.rsa) & RSA_METHOD_FLAG_NO_CHECK))
+        || (RSA_flags(b->pkey.rsa) & RSA_METHOD_FLAG_NO_CHECK)) {
         return 1;
     }
 
@@ -358,7 +358,7 @@ private int rsa_priv_print(BIO *bp, const EVP_PKEY *pkey, int indent,
 private int rsa_sig_print(BIO *bp, const X509_ALGOR *sigalg,
     const ASN1_STRING *sig, int indent, [[maybe_unused]] ASN1_PCTX *pctx)
 {
-    if (OBJ_obj2nid(sigalg->algorithm) == 912) {
+    if (OBJ_obj2nid(sigalg->algorithm) == EVP_PKEY_RSA_PSS) {
         int rv;
         RSA_PSS_PARAMS *pss = ossl_rsa_pss_decode(sigalg);
 
@@ -381,7 +381,7 @@ private int rsa_pkey_ctrl(EVP_PKEY *pkey, int op, [[maybe_unused]] long arg1, vo
     int min_saltlen;
 
     switch (op) {
-    case 0x3:
+    case ASN1_PKEY_CTRL_DEFAULT_MD_NID:
         if (pkey->pkey.rsa->pss != nullptr) {
             if (!ossl_rsa_pss_get_param(pkey->pkey.rsa->pss, &md, &mgf1md,
                     &min_saltlen)) {
@@ -392,7 +392,7 @@ private int rsa_pkey_ctrl(EVP_PKEY *pkey, int op, [[maybe_unused]] long arg1, vo
             /* Return of 2 indicates this MD is mandatory */
             return 2;
         }
-        *(int *)arg2 = 672;
+        *(int *)arg2 = NID_sha256;
         return 1;
 
     default:
@@ -422,9 +422,9 @@ private RSA_PSS_PARAMS *rsa_ctx_to_pss(EVP_PKEY_CTX *pkctx)
         return nullptr;
     if (EVP_PKEY_CTX_get_rsa_pss_saltlen(pkctx, &saltlen) <= 0)
         return nullptr;
-    if (saltlen == -1) {
+    if (saltlen == RSA_PSS_SALTLEN_DIGEST) {
         saltlen = md_size;
-    } else if (saltlen == -4) {
+    } else if (saltlen == RSA_PSS_SALTLEN_AUTO_DIGEST_MAX) {
         /* FIPS 186-4 section 5 "The RSA Digital Signature Algorithm",
          * subsection 5.5 "PKCS #1" says: "For RSASSA-PSS […] the length (in
          * bytes) of the salt (sLen) shall satisfy 0 <= sLen <= hLen, where
@@ -432,10 +432,10 @@ private RSA_PSS_PARAMS *rsa_ctx_to_pss(EVP_PKEY_CTX *pkctx)
          *
          * Provide a way to use at most the digest length, so that the default
          * does not violate FIPS 186-4. */
-        saltlen = -3;
+        saltlen = RSA_PSS_SALTLEN_MAX;
         saltlenMax = md_size;
     }
-    if (saltlen == -3 || saltlen == -2) {
+    if (saltlen == RSA_PSS_SALTLEN_MAX || saltlen == RSA_PSS_SALTLEN_AUTO) {
         saltlen = EVP_PKEY_get_size(pk) - md_size - 2;
         if ((EVP_PKEY_get_bits(pk) & 0x7) == 1)
             saltlen--;
@@ -504,7 +504,7 @@ extern "C" int ossl_rsa_pss_to_ctx(EVP_MD_CTX *ctx, EVP_PKEY_CTX *pkctx,
     RSA_PSS_PARAMS *pss;
 
     /* Sanity check: make sure it is PSS */
-    if (OBJ_obj2nid(sigalg->algorithm) != 912) {
+    if (OBJ_obj2nid(sigalg->algorithm) != EVP_PKEY_RSA_PSS) {
         (ERR_new(),                                                           ERR_set_debug("rsa_ameth.c", 551, "ossl_rsa_pss_to_ctx"),          ERR_set_error)((4), (155), nullptr);
         return -1;
     }
@@ -530,7 +530,7 @@ extern "C" int ossl_rsa_pss_to_ctx(EVP_MD_CTX *ctx, EVP_PKEY_CTX *pkctx,
         }
     }
 
-    if (EVP_PKEY_CTX_set_rsa_padding(pkctx, 6) <= 0)
+    if (EVP_PKEY_CTX_set_rsa_padding(pkctx, RSA_PKCS1_PSS_PADDING) <= 0)
         goto err;
 
     if (EVP_PKEY_CTX_set_rsa_pss_saltlen(pkctx, saltlen) <= 0)
@@ -592,7 +592,7 @@ private int rsa_item_verify(EVP_MD_CTX *ctx, [[maybe_unused]] const ASN1_ITEM *i
     [[maybe_unused]] const ASN1_BIT_STRING *sig, EVP_PKEY *pkey)
 {
     /* Sanity check: make sure it is PSS */
-    if (OBJ_obj2nid(sigalg->algorithm) != 912) {
+    if (OBJ_obj2nid(sigalg->algorithm) != EVP_PKEY_RSA_PSS) {
         (ERR_new(),                                                           ERR_set_debug("rsa_ameth.c", 639, "rsa_item_verify"),          ERR_set_error)((4), (155), nullptr);
         return -1;
     }
@@ -612,9 +612,9 @@ private int rsa_item_sign(EVP_MD_CTX *ctx, [[maybe_unused]] const ASN1_ITEM *it,
 
     if (EVP_PKEY_CTX_get_rsa_padding(pkctx, &pad_mode) <= 0)
         return 0;
-    if (pad_mode == 1)
+    if (pad_mode == RSA_PKCS1_PADDING)
         return 2;
-    if (pad_mode == 6) {
+    if (pad_mode == RSA_PKCS1_PSS_PADDING) {
         unsigned char aid[128];
         size_t aid_len = 0;
         OSSL_PARAM params[2];
@@ -634,15 +634,15 @@ private int rsa_item_sign(EVP_MD_CTX *ctx, [[maybe_unused]] const ASN1_ITEM *it,
                     ASN1_STRING_free(os1);
                     return 0;
                 }
-                if (!X509_ALGOR_set0(alg2, OBJ_nid2obj(912),
-                        16, os2)) {
+                if (!X509_ALGOR_set0(alg2, OBJ_nid2obj(EVP_PKEY_RSA_PSS),
+                        V_ASN1_SEQUENCE, os2)) {
                     ASN1_STRING_free(os1);
                     ASN1_STRING_free(os2);
                     return 0;
                 }
             }
-            if (!X509_ALGOR_set0(alg1, OBJ_nid2obj(912),
-                    16, os1)) {
+            if (!X509_ALGOR_set0(alg1, OBJ_nid2obj(EVP_PKEY_RSA_PSS),
+                    V_ASN1_SEQUENCE, os1)) {
                 ASN1_STRING_free(os1);
                 return 0;
             }
@@ -687,7 +687,7 @@ private int rsa_sig_info_set(X509_SIG_INFO *siginf, const X509_ALGOR *sigalg,
     int secbits;
 
     /* Sanity check: make sure it is PSS */
-    if (OBJ_obj2nid(sigalg->algorithm) != 912)
+    if (OBJ_obj2nid(sigalg->algorithm) != EVP_PKEY_RSA_PSS)
         return 0;
     /* Decode PSS parameters */
     pss = ossl_rsa_pss_decode(sigalg);
@@ -701,10 +701,10 @@ private int rsa_sig_info_set(X509_SIG_INFO *siginf, const X509_ALGOR *sigalg,
      * For TLS need SHA256, SHA384 or SHA512, digest and MGF1 digest must
      * match and salt length must equal digest size
      */
-    if ((mdnid == 672 || mdnid == 673 || mdnid == 674)
+    if ((mdnid == NID_sha256 || mdnid == NID_sha384 || mdnid == NID_sha512)
         && mdnid == EVP_MD_get_type(mgf1md)
         && saltlen == md_size)
-        flags = 0x2;
+        flags = X509_SIG_INFO_TLS;
     else
         flags = 0;
     /* Note: security bits half number of digest bits */
@@ -719,13 +719,13 @@ private int rsa_sig_info_set(X509_SIG_INFO *siginf, const X509_ALGOR *sigalg,
      * https://documents.epfl.ch/users/l/le/lenstra/public/papers/lat.pdf
      * puts a chosen-prefix attack for MD5 at 2^39.
      */
-    if (mdnid == 64)
+    if (mdnid == NID_sha1)
         secbits = 64;
-    else if (mdnid == 114)
+    else if (mdnid == NID_md5_sha1)
         secbits = 68;
-    else if (mdnid == 4)
+    else if (mdnid == NID_md5)
         secbits = 39;
-    X509_SIG_INFO_set(siginf, mdnid, 912, secbits,
+    X509_SIG_INFO_set(siginf, mdnid, EVP_PKEY_RSA_PSS, secbits,
         flags);
     rv = 1;
 err:
@@ -760,9 +760,9 @@ private int rsa_int_export_to(const EVP_PKEY *from, [[maybe_unused]] int rsa_typ
     if (!ossl_rsa_todata(rsa, tmpl, nullptr, 1))
         goto err;
 
-    selection |= 0x02;
+    selection |= OSSL_KEYMGMT_SELECT_PUBLIC_KEY;
     if (RSA_get0_d(rsa) != nullptr)
-        selection |= 0x01;
+        selection |= OSSL_KEYMGMT_SELECT_PRIVATE_KEY;
 
     if (rsa->pss != nullptr) {
         const EVP_MD *md = nullptr, *mgf1md = nullptr;
@@ -781,7 +781,7 @@ private int rsa_int_export_to(const EVP_PKEY *from, [[maybe_unused]] int rsa_typ
             || !ossl_rsa_pss_params_30_set_saltlen(&pss_params, saltlen)
             || !ossl_rsa_pss_params_30_todata(&pss_params, tmpl, nullptr))
             goto err;
-        selection |= 0x80;
+        selection |= OSSL_KEYMGMT_SELECT_OTHER_PARAMETERS;
     }
 
     if ((params = OSSL_PARAM_BLD_to_param(tmpl)) == nullptr)
@@ -813,7 +813,7 @@ private int rsa_int_import_from(const OSSL_PARAM *params, void *vpctx,
         return 0;
     }
 
-    RSA_clear_flags(rsa, 0xF000);
+    RSA_clear_flags(rsa, RSA_FLAG_TYPE_MASK);
     RSA_set_flags(rsa, rsa_type);
 
     if (!ossl_rsa_pss_params_30_fromdata(&rsa_pss_params, &pss_defaults_set,
@@ -821,14 +821,14 @@ private int rsa_int_import_from(const OSSL_PARAM *params, void *vpctx,
         goto err;
 
     switch (rsa_type) {
-    case 0x0000:
+    case RSA_FLAG_TYPE_RSA:
         /*
          * Were PSS parameters filled in?
          * In that case, something's wrong
          */
         if (!ossl_rsa_pss_params_30_is_unrestricted(&rsa_pss_params))
             goto err;
-    case 0x1000:
+    case RSA_FLAG_TYPE_RSASSAPSS:
         /*
          * Were PSS parameters filled in?  In that case, create the old
          * RSA_PSS_PARAMS structure.  Otherwise, this is an unrestricted key.
@@ -855,10 +855,10 @@ private int rsa_int_import_from(const OSSL_PARAM *params, void *vpctx,
         goto err;
 
     switch (rsa_type) {
-    case 0x0000:
+    case RSA_FLAG_TYPE_RSA:
         ok = EVP_PKEY_assign((pkey), 6, (rsa));
-    case 0x1000:
-        ok = EVP_PKEY_assign(pkey, 912, rsa);
+    case RSA_FLAG_TYPE_RSASSAPSS:
+        ok = EVP_PKEY_assign(pkey, EVP_PKEY_RSA_PSS, rsa);
     }
 
 err:
@@ -871,7 +871,7 @@ private int rsa_pkey_export_to(const EVP_PKEY *from, void *to_keydata,
     OSSL_FUNC_keymgmt_import_fn *importer,
     OSSL_LIB_CTX *libctx, const char *propq)
 {
-    return rsa_int_export_to(from, 0x0000, to_keydata,
+    return rsa_int_export_to(from, RSA_FLAG_TYPE_RSA, to_keydata,
         importer, libctx, propq);
 }
 
@@ -879,12 +879,19 @@ private int rsa_pss_pkey_export_to(const EVP_PKEY *from, void *to_keydata,
     OSSL_FUNC_keymgmt_import_fn *importer,
     OSSL_LIB_CTX *libctx, const char *propq)
 {
-    return rsa_int_export_to(from, 0x1000, to_keydata,
+    return rsa_int_export_to(from, RSA_FLAG_TYPE_RSASSAPSS, to_keydata,
         importer, libctx, propq);
 }
 
-private int rsa_pkey_import_from(const OSSL_PARAM *params, void *vpctx) { return rsa_int_import_from(params, vpctx, 0x0000); }
-private int rsa_pss_pkey_import_from(const OSSL_PARAM *params, void *vpctx) { return rsa_int_import_from(params, vpctx, 0x1000); }
+private int rsa_pkey_import_from(const OSSL_PARAM *params, void *vpctx)
+{
+    return rsa_int_import_from(params, vpctx, RSA_FLAG_TYPE_RSA);
+}
+
+private int rsa_pss_pkey_import_from(const OSSL_PARAM *params, void *vpctx)
+{
+    return rsa_int_import_from(params, vpctx, RSA_FLAG_TYPE_RSASSAPSS);
+}
 
 private int rsa_pkey_copy(EVP_PKEY *to, EVP_PKEY *from)
 {
@@ -893,7 +900,7 @@ private int rsa_pkey_copy(EVP_PKEY *to, EVP_PKEY *from)
     int ret;
 
     if (rsa != nullptr) {
-        dupkey = ossl_rsa_dup(rsa, ((0x01 | 0x02) | (0x04          | 0x80)));
+        dupkey = ossl_rsa_dup(rsa, OSSL_KEYMGMT_SELECT_ALL);
         if (dupkey == nullptr)
             return 0;
     }
@@ -905,9 +912,9 @@ private int rsa_pkey_copy(EVP_PKEY *to, EVP_PKEY *from)
 }
 
 extern "C" const EVP_PKEY_ASN1_METHOD ossl_rsa_asn1_meths[2] = {
-    { 6,
-        6,
-        0x4,
+    { EVP_PKEY_RSA,
+        EVP_PKEY_RSA,
+        ASN1_PKEY_SIGPARAM_NULL,
 
         (char*)"RSA",
         (char*)"OpenSSL RSA method",
@@ -945,15 +952,15 @@ extern "C" const EVP_PKEY_ASN1_METHOD ossl_rsa_asn1_meths[2] = {
         rsa_pkey_import_from,
         rsa_pkey_copy },
 
-    { 19,
-        6,
-        0x1 }
+    { EVP_PKEY_RSA2,
+        EVP_PKEY_RSA,
+        ASN1_PKEY_ALIAS }
            };
 
 extern "C" const EVP_PKEY_ASN1_METHOD ossl_rsa_pss_asn1_meth = {
-    912,
-    912,
-    0x4,
+    EVP_PKEY_RSA_PSS,
+    EVP_PKEY_RSA_PSS,
+    ASN1_PKEY_SIGPARAM_NULL,
 
     (char*)"RSA-PSS",
     (char*)"OpenSSL RSA-PSS method",

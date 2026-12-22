@@ -290,7 +290,7 @@ private void noise_msg_callback(int write_p, int version, int content_type,
 {
     struct noise_args_data_st *noiseargs = (struct noise_args_data_st *)arg;
 
-    if (content_type == 0x202) {
+    if (content_type == SSL3_RT_QUIC_FRAME_FULL) {
         PACKET pkt;
         uint64_t frame_type;
 
@@ -366,7 +366,7 @@ extern "C" int qtest_create_quic_objects(OSSL_LIB_CTX *libctx, SSL_CTX *clientct
     }
 
     if ((flags & (1 << 4)) != 0) {
-        tmpbio = BIO_new_fp(stdout, 0x00);
+        tmpbio = BIO_new_fp(stdout, BIO_NOCLOSE);
         if (!test_ptr("quictestlib.c", 186, "tmpbio", tmpbio))
             goto err;
 
@@ -762,8 +762,8 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
                           rets = 1;
 }
                 } else {
-                    if (err != 2
-                        && err != 3) {
+                    if (err != SSL_ERROR_WANT_READ
+                        && err != SSL_ERROR_WANT_WRITE) {
                         test_info("quictestlib.c", 594, "SSL_connect() failed %d, %d", retc, err);
                         test_openssl_errors();
                         clienterr = 1;
@@ -841,7 +841,7 @@ err:
 
 extern "C" int qtest_create_quic_connection(QUIC_TSERVER *qtserv, SSL *clientssl)
 {
-    return qtest_create_quic_connection_ex(qtserv, clientssl, 0);
+    return qtest_create_quic_connection_ex(qtserv, clientssl, SSL_ERROR_NONE);
 }
 
 private volatile int shutdowndone;
@@ -941,12 +941,12 @@ extern "C" int qtest_check_server_transport_err(QUIC_TSERVER *qtserv, uint64_t c
 
 extern "C" int qtest_check_server_protocol_err(QUIC_TSERVER *qtserv)
 {
-    return qtest_check_server_transport_err(qtserv, 0x0A);
+    return qtest_check_server_transport_err(qtserv, OSSL_QUIC_ERR_PROTOCOL_VIOLATION);
 }
 
 extern "C" int qtest_check_server_frame_encoding_err(QUIC_TSERVER *qtserv)
 {
-    return qtest_check_server_transport_err(qtserv, 0x07);
+    return qtest_check_server_transport_err(qtserv, OSSL_QUIC_ERR_FRAME_ENCODING_ERROR);
 }
 
 extern "C" void qtest_fault_free(QTEST_FAULT *fault)
@@ -1142,7 +1142,7 @@ private int handshake_mutate(const unsigned char *msgin, size_t msginlen,
 
     /* Parse specific message types */
     switch (msgtype) {
-    case 8: {
+    case SSL3_MT_ENCRYPTED_EXTENSIONS: {
         QTEST_ENCRYPTED_EXTENSIONS ee;
 
         if (fault->encextcb == nullptr)
@@ -1241,7 +1241,7 @@ extern "C" int qtest_fault_resize_handshake(QTEST_FAULT *fault, size_t newlen)
 extern "C" int qtest_fault_resize_message(QTEST_FAULT *fault, size_t newlen)
 {
     /* First resize the underlying message */
-    if (!qtest_fault_resize_handshake(fault, newlen + 4))
+    if (!qtest_fault_resize_handshake(fault, newlen + SSL3_HM_HEADER_LENGTH))
         return 0;
 
     /* Fixup the handshake message header */
@@ -1323,16 +1323,16 @@ extern "C" int qtest_fault_delete_extension(QTEST_FAULT *fault,
     *extlen = newlen + 2;
 
     /* We can now resize the message */
-    if ((size_t)(end - start) + 4 > msglen)
+    if ((size_t)(end - start) + SSL3_HM_HEADER_LENGTH > msglen)
         return 0; /* Should not happen */
-    msglen -= (end - start) + 4;
+    msglen -= (end - start) + SSL3_HM_HEADER_LENGTH;
     if (!qtest_fault_resize_message(fault, msglen))
         return 0;
 
     return 1;
 }
 
-private const auto BIO_TYPE_CIPHER_PACKET_FILTER = (0x80 | 0x0200);
+private const auto BIO_TYPE_CIPHER_PACKET_FILTER = (0x80 | BIO_TYPE_FILTER);
 
 private BIO_METHOD *pcipherbiometh = nullptr;
 
@@ -1559,7 +1559,7 @@ private int select_alpn([[maybe_unused]] SSL *ssl, const unsigned char **out, un
 
     e = SSL_select_next_proto((unsigned char **)out, out_len, alpn, sizeof(alpn),
         in, in_len);
-    return (e == 1) ? 0 : 2;
+    return (e == OPENSSL_NPN_NEGOTIATED) ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_ALERT_FATAL;
 }
 
 extern "C" int create_quic_ctx_pair(OSSL_LIB_CTX *libctx, SSL_CTX **c_sctx_p, SSL_CTX **s_sctx_p,
@@ -1582,14 +1582,14 @@ extern "C" int create_quic_ctx_pair(OSSL_LIB_CTX *libctx, SSL_CTX **c_sctx_p, SS
         goto done;
     }
 
-    ok = SSL_CTX_use_certificate_file(s_sctx, certfile, 1);
+    ok = SSL_CTX_use_certificate_file(s_sctx, certfile, SSL_FILETYPE_PEM);
     if (ok != 1) {
         test_info("quictestlib.c", 1422, "%s SSL_CTX_use_certificate_file(%s) failed", "create_quic_ctx_pair", certfile);
         ok = 0;
         goto done;
     }
 
-    ok = SSL_CTX_use_PrivateKey_file(s_sctx, keyfile, 1);
+    ok = SSL_CTX_use_PrivateKey_file(s_sctx, keyfile, SSL_FILETYPE_PEM);
     if (ok != 1) {
         test_info("quictestlib.c", 1429, "%s SSL_CTX_use_PrivateKey_file(%s) failed", "create_quic_ctx_pair", keyfile);
         ok = 0;
@@ -1622,10 +1622,10 @@ private int create_dgram_pair(BIO **c_bio_p, BIO **s_bio_p)
       ina.S_un.S_addr = htonl(0x7f000001);
     if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
       ina.s_addr = htonl(0x7f000001);
-    bio_flags |= (1U << 1)
-        | (1U << 0)
-        | (1U << 3)
-        | (1U << 2);
+    bio_flags |= BIO_DGRAM_CAP_HANDLES_DST_ADDR
+        | BIO_DGRAM_CAP_HANDLES_SRC_ADDR
+        | BIO_DGRAM_CAP_PROVIDES_DST_ADDR
+        | BIO_DGRAM_CAP_PROVIDES_SRC_ADDR;
 
     c_bio = nullptr;
     s_bio = nullptr;

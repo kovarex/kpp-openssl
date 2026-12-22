@@ -65,7 +65,7 @@ private int do_sigver_init(EVP_MD_CTX *ctx, EVP_PKEY_CTX **pctx,
     /* do not reinitialize if pkey is set or operation is different */
     if (reinit
         && (pkey != nullptr
-            || locpctx->operation != (ver ? (1 << 8) : (1 << 7))
+            || locpctx->operation != (ver ? EVP_PKEY_OP_VERIFYCTX : EVP_PKEY_OP_SIGNCTX)
             || (signature = locpctx->op.sig.signature) == nullptr
             || locpctx->op.sig.algctx == nullptr))
         reinit = 0;
@@ -97,7 +97,7 @@ private int do_sigver_init(EVP_MD_CTX *ctx, EVP_PKEY_CTX **pctx,
         goto err;
     }
     supported_sig = evp_keymgmt_util_query_operation_name(locpctx->keymgmt,
-        12);
+        OSSL_OP_SIGNATURE);
     if (supported_sig == nullptr) {
         ERR_clear_last_mark();
         (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 112, "do_sigver_init"),          ERR_set_error)((6), (134), nullptr);
@@ -182,8 +182,8 @@ private int do_sigver_init(EVP_MD_CTX *ctx, EVP_PKEY_CTX **pctx,
     /* No more legacy from here down to legacy: */
 
     locpctx->op.sig.signature = signature;
-    locpctx->operation = ver ? (1 << 8)
-                             : (1 << 7);
+    locpctx->operation = ver ? EVP_PKEY_OP_VERIFYCTX
+                             : EVP_PKEY_OP_SIGNCTX;
     locpctx->op.sig.algctx
         = signature->newctx(ossl_provider_ctx(signature->prov), props);
     if (locpctx->op.sig.algctx == nullptr) {
@@ -244,7 +244,7 @@ reinitialize:
     desc = signature->description != nullptr ? signature->description : "";
     if (ver) {
         if (signature->digest_verify_init == nullptr) {
-            (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 258, "do_sigver_init"),          ERR_set_error)(6, 237,
+            (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 258, "do_sigver_init"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_NOT_SUPPORTED,
                 "%s digest_verify_init:%s", signature->type_name, desc);
             goto err;
         }
@@ -252,7 +252,7 @@ reinitialize:
             mdname, provkey, params);
     } else {
         if (signature->digest_sign_init == nullptr) {
-            (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 266, "do_sigver_init"),          ERR_set_error)(6, 237,
+            (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 266, "do_sigver_init"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_NOT_SUPPORTED,
                 "%s digest_sign_init:%s", signature->type_name, desc);
             goto err;
         }
@@ -268,13 +268,13 @@ reinitialize:
         goto end;
     if (type == nullptr) /* This check is redundant but clarifies matters */
         (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 281, "do_sigver_init"),          ERR_set_error)((6), (158), nullptr);
-    (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 282, "do_sigver_init"),          ERR_set_error)(6, 234,
+    (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 282, "do_sigver_init"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_FAILURE,
         ver ? "%s digest_verify_init:%s" : "%s digest_sign_init:%s",
         signature->type_name, desc);
 
 err:
     evp_pkey_ctx_free_old_ops(locpctx);
-    locpctx->operation = 0;
+    locpctx->operation = EVP_PKEY_OP_UNDEFINED;
     EVP_KEYMGMT_free(tmp_keymgmt);
     return 0;
 
@@ -295,7 +295,7 @@ legacy:
         return 0;
     }
 
-    if (!(ctx->pctx->pmeth->flags & 4)) {
+    if (!(ctx->pctx->pmeth->flags & EVP_PKEY_FLAG_SIGCTX_CUSTOM)) {
         if (type == nullptr) {
             int def_nid;
             if (EVP_PKEY_get_default_digest_nid(pkey, &def_nid) > 0)
@@ -312,9 +312,9 @@ legacy:
         if (ctx->pctx->pmeth->verifyctx_init) {
             if (ctx->pctx->pmeth->verifyctx_init(ctx->pctx, ctx) <= 0)
                 return 0;
-            ctx->pctx->operation = (1 << 8);
+            ctx->pctx->operation = EVP_PKEY_OP_VERIFYCTX;
         } else if (ctx->pctx->pmeth->digestverify != nullptr) {
-            ctx->pctx->operation = (1 << 5);
+            ctx->pctx->operation = EVP_PKEY_OP_VERIFY;
             ctx->update = update;
         } else if (EVP_PKEY_verify_init(ctx->pctx) <= 0) {
             return 0;
@@ -323,9 +323,9 @@ legacy:
         if (ctx->pctx->pmeth->signctx_init) {
             if (ctx->pctx->pmeth->signctx_init(ctx->pctx, ctx) <= 0)
                 return 0;
-            ctx->pctx->operation = (1 << 7);
+            ctx->pctx->operation = EVP_PKEY_OP_SIGNCTX;
         } else if (ctx->pctx->pmeth->digestsign != nullptr) {
-            ctx->pctx->operation = (1 << 4);
+            ctx->pctx->operation = EVP_PKEY_OP_SIGN;
             ctx->update = update;
         } else if (EVP_PKEY_sign_init(ctx->pctx) <= 0) {
             return 0;
@@ -335,7 +335,7 @@ legacy:
         return 0;
     if (pctx)
         *pctx = ctx->pctx;
-    if (ctx->pctx->pmeth->flags & 4)
+    if (ctx->pctx->pmeth->flags & EVP_PKEY_FLAG_SIGCTX_CUSTOM)
         return 1;
     if (!EVP_DigestInit_ex(ctx, type, e))
         return 0;
@@ -401,7 +401,7 @@ extern "C" int EVP_DigestSignUpdate(EVP_MD_CTX *ctx, const void *data, size_t ds
     }
 
     if (pctx == nullptr
-        || pctx->operation != (1 << 7)
+        || pctx->operation != EVP_PKEY_OP_SIGNCTX
         || pctx->op.sig.algctx == nullptr
         || pctx->op.sig.signature == nullptr)
         goto legacy;
@@ -409,7 +409,7 @@ extern "C" int EVP_DigestSignUpdate(EVP_MD_CTX *ctx, const void *data, size_t ds
     signature = pctx->op.sig.signature;
     desc = signature->description != nullptr ? signature->description : "";
     if (signature->digest_sign_update == nullptr) {
-        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 424, "EVP_DigestSignUpdate"),          ERR_set_error)(6, 237,
+        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 424, "EVP_DigestSignUpdate"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_NOT_SUPPORTED,
             "%s digest_sign_update:%s", signature->type_name, desc);
         return 0;
     }
@@ -417,7 +417,7 @@ extern "C" int EVP_DigestSignUpdate(EVP_MD_CTX *ctx, const void *data, size_t ds
     ERR_set_mark();
     ret = signature->digest_sign_update(pctx->op.sig.algctx, (const unsigned char*)data, dsize);
     if (ret <= 0 && ERR_count_to_mark() == 0)
-        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 432, "EVP_DigestSignUpdate"),          ERR_set_error)(6, 234,
+        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 432, "EVP_DigestSignUpdate"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_FAILURE,
             "%s digest_sign_update:%s", signature->type_name, desc);
     ERR_clear_last_mark();
     return ret;
@@ -447,7 +447,7 @@ extern "C" int EVP_DigestVerifyUpdate(EVP_MD_CTX *ctx, const void *data, size_t 
     }
 
     if (pctx == nullptr
-        || pctx->operation != (1 << 8)
+        || pctx->operation != EVP_PKEY_OP_VERIFYCTX
         || pctx->op.sig.algctx == nullptr
         || pctx->op.sig.signature == nullptr)
         goto legacy;
@@ -455,7 +455,7 @@ extern "C" int EVP_DigestVerifyUpdate(EVP_MD_CTX *ctx, const void *data, size_t 
     signature = pctx->op.sig.signature;
     desc = signature->description != nullptr ? signature->description : "";
     if (signature->digest_verify_update == nullptr) {
-        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 470, "EVP_DigestVerifyUpdate"),          ERR_set_error)(6, 237,
+        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 470, "EVP_DigestVerifyUpdate"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_NOT_SUPPORTED,
             "%s digest_verify_update:%s", signature->type_name, desc);
         return 0;
     }
@@ -463,7 +463,7 @@ extern "C" int EVP_DigestVerifyUpdate(EVP_MD_CTX *ctx, const void *data, size_t 
     ERR_set_mark();
     ret = signature->digest_verify_update(pctx->op.sig.algctx, (const unsigned char*)data, dsize);
     if (ret <= 0 && ERR_count_to_mark() == 0)
-        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 478, "EVP_DigestVerifyUpdate"),          ERR_set_error)(6, 234,
+        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 478, "EVP_DigestVerifyUpdate"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_FAILURE,
             "%s digest_verify_update:%s", signature->type_name, desc);
     ERR_clear_last_mark();
     return ret;
@@ -495,7 +495,7 @@ extern "C" int EVP_DigestSignFinal(EVP_MD_CTX *ctx, unsigned char *sigret,
     }
 
     if (pctx == nullptr
-        || pctx->operation != (1 << 7)
+        || pctx->operation != EVP_PKEY_OP_SIGNCTX
         || pctx->op.sig.algctx == nullptr
         || pctx->op.sig.signature == nullptr)
         goto legacy;
@@ -503,12 +503,12 @@ extern "C" int EVP_DigestSignFinal(EVP_MD_CTX *ctx, unsigned char *sigret,
     signature = pctx->op.sig.signature;
     desc = signature->description != nullptr ? signature->description : "";
     if (signature->digest_sign_final == nullptr) {
-        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 518, "EVP_DigestSignFinal"),          ERR_set_error)(6, 237,
+        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 518, "EVP_DigestSignFinal"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_NOT_SUPPORTED,
             "%s digest_sign_final:%s", signature->type_name, desc);
         return 0;
     }
 
-    if (sigret != nullptr && (ctx->flags & 0x0200) == 0) {
+    if (sigret != nullptr && (ctx->flags & EVP_MD_CTX_FLAG_FINALISE) == 0) {
         /* try dup */
         dctx = EVP_PKEY_CTX_dup(pctx);
         if (dctx != nullptr)
@@ -519,7 +519,7 @@ extern "C" int EVP_DigestSignFinal(EVP_MD_CTX *ctx, unsigned char *sigret,
     r = signature->digest_sign_final(pctx->op.sig.algctx, sigret, siglen,
         sigret == nullptr ? 0 : *siglen);
     if (!r && ERR_count_to_mark() == 0)
-        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 534, "EVP_DigestSignFinal"),          ERR_set_error)(6, 234,
+        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 534, "EVP_DigestSignFinal"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_FAILURE,
             "%s digest_sign_final:%s", signature->type_name, desc);
     ERR_clear_last_mark();
     if (dctx == nullptr && sigret != nullptr)
@@ -540,10 +540,10 @@ legacy:
         return 0;
     pctx->flag_call_digest_custom = 0;
 
-    if (pctx->pmeth->flags & 4) {
+    if (pctx->pmeth->flags & EVP_PKEY_FLAG_SIGCTX_CUSTOM) {
         if (sigret == nullptr)
             return pctx->pmeth->signctx(pctx, sigret, siglen, ctx);
-        if ((ctx->flags & 0x0200) != 0) {
+        if ((ctx->flags & EVP_MD_CTX_FLAG_FINALISE) != 0) {
             r = pctx->pmeth->signctx(pctx, sigret, siglen, ctx);
             ctx->flags |= 0x0800;
         } else {
@@ -560,10 +560,10 @@ legacy:
     else
         sctx = 0;
     if (sigret != nullptr) {
-        unsigned char md[64];
+        unsigned char md[EVP_MAX_MD_SIZE];
         unsigned int mdlen = 0;
 
-        if (ctx->flags & 0x0200) {
+        if (ctx->flags & EVP_MD_CTX_FLAG_FINALISE) {
             if (sctx)
                 r = pctx->pmeth->signctx(pctx, sigret, siglen, ctx);
             else
@@ -618,7 +618,7 @@ extern "C" int EVP_DigestSign(EVP_MD_CTX *ctx, unsigned char *sigret, size_t *si
         return 0;
     }
 
-    if (pctx->operation == (1 << 7)
+    if (pctx->operation == EVP_PKEY_OP_SIGNCTX
         && pctx->op.sig.algctx != nullptr
         && pctx->op.sig.signature != nullptr) {
         EVP_SIGNATURE *signature = pctx->op.sig.signature;
@@ -632,7 +632,7 @@ extern "C" int EVP_DigestSign(EVP_MD_CTX *ctx, unsigned char *sigret, size_t *si
             ret = signature->digest_sign(pctx->op.sig.algctx, sigret, siglen,
                 sigret == nullptr ? 0 : *siglen, tbs, tbslen);
             if (ret <= 0 && ERR_count_to_mark() == 0)
-                (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 647, "EVP_DigestSign"),          ERR_set_error)(6, 234,
+                (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 647, "EVP_DigestSign"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_FAILURE,
                     "%s digest_sign:%s", signature->type_name, desc);
             ERR_clear_last_mark();
             return ret;
@@ -655,7 +655,7 @@ extern "C" int EVP_DigestVerifyFinal(EVP_MD_CTX *ctx, const unsigned char *sig,
     const char *desc;
     int vctx = 0;
     unsigned int mdlen = 0;
-    unsigned char md[64];
+    unsigned char md[EVP_MAX_MD_SIZE];
     int r = 0;
     EVP_PKEY_CTX *dctx = nullptr, *pctx = ctx->pctx;
 
@@ -665,7 +665,7 @@ extern "C" int EVP_DigestVerifyFinal(EVP_MD_CTX *ctx, const unsigned char *sig,
     }
 
     if (pctx == nullptr
-        || pctx->operation != (1 << 8)
+        || pctx->operation != EVP_PKEY_OP_VERIFYCTX
         || pctx->op.sig.algctx == nullptr
         || pctx->op.sig.signature == nullptr)
         goto legacy;
@@ -673,12 +673,12 @@ extern "C" int EVP_DigestVerifyFinal(EVP_MD_CTX *ctx, const unsigned char *sig,
     signature = pctx->op.sig.signature;
     desc = signature->description != nullptr ? signature->description : "";
     if (signature->digest_verify_final == nullptr) {
-        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 688, "EVP_DigestVerifyFinal"),          ERR_set_error)(6, 237,
+        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 688, "EVP_DigestVerifyFinal"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_NOT_SUPPORTED,
             "%s digest_verify_final:%s", signature->type_name, desc);
         return 0;
     }
 
-    if ((ctx->flags & 0x0200) == 0) {
+    if ((ctx->flags & EVP_MD_CTX_FLAG_FINALISE) == 0) {
         /* try dup */
         dctx = EVP_PKEY_CTX_dup(pctx);
         if (dctx != nullptr)
@@ -688,7 +688,7 @@ extern "C" int EVP_DigestVerifyFinal(EVP_MD_CTX *ctx, const unsigned char *sig,
     ERR_set_mark();
     r = signature->digest_verify_final(pctx->op.sig.algctx, sig, siglen);
     if (!r && ERR_count_to_mark() == 0)
-        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 703, "EVP_DigestVerifyFinal"),          ERR_set_error)(6, 234,
+        (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 703, "EVP_DigestVerifyFinal"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_FAILURE,
             "%s digest_verify_final:%s", signature->type_name, desc);
     ERR_clear_last_mark();
     if (dctx == nullptr)
@@ -713,7 +713,7 @@ legacy:
         vctx = 1;
     else
         vctx = 0;
-    if (ctx->flags & 0x0200) {
+    if (ctx->flags & EVP_MD_CTX_FLAG_FINALISE) {
         if (vctx) {
             r = pctx->pmeth->verifyctx(pctx, sig, siglen, ctx);
             ctx->flags |= 0x0800;
@@ -754,7 +754,7 @@ extern "C" int EVP_DigestVerify(EVP_MD_CTX *ctx, const unsigned char *sigret,
         return 0;
     }
 
-    if (pctx->operation == (1 << 8)
+    if (pctx->operation == EVP_PKEY_OP_VERIFYCTX
         && pctx->op.sig.algctx != nullptr
         && pctx->op.sig.signature != nullptr) {
         if (pctx->op.sig.signature->digest_verify != nullptr) {
@@ -766,7 +766,7 @@ extern "C" int EVP_DigestVerify(EVP_MD_CTX *ctx, const unsigned char *sigret,
             ERR_set_mark();
             ret = signature->digest_verify(pctx->op.sig.algctx, sigret, siglen, tbs, tbslen);
             if (ret <= 0 && ERR_count_to_mark() == 0)
-                (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 781, "EVP_DigestVerify"),          ERR_set_error)(6, 234,
+                (ERR_new(),                                                           ERR_set_debug("m_sigver.c", 781, "EVP_DigestVerify"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_PROVIDER_SIGNATURE_FAILURE,
                     "%s digest_verify:%s", signature->type_name, desc);
             ERR_clear_last_mark();
             return ret;

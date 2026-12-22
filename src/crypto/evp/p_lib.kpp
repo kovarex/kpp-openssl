@@ -13,7 +13,6 @@
  */
 
 /* The type of parameters selected in key parameter functions */
-private const auto SELECT_PARAMETERS = 0x04;
 
 extern "C" int EVP_PKEY_get_bits(const EVP_PKEY *pkey)
 {
@@ -49,14 +48,14 @@ extern "C" int EVP_PKEY_get_security_bits(const EVP_PKEY *pkey)
 
 extern "C" int EVP_PKEY_save_parameters(EVP_PKEY *pkey, int mode)
 {
-    if (pkey->type == 116) {
+    if (pkey->type == EVP_PKEY_DSA) {
         int ret = pkey->save_parameters;
 
         if (mode >= 0)
             pkey->save_parameters = mode;
         return ret;
     }
-    if (pkey->type == 408) {
+    if (pkey->type == EVP_PKEY_EC) {
         int ret = pkey->save_parameters;
 
         if (mode >= 0)
@@ -139,7 +138,7 @@ extern "C" int EVP_PKEY_copy_parameters(EVP_PKEY *to, const EVP_PKEY *from)
 
     /* For purely provided keys, we just call the keymgmt utility */
     if (to->keymgmt != nullptr && from->keymgmt != nullptr) {
-        ok = evp_keymgmt_util_copy(to, (EVP_PKEY *)from, SELECT_PARAMETERS);
+        ok = evp_keymgmt_util_copy(to, (EVP_PKEY *)from, 0x04);
         goto end;
     }
 
@@ -164,7 +163,7 @@ extern "C" int EVP_PKEY_copy_parameters(EVP_PKEY *to, const EVP_PKEY *from)
         else
             ok = (to->keydata = evp_keymgmt_dup(to->keymgmt,
                       from_keydata,
-                      SELECT_PARAMETERS))
+                      0x04))
                 != nullptr;
         goto end;
     }
@@ -181,7 +180,7 @@ extern "C" int EVP_PKEY_missing_parameters(const EVP_PKEY *pkey)
 {
     if (pkey != nullptr) {
         if (pkey->keymgmt != nullptr)
-            return !evp_keymgmt_util_has((EVP_PKEY *)pkey, SELECT_PARAMETERS);
+            return !evp_keymgmt_util_has((EVP_PKEY *)pkey, 0x04);
         if (pkey->ameth != nullptr && pkey->ameth->param_missing != nullptr)
             return pkey->ameth->param_missing(pkey);
     }
@@ -267,7 +266,7 @@ extern "C" int EVP_PKEY_parameters_eq(const EVP_PKEY *a, const EVP_PKEY *b)
      */
 
     if (a->keymgmt != nullptr || b->keymgmt != nullptr)
-        return evp_pkey_cmp_any(a, b, SELECT_PARAMETERS);
+        return evp_pkey_cmp_any(a, b, 0x04);
 
     /* All legacy keys */
     if (a->type != b->type)
@@ -297,13 +296,13 @@ extern "C" int EVP_PKEY_eq(const EVP_PKEY *a, const EVP_PKEY *b)
 
     if (a->keymgmt != nullptr || b->keymgmt != nullptr)
     {
-        int selection = SELECT_PARAMETERS;
+        int selection = 0x04;
 
-        if (evp_keymgmt_util_has((EVP_PKEY *)a, 0x02)
-            && evp_keymgmt_util_has((EVP_PKEY *)b, 0x02))
-            selection |= 0x02;
+        if (evp_keymgmt_util_has((EVP_PKEY *)a, OSSL_KEYMGMT_SELECT_PUBLIC_KEY)
+            && evp_keymgmt_util_has((EVP_PKEY *)b, OSSL_KEYMGMT_SELECT_PUBLIC_KEY))
+            selection |= OSSL_KEYMGMT_SELECT_PUBLIC_KEY;
         else
-            selection |= (0x01 | 0x02);
+            selection |= OSSL_KEYMGMT_SELECT_KEYPAIR;
         return evp_pkey_cmp_any(a, b, selection);
     }
 
@@ -347,7 +346,7 @@ private EVP_PKEY *new_raw_key_int(OSSL_LIB_CTX *libctx,
 
         if (strtype != nullptr)
             ameth = EVP_PKEY_asn1_find_str(&tmpe, strtype, -1);
-        else if (nidtype != 0)
+        else if (nidtype != EVP_PKEY_NONE)
             ameth = EVP_PKEY_asn1_find(&tmpe, nidtype);
 
         /* If tmpe is NULL then no engine is claiming to support this type */
@@ -379,7 +378,7 @@ private EVP_PKEY *new_raw_key_int(OSSL_LIB_CTX *libctx,
                             : "pub",
                 (void *)key, len);
 
-            if (EVP_PKEY_fromdata(ctx, &pkey, ((((0x04          | 0x80)) | 0x02) | 0x01), params) != 1) {
+            if (EVP_PKEY_fromdata(ctx, &pkey, EVP_PKEY_KEYPAIR, params) != 1) {
                 (ERR_new(),                                                           ERR_set_debug("p_lib.c", 466, "new_raw_key_int"),          ERR_set_error)((6), (180), nullptr);
                 goto err;
             }
@@ -445,7 +444,7 @@ extern "C" EVP_PKEY *EVP_PKEY_new_raw_private_key_ex(OSSL_LIB_CTX *libctx,
     const char *propq,
     const unsigned char *priv, size_t len)
 {
-    return new_raw_key_int(libctx, keytype, propq, 0, nullptr, priv,
+    return new_raw_key_int(libctx, keytype, propq, EVP_PKEY_NONE, nullptr, priv,
         len, 1);
 }
 
@@ -457,7 +456,7 @@ extern "C" EVP_PKEY *EVP_PKEY_new_raw_public_key_ex(OSSL_LIB_CTX *libctx,
     const char *keytype, const char *propq,
     const unsigned char *pub, size_t len)
 {
-    return new_raw_key_int(libctx, keytype, propq, 0, nullptr, pub,
+    return new_raw_key_int(libctx, keytype, propq, EVP_PKEY_NONE, nullptr, pub,
         len, 0);
 }
 
@@ -476,13 +475,13 @@ private int get_raw_key_details(const OSSL_PARAM *params, void *arg)
     const OSSL_PARAM *p = nullptr;
     struct raw_key_details_st *raw_key = (raw_key_details_st*)arg;
 
-    if (raw_key->selection == 0x01) {
+    if (raw_key->selection == OSSL_KEYMGMT_SELECT_PRIVATE_KEY) {
         if ((p = OSSL_PARAM_locate_const(params, "priv"))
             != nullptr)
             return OSSL_PARAM_get_octet_string(p, (void **)raw_key->key,
                 raw_key->key == nullptr ? 0 : *raw_key->len,
                 raw_key->len);
-    } else if (raw_key->selection == 0x02) {
+    } else if (raw_key->selection == OSSL_KEYMGMT_SELECT_PUBLIC_KEY) {
         if ((p = OSSL_PARAM_locate_const(params, "pub"))
             != nullptr)
             return OSSL_PARAM_get_octet_string(p, (void **)raw_key->key,
@@ -501,9 +500,9 @@ extern "C" int EVP_PKEY_get_raw_private_key(const EVP_PKEY *pkey, unsigned char 
 
         raw_key.key = priv == nullptr ? nullptr : &priv;
         raw_key.len = len;
-        raw_key.selection = 0x01;
+        raw_key.selection = OSSL_KEYMGMT_SELECT_PRIVATE_KEY;
 
-        return evp_keymgmt_util_export(pkey, 0x01,
+        return evp_keymgmt_util_export(pkey, OSSL_KEYMGMT_SELECT_PRIVATE_KEY,
             get_raw_key_details, &raw_key);
     }
 
@@ -533,9 +532,9 @@ extern "C" int EVP_PKEY_get_raw_public_key(const EVP_PKEY *pkey, unsigned char *
 
         raw_key.key = pub == nullptr ? nullptr : &pub;
         raw_key.len = len;
-        raw_key.selection = 0x02;
+        raw_key.selection = OSSL_KEYMGMT_SELECT_PUBLIC_KEY;
 
-        return evp_keymgmt_util_export(pkey, 0x02,
+        return evp_keymgmt_util_export(pkey, OSSL_KEYMGMT_SELECT_PUBLIC_KEY,
             get_raw_key_details, &raw_key);
     }
 
@@ -597,7 +596,7 @@ private EVP_PKEY *new_cmac_key_int(const unsigned char *priv, size_t len,
             (char *)engine_id, 0);
     *p = OSSL_PARAM_construct_end();
 
-    if (EVP_PKEY_fromdata(ctx, &pkey, ((((0x04          | 0x80)) | 0x02) | 0x01), params) <= 0) {
+    if (EVP_PKEY_fromdata(ctx, &pkey, EVP_PKEY_KEYPAIR, params) <= 0) {
         (ERR_new(),                                                           ERR_set_debug("p_lib.c", 696, "new_cmac_key_int"),          ERR_set_error)((6), (180), nullptr);
         goto err;
     }
@@ -618,7 +617,7 @@ extern "C" int EVP_PKEY_set_type(EVP_PKEY *pkey, int type)
 
 extern "C" int EVP_PKEY_set_type_str(EVP_PKEY *pkey, const char *str, int len)
 {
-    return pkey_set_type(pkey, nullptr, 0, str, len, nullptr);
+    return pkey_set_type(pkey, nullptr, EVP_PKEY_NONE, str, len, nullptr);
 }
 
 extern "C" int EVP_PKEY_set1_engine(EVP_PKEY *pkey, ENGINE *e)
@@ -647,17 +646,17 @@ extern "C" ENGINE *EVP_PKEY_get0_engine(const EVP_PKEY *pkey)
 private void detect_foreign_key(EVP_PKEY *pkey)
 {
     switch (pkey->type) {
-    case 6, 912:
+    case EVP_PKEY_RSA, EVP_PKEY_RSA_PSS:
         pkey->foreign = pkey->pkey.rsa != nullptr
             && ossl_rsa_is_foreign(pkey->pkey.rsa);
-    case 1172:
-    case 408:
+    case EVP_PKEY_SM2:
+    case EVP_PKEY_EC:
         pkey->foreign = pkey->pkey.ec != nullptr
             && ossl_ec_key_is_foreign(pkey->pkey.ec);
-    case 116:
+    case EVP_PKEY_DSA:
         pkey->foreign = pkey->pkey.dsa != nullptr
             && ossl_dsa_is_foreign(pkey->pkey.dsa);
-    case 28:
+    case EVP_PKEY_DH:
         pkey->foreign = pkey->pkey.dh != nullptr
             && ossl_dh_is_foreign(pkey->pkey.dh);
     default:
@@ -670,7 +669,7 @@ extern "C" int EVP_PKEY_assign(EVP_PKEY *pkey, int type, void *key)
     int pktype;
 
     pktype = EVP_PKEY_type(type);
-    if ((key != nullptr) && (pktype == 408 || pktype == 1172)) {
+    if ((key != nullptr) && (pktype == EVP_PKEY_EC || pktype == EVP_PKEY_SM2)) {
         const EC_GROUP *group = EC_KEY_get0_group((const EC_KEY*)key);
 
         if (group != nullptr) {
@@ -680,10 +679,10 @@ extern "C" int EVP_PKEY_assign(EVP_PKEY *pkey, int type, void *key)
              * Regardless of what is requested the SM2 curve must be SM2 type,
              * and non SM2 curves are EC type.
              */
-            if (curve == 1172 && pktype == 408)
-                type = 1172;
-            else if (curve != 1172 && pktype == 1172)
-                type = 408;
+            if (curve == NID_sm2 && pktype == EVP_PKEY_EC)
+                type = EVP_PKEY_SM2;
+            else if (curve != NID_sm2 && pktype == EVP_PKEY_SM2)
+                type = EVP_PKEY_EC;
         }
     }
 
@@ -710,7 +709,7 @@ extern "C" void *EVP_PKEY_get0(const EVP_PKEY *pkey)
 extern "C" const unsigned char *EVP_PKEY_get0_hmac(const EVP_PKEY *pkey, size_t *len)
 {
     const ASN1_OCTET_STRING *os = nullptr;
-    if (pkey->type != 855) {
+    if (pkey->type != EVP_PKEY_HMAC) {
         (ERR_new(),                                                           ERR_set_debug("p_lib.c", 835, "EVP_PKEY_get0_hmac"),          ERR_set_error)((6), (174), nullptr);
         return nullptr;
     }
@@ -725,7 +724,7 @@ extern "C" const unsigned char *EVP_PKEY_get0_hmac(const EVP_PKEY *pkey, size_t 
 extern "C" const unsigned char *EVP_PKEY_get0_poly1305(const EVP_PKEY *pkey, size_t *len)
 {
     const ASN1_OCTET_STRING *os = nullptr;
-    if (pkey->type != 1061) {
+    if (pkey->type != EVP_PKEY_POLY1305) {
         (ERR_new(),                                                           ERR_set_debug("p_lib.c", 851, "EVP_PKEY_get0_poly1305"),          ERR_set_error)((6), (164), nullptr);
         return nullptr;
     }
@@ -741,7 +740,7 @@ extern "C" const unsigned char *EVP_PKEY_get0_siphash(const EVP_PKEY *pkey, size
 {
     const ASN1_OCTET_STRING *os = nullptr;
 
-    if (pkey->type != 1062) {
+    if (pkey->type != EVP_PKEY_SIPHASH) {
         (ERR_new(),                                                           ERR_set_debug("p_lib.c", 869, "EVP_PKEY_get0_siphash"),          ERR_set_error)((6), (175), nullptr);
         return nullptr;
     }
@@ -755,7 +754,7 @@ extern "C" const unsigned char *EVP_PKEY_get0_siphash(const EVP_PKEY *pkey, size
 
 private DSA *evp_pkey_get0_DSA_int(const EVP_PKEY *pkey)
 {
-    if (pkey->type != 116) {
+    if (pkey->type != EVP_PKEY_DSA) {
         (ERR_new(),                                                           ERR_set_debug("p_lib.c", 885, "evp_pkey_get0_DSA_int"),          ERR_set_error)((6), (129), nullptr);
         return nullptr;
     }
@@ -810,10 +809,10 @@ private ECX_KEY *evp_pkey_get1_ECX_KEY(EVP_PKEY *pkey, int type)
     return ret;
 }
 
-extern "C" ECX_KEY *ossl_evp_pkey_get1_X25519(EVP_PKEY *pkey) { return evp_pkey_get1_ECX_KEY(pkey, 1034); }
-extern "C" ECX_KEY *ossl_evp_pkey_get1_X448(EVP_PKEY *pkey) { return evp_pkey_get1_ECX_KEY(pkey, 1035); }
-extern "C" ECX_KEY *ossl_evp_pkey_get1_ED25519(EVP_PKEY *pkey) { return evp_pkey_get1_ECX_KEY(pkey, 1087); }
-extern "C" ECX_KEY *ossl_evp_pkey_get1_ED448(EVP_PKEY *pkey) { return evp_pkey_get1_ECX_KEY(pkey, 1088); }
+extern "C" ECX_KEY *ossl_evp_pkey_get1_X25519(EVP_PKEY *pkey) { return evp_pkey_get1_ECX_KEY(pkey, EVP_PKEY_X25519); }
+extern "C" ECX_KEY *ossl_evp_pkey_get1_X448(EVP_PKEY *pkey) { return evp_pkey_get1_ECX_KEY(pkey, EVP_PKEY_X448); }
+extern "C" ECX_KEY *ossl_evp_pkey_get1_ED25519(EVP_PKEY *pkey) { return evp_pkey_get1_ECX_KEY(pkey, EVP_PKEY_ED25519); }
+extern "C" ECX_KEY *ossl_evp_pkey_get1_ED448(EVP_PKEY *pkey) { return evp_pkey_get1_ECX_KEY(pkey, EVP_PKEY_ED448); }
 
 extern "C" int EVP_PKEY_set1_DH(EVP_PKEY *pkey, DH *dhkey)
 {
@@ -839,9 +838,9 @@ extern "C" int EVP_PKEY_set1_DH(EVP_PKEY *pkey, DH *dhkey)
      * q value to be stored.
      */
     if (ossl_dh_is_named_safe_prime_group(dhkey))
-        type = 28;
+        type = EVP_PKEY_DH;
     else
-        type = DH_get0_q(dhkey) == nullptr ? 28 : 920;
+        type = DH_get0_q(dhkey) == nullptr ? EVP_PKEY_DH : EVP_PKEY_DHX;
 
     if (!DH_up_ref(dhkey))
         return 0;
@@ -856,7 +855,7 @@ extern "C" int EVP_PKEY_set1_DH(EVP_PKEY *pkey, DH *dhkey)
 
 extern "C" DH *evp_pkey_get0_DH_int(const EVP_PKEY *pkey)
 {
-    if (pkey->type != 28 && pkey->type != 920) {
+    if (pkey->type != EVP_PKEY_DH && pkey->type != EVP_PKEY_DHX) {
         (ERR_new(),                                                           ERR_set_debug("p_lib.c", 996, "evp_pkey_get0_DH_int"),          ERR_set_error)((6), (128), nullptr);
         return nullptr;
     }
@@ -887,7 +886,7 @@ extern "C" int EVP_PKEY_type(int type)
     if (ameth)
         ret = ameth->pkey_id;
     else
-        ret = 0;
+        ret = NID_undef;
     ENGINE_finish(e);
     return ret;
 }
@@ -915,18 +914,18 @@ extern "C" int EVP_PKEY_get_base_id(const EVP_PKEY *pkey)
  * This should be cleaned away along with all other #legacy support.
  */
 private const OSSL_ITEM standard_name2type[] = {
-    { 6, (void*)"RSA" },
-    { 912, (void*)"RSA-PSS" },
-    { 408, (void*)"EC" },
-    { 1087, (void*)"ED25519" },
-    { 1088, (void*)"ED448" },
-    { 1034, (void*)"X25519" },
-    { 1035, (void*)"X448" },
-    { 1172, (void*)"SM2" },
-    { 28, (void*)"DH" },
-    { 920, (void*)"X9.42 DH" },
-    { 920, (void*)"DHX" },
-    { 116, (void*)"DSA" },
+    { EVP_PKEY_RSA, (void*)"RSA" },
+    { EVP_PKEY_RSA_PSS, (void*)"RSA-PSS" },
+    { EVP_PKEY_EC, (void*)"EC" },
+    { EVP_PKEY_ED25519, (void*)"ED25519" },
+    { EVP_PKEY_ED448, (void*)"ED448" },
+    { EVP_PKEY_X25519, (void*)"X25519" },
+    { EVP_PKEY_X448, (void*)"X448" },
+    { EVP_PKEY_SM2, (void*)"SM2" },
+    { EVP_PKEY_DH, (void*)"DH" },
+    { EVP_PKEY_DHX, (void*)"X9.42 DH" },
+    { EVP_PKEY_DHX, (void*)"DHX" },
+    { EVP_PKEY_DSA, (void*)"DSA" },
 };
 
 extern "C" int evp_pkey_name2type(const char *name)
@@ -939,7 +938,7 @@ extern "C" int evp_pkey_name2type(const char *name)
             return (int)standard_name2type[i].id;
     }
 
-    if ((type = EVP_PKEY_type(OBJ_sn2nid(name))) != 0)
+    if ((type = EVP_PKEY_type(OBJ_sn2nid(name))) != NID_undef)
         return type;
     return EVP_PKEY_type(OBJ_ln2nid(name));
 }
@@ -985,13 +984,13 @@ extern "C" int EVP_PKEY_can_sign(const EVP_PKEY *pkey)
 {
     if (pkey->keymgmt == nullptr) {
         switch (EVP_PKEY_get_base_id(pkey)) {
-        case 6, 912:
+        case EVP_PKEY_RSA, EVP_PKEY_RSA_PSS:
             return 1;
-        case 116:
+        case EVP_PKEY_DSA:
             return 1;
-        case 1087, 1088:
+        case EVP_PKEY_ED25519, EVP_PKEY_ED448:
             return 1;
-        case 408: /* Including SM2 */
+        case EVP_PKEY_EC: /* Including SM2 */
             return EC_KEY_can_sign(pkey->pkey.ec);
         default:
         }
@@ -1002,7 +1001,7 @@ extern "C" int EVP_PKEY_can_sign(const EVP_PKEY *pkey)
         const char *name;
 
         name = evp_keymgmt_util_query_operation_name(pkey->keymgmt,
-            12);
+            OSSL_OP_SIGNATURE);
         sig = EVP_SIGNATURE_fetch(libctx, name, nullptr);
         if (sig != nullptr) {
             EVP_SIGNATURE_free(sig);
@@ -1096,7 +1095,7 @@ end:
 extern "C" int EVP_PKEY_print_public(BIO *out, const EVP_PKEY *pkey,
                int indent, ASN1_PCTX *pctx)
 {
-    return print_pkey(pkey, out, indent, (((0x04          | 0x80)) | 0x02), nullptr,
+    return print_pkey(pkey, out, indent, EVP_PKEY_PUBLIC_KEY, nullptr,
         (pkey->ameth != nullptr ? pkey->ameth->pub_print : nullptr),
         pctx);
 }
@@ -1104,7 +1103,7 @@ extern "C" int EVP_PKEY_print_public(BIO *out, const EVP_PKEY *pkey,
 extern "C" int EVP_PKEY_print_private(BIO *out, const EVP_PKEY *pkey,
                int indent, ASN1_PCTX *pctx)
 {
-    return print_pkey(pkey, out, indent, (((0x04          | 0x80)) | 0x01), nullptr,
+    return print_pkey(pkey, out, indent, EVP_PKEY_PRIVATE_KEY, nullptr,
         (pkey->ameth != nullptr ? pkey->ameth->priv_print : nullptr),
         pctx);
 }
@@ -1112,7 +1111,7 @@ extern "C" int EVP_PKEY_print_private(BIO *out, const EVP_PKEY *pkey,
 extern "C" int EVP_PKEY_print_params(BIO *out, const EVP_PKEY *pkey,
                int indent, ASN1_PCTX *pctx)
 {
-    return print_pkey(pkey, out, indent, ((0x04          | 0x80)), nullptr,
+    return print_pkey(pkey, out, indent, EVP_PKEY_KEY_PARAMETERS, nullptr,
         (pkey->ameth != nullptr ? pkey->ameth->param_print : nullptr),
         pctx);
 }
@@ -1121,7 +1120,7 @@ extern "C" int EVP_PKEY_print_public_fp(FILE *fp, const EVP_PKEY *pkey,
                int indent, ASN1_PCTX *pctx)
 {
     int ret;
-    BIO *b = BIO_new_fp(fp, 0x00);
+    BIO *b = BIO_new_fp(fp, BIO_NOCLOSE);
 
     if (b == nullptr)
         return 0;
@@ -1134,7 +1133,7 @@ extern "C" int EVP_PKEY_print_private_fp(FILE *fp, const EVP_PKEY *pkey,
                int indent, ASN1_PCTX *pctx)
 {
     int ret;
-    BIO *b = BIO_new_fp(fp, 0x00);
+    BIO *b = BIO_new_fp(fp, BIO_NOCLOSE);
 
     if (b == nullptr)
         return 0;
@@ -1147,7 +1146,7 @@ extern "C" int EVP_PKEY_print_params_fp(FILE *fp, const EVP_PKEY *pkey,
                int indent, ASN1_PCTX *pctx)
 {
     int ret;
-    BIO *b = BIO_new_fp(fp, 0x00);
+    BIO *b = BIO_new_fp(fp, BIO_NOCLOSE);
 
     if (b == nullptr)
         return 0;
@@ -1160,11 +1159,11 @@ private void mdname2nid(const char *mdname, void *data)
 {
     int *nid = (int *)data;
 
-    if (*nid != 0)
+    if (*nid != NID_undef)
         return;
 
     *nid = OBJ_sn2nid(mdname);
-    if (*nid == 0)
+    if (*nid == NID_undef)
         *nid = OBJ_ln2nid(mdname);
 }
 
@@ -1174,7 +1173,7 @@ private int legacy_asn1_ctrl_to_param(EVP_PKEY *pkey, int op,
     if (pkey->keymgmt == nullptr)
         return 0;
     switch (op) {
-    case 0x3: {
+    case ASN1_PKEY_CTRL_DEFAULT_MD_NID: {
         char mdname[80] = "";
         int rv = EVP_PKEY_get_default_digest_name(pkey, mdname,
             sizeof(mdname));
@@ -1185,7 +1184,7 @@ private int legacy_asn1_ctrl_to_param(EVP_PKEY *pkey, int op,
             /* Make sure the MD is in the namemap if available */
             EVP_MD *md;
             OSSL_NAMEMAP *namemap;
-            int nid = 0;
+            int nid = NID_undef;
 
             (void)ERR_set_mark();
             md = EVP_MD_fetch(libctx, mdname, nullptr);
@@ -1229,7 +1228,7 @@ extern "C" int EVP_PKEY_get_default_digest_nid(EVP_PKEY *pkey, int *pnid)
 {
     if (pkey == nullptr)
         return 0;
-    return evp_pkey_asn1_ctrl(pkey, 0x3, 0, pnid);
+    return evp_pkey_asn1_ctrl(pkey, ASN1_PKEY_CTRL_DEFAULT_MD_NID, 0, pnid);
 }
 
 extern "C" int EVP_PKEY_get_default_digest_name(EVP_PKEY *pkey,
@@ -1241,7 +1240,7 @@ extern "C" int EVP_PKEY_get_default_digest_name(EVP_PKEY *pkey,
             mdname, mdname_sz);
 
     {
-        int nid = 0;
+        int nid = NID_undef;
         int rv = EVP_PKEY_get_default_digest_nid(pkey, &nid);
         const char *name = rv > 0 ? OBJ_nid2sn(nid) : nullptr;
 
@@ -1289,7 +1288,7 @@ extern "C" int EVP_PKEY_set1_encoded_public_key(EVP_PKEY *pkey, const unsigned c
     if (publen > INT_MAX)
         return 0;
     /* Historically this function was EVP_PKEY_set1_tls_encodedpoint */
-    if (evp_pkey_asn1_ctrl(pkey, 0x9, publen,
+    if (evp_pkey_asn1_ctrl(pkey, ASN1_PKEY_CTRL_SET1_TLS_ENCPT, publen,
             (void *)pub)
         <= 0)
         return 0;
@@ -1303,7 +1302,7 @@ extern "C" size_t EVP_PKEY_get1_encoded_public_key(EVP_PKEY *pkey, unsigned char
 
     if (((pkey)->keymgmt != nullptr))
     {
-        size_t return_size = ((size_t)-1);
+        size_t return_size = OSSL_PARAM_UNMODIFIED;
         unsigned char *buf;
 
         /*
@@ -1313,7 +1312,7 @@ extern "C" size_t EVP_PKEY_get1_encoded_public_key(EVP_PKEY *pkey, unsigned char
         EVP_PKEY_get_octet_string_param(pkey,
             "encoded-pub-key",
             nullptr, 0, &return_size);
-        if (return_size == ((size_t)-1))
+        if (return_size == OSSL_PARAM_UNMODIFIED)
             return 0;
 
         *ppub = nullptr;
@@ -1332,7 +1331,7 @@ extern "C" size_t EVP_PKEY_get1_encoded_public_key(EVP_PKEY *pkey, unsigned char
     }
 
     {
-        int rv = evp_pkey_asn1_ctrl(pkey, 0xa, 0, ppub);
+        int rv = evp_pkey_asn1_ctrl(pkey, ASN1_PKEY_CTRL_GET1_TLS_ENCPT, 0, ppub);
         if (rv <= 0)
             return 0;
         return rv;
@@ -1348,8 +1347,8 @@ extern "C" EVP_PKEY *EVP_PKEY_new(void)
     if (ret == nullptr)
         return nullptr;
 
-    ret->type = 0;
-    ret->save_type = 0;
+    ret->type = EVP_PKEY_NONE;
+    ret->save_type = EVP_PKEY_NONE;
 
     if (!CRYPTO_NEW_REF(&ret->references, 1))
         goto err;
@@ -1361,7 +1360,7 @@ extern "C" EVP_PKEY *EVP_PKEY_new(void)
     }
 
     ret->save_parameters = 1;
-    if (!CRYPTO_new_ex_data(17, ret, &ret->ex_data)) {
+    if (!CRYPTO_new_ex_data(CRYPTO_EX_INDEX_EVP_PKEY, ret, &ret->ex_data)) {
         (ERR_new(),                                                           ERR_set_debug("p_lib.c", 1522, "EVP_PKEY_new"),          ERR_set_error)((6), ((15          | (0x2 << 18L))), nullptr);
         goto err;
     }
@@ -1414,7 +1413,7 @@ private int pkey_set_type(EVP_PKEY *pkey, ENGINE *e, int type, const char *str,
          * If key type matches and a method exists then this lookup has
          * succeeded once so just indicate success.
          */
-        if (pkey->type != 0
+        if (pkey->type != EVP_PKEY_NONE
             && type == pkey->save_type
             && pkey->ameth != nullptr)
             return 1;
@@ -1426,7 +1425,7 @@ private int pkey_set_type(EVP_PKEY *pkey, ENGINE *e, int type, const char *str,
     }
     if (str != nullptr)
         ameth = EVP_PKEY_asn1_find_str(eptr, str, len);
-    else if (type != 0)
+    else if (type != EVP_PKEY_NONE)
         ameth = EVP_PKEY_asn1_find(eptr, type);
     if (pkey == nullptr && eptr != nullptr)
         ENGINE_finish(e);
@@ -1469,10 +1468,10 @@ private int pkey_set_type(EVP_PKEY *pkey, ENGINE *e, int type, const char *str,
          * with functions that expect legacy internal keys.
          */
         if (ameth != nullptr) {
-            if (type == 0)
+            if (type == EVP_PKEY_NONE)
                 pkey->type = ameth->pkey_id;
         } else {
-            pkey->type = -1;
+            pkey->type = EVP_PKEY_KEYMGMT;
         }
         if (eptr == nullptr && e != nullptr && !ENGINE_init(e)) {
             (ERR_new(),                                                           ERR_set_debug("p_lib.c", 1652, "pkey_set_type"),          ERR_set_error)((6), (134), nullptr);
@@ -1493,7 +1492,7 @@ private void find_ameth(const char *name, void *data)
      */
     ERR_set_mark();
 
-    if (pkey_set_type(nullptr, nullptr, 0, name, strlen(name),
+    if (pkey_set_type(nullptr, nullptr, EVP_PKEY_NONE, name, strlen(name),
             nullptr)) {
         if (str[0] == nullptr)
             str[0] = name;
@@ -1520,7 +1519,7 @@ extern "C" int EVP_PKEY_set_type_by_keymgmt(EVP_PKEY *pkey, EVP_KEYMGMT *keymgmt
         (ERR_new(),                                                           ERR_set_debug("p_lib.c", 1699, "EVP_PKEY_set_type_by_keymgmt"),          ERR_set_error)((6), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         return 0;
     }
-    return pkey_set_type(pkey, nullptr, 0,
+    return pkey_set_type(pkey, nullptr, EVP_PKEY_NONE,
         str[0], (str[0] == nullptr ? -1 : (int)strlen(str[0])),
         keymgmt);
 }
@@ -1554,7 +1553,7 @@ extern "C" EVP_PKEY *EVP_PKEY_dup(EVP_PKEY *pkey)
     if (((pkey)->keymgmt != nullptr))
     {
         if (!evp_keymgmt_util_copy(dup_pk, pkey,
-                ((0x01 | 0x02) | (0x04          | 0x80))))
+                OSSL_KEYMGMT_SELECT_ALL))
             goto err;
         goto done;
     }
@@ -1577,7 +1576,7 @@ extern "C" EVP_PKEY *EVP_PKEY_dup(EVP_PKEY *pkey)
     goto err;
 done:
     /* copy auxiliary data */
-    if (!CRYPTO_dup_ex_data(17,
+    if (!CRYPTO_dup_ex_data(CRYPTO_EX_INDEX_EVP_PKEY,
             &dup_pk->ex_data, &pkey->ex_data))
         goto err;
 
@@ -1636,7 +1635,7 @@ private void evp_pkey_free_it(EVP_PKEY *x)
         x->keymgmt = nullptr;
         x->keydata = nullptr;
     }
-    x->type = 0;
+    x->type = EVP_PKEY_NONE;
 }
 
 extern "C" void EVP_PKEY_free(EVP_PKEY *x)
@@ -1651,7 +1650,7 @@ extern "C" void EVP_PKEY_free(EVP_PKEY *x)
     if (i > 0)
         return;
     evp_pkey_free_it(x);
-    CRYPTO_free_ex_data(17, x, &x->ex_data);
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_EVP_PKEY, x, &x->ex_data);
     CRYPTO_THREAD_lock_free(x->lock);
     CRYPTO_FREE_REF(&x->references);
     OPENSSL_sk_pop_free(ossl_check_X509_ATTRIBUTE_sk_type(x->attributes),ossl_check_X509_ATTRIBUTE_freefunc_type(X509_ATTRIBUTE_free));
@@ -1692,7 +1691,7 @@ extern "C" void *evp_pkey_export_to_provider(EVP_PKEY *pk, OSSL_LIB_CTX *libctx,
 {
     EVP_KEYMGMT *allocated_keymgmt = nullptr;
     EVP_KEYMGMT *tmp_keymgmt = nullptr;
-    int selection = ((0x01 | 0x02) | (0x04          | 0x80));
+    int selection = OSSL_KEYMGMT_SELECT_ALL;
     void *keydata = nullptr;
     int check;
 
@@ -1881,14 +1880,14 @@ extern "C" int evp_pkey_copy_downgraded(EVP_PKEY **dest, const EVP_PKEY *src)
          * The check is kept as a safety measure.
          */
         if (!__builtin_expect(!!((type != 0) != 0), 1)) {
-            (ERR_new(),                                                           ERR_set_debug("p_lib.c", 2099, "evp_pkey_copy_downgraded"),          ERR_set_error)(6, (259 | ((0x1 << 18L) | (0x2 << 18L))),
+            (ERR_new(),                                                           ERR_set_debug("p_lib.c", 2099, "evp_pkey_copy_downgraded"),          ERR_set_error)(ERR_LIB_EVP, ERR_R_INTERNAL_ERROR,
                 "keymgmt key type = %s but legacy type = EVP_PKEY_NONE",
                 keytype);
             return 0;
         }
 
         /* Prefer the legacy key type name for error reporting */
-        if (type != -1)
+        if (type != EVP_PKEY_KEYMGMT)
             keytype = OBJ_nid2sn(type);
 
         /* Make sure we have a clean slate to copy into */
@@ -1908,7 +1907,7 @@ extern "C" int evp_pkey_copy_downgraded(EVP_PKEY **dest, const EVP_PKEY *src)
                 return 1;
 
             if ((*dest)->ameth->import_from == nullptr) {
-                (ERR_new(),                                                           ERR_set_debug("p_lib.c", 2126, "evp_pkey_copy_downgraded"),          ERR_set_error)(6, 206,
+                (ERR_new(),                                                           ERR_set_debug("p_lib.c", 2126, "evp_pkey_copy_downgraded"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_NO_IMPORT_FUNCTION,
                     "key type = %s", keytype);
             } else {
                 /*
@@ -1923,7 +1922,7 @@ extern "C" int evp_pkey_copy_downgraded(EVP_PKEY **dest, const EVP_PKEY *src)
 
                 if (pctx != nullptr
                     && evp_keymgmt_export(keymgmt, keydata,
-                        ((0x01 | 0x02) | (0x04          | 0x80)),
+                        OSSL_KEYMGMT_SELECT_ALL,
                         (*dest)->ameth->import_from,
                         pctx)) {
                     /* Synchronize the dirty count */
@@ -1935,7 +1934,7 @@ extern "C" int evp_pkey_copy_downgraded(EVP_PKEY **dest, const EVP_PKEY *src)
                 EVP_PKEY_CTX_free(pctx);
             }
 
-            (ERR_new(),                                                           ERR_set_debug("p_lib.c", 2153, "evp_pkey_copy_downgraded"),          ERR_set_error)(6, 205,
+            (ERR_new(),                                                           ERR_set_debug("p_lib.c", 2153, "evp_pkey_copy_downgraded"),          ERR_set_error)(ERR_LIB_EVP, EVP_R_KEYMGMT_EXPORT_FAILURE,
                 "key type = %s", keytype);
         }
     }
@@ -2306,9 +2305,9 @@ extern "C" int EVP_PKEY_get_field_type(const EVP_PKEY *pkey)
         return 0;
 
     if (strcmp(fstr, "prime-field") == 0)
-        return 406;
+        return NID_X9_62_prime_field;
     else if (strcmp(fstr, "characteristic-two-field"))
-        return 407;
+        return NID_X9_62_characteristic_two_field;
 
     return 0;
 }

@@ -48,7 +48,7 @@ extern "C" EC_GROUP *ossl_ec_group_new_ex(OSSL_LIB_CTX *libctx, const char *prop
         if (ret->cofactor == nullptr)
             goto err;
     }
-    ret->asn1_flag = 0x000;
+    ret->asn1_flag = OPENSSL_EC_EXPLICIT_CURVE;
     ret->asn1_form = POINT_CONVERSION_UNCOMPRESSED;
     if (!meth->group_init(ret))
         goto err;
@@ -271,7 +271,7 @@ private int ec_guess_cofactor(EC_GROUP *group)
         goto err;
 
     /* set q = 2**m for binary fields; q = p otherwise */
-    if (group->meth->field_type == 407) {
+    if (group->meth->field_type == NID_X9_62_characteristic_two_field) {
         BN_zero_ex(q);
         if (!BN_set_bit(q, BN_num_bits(group->field) - 1))
             goto err;
@@ -414,9 +414,9 @@ extern "C" const BIGNUM *EC_GROUP_get0_cofactor(const EC_GROUP *group)
 extern "C" void EC_GROUP_set_curve_name(EC_GROUP *group, int nid)
 {
     group->curve_name = nid;
-    group->asn1_flag = (nid != 0)
-        ? 0x001
-        : 0x000;
+    group->asn1_flag = (nid != NID_undef)
+        ? OPENSSL_EC_NAMED_CURVE
+        : OPENSSL_EC_EXPLICIT_CURVE;
 }
 
 extern "C" int EC_GROUP_get_curve_name(const EC_GROUP *group)
@@ -727,7 +727,7 @@ extern "C" int EC_POINT_set_Jprojective_coordinates_GFp(const EC_GROUP *group,
                const BIGNUM *y, const BIGNUM *z,
                BN_CTX *ctx)
 {
-    if (group->meth->field_type != 406) {
+    if (group->meth->field_type != NID_X9_62_prime_field) {
         (ERR_new(),                                                           ERR_set_debug("ec_lib.c", 841, "EC_POINT_set_Jprojective_coordinates_GFp"),          ERR_set_error)((16), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         return 0;
     }
@@ -744,7 +744,7 @@ extern "C" int EC_POINT_get_Jprojective_coordinates_GFp(const EC_GROUP *group,
                BIGNUM *y, BIGNUM *z,
                BN_CTX *ctx)
 {
-    if (group->meth->field_type != 406) {
+    if (group->meth->field_type != NID_X9_62_prime_field) {
         (ERR_new(),                                                           ERR_set_debug("ec_lib.c", 858, "EC_POINT_get_Jprojective_coordinates_GFp"),          ERR_set_error)((16), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         return 0;
     }
@@ -1176,7 +1176,7 @@ extern "C" int EC_GROUP_get_basis_type(const EC_GROUP *group)
 {
     int i;
 
-    if (EC_GROUP_get_field_type(group) != 407)
+    if (EC_GROUP_get_field_type(group) != NID_X9_62_characteristic_two_field)
         /* everything else is currently not supported */
         return 0;
 
@@ -1187,9 +1187,9 @@ extern "C" int EC_GROUP_get_basis_type(const EC_GROUP *group)
         continue;
 
     if (i == 4)
-        return 683;
+        return NID_X9_62_ppBasis;
     else if (i == 2)
-        return 682;
+        return NID_X9_62_tpBasis;
     else
         /* everything else is currently not supported */
         return 0;
@@ -1200,7 +1200,7 @@ extern "C" int EC_GROUP_get_trinomial_basis(const EC_GROUP *group, unsigned int 
     if (group == nullptr)
         return 0;
 
-    if (EC_GROUP_get_field_type(group) != 407
+    if (EC_GROUP_get_field_type(group) != NID_X9_62_characteristic_two_field
         || !((group->poly[0] != 0) && (group->poly[1] != 0)
             && (group->poly[2] == 0))) {
         (ERR_new(),                                                           ERR_set_debug("ec_lib.c", 1364, "EC_GROUP_get_trinomial_basis"),          ERR_set_error)((16), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -1219,7 +1219,7 @@ extern "C" int EC_GROUP_get_pentanomial_basis(const EC_GROUP *group, unsigned in
     if (group == nullptr)
         return 0;
 
-    if (EC_GROUP_get_field_type(group) != 407
+    if (EC_GROUP_get_field_type(group) != NID_X9_62_characteristic_two_field
         || !((group->poly[0] != 0) && (group->poly[1] != 0)
             && (group->poly[2] != 0) && (group->poly[3] != 0)
             && (group->poly[4] == 0))) {
@@ -1264,7 +1264,7 @@ private EC_GROUP *ec_group_explicit_to_named(const EC_GROUP *group,
         || EC_GROUP_set_seed(dup, nullptr, 0) != 1
         || !EC_GROUP_set_generator(dup, point, order, nullptr))
         goto err;
-    if ((curve_name_nid = ossl_ec_curve_nid_from_params(dup, ctx)) != 0) {
+    if ((curve_name_nid = ossl_ec_curve_nid_from_params(dup, ctx)) != NID_undef) {
         /*
          * The input explicit parameters successfully matched one of the
          * built-in curves: often for built-in curves we have specialized
@@ -1282,7 +1282,7 @@ private EC_GROUP *ec_group_explicit_to_named(const EC_GROUP *group,
          * Set the flag so that EC_GROUPs created from explicit parameters are
          * serialized using explicit parameters by default.
          */
-        EC_GROUP_set_asn1_flag(ret_group, 0x000);
+        EC_GROUP_set_asn1_flag(ret_group, OPENSSL_EC_EXPLICIT_CURVE);
 
         /*
          * If the input params do not contain the optional seed field we make
@@ -1315,17 +1315,17 @@ private EC_GROUP *group_new_from_name(const OSSL_PARAM *p,
     const char *curve_name = nullptr;
 
     switch (p->data_type) {
-    case 4:
+    case OSSL_PARAM_UTF8_STRING:
         /* The OSSL_PARAM functions have no support for this */
         curve_name = (const char*)p->data;
         ok = (curve_name != nullptr);
-    case 6:
+    case OSSL_PARAM_UTF8_PTR:
         ok = OSSL_PARAM_get_utf8_ptr(p, &curve_name);
     }
 
     if (ok) {
         nid = ossl_ec_curve_name2nid(curve_name);
-        if (nid == 0) {
+        if (nid == NID_undef) {
             (ERR_new(),                                                           ERR_set_debug("ec_lib.c", 1502, "group_new_from_name"),          ERR_set_error)((16), (141), nullptr);
             return nullptr;
         } else {
@@ -1362,7 +1362,7 @@ extern "C" int ossl_ec_group_set_params(EC_GROUP *group, const OSSL_PARAM *param
     p = OSSL_PARAM_locate_const(params, "seed");
     if (p != nullptr) {
         /* The seed is allowed to be NULL */
-        if (p->data_type != 5
+        if (p->data_type != OSSL_PARAM_OCTET_STRING
             || !EC_GROUP_set_seed(group, (const unsigned char*)p->data, p->data_size)) {
             (ERR_new(),                                                           ERR_set_debug("ec_lib.c", 1540, "ossl_ec_group_set_params"),          ERR_set_error)((16), (175), nullptr);
             return 0;
@@ -1428,7 +1428,7 @@ extern "C" EC_GROUP *EC_GROUP_new_from_params(const OSSL_PARAM *params,
     }
 
     ptmp = OSSL_PARAM_locate_const(params, "field-type");
-    if (ptmp == nullptr || ptmp->data_type != 4) {
+    if (ptmp == nullptr || ptmp->data_type != OSSL_PARAM_UTF8_STRING) {
         (ERR_new(),                                                           ERR_set_debug("ec_lib.c", 1611, "EC_GROUP_new_from_params"),          ERR_set_error)((16), (103), nullptr);
         goto err;
     }
@@ -1468,7 +1468,7 @@ extern "C" EC_GROUP *EC_GROUP_new_from_params(const OSSL_PARAM *params,
             goto err;
         }
         field_bits = BN_num_bits(p);
-        if (field_bits > 661) {
+        if (field_bits > OPENSSL_ECC_MAX_FIELD_BITS) {
             (ERR_new(),                                                           ERR_set_debug("ec_lib.c", 1651, "EC_GROUP_new_from_params"),          ERR_set_error)((16), (143), nullptr);
             goto err;
         }
@@ -1480,7 +1480,7 @@ extern "C" EC_GROUP *EC_GROUP_new_from_params(const OSSL_PARAM *params,
         group = EC_GROUP_new_curve_GF2m(p, a, b, nullptr);
         if (group != nullptr) {
             field_bits = EC_GROUP_get_degree(group);
-            if (field_bits > 661) {
+            if (field_bits > OPENSSL_ECC_MAX_FIELD_BITS) {
                 (ERR_new(),                                                           ERR_set_debug("ec_lib.c", 1667, "EC_GROUP_new_from_params"),          ERR_set_error)((16), (143), nullptr);
                 goto err;
             }
@@ -1495,7 +1495,7 @@ extern "C" EC_GROUP *EC_GROUP_new_from_params(const OSSL_PARAM *params,
     /* Optional seed */
     ptmp = OSSL_PARAM_locate_const(params, "seed");
     if (ptmp != nullptr) {
-        if (ptmp->data_type != 5) {
+        if (ptmp->data_type != OSSL_PARAM_OCTET_STRING) {
             (ERR_new(),                                                           ERR_set_debug("ec_lib.c", 1683, "EC_GROUP_new_from_params"),          ERR_set_error)((16), (175), nullptr);
             goto err;
         }
@@ -1506,7 +1506,7 @@ extern "C" EC_GROUP *EC_GROUP_new_from_params(const OSSL_PARAM *params,
     /* generator base point */
     ptmp = OSSL_PARAM_locate_const(params, "generator");
     if (ptmp == nullptr
-        || ptmp->data_type != 5
+        || ptmp->data_type != OSSL_PARAM_OCTET_STRING
         || ptmp->data_size == 0) {
         (ERR_new(),                                                           ERR_set_debug("ec_lib.c", 1695, "EC_GROUP_new_from_params"),          ERR_set_error)((16), (173), nullptr);
         goto err;
@@ -1562,11 +1562,11 @@ extern "C" EC_GROUP *EC_GROUP_new_from_params(const OSSL_PARAM *params,
             (ERR_new(),                                                           ERR_set_debug("ec_lib.c", 1746, "EC_GROUP_new_from_params"),          ERR_set_error)((16), (102), nullptr);
             goto err;
         }
-        if (encoding_flag == 0x001) {
+        if (encoding_flag == OPENSSL_EC_NAMED_CURVE) {
             (ERR_new(),                                                           ERR_set_debug("ec_lib.c", 1750, "EC_GROUP_new_from_params"),          ERR_set_error)((16), (102), nullptr);
             goto err;
         }
-        EC_GROUP_set_asn1_flag(group, 0x000);
+        EC_GROUP_set_asn1_flag(group, OPENSSL_EC_EXPLICIT_CURVE);
     } else {
         EC_GROUP_free(group);
         group = named_group;

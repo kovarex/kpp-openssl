@@ -16,7 +16,7 @@ private const auto COOKIE_STATE_FORMAT_VERSION = 1;
  * EVP_MAX_MD_SIZE for transcript hash, 1 byte for app cookie length, app cookie
  * length bytes, SHA256_DIGEST_LENGTH bytes for the HMAC of the whole thing.
  */
-private const auto MAX_COOKIE_SIZE = (2 + 2 + 2 + 2 + 2 + 1 + 8 + 2 + 64 + 1      + 4096 + 32);
+private const auto MAX_COOKIE_SIZE = (2 + 2 + 2 + 2 + 2 + 1 + 8 + 2 + EVP_MAX_MD_SIZE + 1      + SSL_COOKIE_LENGTH + SHA256_DIGEST_LENGTH);
 
 /*
  * Message header + 2 bytes for protocol version + number of random bytes +
@@ -25,7 +25,7 @@ private const auto MAX_COOKIE_SIZE = (2 + 2 + 2 + 2 + 2 + 1 + 8 + 2 + 64 + 1    
  * + 2 bytes for extension block length + 6 bytes for key_share extension
  * + 4 bytes for cookie extension header + the number of bytes in the cookie
  */
-private const auto MAX_HRR_SIZE = (4 + 2 + 32 + 1      + 32 + 2 + 1 + 2 + 6 + 4                     + MAX_COOKIE_SIZE);
+private const auto MAX_HRR_SIZE = (SSL3_HM_HEADER_LENGTH + 2 + SSL3_RANDOM_SIZE + 1      + SSL_MAX_SSL_SESSION_ID_LENGTH + 2 + 1 + 2 + 6 + 4                     + MAX_COOKIE_SIZE);
 
 /*
  * Parse the client's renegotiation binding and abort if it's not right
@@ -111,7 +111,7 @@ extern "C" int tls_parse_ctos_server_name(SSL_CONNECTION *s, PACKET *pkt,
      * i.e., we can only have a single hostname.
      */
     if (!PACKET_get_1(&sni, &servname_type)
-        || servname_type != 0
+        || servname_type != TLSEXT_NAMETYPE_host_name
         || !PACKET_as_length_prefixed_2(&sni, &hostname)) {
         (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 132, "tls_parse_ctos_server_name"),          ossl_statem_fatal)((s), (50), (110), nullptr);
         return 0;
@@ -122,7 +122,7 @@ extern "C" int tls_parse_ctos_server_name(SSL_CONNECTION *s, PACKET *pkt,
      * we always use the SNI value from the handshake.
      */
     if (!s->hit || (!((&(s)->ssl)->method->ssl3_enc->enc_flags & 0x8) && (&(s)->ssl)->method->version >= 0x0304 && (&(s)->ssl)->method->version != 0x10000)) {
-        if (PACKET_remaining(&hostname) > 255) {
+        if (PACKET_remaining(&hostname) > TLSEXT_MAXLEN_host_name) {
             (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 142, "tls_parse_ctos_server_name"),          ossl_statem_fatal)((s), (112), (110), nullptr);
             return 0;
         }
@@ -189,7 +189,7 @@ extern "C" int tls_parse_ctos_maxfragmentlen(SSL_CONNECTION *s, PACKET *pkt,
      *
      * So we only set the value in case it is unspecified.
      */
-    if (s->session->ext.max_fragment_len_mode == 255)
+    if (s->session->ext.max_fragment_len_mode == TLSEXT_max_fragment_length_UNSPECIFIED)
         /*
          * Store it in session, so it'll become binding for us
          * and we'll include it in a next Server Hello.
@@ -325,7 +325,7 @@ extern "C" int tls_parse_ctos_status_request(SSL_CONNECTION *s, PACKET *pkt,
         return 0;
     }
 
-    if (s->ext.status_type != 1) {
+    if (s->ext.status_type != TLSEXT_STATUSTYPE_ocsp) {
         /*
          * We don't know what to do with any other type so ignore it.
          */
@@ -691,8 +691,8 @@ private KS_EXTRACTION_RESULT extract_keyshares(SSL_CONNECTION *s, PACKET *key_sh
          * suitable for TLSv1.3 or which is not supported by the server
          */
         if (!check_in_list(s, group_id, srvrgroups, srvr_num_groups, 1, nullptr)
-            || !tls_group_allowed(s, group_id, (4 | (2 << 16)))
-            || !tls_valid_group(s, group_id, 0x0304, 0x0304,
+            || !tls_group_allowed(s, group_id, SSL_SECOP_CURVE_SUPPORTED)
+            || !tls_valid_group(s, group_id, TLS1_3_VERSION, TLS1_3_VERSION,
                 0, nullptr)) {
             /* Share not suitable or not supported, check next share */
             continue;
@@ -763,9 +763,9 @@ private void check_overlap(SSL_CONNECTION *s,
         if (!check_in_list(s, candidate_groups[current_group], prio_groups,
                 prio_num_groups, 1, &new_group_idx)
             || !tls_group_allowed(s, candidate_groups[current_group],
-                (4 | (2 << 16)))
-            || !tls_valid_group(s, candidate_groups[current_group], 0x0304,
-                0x0304, 0, nullptr))
+                SSL_SECOP_CURVE_SUPPORTED)
+            || !tls_valid_group(s, candidate_groups[current_group], TLS1_3_VERSION,
+                TLS1_3_VERSION, 0, nullptr))
             /* No overlap or group not suitable, check next group */
             continue;
 
@@ -979,7 +979,7 @@ extern "C" int tls_parse_ctos_cookie(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unu
     PACKET cookie, raw, chhash, appcookie;
     WPACKET hrrpkt;
     const unsigned char *data, *mdin, *ciphdata;
-    unsigned char hmac[32];
+    unsigned char hmac[SHA256_DIGEST_LENGTH];
     unsigned char hrr[MAX_HRR_SIZE];
     size_t rawlen, hmaclen, hrrlen, ciphlen;
     uint64_t tm, now;
@@ -988,7 +988,7 @@ extern "C" int tls_parse_ctos_cookie(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unu
 
     /* Ignore any cookie if we're not set up to verify it */
     if (sctx->verify_stateless_cookie_cb == nullptr
-        || (s->s3.flags & 0x0800) == 0)
+        || (s->s3.flags & TLS1_FLAGS_STATELESS) == 0)
         return 1;
 
     if (!PACKET_as_length_prefixed_2(pkt, &cookie)) {
@@ -999,8 +999,8 @@ extern "C" int tls_parse_ctos_cookie(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unu
     raw = cookie;
     data = PACKET_data(&raw);
     rawlen = PACKET_remaining(&raw);
-    if (rawlen < 32
-        || !PACKET_forward(&raw, rawlen - 32)) {
+    if (rawlen < SHA256_DIGEST_LENGTH
+        || !PACKET_forward(&raw, rawlen - SHA256_DIGEST_LENGTH)) {
         (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 1049, "tls_parse_ctos_cookie"),          ossl_statem_fatal)((s), (50), (159), nullptr);
         return 0;
     }
@@ -1019,14 +1019,14 @@ extern "C" int tls_parse_ctos_cookie(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unu
         return 0;
     }
 
-    hmaclen = 32;
+    hmaclen = SHA256_DIGEST_LENGTH;
     if (EVP_DigestSignInit_ex(hctx, nullptr, "SHA2-256", sctx->libctx,
             sctx->propq, pkey, nullptr)
             <= 0
         || EVP_DigestSign(hctx, hmac, &hmaclen, data,
-               rawlen - 32)
+               rawlen - SHA256_DIGEST_LENGTH)
             <= 0
-        || hmaclen != 32) {
+        || hmaclen != SHA256_DIGEST_LENGTH) {
         EVP_MD_CTX_free(hctx);
         EVP_PKEY_free(pkey);
         (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 1077, "tls_parse_ctos_cookie"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -1036,7 +1036,7 @@ extern "C" int tls_parse_ctos_cookie(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unu
     EVP_MD_CTX_free(hctx);
     EVP_PKEY_free(pkey);
 
-    if (CRYPTO_memcmp(hmac, mdin, 32) != 0) {
+    if (CRYPTO_memcmp(hmac, mdin, SHA256_DIGEST_LENGTH) != 0) {
         (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 1085, "tls_parse_ctos_cookie"),          ossl_statem_fatal)((s), (47), (308), nullptr);
         return 0;
     }
@@ -1059,7 +1059,7 @@ extern "C" int tls_parse_ctos_cookie(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unu
         (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 1104, "tls_parse_ctos_cookie"),          ossl_statem_fatal)((s), (50), (159), nullptr);
         return 0;
     }
-    if (version != 0x0304) {
+    if (version != TLS1_3_VERSION) {
         (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 1109, "tls_parse_ctos_cookie"),          ossl_statem_fatal)((s), (47), (116), nullptr);
         return 0;
     }
@@ -1089,7 +1089,7 @@ extern "C" int tls_parse_ctos_cookie(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unu
         || !PACKET_get_net_8(&cookie, &tm)
         || !PACKET_get_length_prefixed_2(&cookie, &chhash)
         || !PACKET_get_length_prefixed_1(&cookie, &appcookie)
-        || PACKET_remaining(&cookie) != 32) {
+        || PACKET_remaining(&cookie) != SHA256_DIGEST_LENGTH) {
         (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 1139, "tls_parse_ctos_cookie"),          ossl_statem_fatal)((s), (50), (159), nullptr);
         return 0;
     }
@@ -1122,7 +1122,7 @@ extern "C" int tls_parse_ctos_cookie(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unu
     if (!WPACKET_put_bytes__((&hrrpkt), (2), 1)
         || !WPACKET_start_sub_packet_len__((&hrrpkt), 3)
         || !WPACKET_put_bytes__((&hrrpkt), (0x0303), 2)
-        || !WPACKET_memcpy(&hrrpkt, hrrrandom, 32)
+        || !WPACKET_memcpy(&hrrpkt, hrrrandom, SSL3_RANDOM_SIZE)
         || !WPACKET_sub_memcpy__((&hrrpkt), (s->tmp_session_id), (s->tmp_session_id_len), 1)
         || !ssl->method->put_cipher_by_char(s->s3.tmp.new_cipher, &hrrpkt,
             &ciphlen)
@@ -1220,7 +1220,7 @@ extern "C" int tls_parse_ctos_ems(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unused
     if (s->options & ((uint64_t)1 << (uint64_t)0))
         return 1;
 
-    s->s3.flags |= 0x0200;
+    s->s3.flags |= TLS1_FLAGS_RECEIVED_EXTMS;
 
     return 1;
 }
@@ -1250,22 +1250,22 @@ private SSL_TICKET_STATUS tls_get_stateful_ticket(SSL_CONNECTION *s, PACKET *tic
 
     switch (PACKET_remaining(tick)) {
     case 0:
-        return 3;
+        return SSL_TICKET_EMPTY;
 
-    case 32:
+    case SSL_MAX_SSL_SESSION_ID_LENGTH:
 
     default:
-        return 4;
+        return SSL_TICKET_NO_DECRYPT;
     }
 
     tmpsess = lookup_sess_in_cache(s, PACKET_data(tick),
-        32);
+        SSL_MAX_SSL_SESSION_ID_LENGTH);
 
     if (tmpsess == nullptr)
-        return 4;
+        return SSL_TICKET_NO_DECRYPT;
 
     *sess = tmpsess;
-    return 5;
+    return SSL_TICKET_SUCCESS;
 }
 
 extern "C" int tls_parse_ctos_psk(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unused]] unsigned int context,
@@ -1320,9 +1320,9 @@ extern "C" int tls_parse_ctos_psk(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unused
 
         if (sess == nullptr
             && s->psk_server_callback != nullptr
-            && idlen <= 256) {
+            && idlen <= PSK_MAX_IDENTITY_LEN) {
             char *pskid = nullptr;
-            unsigned char pskdata[512];
+            unsigned char pskdata[PSK_MAX_PSK_LEN];
             unsigned int pskdatalen;
 
             if (!PACKET_strndup(&identity, &pskid)) {
@@ -1332,7 +1332,7 @@ extern "C" int tls_parse_ctos_psk(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unused
             pskdatalen = s->psk_server_callback(ussl, pskid, pskdata,
                 sizeof(pskdata));
             CRYPTO_free(pskid, "extensions_srvr.c", 1384);
-            if (pskdatalen > 512) {
+            if (pskdatalen > PSK_MAX_PSK_LEN) {
                 (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 1386, "tls_parse_ctos_psk"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
                 return 0;
             } else if (pskdatalen > 0) {
@@ -1357,7 +1357,7 @@ extern "C" int tls_parse_ctos_psk(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unused
                         pskdatalen)
                     || !SSL_SESSION_set_cipher(sess, cipher)
                     || !SSL_SESSION_set_protocol_version(sess,
-                        0x0304)) {
+                        TLS1_3_VERSION)) {
                     OPENSSL_cleanse(pskdata, pskdatalen);
                     (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 1412, "tls_parse_ctos_psk"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
                     goto err;
@@ -1405,17 +1405,17 @@ extern "C" int tls_parse_ctos_psk(SSL_CONNECTION *s, PACKET *pkt, [[maybe_unused
                     PACKET_remaining(&identity), nullptr, 0,
                     &sess);
 
-            if (ret == 3) {
+            if (ret == SSL_TICKET_EMPTY) {
                 (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 1460, "tls_parse_ctos_psk"),          ossl_statem_fatal)((s), (50), (110), nullptr);
                 goto err;
             }
 
-            if (ret == 0
-                || ret == 1) {
+            if (ret == SSL_TICKET_FATAL_ERR_MALLOC
+                || ret == SSL_TICKET_FATAL_ERR_OTHER) {
                 (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 1466, "tls_parse_ctos_psk"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
                 goto err;
             }
-            if (ret == 2 || ret == 4)
+            if (ret == SSL_TICKET_NONE || ret == SSL_TICKET_NO_DECRYPT)
                 continue;
 
             /* Check for replay */
@@ -1660,7 +1660,7 @@ extern "C" EXT_RETURN tls_construct_stoc_supported_groups(SSL_CONNECTION *s, WPA
         uint16_t group = groups[i];
 
         if (tls_valid_group(s, group, version, version, 0, nullptr)
-            && tls_group_allowed(s, group, (4 | (2 << 16)))) {
+            && tls_group_allowed(s, group, SSL_SECOP_CURVE_SUPPORTED)) {
             if (first) {
                 /*
                  * Check if the client is already using our preferred group. If
@@ -1718,7 +1718,7 @@ extern "C" EXT_RETURN tls_construct_stoc_status_request(SSL_CONNECTION *s, WPACK
     size_t chainidx)
 {
     /* We don't currently support this extension inside a CertificateRequest */
-    if (context == 0x04000)
+    if (context == SSL_EXT_TLS1_3_CERTIFICATE_REQUEST)
         return EXT_RETURN_NOT_SENT;
 
     if (!s->ext.status_expected)
@@ -1766,7 +1766,7 @@ extern "C" EXT_RETURN tls_construct_stoc_next_proto_neg(SSL_CONNECTION *s, WPACK
 
     ret = sctx->ext.npn_advertised_cb(((s)->user_ssl), &npa,
         &npalen, sctx->ext.npn_advertised_cb_arg);
-    if (ret == 0) {
+    if (ret == SSL_TLSEXT_ERR_OK) {
         if (!WPACKET_put_bytes__((pkt), (13172), 2)
             || !WPACKET_sub_memcpy__((pkt), (npa), (npalen), 2)) {
             (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 1827, "tls_construct_stoc_next_proto_neg"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -1852,7 +1852,7 @@ extern "C" EXT_RETURN tls_construct_stoc_ems(SSL_CONNECTION *s, WPACKET *pkt,
     [[maybe_unused]] unsigned int context,
     [[maybe_unused]] X509 *x, [[maybe_unused]] size_t chainidx)
 {
-    if ((s->s3.flags & 0x0200) == 0)
+    if ((s->s3.flags & TLS1_FLAGS_RECEIVED_EXTMS) == 0)
         return EXT_RETURN_NOT_SENT;
 
     if (!WPACKET_put_bytes__((pkt), (23), 2)
@@ -2031,7 +2031,7 @@ extern "C" EXT_RETURN tls_construct_stoc_cookie(SSL_CONNECTION *s, WPACKET *pkt,
     SSL *ssl = (&(s)->ssl);
     SSL *ussl = ((s)->user_ssl);
 
-    if ((s->s3.flags & 0x0800) == 0)
+    if ((s->s3.flags & TLS1_FLAGS_STATELESS) == 0)
         return EXT_RETURN_NOT_SENT;
 
     if (sctx->gen_stateless_cookie_cb == nullptr) {
@@ -2053,7 +2053,7 @@ extern "C" EXT_RETURN tls_construct_stoc_cookie(SSL_CONNECTION *s, WPACKET *pkt,
         || !WPACKET_put_bytes__((pkt), (s->s3.peer_tmp == nullptr), 1)
         || !WPACKET_put_bytes__((pkt), (time(nullptr)), 8)
         || !WPACKET_start_sub_packet_len__((pkt), 2)
-        || !WPACKET_reserve_bytes(pkt, 64, &hashval1)) {
+        || !WPACKET_reserve_bytes(pkt, EVP_MAX_MD_SIZE, &hashval1)) {
         (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 2122, "tls_construct_stoc_cookie"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         return EXT_RETURN_FAIL;
     }
@@ -2064,7 +2064,7 @@ extern "C" EXT_RETURN tls_construct_stoc_cookie(SSL_CONNECTION *s, WPACKET *pkt,
      * subsequently allocate them (below)
      */
     if (!ssl3_digest_cached_records(s, 0)
-        || !ssl_handshake_hash(s, hashval1, 64, &hashlen)) {
+        || !ssl_handshake_hash(s, hashval1, EVP_MAX_MD_SIZE, &hashlen)) {
         /* SSLfatal() already called */
         return EXT_RETURN_FAIL;
     }
@@ -2073,7 +2073,7 @@ extern "C" EXT_RETURN tls_construct_stoc_cookie(SSL_CONNECTION *s, WPACKET *pkt,
         || !__builtin_expect(!!((hashval1 == hashval2) != 0), 1)
         || !WPACKET_close(pkt)
         || !WPACKET_start_sub_packet_len__((pkt), 1)
-        || !WPACKET_reserve_bytes(pkt, 4096, &appcookie1)) {
+        || !WPACKET_reserve_bytes(pkt, SSL_COOKIE_LENGTH, &appcookie1)) {
         (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 2142, "tls_construct_stoc_cookie"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         return EXT_RETURN_FAIL;
     }
@@ -2090,11 +2090,11 @@ extern "C" EXT_RETURN tls_construct_stoc_cookie(SSL_CONNECTION *s, WPACKET *pkt,
         || !__builtin_expect(!!((appcookie1 == appcookie2) != 0), 1)
         || !WPACKET_close(pkt)
         || !WPACKET_get_total_written(pkt, &totcookielen)
-        || !WPACKET_reserve_bytes(pkt, 32, &hmac)) {
+        || !WPACKET_reserve_bytes(pkt, SHA256_DIGEST_LENGTH, &hmac)) {
         (ERR_new(),                                                           ERR_set_debug("extensions_srvr.c", 2159, "tls_construct_stoc_cookie"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         return EXT_RETURN_FAIL;
     }
-    hmaclen = 32;
+    hmaclen = SHA256_DIGEST_LENGTH;
 
     totcookielen -= startlen;
     if (!__builtin_expect(!!((totcookielen <= MAX_COOKIE_SIZE - 32) != 0), 1)) {
@@ -2177,7 +2177,7 @@ extern "C" EXT_RETURN tls_construct_stoc_early_data(SSL_CONNECTION *s, WPACKET *
     unsigned int context, [[maybe_unused]] X509 *x,
     [[maybe_unused]] size_t chainidx)
 {
-    if (context == 0x02000) {
+    if (context == SSL_EXT_TLS1_3_NEW_SESSION_TICKET) {
         if (s->max_early_data == 0)
             return EXT_RETURN_NOT_SENT;
 
@@ -2192,7 +2192,7 @@ extern "C" EXT_RETURN tls_construct_stoc_early_data(SSL_CONNECTION *s, WPACKET *
         return EXT_RETURN_SENT;
     }
 
-    if (s->ext.early_data != 2)
+    if (s->ext.early_data != SSL_EARLY_DATA_ACCEPTED)
         return EXT_RETURN_NOT_SENT;
 
     if (!WPACKET_put_bytes__((pkt), (42), 2)
@@ -2235,7 +2235,7 @@ extern "C" EXT_RETURN tls_construct_stoc_client_cert_type(SSL_CONNECTION *sc, WP
         return EXT_RETURN_FAIL;
     }
 
-    if (sc->ext.client_cert_type == 0) {
+    if (sc->ext.client_cert_type == TLSEXT_cert_type_x509) {
         sc->ext.client_cert_type_ctos = 0;
         return EXT_RETURN_NOT_SENT;
     }
@@ -2249,7 +2249,7 @@ extern "C" EXT_RETURN tls_construct_stoc_client_cert_type(SSL_CONNECTION *sc, WP
         || sc->client_cert_type == nullptr) {
         /* if we don't send it, reset to TLSEXT_cert_type_x509 */
         sc->ext.client_cert_type_ctos = 0;
-        sc->ext.client_cert_type = 0;
+        sc->ext.client_cert_type = TLSEXT_cert_type_x509;
         return EXT_RETURN_NOT_SENT;
     }
 
@@ -2290,7 +2290,7 @@ extern "C" int tls_parse_ctos_client_cert_type(SSL_CONNECTION *sc, PACKET *pkt,
     /* Ignore the extension */
     if (sc->client_cert_type == nullptr) {
         sc->ext.client_cert_type_ctos = 0;
-        sc->ext.client_cert_type = 0;
+        sc->ext.client_cert_type = TLSEXT_cert_type_x509;
         return 1;
     }
 
@@ -2322,7 +2322,7 @@ extern "C" EXT_RETURN tls_construct_stoc_server_cert_type(SSL_CONNECTION *sc, WP
     [[maybe_unused]] unsigned int context,
     [[maybe_unused]] X509 *x, [[maybe_unused]] size_t chainidx)
 {
-    if (sc->ext.server_cert_type == 0) {
+    if (sc->ext.server_cert_type == TLSEXT_cert_type_x509) {
         sc->ext.server_cert_type_ctos = 0;
         return EXT_RETURN_NOT_SENT;
     }
@@ -2330,7 +2330,7 @@ extern "C" EXT_RETURN tls_construct_stoc_server_cert_type(SSL_CONNECTION *sc, WP
         || sc->server_cert_type == nullptr) {
         /* if we don't send it, reset to TLSEXT_cert_type_x509 */
         sc->ext.server_cert_type_ctos = 0;
-        sc->ext.server_cert_type = 0;
+        sc->ext.server_cert_type = TLSEXT_cert_type_x509;
         return EXT_RETURN_NOT_SENT;
     }
 
@@ -2355,7 +2355,7 @@ extern "C" int tls_parse_ctos_server_cert_type(SSL_CONNECTION *sc, PACKET *pkt,
     /* Ignore the extension */
     if (sc->server_cert_type == nullptr) {
         sc->ext.server_cert_type_ctos = 0;
-        sc->ext.server_cert_type = 0;
+        sc->ext.server_cert_type = TLSEXT_cert_type_x509;
         return 1;
     }
 

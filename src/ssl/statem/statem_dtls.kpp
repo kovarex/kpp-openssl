@@ -71,7 +71,7 @@ extern "C" int dtls1_do_write(SSL_CONNECTION *s, uint8_t type)
     size_t len, frag_off, overhead, used_len;
     SSL *ssl = (&(s)->ssl);
     SSL *ussl = ((s)->user_ssl);
-    uint8_t saved_payload[12];
+    uint8_t saved_payload[DTLS1_HM_HEADER_LENGTH];
 
     if (!dtls1_query_mtu(s))
         return -1;
@@ -80,7 +80,7 @@ extern "C" int dtls1_do_write(SSL_CONNECTION *s, uint8_t type)
         /* should have something reasonable now */
         return -1;
 
-    if (s->init_off == 0 && type == 22) {
+    if (s->init_off == 0 && type == SSL3_RT_HANDSHAKE) {
         if (!__builtin_expect(!!((s->init_num == s->d1->w_msg_hdr.msg_len + 12) != 0), 1))
             return -1;
     }
@@ -88,17 +88,17 @@ extern "C" int dtls1_do_write(SSL_CONNECTION *s, uint8_t type)
     overhead = s->rlayer.wrlmethod->get_max_record_overhead(s->rlayer.wrl);
 
     frag_off = 0;
-    s->rwstate = 1;
+    s->rwstate = SSL_NOTHING;
 
     /* s->init_num shouldn't ever be < 0...but just in case */
     while (s->init_num > 0) {
-        if (type == 22 && s->init_off != 0) {
+        if (type == SSL3_RT_HANDSHAKE && s->init_off != 0) {
             /* We must be writing a fragment other than the first one */
 
             if (frag_off > 0) {
                 /* This is the first attempt at writing out this fragment */
 
-                if (s->init_off <= 12) {
+                if (s->init_off <= DTLS1_HM_HEADER_LENGTH) {
                     /*
                      * Each fragment that was already sent must at least have
                      * contained the message header plus one other byte.
@@ -113,8 +113,8 @@ extern "C" int dtls1_do_write(SSL_CONNECTION *s, uint8_t type)
                  * Adjust |init_off| and |init_num| to allow room for a new
                  * message header for this fragment.
                  */
-                s->init_off -= 12;
-                s->init_num += 12;
+                s->init_off -= DTLS1_HM_HEADER_LENGTH;
+                s->init_num += DTLS1_HM_HEADER_LENGTH;
             } else {
                 /*
                  * We must have been called again after a retry so use the
@@ -132,16 +132,16 @@ extern "C" int dtls1_do_write(SSL_CONNECTION *s, uint8_t type)
         else
             curr_mtu = 0;
 
-        if (curr_mtu <= 12) {
+        if (curr_mtu <= DTLS1_HM_HEADER_LENGTH) {
             /*
              * grr.. we could get an error if MTU picked was wrong
              */
             ret = (int)BIO_ctrl(s->wbio, 11, 0, nullptr);
             if (ret <= 0) {
-                s->rwstate = 2;
+                s->rwstate = SSL_WRITING;
                 return ret;
             }
-            if (s->d1->mtu > overhead + 12) {
+            if (s->d1->mtu > overhead + DTLS1_HM_HEADER_LENGTH) {
                 curr_mtu = s->d1->mtu - overhead;
             } else {
                 /* Shouldn't happen */
@@ -163,15 +163,15 @@ extern "C" int dtls1_do_write(SSL_CONNECTION *s, uint8_t type)
         /*
          * XDTLS: this function is too long.  split out the CCS part
          */
-        if (type == 22) {
-            if (len < 12) {
+        if (type == SSL3_RT_HANDSHAKE) {
+            if (len < DTLS1_HM_HEADER_LENGTH) {
                 /*
                  * len is so small that we really can't do anything sensible
                  * so fail
                  */
                 return -1;
             }
-            dtls1_fix_message_header(s, frag_off, len - 12);
+            dtls1_fix_message_header(s, frag_off, len - DTLS1_HM_HEADER_LENGTH);
 
             /*
              * Save the data that will be overwritten by
@@ -189,7 +189,7 @@ extern "C" int dtls1_do_write(SSL_CONNECTION *s, uint8_t type)
         ret = dtls1_write_bytes(s, type, &s->init_buf->data[s->init_off], len,
             &written);
 
-        if (type == 22 && s->msg_callback && s->init_off != 0)
+        if (type == SSL3_RT_HANDSHAKE && s->msg_callback && s->init_off != 0)
             memcpy(&s->init_buf->data[s->init_off], saved_payload,
                 sizeof(saved_payload));
 
@@ -200,7 +200,7 @@ extern "C" int dtls1_do_write(SSL_CONNECTION *s, uint8_t type)
              * retransmit anything.  continue as if everything is fine and
              * wait for an alert to handle the retransmit
              */
-            if (retry && BIO_ctrl(SSL_get_wbio(ssl), 43, 0, nullptr) > 0) {
+            if (retry && BIO_ctrl(SSL_get_wbio(ssl), BIO_CTRL_DGRAM_MTU_EXCEEDED, 0, nullptr) > 0) {
                 if (!(SSL_get_options(ssl) & ((uint64_t)1 << (uint64_t)12))) {
                     if (!dtls1_query_mtu(s))
                         return -1;
@@ -229,7 +229,7 @@ extern "C" int dtls1_do_write(SSL_CONNECTION *s, uint8_t type)
             assert(s->s3.tmp.new_compression != nullptr
                 || (int)BIO_ctrl(s->wbio, 13, 0, nullptr) <= (int)s->d1->mtu);
 
-            if (type == 22 && !s->d1->retransmitting) {
+            if (type == SSL3_RT_HANDSHAKE && !s->d1->retransmitting) {
                 /*
                  * should not be done for 'Hello Request's, but in that case
                  * we'll ignore the result anyway
@@ -238,7 +238,7 @@ extern "C" int dtls1_do_write(SSL_CONNECTION *s, uint8_t type)
                 const struct hm_header_st *msg_hdr = &s->d1->w_msg_hdr;
                 size_t xlen;
 
-                if (frag_off == 0 && s->version != 0x0100) {
+                if (frag_off == 0 && s->version != DTLS1_BAD_VER) {
                     /*
                      * reconstruct message header is if it is being sent in
                      * single fragment
@@ -248,11 +248,11 @@ extern "C" int dtls1_do_write(SSL_CONNECTION *s, uint8_t type)
                     (((p)[0] = (unsigned char)(((msg_hdr->seq) >> 8) & 0xff), (p)[1] = (unsigned char)(((msg_hdr->seq)) & 0xff)), (p) += 2);
                     (((p)[0] = (unsigned char)(((0) >> 16) & 0xff), (p)[1] = (unsigned char)(((0) >> 8) & 0xff), (p)[2] = (unsigned char)(((0)) & 0xff)), (p) += 3);
                     (((p)[0] = (unsigned char)(((msg_hdr->msg_len) >> 16) & 0xff), (p)[1] = (unsigned char)(((msg_hdr->msg_len) >> 8) & 0xff), (p)[2] = (unsigned char)(((msg_hdr->msg_len)) & 0xff)), (p) += 3);
-                    p -= 12;
+                    p -= DTLS1_HM_HEADER_LENGTH;
                     xlen = written;
                 } else {
-                    p += 12;
-                    xlen = written - 12;
+                    p += DTLS1_HM_HEADER_LENGTH;
+                    xlen = written - DTLS1_HM_HEADER_LENGTH;
                 }
 
                 if (!ssl3_finish_mac(s, p, xlen))
@@ -272,7 +272,7 @@ extern "C" int dtls1_do_write(SSL_CONNECTION *s, uint8_t type)
             }
             s->init_off += written;
             s->init_num -= written;
-            written -= 12;
+            written -= DTLS1_HM_HEADER_LENGTH;
             frag_off += written;
 
             /*
@@ -300,8 +300,8 @@ extern "C" int dtls_get_message(SSL_CONNECTION *s, int *mt)
 
 again:
     if (!dtls_get_reassembled_message(s, &errtype, &tmplen)) {
-        if (errtype == -2
-            || errtype == -3) {
+        if (errtype == DTLS1_HM_BAD_FRAGMENT
+            || errtype == DTLS1_HM_FRAGMENT_RETRY) {
             /* bad fragment received */
             goto again;
         }
@@ -312,9 +312,9 @@ again:
 
     p = (unsigned char *)s->init_buf->data;
 
-    if (*mt == 0x0101) {
+    if (*mt == SSL3_MT_CHANGE_CIPHER_SPEC) {
         if (s->msg_callback) {
-            s->msg_callback(0, s->version, 20,
+            s->msg_callback(0, s->version, SSL3_RT_CHANGE_CIPHER_SPEC,
                 p, 1, ((s)->user_ssl),
                 s->msg_callback_arg);
         }
@@ -337,7 +337,7 @@ again:
 
     s->d1->handshake_read_seq++;
 
-    s->init_msg = s->init_buf->data + 12;
+    s->init_msg = s->init_buf->data + DTLS1_HM_HEADER_LENGTH;
 
     return 1;
 }
@@ -350,9 +350,9 @@ again:
 extern "C" int dtls_get_message_body(SSL_CONNECTION *s, size_t *len)
 {
     unsigned char *msg = (unsigned char *)s->init_buf->data;
-    size_t msg_len = s->init_num + 12;
+    size_t msg_len = s->init_num + DTLS1_HM_HEADER_LENGTH;
 
-    if (s->s3.tmp.message_type == 0x0101) {
+    if (s->s3.tmp.message_type == SSL3_MT_CHANGE_CIPHER_SPEC) {
         /* Nothing to be done */
         goto end;
     }
@@ -360,22 +360,22 @@ extern "C" int dtls_get_message_body(SSL_CONNECTION *s, size_t *len)
      * If receiving Finished, record MAC of prior handshake messages for
      * Finished verification.
      */
-    if (*(s->init_buf->data) == 20 && !ssl3_take_mac(s)) {
+    if (*(s->init_buf->data) == SSL3_MT_FINISHED && !ssl3_take_mac(s)) {
         /* SSLfatal() already called */
         return 0;
     }
 
-    if (s->version == 0x0100) {
-        msg += 12;
-        msg_len -= 12;
+    if (s->version == DTLS1_BAD_VER) {
+        msg += DTLS1_HM_HEADER_LENGTH;
+        msg_len -= DTLS1_HM_HEADER_LENGTH;
     }
 
     if (!ssl3_finish_mac(s, msg, msg_len))
         return 0;
 
     if (s->msg_callback)
-        s->msg_callback(0, s->version, 22,
-            s->init_buf->data, s->init_num + 12,
+        s->msg_callback(0, s->version, SSL3_RT_HANDSHAKE,
+            s->init_buf->data, s->init_num + DTLS1_HM_HEADER_LENGTH,
             ((s)->user_ssl), s->msg_callback_arg);
 
 end:
@@ -390,7 +390,7 @@ end:
  */
 private size_t dtls1_max_handshake_message_len(const SSL_CONNECTION *s)
 {
-    size_t max_len = 12 + ((256 + 64) + (16384 + 1024));
+    size_t max_len = DTLS1_HM_HEADER_LENGTH + SSL3_RT_MAX_ENCRYPTED_LENGTH;
     if (max_len < s->max_cert_list)
         return s->max_cert_list;
     return max_len;
@@ -417,7 +417,7 @@ private int dtls1_preprocess_fragment(SSL_CONNECTION *s,
          * msg_len is limited to 2^24, but is effectively checked against
          * dtls_max_handshake_message_len(s) above
          */
-        if (!BUF_MEM_grow_clean(s->init_buf, msg_len + 12)) {
+        if (!BUF_MEM_grow_clean(s->init_buf, msg_len + DTLS1_HM_HEADER_LENGTH)) {
             (ERR_new(),                                                           ERR_set_debug("statem_dtls.c", 475, "dtls1_preprocess_fragment"),          ossl_statem_fatal)((s), (80), ((7         | (0x2 << 18L))), nullptr);
             return 0;
         }
@@ -525,7 +525,7 @@ private int dtls1_retrieve_buffered_fragment(SSL_CONNECTION *s, size_t *len)
         ret = dtls1_preprocess_fragment(s, &frag->msg_header);
 
         if (ret && frag->msg_header.frag_len > 0) {
-            unsigned char *p = (unsigned char *)s->init_buf->data + 12;
+            unsigned char *p = (unsigned char *)s->init_buf->data + DTLS1_HM_HEADER_LENGTH;
             memcpy(&p[frag->msg_header.frag_off], frag->fragment,
                 frag->msg_header.frag_len);
         }
@@ -571,7 +571,7 @@ private int dtls1_reassemble_fragment(SSL_CONNECTION *s,
         goto err;
 
     if (frag_len == 0) {
-        return -3;
+        return DTLS1_HM_FRAGMENT_RETRY;
     }
 
     /* Try to find item in queue */
@@ -605,18 +605,18 @@ private int dtls1_reassemble_fragment(SSL_CONNECTION *s,
         unsigned char devnull[256];
 
         while (frag_len) {
-            i = ssl->method->ssl_read_bytes(ssl, 22, nullptr,
+            i = ssl->method->ssl_read_bytes(ssl, SSL3_RT_HANDSHAKE, nullptr,
                 devnull,
                 frag_len > sizeof(devnull) ? sizeof(devnull) : frag_len, 0, &readbytes);
             if (i <= 0)
                 goto err;
             frag_len -= readbytes;
         }
-        return -3;
+        return DTLS1_HM_FRAGMENT_RETRY;
     }
 
     /* read the body of the fragment (header has already been read */
-    i = ssl->method->ssl_read_bytes(ssl, 22, nullptr,
+    i = ssl->method->ssl_read_bytes(ssl, SSL3_RT_HANDSHAKE, nullptr,
         frag->fragment + msg_hdr->frag_off,
         frag_len, 0, &readbytes);
     if (i <= 0 || readbytes != frag_len)
@@ -653,7 +653,7 @@ private int dtls1_reassemble_fragment(SSL_CONNECTION *s,
             goto err;
     }
 
-    return -3;
+    return DTLS1_HM_FRAGMENT_RETRY;
 
 err:
     if (item == nullptr)
@@ -693,11 +693,11 @@ private int dtls1_process_out_of_seq_message(SSL_CONNECTION *s,
      * in the future, already in the queue or if we received a FINISHED
      * before the SERVER_HELLO, which then must be a stale retransmit.
      */
-    if (msg_hdr->seq <= s->d1->handshake_read_seq || msg_hdr->seq > s->d1->handshake_read_seq + 10 || item != nullptr || (s->d1->handshake_read_seq == 0 && msg_hdr->type == 20)) {
+    if (msg_hdr->seq <= s->d1->handshake_read_seq || msg_hdr->seq > s->d1->handshake_read_seq + 10 || item != nullptr || (s->d1->handshake_read_seq == 0 && msg_hdr->type == SSL3_MT_FINISHED)) {
         unsigned char devnull[256];
 
         while (frag_len) {
-            i = ssl->method->ssl_read_bytes(ssl, 22, nullptr,
+            i = ssl->method->ssl_read_bytes(ssl, SSL3_RT_HANDSHAKE, nullptr,
                 devnull,
                 frag_len > sizeof(devnull) ? sizeof(devnull) : frag_len, 0, &readbytes);
             if (i <= 0)
@@ -722,7 +722,7 @@ private int dtls1_process_out_of_seq_message(SSL_CONNECTION *s,
             /*
              * read the body of the fragment (header has already been read
              */
-            i = ssl->method->ssl_read_bytes(ssl, 22, nullptr,
+            i = ssl->method->ssl_read_bytes(ssl, SSL3_RT_HANDSHAKE, nullptr,
                 frag->fragment, frag_len, 0,
                 &readbytes);
             if (i <= 0 || readbytes != frag_len)
@@ -748,7 +748,7 @@ private int dtls1_process_out_of_seq_message(SSL_CONNECTION *s,
             goto err;
     }
 
-    return -3;
+    return DTLS1_HM_FRAGMENT_RETRY;
 
 err:
     if (item == nullptr)
@@ -787,29 +787,29 @@ redo:
     }
 
     /* read handshake message header */
-    i = ssl->method->ssl_read_bytes(ssl, 22, &recvd_type, p,
-        12, 0, &readbytes);
+    i = ssl->method->ssl_read_bytes(ssl, SSL3_RT_HANDSHAKE, &recvd_type, p,
+        DTLS1_HM_HEADER_LENGTH, 0, &readbytes);
     if (i <= 0) { /* nbio, or an error */
-        s->rwstate = 3;
+        s->rwstate = SSL_READING;
         *len = 0;
         return 0;
     }
-    if (recvd_type == 20) {
-        if (p[0] != 1) {
+    if (recvd_type == SSL3_RT_CHANGE_CIPHER_SPEC) {
+        if (p[0] != SSL3_MT_CCS) {
             (ERR_new(),                                                           ERR_set_debug("statem_dtls.c", 856, "dtls_get_reassembled_message"),          ossl_statem_fatal)((s), (10), (103), nullptr);
             goto f_err;
         }
 
         s->init_num = readbytes - 1;
         s->init_msg = s->init_buf->data + 1;
-        s->s3.tmp.message_type = 0x0101;
+        s->s3.tmp.message_type = SSL3_MT_CHANGE_CIPHER_SPEC;
         s->s3.tmp.message_size = readbytes - 1;
         *len = readbytes - 1;
         return 1;
     }
 
     /* Handshake fails if message header is incomplete */
-    if (readbytes != 12) {
+    if (readbytes != DTLS1_HM_HEADER_LENGTH) {
         (ERR_new(),                                                           ERR_set_debug("statem_dtls.c", 870, "dtls_get_reassembled_message"),          ossl_statem_fatal)((s), (10), (244), nullptr);
         goto f_err;
     }
@@ -840,7 +840,7 @@ redo:
         if (!s->server
             || msg_hdr.seq != 0
             || s->d1->handshake_read_seq != 1
-            || p[0] != 1
+            || p[0] != SSL3_MT_CLIENT_HELLO
             || s->statem.hand_state != DTLS_ST_SW_HELLO_VERIFY_REQUEST) {
             *errtype = dtls1_process_out_of_seq_message(s, &msg_hdr);
             return 0;
@@ -861,7 +861,7 @@ redo:
     if (!s->server
         && s->d1->r_msg_hdr.frag_off == 0
         && s->statem.hand_state != TLS_ST_OK
-        && p[0] == 0) {
+        && p[0] == SSL3_MT_HELLO_REQUEST) {
         /*
          * The server may always send 'Hello Request' messages -- we are
          * doing a handshake anyway now, so ignore them if their format is
@@ -869,8 +869,8 @@ redo:
          */
         if (p[1] == 0 && p[2] == 0 && p[3] == 0) {
             if (s->msg_callback)
-                s->msg_callback(0, s->version, 22,
-                    p, 12, ussl,
+                s->msg_callback(0, s->version, SSL3_RT_HANDSHAKE,
+                    p, DTLS1_HM_HEADER_LENGTH, ussl,
                     s->msg_callback_arg);
 
             s->init_num = 0;
@@ -888,9 +888,9 @@ redo:
 
     if (frag_len > 0) {
         /* dtls1_preprocess_fragment() above could reallocate init_buf */
-        p = (unsigned char *)s->init_buf->data + 12;
+        p = (unsigned char *)s->init_buf->data + DTLS1_HM_HEADER_LENGTH;
 
-        i = ssl->method->ssl_read_bytes(ssl, 22, nullptr,
+        i = ssl->method->ssl_read_bytes(ssl, SSL3_RT_HANDSHAKE, nullptr,
             &p[frag_off], frag_len, 0, &readbytes);
 
         /*
@@ -898,7 +898,7 @@ redo:
          * that we have enough data in the record
          */
         if (i <= 0) {
-            s->rwstate = 3;
+            s->rwstate = SSL_READING;
             *len = 0;
             return 0;
         }
@@ -950,7 +950,7 @@ f_err:
 extern "C" CON_FUNC_RETURN dtls_construct_change_cipher_spec(SSL_CONNECTION *s,
     WPACKET *pkt)
 {
-    if (s->version == 0x0100) {
+    if (s->version == DTLS1_BAD_VER) {
         s->d1->next_handshake_write_seq++;
 
         if (!WPACKET_put_bytes__((pkt), (s->d1->handshake_write_seq), 2)) {
@@ -980,7 +980,7 @@ extern "C" int dtls1_read_failed(SSL_CONNECTION *s, int code)
     }
     /* done, no need to send a retransmit */
     if (!SSL_in_init(ssl)) {
-        BIO_set_flags(SSL_get_rbio(ssl), 0x01);
+        BIO_set_flags(SSL_get_rbio(ssl), BIO_FLAGS_READ);
         return code;
     }
 
@@ -1112,9 +1112,9 @@ extern "C" int dtls1_retransmit_message(SSL_CONNECTION *s, unsigned short seq, i
     frag = (hm_fragment *)item->data;
 
     if (frag->msg_header.is_ccs)
-        header_length = 1;
+        header_length = DTLS1_CCS_HEADER_LENGTH;
     else
-        header_length = 12;
+        header_length = DTLS1_HM_HEADER_LENGTH;
 
     memcpy(s->init_buf->data, frag->fragment,
         frag->msg_header.msg_len + header_length);
@@ -1143,7 +1143,7 @@ extern "C" int dtls1_retransmit_message(SSL_CONNECTION *s, unsigned short seq, i
      */
     s->rlayer.wrlmethod->set1_bio(s->rlayer.wrl, s->wbio);
 
-    ret = dtls1_do_write(s, frag->msg_header.is_ccs ? 20 : 22);
+    ret = dtls1_do_write(s, frag->msg_header.is_ccs ? SSL3_RT_CHANGE_CIPHER_SPEC : SSL3_RT_HANDSHAKE);
 
     /* restore current state */
     s->rlayer.wrlmethod = saved_state.wrlmethod;
@@ -1222,9 +1222,9 @@ extern "C" int dtls1_set_handshake_header(SSL_CONNECTION *s, WPACKET *pkt, int h
 {
     unsigned char *header;
 
-    if (htype == 0x0101) {
+    if (htype == SSL3_MT_CHANGE_CIPHER_SPEC) {
         s->d1->handshake_write_seq = s->d1->next_handshake_write_seq;
-        dtls1_set_message_header_int(s, 1, 0,
+        dtls1_set_message_header_int(s, SSL3_MT_CCS, 0,
             s->d1->handshake_write_seq, 0, 0);
         if (!WPACKET_put_bytes__((pkt), (1), 1))
             return 0;
@@ -1234,7 +1234,7 @@ extern "C" int dtls1_set_handshake_header(SSL_CONNECTION *s, WPACKET *pkt, int h
          * We allocate space at the start for the message header. This gets
          * filled in later
          */
-        if (!WPACKET_allocate_bytes(pkt, 12, &header)
+        if (!WPACKET_allocate_bytes(pkt, DTLS1_HM_HEADER_LENGTH, &header)
             || !WPACKET_start_sub_packet(pkt))
             return 0;
     }
@@ -1246,21 +1246,21 @@ extern "C" int dtls1_close_construct_packet(SSL_CONNECTION *s, WPACKET *pkt, int
 {
     size_t msglen;
 
-    if ((htype != 0x0101 && !WPACKET_close(pkt))
+    if ((htype != SSL3_MT_CHANGE_CIPHER_SPEC && !WPACKET_close(pkt))
         || !WPACKET_get_length(pkt, &msglen)
         || msglen > INT_MAX)
         return 0;
 
-    if (htype != 0x0101) {
-        s->d1->w_msg_hdr.msg_len = msglen - 12;
-        s->d1->w_msg_hdr.frag_len = msglen - 12;
+    if (htype != SSL3_MT_CHANGE_CIPHER_SPEC) {
+        s->d1->w_msg_hdr.msg_len = msglen - DTLS1_HM_HEADER_LENGTH;
+        s->d1->w_msg_hdr.frag_len = msglen - DTLS1_HM_HEADER_LENGTH;
     }
     s->init_num = (int)msglen;
     s->init_off = 0;
 
-    if (htype != 3) {
+    if (htype != DTLS1_MT_HELLO_VERIFY_REQUEST) {
         /* Buffer the message to handle re-xmits */
-        if (!dtls1_buffer_message(s, htype == 0x0101 ? 1 : 0))
+        if (!dtls1_buffer_message(s, htype == SSL3_MT_CHANGE_CIPHER_SPEC ? 1 : 0))
             return 0;
     }
 

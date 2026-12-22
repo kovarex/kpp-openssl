@@ -116,11 +116,11 @@ private int chacha_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
 }
 
 private const EVP_CIPHER chacha20 = {
-    1019,
+    NID_chacha20,
     1, /* block_size */
     32, /* key_len */
     16, /* iv_len, 128-bit counter in the context */
-    0x10 | 0x20,
+    EVP_CIPH_CUSTOM_IV | EVP_CIPH_ALWAYS_CALL_INIT,
     1,
     chacha_init_key,
     chacha_cipher,
@@ -212,7 +212,7 @@ private int chacha20_poly1305_tls_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out
         actx->key.partial_len = 0;
         memcpy(tohash, actx->tls_aad, 16);
         tohash_len = 16;
-        actx->len.aad = 13;
+        actx->len.aad = EVP_AEAD_TLS1_AAD_LEN;
         actx->len.text = plen;
 
         if (EVP_CIPHER_CTX_is_encrypting(ctx)) {
@@ -245,7 +245,7 @@ private int chacha20_poly1305_tls_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out
         Poly1305_Update(((POLY1305 *)(actx + 1)), actx->tls_aad, 16);
         tohash = ctr;
         tohash_len = 0;
-        actx->len.aad = 13;
+        actx->len.aad = EVP_AEAD_TLS1_AAD_LEN;
         actx->len.text = plen;
 
         if (EVP_CIPHER_CTX_is_encrypting(ctx)) {
@@ -328,8 +328,8 @@ private int chacha20_poly1305_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
         actx->mac_inited = 1;
         if (plen != ((size_t)-1)) {
             Poly1305_Update(((POLY1305 *)(actx + 1)), actx->tls_aad,
-                13);
-            actx->len.aad = 13;
+                EVP_AEAD_TLS1_AAD_LEN);
+            actx->len.aad = EVP_AEAD_TLS1_AAD_LEN;
             actx->aad = 1;
         }
     }
@@ -444,7 +444,7 @@ private int chacha20_poly1305_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg,
     EVP_CHACHA_AEAD_CTX *actx = ((EVP_CHACHA_AEAD_CTX *)(ctx)->cipher_data);
 
     switch (type) {
-    case 0x0:
+    case EVP_CTRL_INIT:
         if (actx == nullptr)
             actx = (EVP_CHACHA_AEAD_CTX*)(ctx->cipher_data
                 = CRYPTO_zalloc(sizeof(*actx) + Poly1305_ctx_size(), "e_chacha20_poly1305.c", 506));
@@ -462,7 +462,7 @@ private int chacha20_poly1305_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg,
         memset(actx->tls_aad, 0, 16);
         return 1;
 
-    case 0x8:
+    case EVP_CTRL_COPY:
         if (actx) {
             EVP_CIPHER_CTX *dst = (EVP_CIPHER_CTX *)ptr;
 
@@ -474,17 +474,17 @@ private int chacha20_poly1305_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg,
         }
         return 1;
 
-    case 0x25:
+    case EVP_CTRL_GET_IVLEN:
         *(int *)ptr = actx->nonce_len;
         return 1;
 
-    case 0x9:
+    case EVP_CTRL_AEAD_SET_IVLEN:
         if (arg <= 0 || arg > CHACHA20_POLY1305_MAX_IVLEN)
             return 0;
         actx->nonce_len = arg;
         return 1;
 
-    case 0x12:
+    case EVP_CTRL_AEAD_SET_IV_FIXED:
         if (arg != 12)
             return 0;
         actx->nonce[0] = actx->key.counter[1]
@@ -495,7 +495,7 @@ private int chacha20_poly1305_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg,
             = ( ((unsigned int)((unsigned char *)ptr + 8)[0]) | ((unsigned int)((unsigned char *)ptr + 8)[1] << 8) | ((unsigned int)((unsigned char *)ptr + 8)[2] << 16) | ((unsigned int)((unsigned char *)ptr + 8)[3] << 24));
         return 1;
 
-    case 0x11:
+    case EVP_CTRL_AEAD_SET_TAG:
         if (arg <= 0 || arg > 16)
             return 0;
         if (ptr != nullptr) {
@@ -504,28 +504,28 @@ private int chacha20_poly1305_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg,
         }
         return 1;
 
-    case 0x10:
+    case EVP_CTRL_AEAD_GET_TAG:
         if (arg <= 0 || arg > 16 || !EVP_CIPHER_CTX_is_encrypting(ctx))
             return 0;
         memcpy(ptr, actx->tag, arg);
         return 1;
 
-    case 0x16:
-        if (arg != 13)
+    case EVP_CTRL_AEAD_TLS1_AAD:
+        if (arg != EVP_AEAD_TLS1_AAD_LEN)
             return 0;
         {
             unsigned int len;
             unsigned char *aad = (unsigned char*)ptr;
 
-            memcpy(actx->tls_aad, ptr, 13);
-            len = aad[13 - 2] << 8 | aad[13 - 1];
+            memcpy(actx->tls_aad, ptr, EVP_AEAD_TLS1_AAD_LEN);
+            len = aad[EVP_AEAD_TLS1_AAD_LEN - 2] << 8 | aad[EVP_AEAD_TLS1_AAD_LEN - 1];
             aad = actx->tls_aad;
             if (!EVP_CIPHER_CTX_is_encrypting(ctx)) {
                 if (len < 16)
                     return 0;
                 len -= 16; /* discount attached tag */
-                aad[13 - 2] = (unsigned char)(len >> 8);
-                aad[13 - 1] = (unsigned char)len;
+                aad[EVP_AEAD_TLS1_AAD_LEN - 2] = (unsigned char)(len >> 8);
+                aad[EVP_AEAD_TLS1_AAD_LEN - 1] = (unsigned char)len;
             }
             actx->tls_payload_length = len;
 
@@ -540,7 +540,7 @@ private int chacha20_poly1305_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg,
             return 16; /* tag length */
         }
 
-    case 0x17:
+    case EVP_CTRL_AEAD_SET_MAC_KEY:
         /* no-op */
         return 1;
 
@@ -550,11 +550,12 @@ private int chacha20_poly1305_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg,
 }
 
 private EVP_CIPHER chacha20_poly1305 = {
-    1018,
+    NID_chacha20_poly1305,
     1, /* block_size */
     32, /* key_len */
     12, /* iv_len, 96-bit nonce in the context */
-    0x200000 | 0x10 | 0x20 | 0x40 | 0x400 | 0x100000 | 0x800,
+    EVP_CIPH_FLAG_AEAD_CIPHER | EVP_CIPH_CUSTOM_IV | EVP_CIPH_ALWAYS_CALL_INIT | EVP_CIPH_CTRL_INIT | EVP_CIPH_CUSTOM_COPY |
+    EVP_CIPH_FLAG_CUSTOM_CIPHER | EVP_CIPH_CUSTOM_IV_LENGTH,
     1,
     chacha20_poly1305_init_key,
     chacha20_poly1305_cipher,

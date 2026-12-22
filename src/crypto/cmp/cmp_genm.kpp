@@ -22,7 +22,7 @@ private void cert_msg(const char *func, const char *file, int lineno,
     char *subj = X509_NAME_oneline(X509_get_subject_name(cert), nullptr, 0);
 
     ossl_cmp_print_log(level, ctx, func, file, lineno,
-        level == 4 ? "WARN" : "ERR",
+        level == OSSL_CMP_LOG_WARNING ? "WARN" : "ERR",
         "certificate from '%s' with subject '%s' %s",
         source, subj, msg);
     CRYPTO_free(subj, "cmp_genm.c", 31);
@@ -36,13 +36,13 @@ private int ossl_X509_check(OSSL_CMP_CTX *ctx, const char *source, X509 *cert,
     int res = X509_cmp_timeframe(vpm, X509_get0_notBefore(cert),
         X509_get0_notAfter(cert));
     int ret = res == 0;
-    OSSL_CMP_severity level = vpm == nullptr ? 4 : 3;
+    OSSL_CMP_severity level = vpm == nullptr ? OSSL_CMP_LOG_WARNING : OSSL_CMP_LOG_ERR;
 
     if (!ret)
         cert_msg("ossl_X509_check", "cmp_genm.c", 45, level, ctx,
             source, cert, res > 0 ? "has expired" : "not yet valid");
-    if (type_CA >= 0 && (ex_flags & 0x40) == 0) {
-        int is_CA = (ex_flags & 0x10) != 0;
+    if (type_CA >= 0 && (ex_flags & EXFLAG_V1) == 0) {
+        int is_CA = (ex_flags & EXFLAG_CA) != 0;
 
         if ((type_CA != 0) != is_CA) {
             cert_msg("ossl_X509_check", "cmp_genm.c", 51, level, ctx,
@@ -79,8 +79,8 @@ private OSSL_CMP_ITAV *get_genm_itav(OSSL_CMP_CTX *ctx,
         (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 82, "get_genm_itav"),          ERR_set_error)((58), (103), nullptr);
         goto err;
     }
-    if (OSSL_CMP_CTX_get_status(ctx) != -1) {
-        (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 86, "get_genm_itav"),          ERR_set_error)(58, 191,
+    if (OSSL_CMP_CTX_get_status(ctx) != OSSL_CMP_PKISTATUS_unspecified) {
+        (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 86, "get_genm_itav"),          ERR_set_error)(ERR_LIB_CMP, CMP_R_UNCLEAN_CTX,
             "client context in unsuitable state; should call CMPclient_reinit() before");
         goto err;
     }
@@ -90,14 +90,14 @@ private OSSL_CMP_ITAV *get_genm_itav(OSSL_CMP_CTX *ctx,
     req = nullptr;
     itavs = OSSL_CMP_exec_GENM_ses(ctx);
     if (itavs == nullptr) {
-        if (OSSL_CMP_CTX_get_status(ctx) != -3)
-            (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 97, "get_genm_itav"),          ERR_set_error)(58, 192,
+        if (OSSL_CMP_CTX_get_status(ctx) != OSSL_CMP_PKISTATUS_request)
+            (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 97, "get_genm_itav"),          ERR_set_error)(ERR_LIB_CMP, CMP_R_GETTING_GENP,
                 "with infoType %s", desc);
         return nullptr;
     }
 
     if ((n = OPENSSL_sk_num(ossl_check_const_OSSL_CMP_ITAV_sk_type(itavs))) <= 0) {
-        (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 103, "get_genm_itav"),          ERR_set_error)(58, 193,
+        (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 103, "get_genm_itav"),          ERR_set_error)(ERR_LIB_CMP, CMP_R_INVALID_GENP,
             "response on genm requesting infoType %s does not include suitable value", desc);
         OPENSSL_sk_free(ossl_check_OSSL_CMP_ITAV_sk_type(itavs));
         return nullptr;
@@ -122,7 +122,7 @@ private OSSL_CMP_ITAV *get_genm_itav(OSSL_CMP_CTX *ctx,
         ossl_cmp_print_log(4, ctx, "get_genm_itav", "cmp_genm.c", 129, "WARN", "genp contains InfoType '%s' while expecting 'id-it-%s'", name[0] == '\0' ? "<unknown>" : name, desc);
         OSSL_CMP_ITAV_free(itav);
     }
-    (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 132, "get_genm_itav"),          ERR_set_error)(58, 193,
+    (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 132, "get_genm_itav"),          ERR_set_error)(ERR_LIB_CMP, CMP_R_INVALID_GENP,
         "could not find any ITAV for %s", desc);
 
 err:
@@ -145,7 +145,7 @@ extern "C" int OSSL_CMP_get1_caCerts(OSSL_CMP_CTX *ctx, struct stack_st_X509 **o
 
     if ((req = OSSL_CMP_ITAV_new_caCerts(nullptr)) == nullptr)
         return 0;
-    if ((itav = get_genm_itav(ctx, req, 1223, "caCerts")) == nullptr)
+    if ((itav = get_genm_itav(ctx, req, NID_id_it_caCerts, "caCerts")) == nullptr)
         return 0;
     if (!OSSL_CMP_ITAV_get0_caCerts(itav, &certs))
         goto end;
@@ -160,7 +160,7 @@ extern "C" int OSSL_CMP_get1_caCerts(OSSL_CMP_CTX *ctx, struct stack_st_X509 **o
     }
     *out = ((struct stack_st_X509 *)OPENSSL_sk_new_reserve(ossl_check_X509_compfunc_type(nullptr), (OPENSSL_sk_num(ossl_check_const_X509_sk_type(certs)))));
     if (!X509_add_certs(*out, certs,
-            0x1 | 0x4)) {
+            X509_ADD_FLAG_UP_REF | X509_ADD_FLAG_NO_DUP)) {
         OPENSSL_sk_pop_free(ossl_check_X509_sk_type(*out),ossl_check_X509_freefunc_type(X509_free));
         *out = nullptr;
         ret = 0;
@@ -176,7 +176,7 @@ private int selfsigned_verify_cb(int ok, X509_STORE_CTX *store_ctx)
     if (ok == 0
         && X509_STORE_CTX_get_error_depth(store_ctx) == 0
         && X509_STORE_CTX_get_error(store_ctx)
-            == 18) {
+            == X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT) {
         /* in this case, custom chain building */
         int i;
         struct stack_st_X509 *trust;
@@ -188,7 +188,7 @@ private int selfsigned_verify_cb(int ok, X509_STORE_CTX *store_ctx)
 
         for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(untrusted)); i++) {
             cert = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(untrusted), (i)));
-            if (!X509_add_cert(chain, cert, 0x1))
+            if (!X509_add_cert(chain, cert, X509_ADD_FLAG_UP_REF))
                 return 0;
         }
 
@@ -196,7 +196,7 @@ private int selfsigned_verify_cb(int ok, X509_STORE_CTX *store_ctx)
         for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(trust)); i++) {
             issuer = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(trust), (i)));
             if ((*check_issued)(store_ctx, cert, issuer)) {
-                if (X509_add_cert(chain, issuer, 0x1))
+                if (X509_add_cert(chain, issuer, X509_ADD_FLAG_UP_REF))
                     ok = 1;
                 break;
             }
@@ -229,7 +229,7 @@ private int verify_ss_cert(OSSL_LIB_CTX *libctx, const char *propq,
     if ((csc = X509_STORE_CTX_new_ex(libctx, propq)) == nullptr
         || !X509_STORE_CTX_init(csc, ts, target, untrusted))
         goto err;
-    X509_STORE_CTX_set_flags(csc, 0x4000);
+    X509_STORE_CTX_set_flags(csc, X509_V_FLAG_CHECK_SS_SIGNATURE);
     X509_STORE_CTX_set_verify_cb(csc, selfsigned_verify_cb);
     ok = X509_verify_cert(csc) > 0;
 
@@ -259,14 +259,14 @@ verify_ss_cert_trans(OSSL_CMP_CTX *ctx, X509 *trusted /* may be NULL */,
     }
 
     if (trans != nullptr
-        && !ossl_x509_add_cert_new(&untrusted, trans, 0x1))
+        && !ossl_x509_add_cert_new(&untrusted, trans, X509_ADD_FLAG_UP_REF))
         goto err;
 
     res = verify_ss_cert(OSSL_CMP_CTX_get0_libctx(ctx),
         OSSL_CMP_CTX_get0_propq(ctx),
         ts, untrusted, target);
     if (!res)
-        (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 276, "verify_ss_cert_trans"),          ERR_set_error)(58, 195,
+        (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 276, "verify_ss_cert_trans"),          ERR_set_error)(ERR_LIB_CMP, CMP_R_INVALID_ROOTCAKEYUPDATE,
             "failed to validate %s certificate received in genp %s",
             desc, trusted == nullptr ? "using trust store" : "with given certificate as trust anchor");
 
@@ -293,7 +293,7 @@ extern "C" int OSSL_CMP_get1_rootCaKeyUpdate(OSSL_CMP_CTX *ctx,
 
     if ((req = OSSL_CMP_ITAV_new_rootCaCert(oldWithOld)) == nullptr)
         return 0;
-    itav = get_genm_itav(ctx, req, 1224, "rootCaKeyUpdate");
+    itav = get_genm_itav(ctx, req, NID_id_it_rootCaKeyUpdate, "rootCaKeyUpdate");
     if (itav == nullptr)
         return 0;
 
@@ -371,7 +371,7 @@ extern "C" int OSSL_CMP_get1_crlUpdate(OSSL_CMP_CTX *ctx, const X509 *crlcert,
     status = nullptr;
     list = nullptr;
 
-    if ((itav = get_genm_itav(ctx, req, 1257, "crl")) == nullptr)
+    if ((itav = get_genm_itav(ctx, req, NID_id_it_crls, "crl")) == nullptr)
         goto end;
 
     if (!OSSL_CMP_ITAV_get0_crls(itav, &crls))
@@ -382,7 +382,7 @@ extern "C" int OSSL_CMP_get1_crlUpdate(OSSL_CMP_CTX *ctx, const X509 *crlcert,
         goto end;
     }
     if (OPENSSL_sk_num(ossl_check_const_X509_CRL_sk_type(crls)) != 1) {
-        (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 390, "OSSL_CMP_get1_crlUpdate"),          ERR_set_error)(58, 193,
+        (ERR_new(),                                                           ERR_set_debug("cmp_genm.c", 390, "OSSL_CMP_get1_crlUpdate"),          ERR_set_error)(ERR_LIB_CMP, CMP_R_INVALID_GENP,
             "Unexpected number of CRLs in genp: %d",
             OPENSSL_sk_num(ossl_check_const_X509_CRL_sk_type(crls)));
         goto end;
@@ -420,7 +420,7 @@ extern "C" int OSSL_CMP_get1_certReqTemplate(OSSL_CMP_CTX *ctx,
         return 0;
     }
 
-    if ((itav = get_genm_itav(ctx, req, 1225,
+    if ((itav = get_genm_itav(ctx, req, NID_id_it_certReqTemplate,
              "certReqTemplate"))
         == nullptr)
         return 0;

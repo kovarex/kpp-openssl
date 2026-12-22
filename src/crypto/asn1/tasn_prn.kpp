@@ -14,7 +14,7 @@
 /* ASN1_PCTX routines */
 
 private ASN1_PCTX default_pctx = {
-    0x001, /* flags */
+    ASN1_PCTX_FLAGS_SHOW_ABSENT, /* flags */
     0, /* nm_flags */
     0, /* cert_flags */
     0, /* oid_flags */
@@ -94,7 +94,7 @@ extern "C" int ASN1_item_print(BIO *out, const ASN1_VALUE *ifld, int indent,
     const char *sname;
     if (pctx == nullptr)
         pctx = &default_pctx;
-    if (pctx->flags & 0x100)
+    if (pctx->flags & ASN1_PCTX_FLAGS_NO_STRUCT_NAME)
         sname = nullptr;
     else
         sname = it->sname;
@@ -117,14 +117,14 @@ private int asn1_item_print_ctx(BIO *out, const ASN1_VALUE **fld, int indent,
         parg.out = out;
         parg.indent = indent;
         parg.pctx = pctx;
-        asn1_cb = ((aux->flags & 8) != 0) ? aux->asn1_const_cb
+        asn1_cb = ((aux->flags & ASN1_AFLG_CONST_CB) != 0) ? aux->asn1_const_cb
                                                            : (ASN1_aux_const_cb *)aux->asn1_cb; /* backward compatibility */
     }
 
-    if (((it->itype != 0x0)
-            || (it->utype != 1))
+    if (((it->itype != ASN1_ITYPE_PRIMITIVE)
+            || (it->utype != V_ASN1_BOOLEAN))
         && *fld == nullptr) {
-        if (pctx->flags & 0x001) {
+        if (pctx->flags & ASN1_PCTX_FLAGS_SHOW_ABSENT) {
             if (!nohdr && !asn1_print_fsname(out, indent, fname, sname, pctx))
                 return 0;
             if (BIO_puts(out, "<ABSENT>\n") <= 0)
@@ -134,7 +134,7 @@ private int asn1_item_print_ctx(BIO *out, const ASN1_VALUE **fld, int indent,
     }
 
     switch (it->itype) {
-    case 0x0:
+    case ASN1_ITYPE_PRIMITIVE:
         if (it->templates) {
             if (!asn1_template_print_ctx(out, fld, indent,
                     it->templates, pctx))
@@ -143,11 +143,11 @@ private int asn1_item_print_ctx(BIO *out, const ASN1_VALUE **fld, int indent,
         }
         /* fall through */
         fallthrough;
-    case 0x5:
+    case ASN1_ITYPE_MSTRING:
         if (!asn1_primitive_print(out, fld, it, indent, fname, sname, pctx))
             return 0;
 
-    case 0x4:
+    case ASN1_ITYPE_EXTERN:
         if (!nohdr && !asn1_print_fsname(out, indent, fname, sname, pctx))
             return 0;
         /* Use new style print routine if possible */
@@ -162,7 +162,7 @@ private int asn1_item_print_ctx(BIO *out, const ASN1_VALUE **fld, int indent,
         } else if (sname && BIO_printf(out, ":EXTERNAL TYPE %s\n", sname) <= 0)
             return 0;
 
-    case 0x2:
+    case ASN1_ITYPE_CHOICE:
         /* CHOICE type, get selector */
         i = ossl_asn1_get_choice_selector_const(fld, it);
         /* This should never happen... */
@@ -176,11 +176,11 @@ private int asn1_item_print_ctx(BIO *out, const ASN1_VALUE **fld, int indent,
         if (!asn1_template_print_ctx(out, tmpfld, indent, tt, pctx))
             return 0;
 
-    case 0x1, 0x6:
+    case ASN1_ITYPE_SEQUENCE, ASN1_ITYPE_NDEF_SEQUENCE:
         if (!nohdr && !asn1_print_fsname(out, indent, fname, sname, pctx))
             return 0;
         if (fname || sname) {
-            if (pctx->flags & 0x002) {
+            if (pctx->flags & ASN1_PCTX_FLAGS_SHOW_SEQUENCE) {
                 if (BIO_puts(out, " {\n") <= 0)
                     return 0;
             } else {
@@ -190,7 +190,7 @@ private int asn1_item_print_ctx(BIO *out, const ASN1_VALUE **fld, int indent,
         }
 
         if (asn1_cb) {
-            i = asn1_cb(8, fld, it, &parg);
+            i = asn1_cb(ASN1_OP_PRINT_PRE, fld, it, &parg);
             if (i == 0)
                 return 0;
             if (i == 2)
@@ -208,13 +208,13 @@ private int asn1_item_print_ctx(BIO *out, const ASN1_VALUE **fld, int indent,
                     indent + 2, seqtt, pctx))
                 return 0;
         }
-        if (pctx->flags & 0x002) {
+        if (pctx->flags & ASN1_PCTX_FLAGS_SHOW_SEQUENCE) {
             if (BIO_printf(out, "%*s}\n", indent, "") < 0)
                 return 0;
         }
 
         if (asn1_cb) {
-            i = asn1_cb(9, fld, it, &parg);
+            i = asn1_cb(ASN1_OP_PRINT_POST, fld, it, &parg);
             if (i == 0)
                 return 0;
         }
@@ -234,11 +234,11 @@ private int asn1_template_print_ctx(BIO *out, const ASN1_VALUE **fld, int indent
     const char *sname, *fname;
     const ASN1_VALUE *tfld;
     flags = tt->flags;
-    if (pctx->flags & 0x080)
+    if (pctx->flags & ASN1_PCTX_FLAGS_SHOW_FIELD_STRUCT_NAME)
         sname = (tt->item())->sname;
     else
         sname = nullptr;
-    if (pctx->flags & 0x040)
+    if (pctx->flags & ASN1_PCTX_FLAGS_NO_FIELD_NAME)
         fname = nullptr;
     else
         fname = tt->field_name;
@@ -247,20 +247,20 @@ private int asn1_template_print_ctx(BIO *out, const ASN1_VALUE **fld, int indent
      * If field is embedded then fld needs fixing so it is a pointer to
      * a pointer to a field.
      */
-    if (flags & (0x1 << 12)) {
+    if (flags & ASN1_TFLG_EMBED) {
         tfld = (const ASN1_VALUE *)fld;
         fld = &tfld;
     }
 
-    if (flags & (0x3 << 1)) {
+    if (flags & ASN1_TFLG_SK_MASK) {
         char *tname;
         const ASN1_VALUE *skitem;
         struct stack_st_const_ASN1_VALUE *stack;
 
         /* SET OF, SEQUENCE OF */
         if (fname) {
-            if (pctx->flags & 0x004) {
-                if (flags & (0x1 << 1))
+            if (pctx->flags & ASN1_PCTX_FLAGS_SHOW_SSOF) {
+                if (flags & ASN1_TFLG_SET_OF)
                     tname = (char*)"SET";
                 else
                     tname = (char*)"SEQUENCE";
@@ -284,7 +284,7 @@ private int asn1_template_print_ctx(BIO *out, const ASN1_VALUE **fld, int indent
         }
         if (i == 0 && BIO_printf(out, "%*s<%s>\n", indent + 2, "", stack == nullptr ? "ABSENT" : "EMPTY") <= 0)
             return 0;
-        if (pctx->flags & 0x002) {
+        if (pctx->flags & ASN1_PCTX_FLAGS_SHOW_SEQUENCE) {
             if (BIO_printf(out, "%*s}\n", indent, "") <= 0)
                 return 0;
         }
@@ -308,9 +308,9 @@ private int asn1_print_fsname(BIO *out, int indent,
     }
     if (BIO_write(out, spaces, indent) != indent)
         return 0;
-    if (pctx->flags & 0x100)
+    if (pctx->flags & ASN1_PCTX_FLAGS_NO_STRUCT_NAME)
         sname = nullptr;
-    if (pctx->flags & 0x040)
+    if (pctx->flags & ASN1_PCTX_FLAGS_NO_FIELD_NAME)
         fname = nullptr;
     if (!sname && !fname)
         return 1;
@@ -379,7 +379,7 @@ private int asn1_print_oid(BIO *out, const ASN1_OBJECT *oid)
 
 private int asn1_print_obstring(BIO *out, const ASN1_STRING *str, int indent)
 {
-    if (str->type == 3) {
+    if (str->type == V_ASN1_BIT_STRING) {
         if (BIO_printf(out, " (%ld unused bits)\n", str->flags & 0x7) <= 0)
             return 0;
     } else if (BIO_puts(out, "\n") <= 0)
@@ -407,33 +407,33 @@ private int asn1_primitive_print(BIO *out, const ASN1_VALUE **fld,
         return 0;
     if (pf && pf->prim_print)
         return pf->prim_print(out, fld, it, indent, pctx);
-    if (it->itype == 0x5) {
+    if (it->itype == ASN1_ITYPE_MSTRING) {
         str = (ASN1_STRING *)*fld;
-        utype = str->type & ~0x100;
+        utype = str->type & ~V_ASN1_NEG;
     } else {
         utype = it->utype;
-        if (utype == 1)
+        if (utype == V_ASN1_BOOLEAN)
             str = nullptr;
         else
             str = (ASN1_STRING *)*fld;
     }
-    if (utype == -4) {
+    if (utype == V_ASN1_ANY) {
         const ASN1_TYPE *atype = (const ASN1_TYPE *)*fld;
         utype = atype->type;
         fld = (const ASN1_VALUE **)&atype->value.asn1_value; /* actually is const */
         str = (ASN1_STRING *)*fld;
-        if (pctx->flags & 0x010)
+        if (pctx->flags & ASN1_PCTX_FLAGS_NO_ANY_TYPE)
             pname = nullptr;
         else
             pname = ASN1_tag2str(utype);
     } else {
-        if (pctx->flags & 0x008)
+        if (pctx->flags & ASN1_PCTX_FLAGS_SHOW_TYPE)
             pname = ASN1_tag2str(utype);
         else
             pname = nullptr;
     }
 
-    if (utype == 5) {
+    if (utype == V_ASN1_NULL) {
         if (BIO_puts(out, "NULL\n") <= 0)
             return 0;
         return 1;
@@ -447,30 +447,30 @@ private int asn1_primitive_print(BIO *out, const ASN1_VALUE **fld,
     }
 
     switch (utype) {
-    case 1: {
+    case V_ASN1_BOOLEAN: {
         int boolval = *(int *)fld;
         if (boolval == -1)
             boolval = it->size;
         ret = asn1_print_boolean(out, boolval);
     }
 
-    case 2, 10:
+    case V_ASN1_INTEGER, V_ASN1_ENUMERATED:
         ret = asn1_print_integer(out, str);
 
-    case 23:
+    case V_ASN1_UTCTIME:
         ret = ASN1_UTCTIME_print(out, str);
 
-    case 24:
+    case V_ASN1_GENERALIZEDTIME:
         ret = ASN1_GENERALIZEDTIME_print(out, str);
 
-    case 6:
+    case V_ASN1_OBJECT:
         ret = asn1_print_oid(out, (const ASN1_OBJECT *)*fld);
 
-    case 4, 3:
+    case V_ASN1_OCTET_STRING, V_ASN1_BIT_STRING:
         ret = asn1_print_obstring(out, str, indent);
         needlf = 0;
 
-    case 16, 17, -3:
+    case V_ASN1_SEQUENCE, V_ASN1_SET, V_ASN1_OTHER:
         if (BIO_puts(out, "\n") <= 0)
             return 0;
         if (ASN1_parse_dump(out, str->data, str->length, indent, 0) <= 0)

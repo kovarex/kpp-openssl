@@ -13,7 +13,7 @@ private BIO *cms_get_text_bio(BIO *out, unsigned int flags)
 
     if (out == nullptr)
         rbio = BIO_new(BIO_s_null());
-    else if (flags & 0x1) {
+    else if (flags & CMS_TEXT) {
         rbio = BIO_new(BIO_s_mem());
         BIO_ctrl(rbio, 130, 0, nullptr);
     } else
@@ -44,12 +44,12 @@ private int cms_copy_content(BIO *out, BIO *in, unsigned int flags)
      * has been checked. When CMS_TEXT is set tmpout is already a memory BIO
      * that is flushed only on success, so the extra buffering is not needed.
      */
-    if (tmpout == out && BIO_method_type(in) == (10 | 0x0200)) {
+    if (tmpout == out && BIO_method_type(in) == BIO_TYPE_CIPHER) {
         EVP_CIPHER_CTX *ctx = nullptr;
 
         if (BIO_ctrl(in, 129, 0, (&ctx)) > 0 && ctx != nullptr
             && (EVP_CIPHER_get_flags(EVP_CIPHER_CTX_get0_cipher(ctx))
-                   & 0x200000)
+                   & EVP_CIPH_FLAG_AEAD_CIPHER)
                 != 0) {
             aeadbuf = BIO_new(BIO_s_mem());
             if (aeadbuf == nullptr) {
@@ -66,7 +66,7 @@ private int cms_copy_content(BIO *out, BIO *in, unsigned int flags)
     for (;;) {
         i = BIO_read(in, buf, sizeof(buf));
         if (i <= 0) {
-            if (BIO_method_type(in) == (10 | 0x0200)) {
+            if (BIO_method_type(in) == BIO_TYPE_CIPHER) {
                 if (BIO_ctrl(in, 113, 0, nullptr) <= 0)
                     goto err;
             }
@@ -79,7 +79,7 @@ private int cms_copy_content(BIO *out, BIO *in, unsigned int flags)
             goto err;
     }
 
-    if (flags & 0x1) {
+    if (flags & CMS_TEXT) {
         if (!SMIME_text(tmpout, out)) {
             (ERR_new(),                                                           ERR_set_debug("cms_smime.c", 94, "cms_copy_content"),          ERR_set_error)((46), (140), nullptr);
             goto err;
@@ -135,7 +135,7 @@ extern "C" int CMS_data(CMS_ContentInfo *cms, BIO *out, unsigned int flags)
     BIO *cont;
     int r;
 
-    if (OBJ_obj2nid(CMS_get0_type(cms)) != 21) {
+    if (OBJ_obj2nid(CMS_get0_type(cms)) != NID_pkcs7_data) {
         (ERR_new(),                                                           ERR_set_debug("cms_smime.c", 149, "CMS_data"),          ERR_set_error)((46), (143), nullptr);
         return 0;
     }
@@ -155,7 +155,7 @@ extern "C" CMS_ContentInfo *CMS_data_create_ex(BIO *in, unsigned int flags,
     if (cms == nullptr)
         return nullptr;
 
-    if ((flags & 0x1000) || CMS_final(cms, in, nullptr, flags))
+    if ((flags & CMS_STREAM) || CMS_final(cms, in, nullptr, flags))
         return cms;
 
     CMS_ContentInfo_free(cms);
@@ -173,7 +173,7 @@ extern "C" int CMS_digest_verify(CMS_ContentInfo *cms, BIO *dcont, BIO *out,
     BIO *cont;
     int r;
 
-    if (OBJ_obj2nid(CMS_get0_type(cms)) != 25) {
+    if (OBJ_obj2nid(CMS_get0_type(cms)) != NID_pkcs7_digest) {
         (ERR_new(),                                                           ERR_set_debug("cms_smime.c", 187, "CMS_digest_verify"),          ERR_set_error)((46), (144), nullptr);
         return 0;
     }
@@ -208,10 +208,10 @@ extern "C" CMS_ContentInfo *CMS_digest_create_ex(BIO *in, const EVP_MD *md,
     if (cms == nullptr)
         return nullptr;
 
-    if (!(flags & 0x40))
+    if (!(flags & CMS_DETACHED))
         CMS_set_detached(cms, 0);
 
-    if ((flags & 0x1000) || CMS_final(cms, in, nullptr, flags))
+    if ((flags & CMS_STREAM) || CMS_final(cms, in, nullptr, flags))
         return cms;
 
     CMS_ContentInfo_free(cms);
@@ -228,7 +228,7 @@ extern "C" int CMS_EncryptedData_decrypt(CMS_ContentInfo *cms,
     BIO *cont;
     int r;
 
-    if (OBJ_obj2nid(CMS_get0_type(cms)) != 26) {
+    if (OBJ_obj2nid(CMS_get0_type(cms)) != NID_pkcs7_encrypted) {
         (ERR_new(),                                                           ERR_set_debug("cms_smime.c", 245, "CMS_EncryptedData_decrypt"),          ERR_set_error)((46), (145), nullptr);
         return 0;
     }
@@ -264,10 +264,10 @@ extern "C" CMS_ContentInfo *CMS_EncryptedData_encrypt_ex(BIO *in, const EVP_CIPH
     if (!CMS_EncryptedData_set1_key(cms, cipher, key, keylen))
         goto err;
 
-    if (!(flags & 0x40))
+    if (!(flags & CMS_DETACHED))
         CMS_set_detached(cms, 0);
 
-    if ((flags & (0x1000 | 0x4000))
+    if ((flags & (CMS_STREAM | CMS_PARTIAL))
         || CMS_final(cms, in, nullptr, flags))
         return cms;
 
@@ -313,7 +313,7 @@ private int cms_signerinfo_verify_cert(CMS_SignerInfo *si,
     i = X509_verify_cert(ctx);
     if (i <= 0) {
         j = X509_STORE_CTX_get_error(ctx);
-        (ERR_new(),                                                           ERR_set_debug("cms_smime.c", 329, "cms_signerinfo_verify_cert"),          ERR_set_error)(46, 100,
+        (ERR_new(),                                                           ERR_set_debug("cms_smime.c", 329, "cms_signerinfo_verify_cert"),          ERR_set_error)(ERR_LIB_CMS, CMS_R_CERTIFICATE_VERIFY_ERROR,
             "Verify error: %s", X509_verify_cert_error_string(j));
         goto err;
     }
@@ -339,16 +339,16 @@ extern "C" int CMS_verify(CMS_ContentInfo *cms, struct stack_st_X509 *certs,
     X509 *signer;
     int i, scount = 0, ret = 0;
     BIO *cmsbio = nullptr, *tmpin = nullptr, *tmpout = nullptr;
-    int cadesVerify = (flags & 0x100000) != 0;
+    int cadesVerify = (flags & CMS_CADES) != 0;
     const CMS_CTX *ctx = ossl_cms_get0_cmsctx(cms);
 
     if (dcont == nullptr && !check_content(cms))
         return 0;
-    if (dcont != nullptr && !(flags & 0x80)) {
+    if (dcont != nullptr && !(flags & CMS_BINARY)) {
         const ASN1_OBJECT *coid = CMS_get0_eContentType(cms);
 
-        if (OBJ_obj2nid(coid) == 787)
-            flags |= 0x80000;
+        if (OBJ_obj2nid(coid) == NID_id_ct_asciiTextWithCRLF)
+            flags |= CMS_ASCIICRLF;
     }
 
     /* Attempt to find all signer certificates */
@@ -378,7 +378,7 @@ extern "C" int CMS_verify(CMS_ContentInfo *cms, struct stack_st_X509 *certs,
     /* Attempt to verify all signers certs */
     /* at this point scount == sk_CMS_SignerInfo_num(sinfos) */
 
-    if ((flags & 0x20) == 0 || cadesVerify) {
+    if ((flags & CMS_NO_SIGNER_CERT_VERIFY) == 0 || cadesVerify) {
         if (cadesVerify) {
             /* Certificate trust chain is required to check CAdES signature */
             si_chains = (stack_st_X509**)CRYPTO_zalloc(scount * sizeof(si_chains[0]), "cms_smime.c", 397);
@@ -389,10 +389,10 @@ extern "C" int CMS_verify(CMS_ContentInfo *cms, struct stack_st_X509 *certs,
             goto err;
         if (OPENSSL_sk_num(ossl_check_const_X509_sk_type(certs)) > 0
             && !ossl_x509_add_certs_new(&untrusted, certs,
-                0x1 | 0x4))
+                X509_ADD_FLAG_UP_REF | X509_ADD_FLAG_NO_DUP))
             goto err;
 
-        if ((flags & 0x2000) == 0
+        if ((flags & CMS_NOCRL) == 0
             && !ossl_cms_get1_crls_ex(cms, &crls))
             goto err;
         for (i = 0; i < scount; i++) {
@@ -407,7 +407,7 @@ extern "C" int CMS_verify(CMS_ContentInfo *cms, struct stack_st_X509 *certs,
 
     /* Attempt to verify all SignerInfo signed attribute signatures */
 
-    if ((flags & 0x8) == 0 || cadesVerify) {
+    if ((flags & CMS_NO_ATTR_VERIFY) == 0 || cadesVerify) {
         for (i = 0; i < scount; i++) {
             si = ((CMS_SignerInfo *)OPENSSL_sk_value(ossl_check_const_CMS_SignerInfo_sk_type(sinfos), (i)));
             if (CMS_signed_get_attr_count(si) < 0)
@@ -430,7 +430,7 @@ extern "C" int CMS_verify(CMS_ContentInfo *cms, struct stack_st_X509 *certs,
      * reading from a read write memory BIO when signatures are calculated.
      */
 
-    if (dcont != nullptr && (BIO_method_type(dcont) == (1 | 0x0400))) {
+    if (dcont != nullptr && (BIO_method_type(dcont) == BIO_TYPE_MEM)) {
         char *ptr;
         long len;
 
@@ -447,7 +447,7 @@ extern "C" int CMS_verify(CMS_ContentInfo *cms, struct stack_st_X509 *certs,
      * If not binary mode and detached generate digests by *writing* through
      * the BIO. That makes it possible to canonicalise the input.
      */
-    if (!(flags & 0x80) && dcont) {
+    if (!(flags & SMIME_BINARY) && dcont) {
         /*
          * Create output BIO so we can either handle text or to ensure
          * included content doesn't override detached content.
@@ -464,10 +464,10 @@ extern "C" int CMS_verify(CMS_ContentInfo *cms, struct stack_st_X509 *certs,
          * Don't use SMIME_TEXT for verify: it adds headers and we want to
          * remove them.
          */
-        if (!SMIME_crlf_copy(dcont, cmsbio, flags & ~0x1))
+        if (!SMIME_crlf_copy(dcont, cmsbio, flags & ~SMIME_TEXT))
             goto err;
 
-        if (flags & 0x1) {
+        if (flags & CMS_TEXT) {
             if (!SMIME_text(tmpout, out)) {
                 (ERR_new(),                                                           ERR_set_debug("cms_smime.c", 485, "CMS_verify"),          ERR_set_error)((46), (140), nullptr);
                 goto err;
@@ -481,7 +481,7 @@ extern "C" int CMS_verify(CMS_ContentInfo *cms, struct stack_st_X509 *certs,
         if (!cms_copy_content(out, cmsbio, flags))
             goto err;
     }
-    if (!(flags & 0x4)) {
+    if (!(flags & CMS_NO_CONTENT_VERIFY)) {
         for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_SignerInfo_sk_type(sinfos)); i++) {
             si = ((CMS_SignerInfo *)OPENSSL_sk_value(ossl_check_const_CMS_SignerInfo_sk_type(sinfos), (i)));
             if (CMS_SignerInfo_verify_content(si, cmsbio) <= 0) {
@@ -493,7 +493,7 @@ extern "C" int CMS_verify(CMS_ContentInfo *cms, struct stack_st_X509 *certs,
 
     ret = 1;
 err:
-    if (!(flags & 0x80) && dcont) {
+    if (!(flags & SMIME_BINARY) && dcont) {
         do_free_upto(cmsbio, tmpout);
         if (tmpin != dcont)
             BIO_free(tmpin);
@@ -527,7 +527,7 @@ extern "C" int CMS_verify_receipt(CMS_ContentInfo *rcms, CMS_ContentInfo *ocms,
 {
     int r;
 
-    flags &= ~(0x40 | 0x1);
+    flags &= ~(CMS_DETACHED | CMS_TEXT);
     r = CMS_verify(rcms, certs, store, nullptr, nullptr, flags);
     if (r <= 0)
         return r;
@@ -547,9 +547,9 @@ extern "C" CMS_ContentInfo *CMS_sign_ex(X509 *signcert, EVP_PKEY *pkey,
         (ERR_new(),                                                           ERR_set_debug("cms_smime.c", 560, "CMS_sign_ex"),          ERR_set_error)((46), ((46          | (0x2 << 18L))), nullptr);
         goto err;
     }
-    if (flags & 0x80000
+    if (flags & CMS_ASCIICRLF
         && !CMS_set1_eContentType(cms,
-            OBJ_nid2obj(787))) {
+            OBJ_nid2obj(NID_id_ct_asciiTextWithCRLF))) {
         (ERR_new(),                                                           ERR_set_debug("cms_smime.c", 566, "CMS_sign_ex"),          ERR_set_error)((46), ((46          | (0x2 << 18L))), nullptr);
         goto err;
     }
@@ -568,10 +568,10 @@ extern "C" CMS_ContentInfo *CMS_sign_ex(X509 *signcert, EVP_PKEY *pkey,
         }
     }
 
-    if (!(flags & 0x40))
+    if (!(flags & CMS_DETACHED))
         CMS_set_detached(cms, 0);
 
-    if ((flags & (0x1000 | 0x4000))
+    if ((flags & (CMS_STREAM | CMS_PARTIAL))
         || CMS_final(cms, data, nullptr, flags))
         return cms;
     else
@@ -596,9 +596,9 @@ extern "C" CMS_ContentInfo *CMS_sign_receipt(CMS_SignerInfo *si,
     int r = 0;
     const CMS_CTX *ctx = si->cms_ctx;
 
-    flags &= ~(0x1000 | 0x1);
+    flags &= ~(CMS_STREAM | CMS_TEXT);
     /* Not really detached but avoids content being allocated */
-    flags |= 0x4000 | 0x80 | 0x40;
+    flags |= CMS_PARTIAL | CMS_BINARY | CMS_DETACHED;
     if (pkey == nullptr || signcert == nullptr) {
         (ERR_new(),                                                           ERR_set_debug("cms_smime.c", 619, "CMS_sign_receipt"),          ERR_set_error)((46), (174), nullptr);
         return nullptr;
@@ -613,7 +613,7 @@ extern "C" CMS_ContentInfo *CMS_sign_receipt(CMS_SignerInfo *si,
         goto err;
 
     /* Set inner content type to signed receipt */
-    if (!CMS_set1_eContentType(cms, OBJ_nid2obj(204)))
+    if (!CMS_set1_eContentType(cms, OBJ_nid2obj(NID_id_smime_ct_receipt)))
         goto err;
 
     rct_si = CMS_add1_signer(cms, signcert, pkey, nullptr, flags);
@@ -665,7 +665,7 @@ extern "C" CMS_ContentInfo *CMS_encrypt_ex(struct stack_st_X509 *certs, BIO *dat
     int i;
     X509 *recip;
 
-    cms = (EVP_CIPHER_get_flags(cipher) & 0x200000)
+    cms = (EVP_CIPHER_get_flags(cipher) & EVP_CIPH_FLAG_AEAD_CIPHER)
         ? CMS_AuthEnvelopedData_create_ex(cipher, libctx, propq)
         : CMS_EnvelopedData_create_ex(cipher, libctx, propq);
     if (cms == nullptr) {
@@ -680,10 +680,10 @@ extern "C" CMS_ContentInfo *CMS_encrypt_ex(struct stack_st_X509 *certs, BIO *dat
         }
     }
 
-    if (!(flags & 0x40))
+    if (!(flags & CMS_DETACHED))
         CMS_set_detached(cms, 0);
 
-    if ((flags & (0x1000 | 0x4000))
+    if ((flags & (CMS_STREAM | CMS_PARTIAL))
         || CMS_final(cms, data, nullptr, flags))
         return cms;
     else
@@ -747,7 +747,7 @@ extern "C" int CMS_decrypt_set1_pkey_and_peer(CMS_ContentInfo *cms, EVP_PKEY *pk
         debug = ec->debug;
 
     cms_pkey_ri_type = ossl_cms_pkey_get_ri_type(pk);
-    if (cms_pkey_ri_type == -1) {
+    if (cms_pkey_ri_type == CMS_RECIPINFO_NONE) {
         (ERR_new(),                                                           ERR_set_debug("cms_smime.c", 770, "CMS_decrypt_set1_pkey_and_peer"),          ERR_set_error)((46), (125), nullptr);
         return 0;
     }
@@ -760,7 +760,7 @@ extern "C" int CMS_decrypt_set1_pkey_and_peer(CMS_ContentInfo *cms, EVP_PKEY *pk
         if (!ossl_cms_pkey_is_ri_type_supported(pk, ri_type))
             continue;
         match_ri = 1;
-        if (ri_type == 1) {
+        if (ri_type == CMS_RECIPINFO_AGREE) {
             r = cms_kari_set1_pkey_and_peer(cms, ri, pk, cert, peer);
             if (r > 0)
                 return 1;
@@ -793,13 +793,13 @@ extern "C" int CMS_decrypt_set1_pkey_and_peer(CMS_ContentInfo *cms, EVP_PKEY *pk
              * successful decrypt. Always attempt to decrypt all recipients
              * to avoid leaking timing of a successful decrypt.
              */
-            else if (r > 0 && (debug || cms_pkey_ri_type != 0))
+            else if (r > 0 && (debug || cms_pkey_ri_type != CMS_RECIPINFO_TRANS))
                 return 1;
         }
     }
     /* If no cert, key transport and not debugging always return success */
     if (cert == nullptr
-        && cms_pkey_ri_type == 0
+        && cms_pkey_ri_type == CMS_RECIPINFO_TRANS
         && match_ri
         && !debug) {
         ERR_clear_error();
@@ -822,7 +822,7 @@ extern "C" int CMS_decrypt_set1_key(CMS_ContentInfo *cms,
     ris = CMS_get0_RecipientInfos(cms);
     for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_RecipientInfo_sk_type(ris)); i++) {
         ri = ((CMS_RecipientInfo *)OPENSSL_sk_value(ossl_check_const_CMS_RecipientInfo_sk_type(ris), (i)));
-        if (CMS_RecipientInfo_type(ri) != 2)
+        if (CMS_RecipientInfo_type(ri) != CMS_RECIPINFO_KEK)
             continue;
 
         /* If we have an id, try matching RecipientInfo, else try them all */
@@ -866,7 +866,7 @@ if constexpr (config::platform == Platform::Windows)
 
       for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_RecipientInfo_sk_type(ris)); i++) {
           ri = ((CMS_RecipientInfo *)OPENSSL_sk_value(ossl_check_const_CMS_RecipientInfo_sk_type(ris), (i)));
-          if (CMS_RecipientInfo_type(ri) != 3)
+          if (CMS_RecipientInfo_type(ri) != CMS_RECIPINFO_PASS)
               continue;
 
           /* Must try each PasswordRecipientInfo */
@@ -903,7 +903,7 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
 
       for (i = 0; i < OPENSSL_sk_num(ossl_check_const_CMS_RecipientInfo_sk_type(ris)); i++) {
           ri = ((CMS_RecipientInfo *)OPENSSL_sk_value(ossl_check_const_CMS_RecipientInfo_sk_type(ris), (i)));
-          if (CMS_RecipientInfo_type(ri) != 3)
+          if (CMS_RecipientInfo_type(ri) != CMS_RECIPINFO_PASS)
               continue;
 
           /* Must try each PasswordRecipientInfo */
@@ -929,15 +929,15 @@ extern "C" int CMS_decrypt(CMS_ContentInfo *cms, EVP_PKEY *pk, X509 *cert,
     CMS_EncryptedContentInfo *ec;
     int nid = OBJ_obj2nid(CMS_get0_type(cms));
 
-    if (nid != 23
-        && nid != 1059) {
+    if (nid != NID_pkcs7_enveloped
+        && nid != NID_id_smime_ct_authEnvelopedData) {
         (ERR_new(),                                                           ERR_set_debug("cms_smime.c", 913, "CMS_decrypt"),          ERR_set_error)((46), (146), nullptr);
         return 0;
     }
     if (dcont == nullptr && !check_content(cms))
         return 0;
     ec = ossl_cms_get0_env_enc_content(cms);
-    ec->debug = (flags & 0x20000) != 0;
+    ec->debug = (flags & CMS_DEBUG_DECRYPT) != 0;
     ec->havenocert = cert == nullptr;
     if (pk == nullptr && cert == nullptr && dcont == nullptr && out == nullptr)
         return 1;

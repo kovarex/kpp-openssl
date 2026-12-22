@@ -20,45 +20,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Clang 19 and its lld, with which kpp's Linux release builds and links (kpp's .github/actions/linux-tools; apt
-      # with time limits, tried 3 times).
       - name: Clang 19 and lld
-        run: |
-          apt="-q -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
-          for attempt in 1 2 3; do
-            if timeout 300 sudo apt-get update $apt && timeout 600 sudo apt-get install -y $apt clang-19 lld-19; then break; fi
-            [ "$attempt" -lt 3 ] || { echo "apt-get failed 3 times"; exit 1; }
-            echo "apt-get attempt $attempt failed; again in 30 s"
-            sleep 30
-          done
-          echo "KPP_CLANG=/usr/bin/clang-19" >> "$GITHUB_ENV"
+        run: sh .github/clang-19.sh
 
-      # kpp's Latest release: its Linux tarball, and the FreeBSD 14.3 sysroot of its Windows zip, where kpp's own CI
-      # takes it too (FreeBSD's server, from which tools/sysroot/freebsd.sh makes it, was too slow for CI's runners).
       - name: kpp
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          dir="$RUNNER_TEMP/kpp"
-          mkdir -p "$dir" && cd "$dir"
-          gh release download --repo kovarex/kpp --pattern 'kpp-*-linux-x86_64.tar.gz' --pattern 'kpp-*[0-9].zip'
-          tar xzf kpp-*-linux-x86_64.tar.gz
-          kpp=$(find "$dir" -maxdepth 2 -type f -name kpp | head -n 1)
-          [ -x "$kpp" ] || { echo "the release's Linux tarball has no kpp"; exit 1; }
-          # (Its names are Windows', with backslashes, which unzip turns into directories, warning with exit code 1.)
-          unzip -q kpp-*[0-9].zip 'sysroots?freebsd-x86_64?*' -d "$dir/zip" || [ $? -eq 1 ]
-          sysroot="$dir/zip/sysroots/freebsd-x86_64"
-          grep -q '^FreeBSD 14.3-RELEASE ' "$sysroot/kpp-sysroot.txt" || { echo "the release has no FreeBSD 14.3 sysroot"; exit 1; }
-          "$kpp" --version
-          echo "KPP=$kpp" >> "$GITHUB_ENV"
-          echo "KPP_FREEBSD_SYSROOT=$sysroot" >> "$GITHUB_ENV"
+        run: sh .github/kpp.sh "$RUNNER_TEMP/kpp"
 
       - name: Tests built for FreeBSD
         run: |
           mkdir -p freebsd-tests
           for configuration in debug release; do
             flag=; [ "$configuration" = release ] && flag=--release
-            "$KPP" --no-server --target freebsd --sysroot "$KPP_FREEBSD_SYSROOT" --test $flag --no-run 2>&1 |
+            "$KPP" --no-server --target freebsd --test $flag --no-run 2>&1 |
               tee "freebsd-tests/$configuration.build.log"
             program=$(sed -n 's/^kpp --test: built \(.*\) (not run: --no-run)$/\1/p' "freebsd-tests/$configuration.build.log" | tail -n 1)
             [ -n "$program" ] && [ -f "$program" ] || { echo "kpp --test names no program ($configuration)"; exit 1; }

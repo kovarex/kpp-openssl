@@ -30,7 +30,7 @@ extern "C" int tls13_hkdf_expand_ex(OSSL_LIB_CTX *libctx, const char *propq,
     EVP_KDF *kdf = EVP_KDF_fetch(libctx, "TLS13-KDF", propq);
     EVP_KDF_CTX *kctx;
     OSSL_PARAM params[7], *p = params;
-    int mode = 2;
+    int mode = EVP_PKEY_HKDEF_MODE_EXPAND_ONLY;
     const char *mdname = EVP_MD_get0_name(md);
     int ret;
     size_t hashlen;
@@ -163,7 +163,7 @@ extern "C" int tls13_generate_secret(SSL_CONNECTION *s, const EVP_MD *md,
     EVP_KDF *kdf;
     EVP_KDF_CTX *kctx;
     OSSL_PARAM params[7], *p = params;
-    int mode = 1;
+    int mode = EVP_PKEY_HKDEF_MODE_EXTRACT_ONLY;
     const char *mdname = EVP_MD_get0_name(md);
     /* ASCII: "derived", in hex for EBCDIC compatibility */
     static const char derived_secret_label[] = "\x64\x65\x72\x69\x76\x65\x64";
@@ -259,8 +259,8 @@ extern "C" size_t tls13_final_finish_mac(SSL_CONNECTION *s, const char *str, [[m
 {
     const EVP_MD *md = ssl_handshake_md(s);
     const char *mdname = EVP_MD_get0_name(md);
-    unsigned char hash[64];
-    unsigned char finsecret[64];
+    unsigned char hash[EVP_MAX_MD_SIZE];
+    unsigned char finsecret[EVP_MAX_MD_SIZE];
     unsigned char *key = nullptr;
     size_t len = 0, hashlen;
     OSSL_PARAM params[2], *p = params;
@@ -296,7 +296,7 @@ extern "C" size_t tls13_final_finish_mac(SSL_CONNECTION *s, const char *str, [[m
     if (!EVP_Q_mac(sctx->libctx, "HMAC", sctx->propq, mdname,
             params, key, hashlen, hash, hashlen,
             /* outsize as per sizeof(peer_finish_md) */
-            out, 64 * 2, &len)) {
+            out, EVP_MAX_MD_SIZE * 2, &len)) {
         (ERR_new(),                                                           ERR_set_debug("tls13_enc.c", 310, "tls13_final_finish_mac"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         goto err;
     }
@@ -314,7 +314,7 @@ extern "C" int tls13_setup_key_block(SSL_CONNECTION *s)
 {
     const EVP_CIPHER *c;
     const EVP_MD *hash;
-    int mac_type = 0;
+    int mac_type = NID_undef;
     size_t mac_secret_size = 0;
 
     s->session->cipher = s->s3.tmp.new_cipher;
@@ -367,7 +367,7 @@ private int derive_secret_key_and_iv(SSL_CONNECTION *s, const EVP_MD *md,
     /* if ciph is NULL cipher, then use new_hash to calculate keylen */
     if (EVP_CIPHER_is_a(ciph, "NULL")
         && mac_md != nullptr
-        && mac_type == 855) {
+        && mac_type == NID_hmac) {
         mac_mdleni = EVP_MD_get_size(mac_md);
 
         if (mac_mdleni <= 0) {
@@ -380,10 +380,10 @@ private int derive_secret_key_and_iv(SSL_CONNECTION *s, const EVP_MD *md,
         *keylen = EVP_CIPHER_get_key_length(ciph);
 
         mode = EVP_CIPHER_get_mode(ciph);
-        if (mode == 0x7) {
+        if (mode == EVP_CIPH_CCM_MODE) {
             uint32_t algenc;
 
-            *ivlen = 12;
+            *ivlen = EVP_CCM_TLS_IV_LEN;
             if (s->s3.tmp.new_cipher != nullptr) {
                 algenc = s->s3.tmp.new_cipher->algorithm_enc;
             } else if (s->session->cipher != nullptr) {
@@ -397,17 +397,17 @@ private int derive_secret_key_and_iv(SSL_CONNECTION *s, const EVP_MD *md,
                 return 0;
             }
             if (algenc & (0x00010000U | 0x00020000U))
-                *taglen = 8;
+                *taglen = EVP_CCM8_TLS_TAG_LEN;
             else
-                *taglen = 16;
+                *taglen = EVP_CCM_TLS_TAG_LEN;
         } else {
             int iivlen;
 
-            if (mode == 0x6) {
-                *taglen = 16;
+            if (mode == EVP_CIPH_GCM_MODE) {
+                *taglen = EVP_GCM_TLS_TAG_LEN;
             } else {
                 /* CHACHA20P-POLY1305 */
-                *taglen = 16;
+                *taglen = EVP_CHACHAPOLY_TLS_TAG_LEN;
             }
             iivlen = EVP_CIPHER_get_iv_length(ciph);
             if (iivlen < 0) {
@@ -418,7 +418,7 @@ private int derive_secret_key_and_iv(SSL_CONNECTION *s, const EVP_MD *md,
         }
     }
 
-    if (*ivlen > 16) {
+    if (*ivlen > EVP_MAX_IV_LENGTH) {
         *iv = (unsigned char*)CRYPTO_malloc(*ivlen, "tls13_enc.c", 433);
         if (*iv == nullptr) {
             (ERR_new(),                                                           ERR_set_debug("tls13_enc.c", 435, "derive_secret_key_and_iv"),          ossl_statem_fatal)((s), (80), ((256 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -478,11 +478,11 @@ extern "C" int tls13_change_cipher_state(SSL_CONNECTION *s, int which)
     static const unsigned char resumption_master_secret[] = "\x72\x65\x73\x20\x6D\x61\x73\x74\x65\x72";
     /* ASCII: "e exp master", in hex for EBCDIC compatibility */
     static const unsigned char early_exporter_master_secret[] = "\x65\x20\x65\x78\x70\x20\x6D\x61\x73\x74\x65\x72";
-    unsigned char iv_intern[16];
+    unsigned char iv_intern[EVP_MAX_IV_LENGTH];
     unsigned char *iv = iv_intern;
-    unsigned char key[64];
-    unsigned char secret[64];
-    unsigned char hashval[64];
+    unsigned char key[EVP_MAX_KEY_LENGTH];
+    unsigned char secret[EVP_MAX_MD_SIZE];
+    unsigned char hashval[EVP_MAX_MD_SIZE];
     unsigned char *hash = hashval;
     unsigned char *insecret;
     unsigned char *finsecret = nullptr;
@@ -493,16 +493,16 @@ extern "C" int tls13_change_cipher_state(SSL_CONNECTION *s, int which)
     int ret = 0;
     const EVP_MD *md = nullptr, *mac_md = nullptr;
     const EVP_CIPHER *cipher = nullptr;
-    int mac_pkey_type = 0;
+    int mac_pkey_type = NID_undef;
     SSL_CTX *sctx = ((s)->ssl.ctx);
-    size_t keylen, ivlen = 16, taglen;
+    size_t keylen, ivlen = EVP_MAX_IV_LENGTH, taglen;
     int level;
-    int direction = (which & 0x001) != 0 ? 0
+    int direction = (which & SSL3_CC_READ) != 0 ? 0
                                                 : 1;
 
-    if (((which & 0x010) && (which & 0x002))
-        || ((which & 0x020) && (which & 0x001))) {
-        if ((which & 0x040) != 0) {
+    if (((which & SSL3_CC_CLIENT) && (which & SSL3_CC_WRITE))
+        || ((which & SSL3_CC_SERVER) && (which & SSL3_CC_READ))) {
+        if ((which & SSL3_CC_EARLY) != 0) {
             EVP_MD_CTX *mdctx = nullptr;
             long handlen;
             void *hdata;
@@ -550,7 +550,7 @@ extern "C" int tls13_change_cipher_state(SSL_CONNECTION *s, int which)
                 goto err;
             }
 
-            if (((EVP_CIPHER_get_flags(cipher) & 0x200000) == 0)
+            if (((EVP_CIPHER_get_flags(cipher) & EVP_CIPH_FLAG_AEAD_CIPHER) == 0)
                 && (!ssl_cipher_get_evp_md_mac(sctx, sslcipher, &mac_md,
                     &mac_pkey_type, nullptr))) {
                 ossl_statem_send_fatal((s), (80));
@@ -594,7 +594,7 @@ extern "C" int tls13_change_cipher_state(SSL_CONNECTION *s, int which)
                 /* SSLfatal() already called */
                 goto err;
             }
-        } else if (which & 0x080) {
+        } else if (which & SSL3_CC_HANDSHAKE) {
             insecret = s->handshake_secret;
             finsecret = s->client_finished_secret;
             finsecretlen = EVP_MD_get_size(ssl_handshake_md(s));
@@ -630,7 +630,7 @@ extern "C" int tls13_change_cipher_state(SSL_CONNECTION *s, int which)
         }
     } else {
         /* Early data never applies to client-read/server-write */
-        if (which & 0x080) {
+        if (which & SSL3_CC_HANDSHAKE) {
             insecret = s->handshake_secret;
             finsecret = s->server_finished_secret;
             finsecretlen = EVP_MD_get_size(ssl_handshake_md(s));
@@ -650,7 +650,7 @@ extern "C" int tls13_change_cipher_state(SSL_CONNECTION *s, int which)
         }
     }
 
-    if ((which & 0x040) == 0) {
+    if ((which & SSL3_CC_EARLY) == 0) {
         md = ssl_handshake_md(s);
         cipher = s->s3.tmp.new_sym_enc;
         mac_md = s->s3.tmp.new_hash;
@@ -720,18 +720,18 @@ extern "C" int tls13_change_cipher_state(SSL_CONNECTION *s, int which)
         goto err;
     }
 
-    if ((which & 0x002) != 0) {
+    if ((which & SSL3_CC_WRITE) != 0) {
         if (!s->server && label == client_early_traffic)
             s->rlayer.wrlmethod->set_plain_alerts(s->rlayer.wrl, 1);
         else
             s->rlayer.wrlmethod->set_plain_alerts(s->rlayer.wrl, 0);
     }
 
-    level = (which & 0x040) != 0
-        ? 1
-        : ((which & 0x080) != 0
-                  ? 2
-                  : 3);
+    level = (which & SSL3_CC_EARLY) != 0
+        ? OSSL_RECORD_PROTECTION_LEVEL_EARLY
+        : ((which & SSL3_CC_HANDSHAKE) != 0
+                  ? OSSL_RECORD_PROTECTION_LEVEL_HANDSHAKE
+                  : OSSL_RECORD_PROTECTION_LEVEL_APPLICATION);
 
     if (!ssl_set_new_record_layer(s, s->version,
             direction,
@@ -744,9 +744,9 @@ extern "C" int tls13_change_cipher_state(SSL_CONNECTION *s, int which)
 
     ret = 1;
 err:
-    if ((which & 0x040) != 0) {
+    if ((which & SSL3_CC_EARLY) != 0) {
         /* We up-refed this so now we need to down ref */
-        if ((EVP_CIPHER_get_flags(cipher) & 0x200000) == 0)
+        if ((EVP_CIPHER_get_flags(cipher) & EVP_CIPH_FLAG_AEAD_CIPHER) == 0)
             ssl_evp_md_free(mac_md);
         ssl_evp_cipher_free(cipher);
     }
@@ -763,15 +763,15 @@ extern "C" int tls13_update_key(SSL_CONNECTION *s, int sending)
     static const unsigned char application_traffic[] = "\x74\x72\x61\x66\x66\x69\x63\x20\x75\x70\x64";
     const EVP_MD *md = ssl_handshake_md(s);
     size_t hashlen;
-    unsigned char key[64];
+    unsigned char key[EVP_MAX_KEY_LENGTH];
     unsigned char *insecret;
-    unsigned char secret[64];
+    unsigned char secret[EVP_MAX_MD_SIZE];
     char *log_label;
     size_t keylen, ivlen, taglen;
     int ret = 0, l;
     int direction = sending ? 1
                             : 0;
-    unsigned char iv_intern[16];
+    unsigned char iv_intern[EVP_MAX_IV_LENGTH];
     unsigned char *iv = iv_intern;
 
     if ((l = EVP_MD_get_size(md)) <= 0) {
@@ -800,9 +800,9 @@ extern "C" int tls13_update_key(SSL_CONNECTION *s, int sending)
 
     if (!ssl_set_new_record_layer(s, s->version,
             direction,
-            3,
+            OSSL_RECORD_PROTECTION_LEVEL_APPLICATION,
             insecret, hashlen, key, keylen, iv, ivlen, nullptr, 0,
-            s->s3.tmp.new_sym_enc, taglen, 0, nullptr,
+            s->s3.tmp.new_sym_enc, taglen, NID_undef, nullptr,
             nullptr, md)) {
         /* SSLfatal already called */
         goto err;
@@ -826,7 +826,7 @@ err:
 extern "C" int tls13_alert_code(int code)
 {
     /* There are 2 additional alerts in TLSv1.3 compared to TLSv1.2 */
-    if (code == 109 || code == 116)
+    if (code == SSL_AD_MISSING_EXTENSION || code == SSL_AD_CERTIFICATE_REQUIRED)
         return code;
 
     return tls1_alert_code(code);
@@ -838,10 +838,10 @@ extern "C" int tls13_export_keying_material(SSL_CONNECTION *s,
                const unsigned char *context,
                size_t contextlen, int use_context)
 {
-    unsigned char exportsecret[64];
+    unsigned char exportsecret[EVP_MAX_MD_SIZE];
     /* ASCII: "exporter", in hex for EBCDIC compatibility */
     static const unsigned char exporterlabel[] = "\x65\x78\x70\x6F\x72\x74\x65\x72";
-    unsigned char hash[64], data[64];
+    unsigned char hash[EVP_MAX_MD_SIZE], data[EVP_MAX_MD_SIZE];
     const EVP_MD *md = ssl_handshake_md(s);
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     unsigned int hashsize, datalen;
@@ -880,8 +880,8 @@ extern "C" int tls13_export_keying_material_early(SSL_CONNECTION *s,
 {
     /* ASCII: "exporter", in hex for EBCDIC compatibility */
     static const unsigned char exporterlabel[] = "\x65\x78\x70\x6F\x72\x74\x65\x72";
-    unsigned char exportsecret[64];
-    unsigned char hash[64], data[64];
+    unsigned char exportsecret[EVP_MAX_MD_SIZE];
+    unsigned char hash[EVP_MAX_MD_SIZE], data[EVP_MAX_MD_SIZE];
     const EVP_MD *md;
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     unsigned int hashsize, datalen;

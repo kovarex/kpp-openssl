@@ -30,7 +30,7 @@ private int verify_signature(const OSSL_CMP_CTX *cmp_ctx,
         return 0;
     /* verify that keyUsage, if present, contains digitalSignature */
     if (!cmp_ctx->ignore_keyusage
-        && (X509_get_key_usage(cert) & 0x0080) == 0) {
+        && (X509_get_key_usage(cert) & X509v3_KU_DIGITAL_SIGNATURE) == 0) {
         (ERR_new(),                                                           ERR_set_debug("cmp_vfy.c", 42, "verify_signature"),          ERR_set_error)((58), (142), nullptr);
         goto sig_err;
     }
@@ -54,7 +54,7 @@ private int verify_signature(const OSSL_CMP_CTX *cmp_ctx,
     }
 
 sig_err:
-    res = ossl_x509_print_ex_brief(bio, cert, (1L << 8));
+    res = ossl_x509_print_ex_brief(bio, cert, X509_FLAG_NO_EXTENSIONS);
     (ERR_new(),                                                           ERR_set_debug("cmp_vfy.c", 66, "verify_signature"),          ERR_set_error)((58), (171), nullptr);
     if (res) {
         ERR_add_error_txt(nullptr, "\n");
@@ -125,7 +125,7 @@ extern "C" int OSSL_CMP_validate_cert_path(const OSSL_CMP_CTX *ctx,
 
     /* make sure suitable error is queued even if callback did not do */
     err = ERR_peek_last_error();
-    if (!valid && ERR_GET_REASON(err) != 147)
+    if (!valid && ERR_GET_REASON(err) != CMP_R_POTENTIALLY_INVALID_CERTIFICATE)
         (ERR_new(),                                                           ERR_set_debug("cmp_vfy.c", 137, "OSSL_CMP_validate_cert_path"),          ERR_set_error)((58), (147), nullptr);
 
 err:
@@ -243,7 +243,7 @@ private int cert_acceptable(const OSSL_CMP_CTX *ctx,
     const OSSL_CMP_MSG *msg)
 {
     X509_STORE *ts = ctx->trusted;
-    int self_issued = X509_check_issued(cert, cert) == 0;
+    int self_issued = X509_check_issued(cert, cert) == X509_V_OK;
     char *str;
     X509_VERIFY_PARAM *vpm = ts != nullptr ? X509_STORE_get0_param(ts) : nullptr;
     int time_cmp;
@@ -268,8 +268,8 @@ private int cert_acceptable(const OSSL_CMP_CTX *ctx,
     time_cmp = X509_cmp_timeframe(vpm, X509_get0_notBefore(cert),
         X509_get0_notAfter(cert));
     if (time_cmp != 0) {
-        int err = time_cmp > 0 ? 10
-                               : 9;
+        int err = time_cmp > 0 ? X509_V_ERR_CERT_HAS_EXPIRED
+                               : X509_V_ERR_CERT_NOT_YET_VALID;
 
         ossl_cmp_print_log(4, ctx, "cert_acceptable", "cmp_vfy.c", 284, "WARN", "%s", time_cmp > 0 ? "cert has expired" : "cert is not yet valid");
         if (ctx->log_cb != nullptr /* logging not temporarily disabled */
@@ -566,7 +566,7 @@ extern "C" int OSSL_CMP_validate_msg(OSSL_CMP_CTX *ctx, const OSSL_CMP_MSG *msg)
 
     switch (ossl_cmp_hdr_get_protection_nid(msg->header)) {
         /* 5.1.3.1.  Shared Secret Information */
-    case 782:
+    case NID_id_PasswordBasedMAC:
         if (ctx->secretValue == nullptr) {
             ossl_cmp_print_log(6, ctx, "OSSL_CMP_validate_msg", "cmp_vfy.c", 584, "INFO", "%s", "no secret available for verifying PBM-based CMP message protection");
             (ERR_new(),                                                           ERR_set_debug("cmp_vfy.c", 585, "OSSL_CMP_validate_msg"),          ERR_set_error)((58), (178), nullptr);
@@ -602,7 +602,7 @@ extern "C" int OSSL_CMP_validate_msg(OSSL_CMP_CTX *ctx, const OSSL_CMP_MSG *msg)
          * 5.1.3.2 DH Key Pairs
          * Not yet supported
          */
-    case 783:
+    case NID_id_DHBasedMac:
         (ERR_new(),                                                           ERR_set_debug("cmp_vfy.c", 626, "OSSL_CMP_validate_msg"),          ERR_set_error)((58), (154), nullptr);
 
         /*
@@ -642,7 +642,7 @@ private int check_transactionID_or_nonce(ASN1_OCTET_STRING *expected,
 
         expected_str = i2s_ASN1_OCTET_STRING(nullptr, expected);
         actual_str = actual == nullptr ? nullptr : i2s_ASN1_OCTET_STRING(nullptr, actual);
-        (ERR_new(),                                                           ERR_set_debug("cmp_vfy.c", 671, "check_transactionID_or_nonce"),          ERR_set_error)(58, reason,
+        (ERR_new(),                                                           ERR_set_debug("cmp_vfy.c", 671, "check_transactionID_or_nonce"),          ERR_set_error)(ERR_LIB_CMP, reason,
             "expected = %s, actual = %s",
             expected_str == nullptr ? "?" : expected_str,
             actual == nullptr ? "(none)" : actual_str == nullptr ? "?"
@@ -706,7 +706,7 @@ extern "C" int ossl_cmp_msg_check_update(OSSL_CMP_CTX *ctx, const OSSL_CMP_MSG *
         if (!check_name(ctx, 0, "sender DN field", actual_sender,
                 "expected sender", expected_sender)) {
             str = X509_NAME_oneline(actual_sender, nullptr, 0);
-            (ERR_new(),                                                           ERR_set_debug("cmp_vfy.c", 736, "ossl_cmp_msg_check_update"),          ERR_set_error)(58, 106,
+            (ERR_new(),                                                           ERR_set_debug("cmp_vfy.c", 736, "ossl_cmp_msg_check_update"),          ERR_set_error)(ERR_LIB_CMP, CMP_R_UNEXPECTED_SENDER,
                 "%s", str != nullptr ? str : "<unknown>");
             CRYPTO_free(str, "cmp_vfy.c", 738);
             return 0;
@@ -729,8 +729,8 @@ extern "C" int ossl_cmp_msg_check_update(OSSL_CMP_CTX *ctx, const OSSL_CMP_MSG *
     num_untrusted = ctx->untrusted == nullptr ? 0 : OPENSSL_sk_num(ossl_check_const_X509_sk_type(ctx->untrusted));
     res = ossl_x509_add_certs_new(&ctx->untrusted, msg->extraCerts,
         /* this allows self-signed certs */
-        0x1 | 0x4
-            | 0x2);
+        X509_ADD_FLAG_UP_REF | X509_ADD_FLAG_NO_DUP
+            | X509_ADD_FLAG_PREPEND);
     num_added = (ctx->untrusted == nullptr ? 0 : OPENSSL_sk_num(ossl_check_const_X509_sk_type(ctx->untrusted)))
         - num_untrusted;
     if (!res) {
@@ -766,8 +766,8 @@ extern "C" int ossl_cmp_msg_check_update(OSSL_CMP_CTX *ctx, const OSSL_CMP_MSG *
     }
 
     /* check CMP version number in header */
-    if (ossl_cmp_hdr_get_pvno(hdr) != 2
-        && ossl_cmp_hdr_get_pvno(hdr) != 3) {
+    if (ossl_cmp_hdr_get_pvno(hdr) != OSSL_CMP_PVNO_2
+        && ossl_cmp_hdr_get_pvno(hdr) != OSSL_CMP_PVNO_3) {
         (ERR_new(),                                                           ERR_set_debug("cmp_vfy.c", 803, "ossl_cmp_msg_check_update"),          ERR_set_error)((58), (153), nullptr);
         return 0;
     }
@@ -779,7 +779,7 @@ extern "C" int ossl_cmp_msg_check_update(OSSL_CMP_CTX *ctx, const OSSL_CMP_MSG *
 
     /* compare received transactionID with the expected one in previous msg */
     if (!check_transactionID_or_nonce(ctx->transactionID, hdr->transactionID,
-            152))
+            CMP_R_TRANSACTIONID_UNMATCHED))
         return 0;
 
     /*
@@ -789,14 +789,14 @@ extern "C" int ossl_cmp_msg_check_update(OSSL_CMP_CTX *ctx, const OSSL_CMP_MSG *
     (void)ERR_set_mark();
     /* compare received nonce with the one we sent */
     if (!check_transactionID_or_nonce(ctx->senderNonce, hdr->recipNonce,
-            148)) {
+            CMP_R_RECIPNONCE_UNMATCHED)) {
         /* check if we are polling and received final response */
         if (ctx->first_senderNonce == nullptr
             || OSSL_CMP_MSG_get_bodytype(msg) == 26
             /* compare received nonce with our sender nonce at poll start */
             || !check_transactionID_or_nonce(ctx->first_senderNonce,
                 hdr->recipNonce,
-                148)) {
+                CMP_R_RECIPNONCE_UNMATCHED)) {
             (void)ERR_clear_last_mark();
             return 0;
         }
@@ -816,7 +816,7 @@ extern "C" int ossl_cmp_msg_check_update(OSSL_CMP_CTX *ctx, const OSSL_CMP_MSG *
     if (!ossl_cmp_ctx_set1_recipNonce(ctx, hdr->senderNonce))
         return 0;
 
-    if (ossl_cmp_hdr_get_protection_nid(hdr) == 782) {
+    if (ossl_cmp_hdr_get_protection_nid(hdr) == NID_id_PasswordBasedMAC) {
         /*
          * RFC 9810, 5.3.2: 'Note that if the PKI message protection is
          * "shared secret information", then any certificate transported in

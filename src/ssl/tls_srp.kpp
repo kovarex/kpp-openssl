@@ -36,7 +36,7 @@ extern "C" int ssl_ctx_srp_ctx_free_intern(SSL_CTX *ctx)
     BN_free(ctx->srp_ctx.b);
     BN_free(ctx->srp_ctx.v);
     memset(&ctx->srp_ctx, 0, sizeof(ctx->srp_ctx));
-    ctx->srp_ctx.strength = 1024;
+    ctx->srp_ctx.strength = SRP_MINIMAL_N;
     return 1;
 }
 
@@ -64,7 +64,7 @@ extern "C" int ssl_srp_ctx_free_intern(SSL_CONNECTION *s)
     BN_free(s->srp_ctx.b);
     BN_free(s->srp_ctx.v);
     memset(&s->srp_ctx, 0, sizeof(s->srp_ctx));
-    s->srp_ctx.strength = 1024;
+    s->srp_ctx.strength = SRP_MINIMAL_N;
     return 1;
 }
 
@@ -147,7 +147,7 @@ extern "C" int ssl_ctx_srp_ctx_init_intern(SSL_CTX *ctx)
         return 0;
 
     memset(&ctx->srp_ctx, 0, sizeof(ctx->srp_ctx));
-    ctx->srp_ctx.strength = 1024;
+    ctx->srp_ctx.strength = SRP_MINIMAL_N;
 
     return 1;
 }
@@ -164,22 +164,22 @@ extern "C" int SSL_CTX_SRP_CTX_init(SSL_CTX *ctx)
  */
 extern "C" int ssl_srp_server_param_with_username_intern(SSL_CONNECTION *s, int *ad)
 {
-    unsigned char b[48];
+    unsigned char b[SSL_MAX_MASTER_KEY_LENGTH];
     int al;
     SSL_CTX *sctx = ((s)->ssl.ctx);
 
-    *ad = 115;
-    if ((s->srp_ctx.TLS_ext_srp_username_callback != nullptr) && ((al = s->srp_ctx.TLS_ext_srp_username_callback(((s)->user_ssl), ad, s->srp_ctx.SRP_cb_arg)) != 0))
+    *ad = SSL_AD_UNKNOWN_PSK_IDENTITY;
+    if ((s->srp_ctx.TLS_ext_srp_username_callback != nullptr) && ((al = s->srp_ctx.TLS_ext_srp_username_callback(((s)->user_ssl), ad, s->srp_ctx.SRP_cb_arg)) != SSL_ERROR_NONE))
         return al;
 
-    *ad = 80;
+    *ad = SSL_AD_INTERNAL_ERROR;
     if ((s->srp_ctx.N == nullptr) || (s->srp_ctx.g == nullptr) || (s->srp_ctx.s == nullptr) || (s->srp_ctx.v == nullptr))
-        return 2;
+        return SSL3_AL_FATAL;
 
     if (RAND_priv_bytes_ex(((s)->ssl.ctx)->libctx, b, sizeof(b),
             0)
         <= 0)
-        return 2;
+        return SSL3_AL_FATAL;
     s->srp_ctx.b = BN_bin2bn(b, sizeof(b), nullptr);
     OPENSSL_cleanse(b, sizeof(b));
 
@@ -188,8 +188,8 @@ extern "C" int ssl_srp_server_param_with_username_intern(SSL_CONNECTION *s, int 
     return ((s->srp_ctx.B = SRP_Calc_B_ex(s->srp_ctx.b, s->srp_ctx.N, s->srp_ctx.g,
                  s->srp_ctx.v, sctx->libctx, sctx->propq))
                != nullptr)
-        ? 0
-        : 2;
+        ? SSL_ERROR_NONE
+        : SSL3_AL_FATAL;
 }
 
 extern "C" int SSL_srp_server_param_with_username(SSL *s, int *ad)
@@ -197,7 +197,7 @@ extern "C" int SSL_srp_server_param_with_username(SSL *s, int *ad)
     SSL_CONNECTION *sc = ((s) == nullptr ? nullptr : ((s)->type == 0 ? ( SSL_CONNECTION *)(s) : (((((s)->type) & 0x80) != 0) ? ( SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(s)) : nullptr)));
 
     if (sc == nullptr)
-        return 2;
+        return SSL3_AL_FATAL;
 
     return ssl_srp_server_param_with_username_intern(sc, ad);
 }
@@ -416,7 +416,7 @@ extern "C" int srp_verify_server_param(SSL_CONNECTION *s)
  */
 extern "C" int ssl_srp_calc_a_param_intern(SSL_CONNECTION *s)
 {
-    unsigned char rnd[48];
+    unsigned char rnd[SSL_MAX_MASTER_KEY_LENGTH];
 
     if (RAND_priv_bytes_ex(((s)->ssl.ctx)->libctx,
             rnd, sizeof(rnd), 0)
@@ -494,42 +494,42 @@ extern "C" char *SSL_get_srp_userinfo(SSL *s)
 
 extern "C" int SSL_CTX_set_srp_username(SSL_CTX *ctx, char *name)
 {
-    return ssl3_ctx_ctrl(ctx, 79, 0, name);
+    return ssl3_ctx_ctrl(ctx, SSL_CTRL_SET_TLS_EXT_SRP_USERNAME, 0, name);
 }
 
 extern "C" int SSL_CTX_set_srp_password(SSL_CTX *ctx, char *password)
 {
-    return ssl3_ctx_ctrl(ctx, 81, 0, password);
+    return ssl3_ctx_ctrl(ctx, SSL_CTRL_SET_TLS_EXT_SRP_PASSWORD, 0, password);
 }
 
 extern "C" int SSL_CTX_set_srp_strength(SSL_CTX *ctx, int strength)
 {
-    return ssl3_ctx_ctrl(ctx, 80, strength,
+    return ssl3_ctx_ctrl(ctx, SSL_CTRL_SET_TLS_EXT_SRP_STRENGTH, strength,
         nullptr);
 }
 
 extern "C" int SSL_CTX_set_srp_verify_param_callback(SSL_CTX *ctx,
                int (*cb)(SSL *, void *))
 {
-    return ssl3_ctx_callback_ctrl(ctx, 76,
+    return ssl3_ctx_callback_ctrl(ctx, SSL_CTRL_SET_SRP_VERIFY_PARAM_CB,
         (void (*)(void))cb);
 }
 
 extern "C" int SSL_CTX_set_srp_cb_arg(SSL_CTX *ctx, void *arg)
 {
-    return ssl3_ctx_ctrl(ctx, 78, 0, arg);
+    return ssl3_ctx_ctrl(ctx, SSL_CTRL_SET_SRP_ARG, 0, arg);
 }
 
 extern "C" int SSL_CTX_set_srp_username_callback(SSL_CTX *ctx,
                int (*cb)(SSL *, int *, void *))
 {
-    return ssl3_ctx_callback_ctrl(ctx, 75,
+    return ssl3_ctx_callback_ctrl(ctx, SSL_CTRL_SET_TLS_EXT_SRP_USERNAME_CB,
         (void (*)(void))cb);
 }
 
 extern "C" int SSL_CTX_set_srp_client_pwd_callback(SSL_CTX *ctx,
                char *(*cb)(SSL *, void *))
 {
-    return ssl3_ctx_callback_ctrl(ctx, 77,
+    return ssl3_ctx_callback_ctrl(ctx, SSL_CTRL_SET_SRP_GIVE_CLIENT_PWD_CB,
         (void (*)(void))cb);
 }

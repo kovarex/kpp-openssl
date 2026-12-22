@@ -194,14 +194,14 @@ extern "C" SSL_SESSION *SSL_SESSION_new(void)
 {
     SSL_SESSION *ss;
 
-    if (!OPENSSL_init_ssl(0x00200000L, nullptr))
+    if (!OPENSSL_init_ssl(OPENSSL_INIT_LOAD_SSL_STRINGS, nullptr))
         return nullptr;
 
     ss = (SSL_SESSION*)CRYPTO_zalloc(sizeof(*ss), "ssl_sess.c", 109);
     if (ss == nullptr)
         return nullptr;
 
-    ss->ext.max_fragment_len_mode = 255;
+    ss->ext.max_fragment_len_mode = TLSEXT_max_fragment_length_UNSPECIFIED;
     ss->verify_result = 1; /* avoid 0 (= X509_V_OK) just in case */
     /* 5 minute timeout by default */
     ss->timeout = ossl_ticks2time((60 * 5 + 4) * ((uint64_t)1000000000));
@@ -212,7 +212,7 @@ extern "C" SSL_SESSION *SSL_SESSION_new(void)
         return nullptr;
     }
 
-    if (!CRYPTO_new_ex_data(2, ss, &ss->ex_data)) {
+    if (!CRYPTO_new_ex_data(CRYPTO_EX_INDEX_SSL_SESSION, ss, &ss->ex_data)) {
         CRYPTO_FREE_REF(&ss->references);
         CRYPTO_free(ss, "ssl_sess.c", 126);
         return nullptr;
@@ -264,7 +264,7 @@ private SSL_SESSION *ssl_session_dup_intern(const SSL_SESSION *src, int ticket)
         return nullptr;
     }
 
-    if (!CRYPTO_new_ex_data(2, dest, &dest->ex_data)) {
+    if (!CRYPTO_new_ex_data(CRYPTO_EX_INDEX_SSL_SESSION, dest, &dest->ex_data)) {
         (ERR_new(),                                                           ERR_set_debug("ssl_sess.c", 181, "ssl_session_dup_intern"),          ERR_set_error)((20), ((15          | (0x2 << 18L))), nullptr);
         goto err;
     }
@@ -302,7 +302,7 @@ private SSL_SESSION *ssl_session_dup_intern(const SSL_SESSION *src, int ticket)
             goto err;
     }
 
-    if (!CRYPTO_dup_ex_data(2,
+    if (!CRYPTO_dup_ex_data(CRYPTO_EX_INDEX_SSL_SESSION,
             &dest->ex_data, &src->ex_data)) {
         (ERR_new(),                                                           ERR_set_debug("ssl_sess.c", 222, "ssl_session_dup_intern"),          ERR_set_error)((20), ((15          | (0x2 << 18L))), nullptr);
         goto err;
@@ -431,8 +431,9 @@ extern "C" int ssl_generate_session_id(SSL_CONNECTION *s, SSL_SESSION *ss)
     SSL *ssl = (&(s)->ssl);
 
     switch (s->version) {
-    case 0x0300, 0x0301, 0x0302, 0x0303, 0x0304, 0x0100, 0xFEFF, 0xFEFD:
-        ss->session_id_length = 32;
+    case SSL3_VERSION, TLS1_VERSION, TLS1_1_VERSION, TLS1_2_VERSION, TLS1_3_VERSION, DTLS1_BAD_VER, DTLS1_VERSION,
+         DTLS1_2_VERSION:
+        ss->session_id_length = SSL3_SSL_SESSION_ID_LENGTH;
     default:
         (ERR_new(),                                                           ERR_set_debug("ssl_sess.c", 366, "ssl_generate_session_id"),          ossl_statem_fatal)((s), (80), (259), nullptr);
         return 0;
@@ -546,10 +547,10 @@ extern "C" int ssl_get_new_session(SSL_CONNECTION *s, int session)
     ss->sid_ctx_length = s->sid_ctx_length;
     s->session = ss;
     ss->ssl_version = s->version;
-    ss->verify_result = 0;
+    ss->verify_result = X509_V_OK;
 
     /* If client supports extended master secret set it in session */
-    if (s->s3.flags & 0x0200)
+    if (s->s3.flags & TLS1_FLAGS_RECEIVED_EXTMS)
         ss->flags |= 0x1;
 
     return 1;
@@ -562,7 +563,7 @@ extern "C" SSL_SESSION *lookup_sess_in_cache(SSL_CONNECTION *s,
     SSL_SESSION *ret = nullptr;
 
     if ((s->session_ctx->session_cache_mode
-            & 0x0100)
+            & SSL_SESS_CACHE_NO_INTERNAL_LOOKUP)
         == 0) {
         SSL_SESSION data;
 
@@ -618,7 +619,7 @@ extern "C" SSL_SESSION *lookup_sess_in_cache(SSL_CONNECTION *s,
              * Add the externally cached session to the internal cache as
              * well if and only if we are supposed to.
              */
-            if ((s->session_ctx->session_cache_mode & 0x0200) == 0) {
+            if ((s->session_ctx->session_cache_mode & SSL_SESS_CACHE_NO_INTERNAL_STORE) == 0) {
                 /*
                  * Either return value of SSL_CTX_add_session should not
                  * interrupt the session resumption process. The return
@@ -667,9 +668,9 @@ extern "C" int ssl_get_prev_session(SSL_CONNECTION *s, CLIENTHELLO_MSG *hello)
          */
         s->ext.ticket_expected = 1;
         if (!tls_parse_extension(s, TLSEXT_IDX_psk_kex_modes,
-                0x00080, hello->pre_proc_exts,
+                SSL_EXT_CLIENT_HELLO, hello->pre_proc_exts,
                 nullptr, 0)
-            || !tls_parse_extension(s, TLSEXT_IDX_psk, 0x00080,
+            || !tls_parse_extension(s, TLSEXT_IDX_psk, SSL_EXT_CLIENT_HELLO,
                 hello->pre_proc_exts, nullptr, 0))
             return -1;
 
@@ -679,17 +680,17 @@ extern "C" int ssl_get_prev_session(SSL_CONNECTION *s, CLIENTHELLO_MSG *hello)
         /* sets s->ext.ticket_expected */
         r = tls_get_ticket_from_client(s, hello, &ret);
         switch (r) {
-        case 0, 1:
+        case SSL_TICKET_FATAL_ERR_MALLOC, SSL_TICKET_FATAL_ERR_OTHER:
             fatal = 1;
             (ERR_new(),                                                           ERR_set_debug("ssl_sess.c", 618, "ssl_get_prev_session"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
             goto err;
-        case 2, 3:
+        case SSL_TICKET_NONE, SSL_TICKET_EMPTY:
             if (hello->session_id_len > 0) {
                 try_session_cache = 1;
                 ret = lookup_sess_in_cache(s, hello->session_id,
                     hello->session_id_len);
             }
-        case 4, 5, 6:
+        case SSL_TICKET_NO_DECRYPT, SSL_TICKET_SUCCESS, SSL_TICKET_SUCCESS_RENEW:
         }
     }
 
@@ -711,7 +712,7 @@ extern "C" int ssl_get_prev_session(SSL_CONNECTION *s, CLIENTHELLO_MSG *hello)
         goto err; /* treat like cache miss */
     }
 
-    if ((s->verify_mode & 0x01) && s->sid_ctx_length == 0) {
+    if ((s->verify_mode & SSL_VERIFY_PEER) && s->sid_ctx_length == 0) {
         /*
          * We can't be sure if this session is being used out of context,
          * which is especially important for SSL_VERIFY_PEER. The application
@@ -739,12 +740,12 @@ extern "C" int ssl_get_prev_session(SSL_CONNECTION *s, CLIENTHELLO_MSG *hello)
     /* Check extended master secret extension consistency */
     if (ret->flags & 0x1) {
         /* If old session includes extms, but new does not: abort handshake */
-        if (!(s->s3.flags & 0x0200)) {
+        if (!(s->s3.flags & TLS1_FLAGS_RECEIVED_EXTMS)) {
             (ERR_new(),                                                           ERR_set_debug("ssl_sess.c", 683, "ssl_get_prev_session"),          ossl_statem_fatal)((s), (40), (104), nullptr);
             fatal = 1;
             goto err;
         }
-    } else if (s->s3.flags & 0x0200) {
+    } else if (s->s3.flags & TLS1_FLAGS_RECEIVED_EXTMS) {
         /* If new session includes extms, but old does not: do not resume */
         goto err;
     }
@@ -829,7 +830,7 @@ extern "C" int SSL_CTX_add_session(SSL_CTX *ctx, SSL_SESSION *c)
     }
 
     /* Adjust last used time, and add back into the cache at the appropriate spot */
-    if (ctx->session_cache_mode & 0x0400) {
+    if (ctx->session_cache_mode & SSL_SESS_CACHE_UPDATE_TIME) {
         c->time = ossl_time_now();
         ssl_session_calculate_timeout(c);
     }
@@ -912,7 +913,7 @@ extern "C" void SSL_SESSION_free(SSL_SESSION *ss)
     if (i > 0)
         return;
 
-    CRYPTO_free_ex_data(2, ss, &ss->ex_data);
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_SSL_SESSION, ss, &ss->ex_data);
 
     OPENSSL_cleanse(ss->master_key, sizeof(ss->master_key));
     OPENSSL_cleanse(ss->session_id, sizeof(ss->session_id));
@@ -971,7 +972,7 @@ extern "C" int SSL_set_session(SSL *s, SSL_SESSION *session)
 extern "C" int SSL_SESSION_set1_id(SSL_SESSION *s, const unsigned char *sid,
                unsigned int sid_len)
 {
-    if (sid_len > 32) {
+    if (sid_len > SSL_MAX_SSL_SESSION_ID_LENGTH) {
         (ERR_new(),                                                           ERR_set_debug("ssl_sess.c", 921, "SSL_SESSION_set1_id"),          ERR_set_error)((20), (408), nullptr);
         return 0;
     }
@@ -1155,7 +1156,7 @@ extern "C" EVP_PKEY *SSL_SESSION_get0_peer_rpk(SSL_SESSION *s)
 extern "C" int SSL_SESSION_set1_id_context(SSL_SESSION *s, const unsigned char *sid_ctx,
                unsigned int sid_ctx_len)
 {
-    if (sid_ctx_len > 32) {
+    if (sid_ctx_len > SSL_MAX_SID_CTX_LENGTH) {
         (ERR_new(),                                                           ERR_set_debug("ssl_sess.c", 1109, "SSL_SESSION_set1_id_context"),          ERR_set_error)((20), (273), nullptr);
         return 0;
     }
@@ -1228,7 +1229,7 @@ extern "C" int SSL_set_session_ticket_ext(SSL *s, void *ext_data, int ext_len)
     if (sc == nullptr)
         return 0;
 
-    if (sc->version >= 0x0301) {
+    if (sc->version >= TLS1_VERSION) {
         CRYPTO_free(sc->ext.session_ticket, "ssl_sess.c", 1182);
         sc->ext.session_ticket = nullptr;
         sc->ext.session_ticket = (TLS_SESSION_TICKET_EXT*)CRYPTO_malloc(sizeof(TLS_SESSION_TICKET_EXT) + ext_len, "ssl_sess.c", 1184);
@@ -1306,7 +1307,7 @@ extern "C" void SSL_CTX_flush_sessions_ex(SSL_CTX *s, time_t t)
 
 extern "C" int ssl_clear_bad_session(SSL_CONNECTION *s)
 {
-    if ((s->session != nullptr) && !(s->shutdown & 1) && !(SSL_in_init((&(s)->ssl)) || SSL_in_before((&(s)->ssl)))) {
+    if ((s->session != nullptr) && !(s->shutdown & SSL_SENT_SHUTDOWN) && !(SSL_in_init((&(s)->ssl)) || SSL_in_before((&(s)->ssl)))) {
         SSL_CTX_remove_session(s->session_ctx, s->session);
         return 1;
     } else

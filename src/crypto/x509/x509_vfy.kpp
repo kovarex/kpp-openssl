@@ -42,7 +42,7 @@ extern "C" int X509_self_signed(X509 *cert, int verify_signature)
     }
     if (!ossl_x509v3_cache_extensions(cert))
         return -1;
-    if ((cert->ex_flags & 0x2000) == 0)
+    if ((cert->ex_flags & EXFLAG_SS) == 0)
         return 0;
     if (!verify_signature)
         return 1;
@@ -101,7 +101,7 @@ private int verify_cb_cert(X509_STORE_CTX *ctx, X509 *x, int depth, int err)
     else
         ctx->error_depth = depth;
     ctx->current_cert = x != nullptr ? x : ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(ctx->chain), (depth)));
-    if (err != 0)
+    if (err != X509_V_OK)
         ctx->error = err;
     return ctx->verify_cb(0, ctx);
 }
@@ -135,13 +135,13 @@ private int check_auth_level(X509_STORE_CTX *ctx)
          * We've already checked the security of the leaf key, so here we only
          * check the security of issuer keys.
          */
-        if ((i > 0 && !check_cert_key_level(ctx, cert)) && verify_cb_cert(ctx, cert, i, 67) == 0) return 0;
+        if ((i > 0 && !check_cert_key_level(ctx, cert)) && verify_cb_cert(ctx, cert, i, X509_V_ERR_CA_KEY_TOO_SMALL) == 0) return 0;
 
         /*
          * We also check the signature algorithm security of all certificates
          * except those of the trust anchor at index num-1.
          */
-        if ((i < num - 1 && !check_sig_level(ctx, cert)) && verify_cb_cert(ctx, cert, i, 68) == 0) return 0;
+        if ((i < num - 1 && !check_sig_level(ctx, cert)) && verify_cb_cert(ctx, cert, i, X509_V_ERR_CA_MD_TOO_WEAK) == 0) return 0;
     }
     return 1;
 }
@@ -156,7 +156,7 @@ private int verify_rpk(X509_STORE_CTX *ctx)
     if (ctx->verify != nullptr)
         return ctx->verify(ctx);
 
-    return !!ctx->verify_cb(ctx->error == 0, ctx);
+    return !!ctx->verify_cb(ctx->error == X509_V_OK, ctx);
 }
 
 /*-
@@ -178,7 +178,7 @@ private int verify_chain(X509_STORE_CTX *ctx)
 
     err = X509_chain_check_suiteb(&ctx->error_depth, nullptr, ctx->chain,
         ctx->param->flags);
-    if ((err != 0) && verify_cb_cert(ctx, nullptr, ctx->error_depth, err) == 0) return 0;
+    if ((err != X509_V_OK) && verify_cb_cert(ctx, nullptr, ctx->error_depth, err) == 0) return 0;
 
     /* Verify chain signatures and expiration times */
     ok = ctx->verify != nullptr ? ctx->verify(ctx) : internal_verify(ctx);
@@ -195,7 +195,7 @@ private int verify_chain(X509_STORE_CTX *ctx)
         return ok;
 
     /* If we get this far evaluate policies */
-    if ((ctx->param->flags & 0x80) != 0)
+    if ((ctx->param->flags & X509_V_FLAG_POLICY_CHECK) != 0)
         ok = ctx->check_policy(ctx);
     return ok;
 }
@@ -232,11 +232,11 @@ private int x509_verify_rpk(X509_STORE_CTX *ctx)
 
     /* If the peer's public key is too weak, we can stop early. */
     if (!check_key_level(ctx, ctx->rpk)
-        && verify_cb_cert(ctx, nullptr, 0, 66) == 0)
+        && verify_cb_cert(ctx, nullptr, 0, X509_V_ERR_EE_KEY_TOO_SMALL) == 0)
         return 0;
 
     /* Barring any data to verify the RPK, simply report it as untrusted */
-    ctx->error = 95;
+    ctx->error = X509_V_ERR_RPK_UNTRUSTED;
 
     ret = ((ctx->dane) != nullptr && sk_danetls_record_num((ctx->dane)->trecs) > 0) ? dane_verify_rpk(ctx) : verify_rpk(ctx);
 
@@ -245,8 +245,8 @@ private int x509_verify_rpk(X509_STORE_CTX *ctx)
      * so that the chain is not considered verified should the error be ignored
      * (e.g. TLS with SSL_VERIFY_NONE).
      */
-    if (ret <= 0 && ctx->error == 0)
-        ctx->error = 1;
+    if (ret <= 0 && ctx->error == X509_V_OK)
+        ctx->error = X509_V_ERR_UNSPECIFIED;
     return ret;
 }
 
@@ -260,7 +260,7 @@ private int x509_verify_x509(X509_STORE_CTX *ctx)
 
     if (ctx->cert == nullptr) {
         (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 338, "x509_verify_x509"),          ERR_set_error)((11), (105), nullptr);
-        ctx->error = 69;
+        ctx->error = X509_V_ERR_INVALID_CALL;
         return -1;
     }
 
@@ -270,18 +270,18 @@ private int x509_verify_x509(X509_STORE_CTX *ctx)
          * cannot do another one.
          */
         (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 348, "x509_verify_x509"),          ERR_set_error)((11), ((257 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
-        ctx->error = 69;
+        ctx->error = X509_V_ERR_INVALID_CALL;
         return -1;
     }
 
-    if (!ossl_x509_add_cert_new(&ctx->chain, ctx->cert, 0x1)) {
-        ctx->error = 17;
+    if (!ossl_x509_add_cert_new(&ctx->chain, ctx->cert, X509_ADD_FLAG_UP_REF)) {
+        ctx->error = X509_V_ERR_OUT_OF_MEM;
         return -1;
     }
     ctx->num_untrusted = 1;
 
     /* If the peer's public key is too weak, we can stop early. */
-    if ((!check_cert_key_level(ctx, ctx->cert)) && verify_cb_cert(ctx, ctx->cert, 0, 66) == 0) return 0;
+    if ((!check_cert_key_level(ctx, ctx->cert)) && verify_cb_cert(ctx, ctx->cert, 0, X509_V_ERR_EE_KEY_TOO_SMALL) == 0) return 0;
 
     ret = ((ctx->dane) != nullptr && sk_danetls_record_num((ctx->dane)->trecs) > 0) ? dane_verify(ctx) : verify_chain(ctx);
 
@@ -290,8 +290,8 @@ private int x509_verify_x509(X509_STORE_CTX *ctx)
      * so that the chain is not considered verified should the error be ignored
      * (e.g. TLS with SSL_VERIFY_NONE).
      */
-    if (ret <= 0 && ctx->error == 0)
-        ctx->error = 1;
+    if (ret <= 0 && ctx->error == X509_V_OK)
+        ctx->error = X509_V_ERR_UNSPECIFIED;
     return ret;
 }
 
@@ -328,13 +328,13 @@ private X509 *get0_best_issuer_sk(X509_STORE_CTX *ctx, int check_signing_allowed
     for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(sk)); i++) {
         candidate = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(sk), (i)));
         if (no_dup
-            && !((x->ex_flags & 0x20) != 0 && OPENSSL_sk_num(ossl_check_const_X509_sk_type(ctx->chain)) == 1)
+            && !((x->ex_flags & EXFLAG_SI) != 0 && OPENSSL_sk_num(ossl_check_const_X509_sk_type(ctx->chain)) == 1)
             && sk_X509_contains(ctx->chain, candidate))
             continue;
         if (ctx->check_issued(ctx, x, candidate)) {
             if (check_signing_allowed
                 /* yet better not check key usage for trust anchors */
-                && ossl_x509_signing_allowed(candidate, x) != 0)
+                && ossl_x509_signing_allowed(candidate, x) != X509_V_OK)
                 continue;
             if (ossl_x509_check_cert_time(ctx, candidate, -1))
                 return candidate;
@@ -403,7 +403,7 @@ private int check_issued( [[maybe_unused]] X509_STORE_CTX *ctx, X509 *x, X509 *i
 {
     int err = ossl_x509_likely_issued(issuer, x);
 
-    if (err == 0)
+    if (err == X509_V_OK)
         return 1;
     /*
      * SUBJECT_ISSUER_MISMATCH just means 'x' is clearly not issued by 'issuer'.
@@ -439,9 +439,9 @@ private struct stack_st_X509 *lookup_certs_sk(X509_STORE_CTX *ctx, const X509_NA
     for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type((const stack_st_X509*)ctx->other_ctx)); i++) {
         x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type((const stack_st_X509*)ctx->other_ctx), (i)));
         if (X509_NAME_cmp(nm, X509_get_subject_name(x)) == 0) {
-            if (!X509_add_cert(sk, x, 0x1)) {
+            if (!X509_add_cert(sk, x, X509_ADD_FLAG_UP_REF)) {
                 OSSL_STACK_OF_X509_free(sk);
-                ctx->error = 17;
+                ctx->error = X509_V_ERR_OUT_OF_MEM;
                 return nullptr;
             }
         }
@@ -457,7 +457,7 @@ private struct stack_st_X509 *lookup_certs_sk(X509_STORE_CTX *ctx, const X509_NA
 private int check_purpose(X509_STORE_CTX *ctx, X509 *x, int purpose, int depth,
     int must_be_ca)
 {
-    int tr_ok = 3;
+    int tr_ok = X509_TRUST_UNTRUSTED;
 
     /*
      * For trusted certificates we want to see whether any auxiliary trust
@@ -478,24 +478,24 @@ private int check_purpose(X509_STORE_CTX *ctx, X509 *x, int purpose, int depth,
      * also set.
      */
     if (depth >= ctx->num_untrusted && purpose == ctx->param->purpose)
-        tr_ok = X509_check_trust(x, ctx->param->trust, (1U << 2));
+        tr_ok = X509_check_trust(x, ctx->param->trust, X509_TRUST_NO_SS_COMPAT);
 
     switch (tr_ok) {
-    case 1:
+    case X509_TRUST_TRUSTED:
         return 1;
-    case 2:
+    case X509_TRUST_REJECTED:
     default: /* can only be X509_TRUST_UNTRUSTED */
         switch (X509_check_purpose(x, purpose, must_be_ca > 0)) {
         case 1:
             return 1;
         case 0:
         default:
-            if ((ctx->param->flags & 0x20) == 0)
+            if ((ctx->param->flags & X509_V_FLAG_X509_STRICT) == 0)
                 return 1;
         }
     }
 
-    return verify_cb_cert(ctx, x, depth, 26);
+    return verify_cb_cert(ctx, x, depth, X509_V_ERR_INVALID_PURPOSE);
 }
 
 /*-
@@ -523,41 +523,41 @@ private int check_extensions(X509_STORE_CTX *ctx)
     /* CRL path validation */
     if (ctx->parent != nullptr) {
         allow_proxy_certs = 0;
-        purpose = 6;
+        purpose = X509_PURPOSE_CRL_SIGN;
     } else {
-        allow_proxy_certs = (ctx->param->flags & 0x40) != 0;
+        allow_proxy_certs = (ctx->param->flags & X509_V_FLAG_ALLOW_PROXY_CERTS) != 0;
         purpose = ctx->param->purpose;
     }
 
     for (i = 0; i < num; i++) {
         x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(ctx->chain), (i)));
-        if (((ctx->param->flags & 0x10) == 0 && (x->ex_flags & 0x200) != 0) && verify_cb_cert(ctx, x, i, 34) == 0) return 0;
+        if (((ctx->param->flags & X509_V_FLAG_IGNORE_CRITICAL) == 0 && (x->ex_flags & EXFLAG_CRITICAL) != 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_UNHANDLED_CRITICAL_EXTENSION) == 0) return 0;
 
-        if ((!allow_proxy_certs && (x->ex_flags & 0x400) != 0) && verify_cb_cert(ctx, x, i, 40) == 0) return 0;
+        if ((!allow_proxy_certs && (x->ex_flags & EXFLAG_PROXY) != 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_PROXY_CERTIFICATES_NOT_ALLOWED) == 0) return 0;
 
         ret = X509_check_ca(x);
         switch (must_be_ca) {
         case -1:
-            if (((ctx->param->flags & 0x20) != 0 && ret != 1 && ret != 0) && verify_cb_cert(ctx, x, i, 79) == 0) return 0;
+            if (((ctx->param->flags & X509_V_FLAG_X509_STRICT) != 0 && ret != 1 && ret != 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_INVALID_CA) == 0) return 0;
 
         case 0:
-            if ((ret != 0) && verify_cb_cert(ctx, x, i, 37) == 0) return 0;
+            if ((ret != 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_INVALID_NON_CA) == 0) return 0;
         default:
             /* X509_V_FLAG_X509_STRICT is implicit for intermediate CAs */
-            if ((ret == 0 || ((i + 1 < num || (ctx->param->flags & 0x20) != 0) && ret != 1)) && verify_cb_cert(ctx, x, i, 79) == 0) return 0;
+            if ((ret == 0 || ((i + 1 < num || (ctx->param->flags & X509_V_FLAG_X509_STRICT) != 0) && ret != 1)) && verify_cb_cert(ctx, x, i, X509_V_ERR_INVALID_CA) == 0) return 0;
         }
         if (num > 1) {
             /* Check for presence of explicit elliptic curve parameters */
             ret = check_curve(x);
-            if ((ret < 0) && verify_cb_cert(ctx, x, i, 1) == 0) return 0;
-            if ((ret == 0) && verify_cb_cert(ctx, x, i, 94) == 0) return 0;
+            if ((ret < 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_UNSPECIFIED) == 0) return 0;
+            if ((ret == 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_EC_KEY_EXPLICIT_PARAMS) == 0) return 0;
         }
         /*
          * Do the following set of checks only if strict checking is requested
          * and not for self-issued (including self-signed) EE (non-CA) certs
          * because RFC 5280 does not apply to them according RFC 6818 section 2.
          */
-        if ((ctx->param->flags & 0x20) != 0
+        if ((ctx->param->flags & X509_V_FLAG_X509_STRICT) != 0
             && num > 1) { /*
                            * this should imply
                            * !(i == 0 && (x->ex_flags & EXFLAG_CA) == 0
@@ -565,62 +565,62 @@ private int check_extensions(X509_STORE_CTX *ctx)
                            */
             /* Check Basic Constraints according to RFC 5280 section 4.2.1.9 */
             if (x->ex_pathlen != -1) {
-                if (((x->ex_flags & 0x10) == 0) && verify_cb_cert(ctx, x, i, 80) == 0) return 0;
+                if (((x->ex_flags & EXFLAG_CA) == 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_PATHLEN_INVALID_FOR_NON_CA) == 0) return 0;
 
-                if (((x->ex_kusage & 0x0004) == 0) && verify_cb_cert(ctx, x, i, 81) == 0) return 0;
+                if (((x->ex_kusage & KU_KEY_CERT_SIGN) == 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_PATHLEN_WITHOUT_KU_KEY_CERT_SIGN) == 0) return 0;
             }
-            if (((x->ex_flags & 0x10) != 0 && (x->ex_flags & 0x1) != 0 && (x->ex_flags & 0x10000) == 0) && verify_cb_cert(ctx, x, i, 89) == 0) return 0;
+            if (((x->ex_flags & EXFLAG_CA) != 0 && (x->ex_flags & EXFLAG_BCONS) != 0 && (x->ex_flags & EXFLAG_BCONS_CRITICAL) == 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_CA_BCONS_NOT_CRITICAL) == 0) return 0;
 
             /* Check Key Usage according to RFC 5280 section 4.2.1.3 */
-            if ((x->ex_flags & 0x10) != 0) {
-                if (((x->ex_flags & 0x2) == 0) && verify_cb_cert(ctx, x, i, 92) == 0) return 0;
+            if ((x->ex_flags & EXFLAG_CA) != 0) {
+                if (((x->ex_flags & EXFLAG_KUSAGE) == 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_CA_CERT_MISSING_KEY_USAGE) == 0) return 0;
             } else {
-                if (((x->ex_kusage & 0x0004) != 0) && verify_cb_cert(ctx, x, i, 82) == 0) return 0;
+                if (((x->ex_kusage & KU_KEY_CERT_SIGN) != 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_KU_KEY_CERT_SIGN_INVALID_FOR_NON_CA) == 0) return 0;
             }
             /* Check issuer is non-empty acc. to RFC 5280 section 4.1.2.4 */
-            if ((X509_NAME_entry_count(X509_get_issuer_name(x)) == 0) && verify_cb_cert(ctx, x, i, 83) == 0) return 0;
+            if ((X509_NAME_entry_count(X509_get_issuer_name(x)) == 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_ISSUER_NAME_EMPTY) == 0) return 0;
 
             /* Check subject is non-empty acc. to RFC 5280 section 4.1.2.6 */
-            if ((((x->ex_flags & 0x10) != 0 || (x->ex_kusage & 0x0002) != 0 || x->altname == nullptr) && X509_NAME_entry_count(X509_get_subject_name(x)) == 0) && verify_cb_cert(ctx, x, i, 84) == 0) return 0;
+            if ((((x->ex_flags & EXFLAG_CA) != 0 || (x->ex_kusage & KU_CRL_SIGN) != 0 || x->altname == nullptr) && X509_NAME_entry_count(X509_get_subject_name(x)) == 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_SUBJECT_NAME_EMPTY) == 0) return 0;
 
-            if ((X509_NAME_entry_count(X509_get_subject_name(x)) == 0 && x->altname != nullptr && (x->ex_flags & 0x80000) == 0) && verify_cb_cert(ctx, x, i, 88) == 0) return 0;
+            if ((X509_NAME_entry_count(X509_get_subject_name(x)) == 0 && x->altname != nullptr && (x->ex_flags & EXFLAG_SAN_CRITICAL) == 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_EMPTY_SUBJECT_SAN_NOT_CRITICAL) == 0) return 0;
 
             /* Check SAN is non-empty according to RFC 5280 section 4.2.1.6 */
-            if ((x->altname != nullptr && OPENSSL_sk_num(ossl_check_const_GENERAL_NAME_sk_type(x->altname)) <= 0) && verify_cb_cert(ctx, x, i, 87) == 0) return 0;
+            if ((x->altname != nullptr && OPENSSL_sk_num(ossl_check_const_GENERAL_NAME_sk_type(x->altname)) <= 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_EMPTY_SUBJECT_ALT_NAME) == 0) return 0;
 
             /* Check sig alg consistency acc. to RFC 5280 section 4.1.1.2 */
-            if ((X509_ALGOR_cmp(&x->sig_alg, &x->cert_info.signature) != 0) && verify_cb_cert(ctx, x, i, 78) == 0) return 0;
+            if ((X509_ALGOR_cmp(&x->sig_alg, &x->cert_info.signature) != 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_SIGNATURE_ALGORITHM_INCONSISTENCY) == 0) return 0;
 
-            if ((x->akid != nullptr && (x->ex_flags & 0x20000) != 0) && verify_cb_cert(ctx, x, i, 90) == 0) return 0;
+            if ((x->akid != nullptr && (x->ex_flags & EXFLAG_AKID_CRITICAL) != 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_AUTHORITY_KEY_IDENTIFIER_CRITICAL) == 0) return 0;
 
-            if ((x->skid != nullptr && (x->ex_flags & 0x40000) != 0) && verify_cb_cert(ctx, x, i, 91) == 0) return 0;
+            if ((x->skid != nullptr && (x->ex_flags & EXFLAG_SKID_CRITICAL) != 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_SUBJECT_KEY_IDENTIFIER_CRITICAL) == 0) return 0;
 
-            if (X509_get_version(x) >= 2) {
+            if (X509_get_version(x) >= X509_VERSION_3) {
                 /* Check AKID presence acc. to RFC 5280 section 4.2.1.1 */
-                if ((i + 1 < num /* * this means not last cert in chain, * taken as "generated by conforming CAs" */ && (x->akid == nullptr || x->akid->keyid == nullptr)) && verify_cb_cert(ctx, x, i, 85) == 0) return 0;
+                if ((i + 1 < num /* * this means not last cert in chain, * taken as "generated by conforming CAs" */ && (x->akid == nullptr || x->akid->keyid == nullptr)) && verify_cb_cert(ctx, x, i, X509_V_ERR_MISSING_AUTHORITY_KEY_IDENTIFIER) == 0) return 0;
 
                 /* Check SKID presence acc. to RFC 5280 section 4.2.1.2 */
-                if (((x->ex_flags & 0x10) != 0 && x->skid == nullptr) && verify_cb_cert(ctx, x, i, 86) == 0) return 0;
+                if (((x->ex_flags & EXFLAG_CA) != 0 && x->skid == nullptr) && verify_cb_cert(ctx, x, i, X509_V_ERR_MISSING_SUBJECT_KEY_IDENTIFIER) == 0) return 0;
             } else {
-                if ((OPENSSL_sk_num(ossl_check_const_X509_EXTENSION_sk_type(X509_get0_extensions(x))) > 0) && verify_cb_cert(ctx, x, i, 93) == 0) return 0;
+                if ((OPENSSL_sk_num(ossl_check_const_X509_EXTENSION_sk_type(X509_get0_extensions(x))) > 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_EXTENSIONS_REQUIRE_VERSION_3) == 0) return 0;
             }
         }
 
         /* check_purpose() makes the callback as needed */
-        if (purpose >= 1 && !check_purpose(ctx, x, purpose, i, must_be_ca))
+        if (purpose >= X509_PURPOSE_MIN && !check_purpose(ctx, x, purpose, i, must_be_ca))
             return 0;
         /* Check path length */
-        if ((i > 1 && x->ex_pathlen != -1 && plen > x->ex_pathlen + proxy_path_length) && verify_cb_cert(ctx, x, i, 25) == 0) return 0;
+        if ((i > 1 && x->ex_pathlen != -1 && plen > x->ex_pathlen + proxy_path_length) && verify_cb_cert(ctx, x, i, X509_V_ERR_PATH_LENGTH_EXCEEDED) == 0) return 0;
 
         /* Increment path length if not a self-issued intermediate CA */
-        if (i > 0 && (x->ex_flags & 0x20) == 0)
+        if (i > 0 && (x->ex_flags & EXFLAG_SI) == 0)
             plen++;
         /*
          * If this certificate is a proxy certificate, the next certificate
          * must be another proxy certificate or a EE certificate.  If not,
          * the next certificate must be a CA certificate.
          */
-        if (x->ex_flags & 0x400) {
+        if (x->ex_flags & EXFLAG_PROXY) {
             /*
              * RFC3820, 4.1.3 (b)(1) stipulates that if pCPathLengthConstraint
              * is less than max_path_length, the former should be copied to
@@ -633,7 +633,7 @@ private int check_extensions(X509_STORE_CTX *ctx)
              * increment proxy_path_length.
              */
             if (x->ex_pcpathlen != -1) {
-                if ((proxy_path_length > x->ex_pcpathlen) && verify_cb_cert(ctx, x, i, 38) == 0) return 0;
+                if ((proxy_path_length > x->ex_pcpathlen) && verify_cb_cert(ctx, x, i, X509_V_ERR_PROXY_PATH_LENGTH_EXCEEDED) == 0) return 0;
 
                 proxy_path_length = x->ex_pcpathlen;
             }
@@ -650,7 +650,7 @@ private int has_san_id(X509 *x, int gtype)
 {
     int i;
     int ret = 0;
-    GENERAL_NAMES *gs = (GENERAL_NAMES*)X509_get_ext_d2i(x, 85, nullptr, nullptr);
+    GENERAL_NAMES *gs = (GENERAL_NAMES*)X509_get_ext_d2i(x, NID_subject_alt_name, nullptr, nullptr);
 
     if (gs == nullptr)
         return 0;
@@ -681,7 +681,7 @@ private int check_name_constraints(X509_STORE_CTX *ctx)
         int j;
 
         /* Ignore self-issued certs unless last in chain */
-        if (i != 0 && (x->ex_flags & 0x20) != 0)
+        if (i != 0 && (x->ex_flags & EXFLAG_SI) != 0)
             continue;
 
         /*
@@ -690,17 +690,17 @@ private int check_name_constraints(X509_STORE_CTX *ctx)
          * added.
          * (RFC 3820: 3.4, 4.1.3 (a)(4))
          */
-        if ((x->ex_flags & 0x400) != 0) {
+        if ((x->ex_flags & EXFLAG_PROXY) != 0) {
             X509_NAME *tmpsubject = X509_get_subject_name(x);
             X509_NAME *tmpissuer = X509_get_issuer_name(x);
             X509_NAME_ENTRY *tmpentry = nullptr;
             int last_nid = 0;
-            int err = 0;
+            int err = X509_V_OK;
             int last_loc = X509_NAME_entry_count(tmpsubject) - 1;
 
             /* Check that there are at least two RDNs */
             if (last_loc < 1) {
-                err = 72;
+                err = X509_V_ERR_PROXY_SUBJECT_NAME_VIOLATION;
                 goto proxy_name_done;
             }
 
@@ -710,7 +710,7 @@ private int check_name_constraints(X509_STORE_CTX *ctx)
              */
             if (X509_NAME_entry_count(tmpsubject)
                 != X509_NAME_entry_count(tmpissuer) + 1) {
-                err = 72;
+                err = X509_V_ERR_PROXY_SUBJECT_NAME_VIOLATION;
                 goto proxy_name_done;
             }
 
@@ -721,7 +721,7 @@ private int check_name_constraints(X509_STORE_CTX *ctx)
             if (X509_NAME_ENTRY_set(X509_NAME_get_entry(tmpsubject, last_loc))
                 == X509_NAME_ENTRY_set(X509_NAME_get_entry(tmpsubject,
                     last_loc - 1))) {
-                err = 72;
+                err = X509_V_ERR_PROXY_SUBJECT_NAME_VIOLATION;
                 goto proxy_name_done;
             }
 
@@ -732,23 +732,23 @@ private int check_name_constraints(X509_STORE_CTX *ctx)
             tmpsubject = X509_NAME_dup(tmpsubject);
             if (tmpsubject == nullptr) {
                 (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 844, "check_name_constraints"),          ERR_set_error)((11), ((13          | (0x2 << 18L))), nullptr);
-                ctx->error = 17;
+                ctx->error = X509_V_ERR_OUT_OF_MEM;
                 return -1;
             }
 
             tmpentry = X509_NAME_delete_entry(tmpsubject, last_loc);
             last_nid = OBJ_obj2nid(X509_NAME_ENTRY_get_object(tmpentry));
 
-            if (last_nid != 13
+            if (last_nid != NID_commonName
                 || X509_NAME_cmp(tmpsubject, tmpissuer) != 0) {
-                err = 72;
+                err = X509_V_ERR_PROXY_SUBJECT_NAME_VIOLATION;
             }
 
             X509_NAME_ENTRY_free(tmpentry);
             X509_NAME_free(tmpsubject);
 
         proxy_name_done:
-            if ((err != 0) && verify_cb_cert(ctx, x, i, err) == 0) return 0;
+            if ((err != X509_V_OK) && verify_cb_cert(ctx, x, i, err) == 0) return 0;
         }
 
         /*
@@ -765,12 +765,12 @@ private int check_name_constraints(X509_STORE_CTX *ctx)
                 int ret = 1;
 
                 /* If EE certificate check commonName too */
-                if (rv == 0 && i == 0
+                if (rv == X509_V_OK && i == 0
                     && (ctx->param->hostflags
-                           & 0x20)
+                           & X509_CHECK_FLAG_NEVER_CHECK_SUBJECT)
                         == 0
                     && ((ctx->param->hostflags
-                            & 0x1)
+                            & X509_CHECK_FLAG_ALWAYS_CHECK_SUBJECT)
                             != 0
                         || (ret = has_san_id(x, 2)) == 0))
                     rv = NAME_CONSTRAINTS_check_CN(x, nc);
@@ -778,8 +778,8 @@ private int check_name_constraints(X509_STORE_CTX *ctx)
                     return ret;
 
                 switch (rv) {
-                case 0:
-                case 17:
+                case X509_V_OK:
+                case X509_V_ERR_OUT_OF_MEM:
                     return -1;
                 default:
                     if ((1) && verify_cb_cert(ctx, x, i, rv) == 0) return 0;
@@ -816,16 +816,16 @@ private int check_id(X509_STORE_CTX *ctx)
     X509 *x = ctx->cert;
 
     if (vpm->hosts != nullptr && check_hosts(x, vpm) <= 0) {
-        if (!check_id_error(ctx, 62))
+        if (!check_id_error(ctx, X509_V_ERR_HOSTNAME_MISMATCH))
             return 0;
     }
     if (vpm->email != nullptr
         && X509_check_email(x, vpm->email, vpm->emaillen, 0) <= 0) {
-        if (!check_id_error(ctx, 63))
+        if (!check_id_error(ctx, X509_V_ERR_EMAIL_MISMATCH))
             return 0;
     }
     if (vpm->ip != nullptr && X509_check_ip(x, vpm->ip, vpm->iplen, 0) <= 0) {
-        if (!check_id_error(ctx, 64))
+        if (!check_id_error(ctx, X509_V_ERR_IP_ADDRESS_MISMATCH))
             return 0;
     }
     return 1;
@@ -847,7 +847,7 @@ private int check_trust(X509_STORE_CTX *ctx, int num_untrusted)
      */
     if (((dane) && ((dane)->umask & (((((uint32_t)1) << 0)) | ((((uint32_t)1) << 2))))) && num_untrusted > 0 && num_untrusted < num) {
         trust = check_dane_issuer(ctx, num_untrusted);
-        if (trust != 3)
+        if (trust != X509_TRUST_UNTRUSTED)
             return trust;
     }
 
@@ -861,9 +861,9 @@ private int check_trust(X509_STORE_CTX *ctx, int num_untrusted)
         x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(ctx->chain), (i)));
         trust = X509_check_trust(x, ctx->param->trust, 0);
         /* If explicitly trusted (so not neutral nor rejected) return trusted */
-        if (trust == 1)
+        if (trust == X509_TRUST_TRUSTED)
             goto trusted;
-        if (trust == 2)
+        if (trust == X509_TRUST_REJECTED)
             goto rejected;
     }
 
@@ -872,13 +872,13 @@ private int check_trust(X509_STORE_CTX *ctx, int num_untrusted)
      * the chain is PKIX trusted.
      */
     if (num_untrusted < num) {
-        if ((ctx->param->flags & 0x80000) != 0)
+        if ((ctx->param->flags & X509_V_FLAG_PARTIAL_CHAIN) != 0)
             goto trusted;
-        return 3;
+        return X509_TRUST_UNTRUSTED;
     }
 
     if (num_untrusted == num
-        && (ctx->param->flags & 0x80000) != 0) {
+        && (ctx->param->flags & X509_V_FLAG_PARTIAL_CHAIN) != 0) {
         /*
          * Last-resort call with no new trusted certificates, check the leaf
          * for a direct trust store match.
@@ -889,14 +889,14 @@ private int check_trust(X509_STORE_CTX *ctx, int num_untrusted)
         if (res < 0)
             return res;
         if (res == 0)
-            return 3;
+            return X509_TRUST_UNTRUSTED;
 
         /*
          * Check explicit auxiliary trust/reject settings.  If none are set,
          * we'll accept X509_TRUST_UNTRUSTED when not self-signed.
          */
         trust = X509_check_trust(mx, ctx->param->trust, 0);
-        if (trust == 2) {
+        if (trust == X509_TRUST_REJECTED) {
             X509_free(mx);
             goto rejected;
         }
@@ -912,22 +912,22 @@ private int check_trust(X509_STORE_CTX *ctx, int num_untrusted)
      * If no trusted certs in chain at all return untrusted and allow
      * standard (no issuer cert) etc errors to be indicated.
      */
-    return 3;
+    return X509_TRUST_UNTRUSTED;
 
 rejected:
-    return verify_cb_cert(ctx, x, i, 28) == 0
-        ? 2
-        : 3;
+    return verify_cb_cert(ctx, x, i, X509_V_ERR_CERT_REJECTED) == 0
+        ? X509_TRUST_REJECTED
+        : X509_TRUST_UNTRUSTED;
 
 trusted:
     if (!((dane) != nullptr && sk_danetls_record_num((dane)->trecs) > 0))
-        return 1;
+        return X509_TRUST_TRUSTED;
     if (dane->pdpth < 0)
         dane->pdpth = num_untrusted;
     /* With DANE, PKIX alone is not trusted until we have both */
     if (dane->mdpth >= 0)
-        return 1;
-    return 3;
+        return X509_TRUST_TRUSTED;
+    return X509_TRUST_UNTRUSTED;
 }
 
 /* Sadly, returns 0 also on internal error. */
@@ -935,9 +935,9 @@ private int check_revocation(X509_STORE_CTX *ctx)
 {
     int i = 0, last = 0, ok = 0;
 
-    if ((ctx->param->flags & 0x4) == 0)
+    if ((ctx->param->flags & X509_V_FLAG_CRL_CHECK) == 0)
         return 1;
-    if ((ctx->param->flags & 0x8) != 0) {
+    if ((ctx->param->flags & X509_V_FLAG_CRL_CHECK_ALL) != 0) {
         last = OPENSSL_sk_num(ossl_check_const_X509_sk_type(ctx->chain)) - 1;
     } else {
         /* If checking CRL paths this isn't the EE certificate */
@@ -977,7 +977,7 @@ private struct stack_st_X509_NAME *get_crldp_full_names(const X509 *cert)
         dp = ((DIST_POINT *)OPENSSL_sk_value(ossl_check_const_DIST_POINT_sk_type(cert->crldp), (i)));
         if (dp->distpoint != nullptr && dp->distpoint->type == 1) {
             if (full_names >= MAX_DP_NAMES) {
-                (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 1095, "get_crldp_full_names"),          ERR_set_error)(11, 143, "Too many relative dist points in certificate");
+                (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 1095, "get_crldp_full_names"),          ERR_set_error)(ERR_LIB_X509, X509_R_INVALID_DISTPOINT, "Too many relative dist points in certificate");
                 goto err;
             }
             full_names++;
@@ -1005,7 +1005,7 @@ private int check_cert(X509_STORE_CTX *ctx)
     int cnum = ctx->error_depth;
     X509 *x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(ctx->chain), (cnum)));
     struct stack_st_X509_NAME *crldp_names = nullptr;
-    int vfy_cb_err = 0;
+    int vfy_cb_err = X509_V_OK;
 
     ctx->current_cert = x;
     ctx->current_issuer = nullptr;
@@ -1013,12 +1013,12 @@ private int check_cert(X509_STORE_CTX *ctx)
     ctx->current_reasons = 0;
 
     /* skip if cert is apparently self-signed */
-    if (ctx->current_cert->ex_flags & 0x2000)
+    if (ctx->current_cert->ex_flags & EXFLAG_SS)
         return 1;
-    if ((x->ex_flags & 0x400) != 0)
+    if ((x->ex_flags & EXFLAG_PROXY) != 0)
         return 1;
 
-    while (ctx->current_reasons != 0x807f) {
+    while (ctx->current_reasons != CRLDP_ALL_REASONS) {
         unsigned int last_reasons = ctx->current_reasons;
 
         /* Try to retrieve relevant CRL */
@@ -1030,7 +1030,7 @@ private int check_cert(X509_STORE_CTX *ctx)
             if (crl != nullptr) {
                 ctx->current_crl_score = get_crl_score(ctx, &crl_issuer,
                     &reasons, crl, x, &crldp_names, &vfy_cb_err);
-                if (vfy_cb_err != 0) {
+                if (vfy_cb_err != X509_V_OK) {
                     ok = verify_cb_crl(ctx, vfy_cb_err);
                     goto done;
                 }
@@ -1042,8 +1042,8 @@ private int check_cert(X509_STORE_CTX *ctx)
         }
         /* If error looking up CRL, nothing we can do except notify callback */
         if (!ok) {
-            if (vfy_cb_err == 0)
-                vfy_cb_err = 3;
+            if (vfy_cb_err == X509_V_OK)
+                vfy_cb_err = X509_V_ERR_UNABLE_TO_GET_CRL;
 
             ok = verify_cb_crl(ctx, vfy_cb_err);
             goto done;
@@ -1081,7 +1081,7 @@ private int check_cert(X509_STORE_CTX *ctx)
          * so exit loop.
          */
         if (last_reasons == ctx->current_reasons) {
-            ok = verify_cb_crl(ctx, 3);
+            ok = verify_cb_crl(ctx, X509_V_ERR_UNABLE_TO_GET_CRL);
             goto done;
         }
     }
@@ -1099,9 +1099,9 @@ private int check_crl_time(X509_STORE_CTX *ctx, X509_CRL *crl, int notify)
     time_t *ptime;
     int i;
 
-    if ((ctx->param->flags & 0x2) != 0)
+    if ((ctx->param->flags & X509_V_FLAG_USE_CHECK_TIME) != 0)
         ptime = &ctx->param->check_time;
-    else if ((ctx->param->flags & 0x200000) != 0)
+    else if ((ctx->param->flags & X509_V_FLAG_NO_CHECK_TIME) != 0)
         return 1;
     else
         ptime = nullptr;
@@ -1112,14 +1112,14 @@ private int check_crl_time(X509_STORE_CTX *ctx, X509_CRL *crl, int notify)
     if (i == 0) {
         if (!notify)
             return 0;
-        if (!verify_cb_crl(ctx, 15))
+        if (!verify_cb_crl(ctx, X509_V_ERR_ERROR_IN_CRL_LAST_UPDATE_FIELD))
             return 0;
     }
 
     if (i > 0) {
         if (!notify)
             return 0;
-        if (!verify_cb_crl(ctx, 11))
+        if (!verify_cb_crl(ctx, X509_V_ERR_CRL_NOT_YET_VALID))
             return 0;
     }
 
@@ -1129,12 +1129,12 @@ private int check_crl_time(X509_STORE_CTX *ctx, X509_CRL *crl, int notify)
         if (i == 0) {
             if (!notify)
                 return 0;
-            if (!verify_cb_crl(ctx, 16))
+            if (!verify_cb_crl(ctx, X509_V_ERR_ERROR_IN_CRL_NEXT_UPDATE_FIELD))
                 return 0;
         }
         /* Ignore expiration of base CRL is delta is valid */
         if (i < 0 && (ctx->current_crl_score & CRL_SCORE_TIME_DELTA) == 0) {
-            if (!notify || !verify_cb_crl(ctx, 12))
+            if (!notify || !verify_cb_crl(ctx, X509_V_ERR_CRL_HAS_EXPIRED))
                 return 0;
         }
     }
@@ -1161,7 +1161,7 @@ private int get_crl_sk(X509_STORE_CTX *ctx, X509_CRL **pcrl, X509_CRL **pdcrl,
         reasons = *preasons;
 
         crl_score = get_crl_score(ctx, &crl_issuer, &reasons, crl, x, crldp_names, vfy_cb_err);
-        if (*vfy_cb_err != 0)
+        if (*vfy_cb_err != X509_V_OK)
             return 0;
 
         if (crl_score < best_score || crl_score == 0)
@@ -1253,9 +1253,9 @@ private int check_delta_base(X509_CRL *delta, X509_CRL *base)
         != 0)
         return 0;
     /* AKID and IDP must match */
-    if (!crl_extension_match(delta, base, 90))
+    if (!crl_extension_match(delta, base, NID_authority_key_identifier))
         return 0;
-    if (!crl_extension_match(delta, base, 770))
+    if (!crl_extension_match(delta, base, NID_issuing_distribution_point))
         return 0;
     /* Delta CRL base number must not exceed Full CRL number. */
     if (ASN1_INTEGER_cmp(delta->base_crl_number, base->crl_number) > 0)
@@ -1276,9 +1276,9 @@ private void get_delta_sk(X509_STORE_CTX *ctx, X509_CRL **dcrl, int *pscore,
     X509_CRL *delta;
     int i;
 
-    if ((ctx->param->flags & 0x2000) == 0)
+    if ((ctx->param->flags & X509_V_FLAG_USE_DELTAS) == 0)
         return;
-    if (((ctx->current_cert->ex_flags | base->flags) & 0x1000) == 0)
+    if (((ctx->current_cert->ex_flags | base->flags) & EXFLAG_FRESHEST) == 0)
         return;
     for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_CRL_sk_type(crls)); i++) {
         delta = ((X509_CRL *)OPENSSL_sk_value(ossl_check_const_X509_CRL_sk_type(crls), (i)));
@@ -1364,7 +1364,7 @@ private int get_crl_score(X509_STORE_CTX *ctx, X509 **pissuer,
     /* First see if we can reject CRL straight away */
 
     /* Invalid IDP cannot be processed */
-    if ((crl->idp_flags & 0x2) != 0)
+    if ((crl->idp_flags & IDP_INVALID) != 0)
         return 0;
     /*
      * Reject delta CRLs unconditionally here. They are considered by
@@ -1373,23 +1373,23 @@ private int get_crl_score(X509_STORE_CTX *ctx, X509 **pissuer,
     if (crl->base_crl_number != nullptr)
         return 0;
     /* Reason codes or indirect CRLs need extended CRL support */
-    if ((ctx->param->flags & 0x1000) == 0) {
-        if (crl->idp_flags & (0x20 | 0x40))
+    if ((ctx->param->flags & X509_V_FLAG_EXTENDED_CRL_SUPPORT) == 0) {
+        if (crl->idp_flags & (IDP_INDIRECT | IDP_REASONS))
             return 0;
-    } else if ((crl->idp_flags & 0x40) != 0) {
+    } else if ((crl->idp_flags & IDP_REASONS) != 0) {
         /* If no new reasons reject */
         if ((crl->idp_reasons & ~tmp_reasons) == 0)
             return 0;
     }
     /* If issuer name doesn't match certificate need indirect CRL */
     if (X509_NAME_cmp(X509_get_issuer_name(x), X509_CRL_get_issuer(crl)) != 0) {
-        if ((crl->idp_flags & 0x20) == 0)
+        if ((crl->idp_flags & IDP_INDIRECT) == 0)
             return 0;
     } else {
         crl_score |= CRL_SCORE_ISSUER_NAME;
     }
 
-    if ((crl->flags & 0x200) == 0)
+    if ((crl->flags & EXFLAG_CRITICAL) == 0)
         crl_score |= CRL_SCORE_NOCRITICAL;
 
     /* Check expiration */
@@ -1430,7 +1430,7 @@ private void crl_akid_check(X509_STORE_CTX *ctx, X509_CRL *crl,
 
     crl_issuer = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(ctx->chain), (cidx)));
 
-    if (X509_check_akid(crl_issuer, crl->akid) == 0) {
+    if (X509_check_akid(crl_issuer, crl->akid) == X509_V_OK) {
         if (*pcrl_score & CRL_SCORE_ISSUER_NAME) {
             *pcrl_score |= CRL_SCORE_AKID | CRL_SCORE_ISSUER_CERT;
             *pissuer = crl_issuer;
@@ -1442,7 +1442,7 @@ private void crl_akid_check(X509_STORE_CTX *ctx, X509_CRL *crl,
         crl_issuer = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(ctx->chain), (cidx)));
         if (X509_NAME_cmp(X509_get_subject_name(crl_issuer), cnm))
             continue;
-        if (X509_check_akid(crl_issuer, crl->akid) == 0) {
+        if (X509_check_akid(crl_issuer, crl->akid) == X509_V_OK) {
             *pcrl_score |= CRL_SCORE_AKID | CRL_SCORE_SAME_PATH;
             *pissuer = crl_issuer;
             return;
@@ -1450,7 +1450,7 @@ private void crl_akid_check(X509_STORE_CTX *ctx, X509_CRL *crl,
     }
 
     /* Anything else needs extended CRL support */
-    if ((ctx->param->flags & 0x1000) == 0)
+    if ((ctx->param->flags & X509_V_FLAG_EXTENDED_CRL_SUPPORT) == 0)
         return;
 
     /*
@@ -1461,7 +1461,7 @@ private void crl_akid_check(X509_STORE_CTX *ctx, X509_CRL *crl,
         crl_issuer = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(ctx->untrusted), (i)));
         if (X509_NAME_cmp(X509_get_subject_name(crl_issuer), cnm) != 0)
             continue;
-        if (X509_check_akid(crl_issuer, crl->akid) == 0) {
+        if (X509_check_akid(crl_issuer, crl->akid) == X509_V_OK) {
             *pissuer = crl_issuer;
             *pcrl_score |= CRL_SCORE_AKID;
             return;
@@ -1654,13 +1654,13 @@ private int crl_crldp_check(X509 *x, X509_CRL *crl, int crl_score,
 {
     int i;
 
-    if ((crl->idp_flags & 0x10) != 0)
+    if ((crl->idp_flags & IDP_ONLYATTR) != 0)
         return 0;
-    if ((x->ex_flags & 0x10) != 0) {
-        if ((crl->idp_flags & 0x4) != 0)
+    if ((x->ex_flags & EXFLAG_CA) != 0) {
+        if ((crl->idp_flags & IDP_ONLYUSER) != 0)
             return 0;
     } else {
-        if ((crl->idp_flags & 0x8) != 0)
+        if ((crl->idp_flags & IDP_ONLYCA) != 0)
             return 0;
     }
     *preasons = crl->idp_reasons;
@@ -1678,7 +1678,7 @@ private int crl_crldp_check(X509 *x, X509_CRL *crl, int crl_score,
                 if (*crldp_names == nullptr) {
                     *crldp_names = get_crldp_full_names(x);
                     if (*crldp_names == nullptr) {
-                        *vfy_cb_err = 1;
+                        *vfy_cb_err = X509_V_ERR_UNSPECIFIED;
                         return 0;
                     }
                 }
@@ -1718,7 +1718,7 @@ private int get_crl_delta(X509_STORE_CTX *ctx,
         &issuer, &crl_score, &reasons, ctx->crls, &crldp_names, vfy_cb_err);
     if (ok)
         goto done;
-    if (*vfy_cb_err != 0)
+    if (*vfy_cb_err != X509_V_OK)
         goto done;
 
     /* Lookup CRLs from store */
@@ -1733,7 +1733,7 @@ private int get_crl_delta(X509_STORE_CTX *ctx,
 done:
     OPENSSL_sk_pop_free(ossl_check_X509_CRL_sk_type(skcrl),ossl_check_X509_CRL_freefunc_type(X509_CRL_free));
     OPENSSL_sk_pop_free(ossl_check_X509_NAME_sk_type(crldp_names),ossl_check_X509_NAME_freefunc_type(X509_NAME_free));
-    if (*vfy_cb_err != 0) {
+    if (*vfy_cb_err != X509_V_OK) {
         X509_CRL_free(crl);
         X509_CRL_free(dcrl);
         crl = dcrl = nullptr;
@@ -1772,7 +1772,7 @@ private int check_crl(X509_STORE_CTX *ctx, X509_CRL *crl)
         if (!__builtin_expect(!!((issuer != nullptr) != 0), 1))
             return 0;
         /* If not self-issued, can't check signature */
-        if (!ctx->check_issued(ctx, issuer, issuer) && !verify_cb_crl(ctx, 33))
+        if (!ctx->check_issued(ctx, issuer, issuer) && !verify_cb_crl(ctx, X509_V_ERR_UNABLE_TO_GET_CRL_ISSUER))
             return 0;
     }
 
@@ -1784,16 +1784,16 @@ private int check_crl(X509_STORE_CTX *ctx, X509_CRL *crl)
      */
     if (crl->base_crl_number == nullptr) {
         /* Check for cRLSign bit if keyUsage present */
-        if ((issuer->ex_flags & 0x2) != 0 && (issuer->ex_kusage & 0x0002) == 0 && !verify_cb_crl(ctx, 35))
+        if ((issuer->ex_flags & EXFLAG_KUSAGE) != 0 && (issuer->ex_kusage & KU_CRL_SIGN) == 0 && !verify_cb_crl(ctx, X509_V_ERR_KEYUSAGE_NO_CRL_SIGN))
             return 0;
 
-        if ((ctx->current_crl_score & CRL_SCORE_SCOPE) == 0 && !verify_cb_crl(ctx, 44))
+        if ((ctx->current_crl_score & CRL_SCORE_SCOPE) == 0 && !verify_cb_crl(ctx, X509_V_ERR_DIFFERENT_CRL_SCOPE))
             return 0;
 
-        if ((ctx->current_crl_score & CRL_SCORE_SAME_PATH) == 0 && check_crl_path(ctx, ctx->current_issuer) <= 0 && !verify_cb_crl(ctx, 54))
+        if ((ctx->current_crl_score & CRL_SCORE_SAME_PATH) == 0 && check_crl_path(ctx, ctx->current_issuer) <= 0 && !verify_cb_crl(ctx, X509_V_ERR_CRL_PATH_VALIDATION_ERROR))
             return 0;
 
-        if ((crl->idp_flags & 0x2) != 0 && !verify_cb_crl(ctx, 41))
+        if ((crl->idp_flags & IDP_INVALID) != 0 && !verify_cb_crl(ctx, X509_V_ERR_INVALID_EXTENSION))
             return 0;
     }
 
@@ -1802,16 +1802,16 @@ private int check_crl(X509_STORE_CTX *ctx, X509_CRL *crl)
 
     /* Attempt to get issuer certificate public key */
     ikey = X509_get0_pubkey(issuer);
-    if (ikey == nullptr && !verify_cb_crl(ctx, 6))
+    if (ikey == nullptr && !verify_cb_crl(ctx, X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY))
         return 0;
 
     if (ikey != nullptr) {
         int rv = X509_CRL_check_suiteb(crl, ikey, ctx->param->flags);
 
-        if (rv != 0 && !verify_cb_crl(ctx, rv))
+        if (rv != X509_V_OK && !verify_cb_crl(ctx, rv))
             return 0;
         /* Verify CRL signature */
-        if (X509_CRL_verify(crl, ikey) <= 0 && !verify_cb_crl(ctx, 8))
+        if (X509_CRL_verify(crl, ikey) <= 0 && !verify_cb_crl(ctx, X509_V_ERR_CRL_SIGNATURE_FAILURE))
             return 0;
     }
     return 1;
@@ -1828,17 +1828,17 @@ private int cert_crl(X509_STORE_CTX *ctx, X509_CRL *crl, X509 *x)
      * was revoked. This has since been changed since critical extensions can
      * change the meaning of CRL entries.
      */
-    if ((ctx->param->flags & 0x10) == 0
-        && (crl->flags & 0x200) != 0 && !verify_cb_crl(ctx, 36))
+    if ((ctx->param->flags & X509_V_FLAG_IGNORE_CRITICAL) == 0
+        && (crl->flags & EXFLAG_CRITICAL) != 0 && !verify_cb_crl(ctx, X509_V_ERR_UNHANDLED_CRITICAL_CRL_EXTENSION))
         return 0;
     /*
      * Look for serial number of certificate in CRL.  If found, make sure
      * reason is not removeFromCRL.
      */
     if (X509_CRL_get0_by_cert(crl, &rev, x)) {
-        if (rev->reason == 8)
+        if (rev->reason == CRL_REASON_REMOVE_FROM_CRL)
             return 2;
-        if (!verify_cb_crl(ctx, 23))
+        if (!verify_cb_crl(ctx, X509_V_ERR_CERT_REVOKED))
             return 0;
     }
 
@@ -1872,21 +1872,21 @@ private int check_policy(X509_STORE_CTX *ctx)
     if (ctx->bare_ta_signed)
         (void)((X509 *)OPENSSL_sk_pop(ossl_check_X509_sk_type(ctx->chain)));
 
-    if (ret == 0) {
+    if (ret == X509_PCY_TREE_INTERNAL) {
         (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 1991, "check_policy"),          ERR_set_error)((11), ((11          | (0x2 << 18L))), nullptr);
         goto memerr;
     }
     /* Invalid or inconsistent extensions */
-    if (ret == -1) {
+    if (ret == X509_PCY_TREE_INVALID) {
         int i, cbcalled = 0;
 
         /* Locate certificates with bad extensions and notify callback. */
         for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(ctx->chain)); i++) {
             X509 *x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(ctx->chain), (i)));
 
-            if ((x->ex_flags & 0x800) != 0)
+            if ((x->ex_flags & EXFLAG_INVALID_POLICY) != 0)
                 cbcalled = 1;
-            if (((x->ex_flags & 0x800) != 0) && verify_cb_cert(ctx, x, i, 42) == 0) return 0;
+            if (((x->ex_flags & EXFLAG_INVALID_POLICY) != 0) && verify_cb_cert(ctx, x, i, X509_V_ERR_INVALID_POLICY_EXTENSION) == 0) return 0;
         }
         if (!cbcalled) {
             /* Should not be able to get here */
@@ -1896,17 +1896,17 @@ private int check_policy(X509_STORE_CTX *ctx)
         /* The callback ignored the error so we return success */
         return 1;
     }
-    if (ret == -2) {
+    if (ret == X509_PCY_TREE_FAILURE) {
         ctx->current_cert = nullptr;
-        ctx->error = 43;
+        ctx->error = X509_V_ERR_NO_EXPLICIT_POLICY;
         return ctx->verify_cb(0, ctx);
     }
-    if (ret != 1) {
+    if (ret != X509_PCY_TREE_VALID) {
         (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 2021, "check_policy"),          ERR_set_error)((11), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         return 0;
     }
 
-    if ((ctx->param->flags & 0x800) != 0) {
+    if ((ctx->param->flags & X509_V_FLAG_NOTIFY_POLICY) != 0) {
         ctx->current_cert = nullptr;
         /*
          * Verification errors need to be "sticky", a callback may have allowed
@@ -1921,7 +1921,7 @@ private int check_policy(X509_STORE_CTX *ctx)
     return 1;
 
 memerr:
-    ctx->error = 17;
+    ctx->error = X509_V_ERR_OUT_OF_MEM;
     return -1;
 }
 
@@ -1938,9 +1938,9 @@ extern "C" int ossl_x509_check_cert_time(X509_STORE_CTX *ctx, X509 *x, int depth
     time_t *ptime;
     int i;
 
-    if ((ctx->param->flags & 0x2) != 0)
+    if ((ctx->param->flags & X509_V_FLAG_USE_CHECK_TIME) != 0)
         ptime = &ctx->param->check_time;
-    else if ((ctx->param->flags & 0x200000) != 0)
+    else if ((ctx->param->flags & X509_V_FLAG_NO_CHECK_TIME) != 0)
         return 1;
     else
         ptime = nullptr;
@@ -1948,14 +1948,14 @@ extern "C" int ossl_x509_check_cert_time(X509_STORE_CTX *ctx, X509 *x, int depth
     i = X509_cmp_time(X509_get0_notBefore(x), ptime);
     if (i >= 0 && depth < 0)
         return 0;
-    if ((i == 0) && verify_cb_cert(ctx, x, depth, 13) == 0) return 0;
-    if ((i > 0) && verify_cb_cert(ctx, x, depth, 9) == 0) return 0;
+    if ((i == 0) && verify_cb_cert(ctx, x, depth, X509_V_ERR_ERROR_IN_CERT_NOT_BEFORE_FIELD) == 0) return 0;
+    if ((i > 0) && verify_cb_cert(ctx, x, depth, X509_V_ERR_CERT_NOT_YET_VALID) == 0) return 0;
 
     i = X509_cmp_time(X509_get0_notAfter(x), ptime);
     if (i <= 0 && depth < 0)
         return 0;
-    if ((i == 0) && verify_cb_cert(ctx, x, depth, 14) == 0) return 0;
-    if ((i < 0) && verify_cb_cert(ctx, x, depth, 10) == 0) return 0;
+    if ((i == 0) && verify_cb_cert(ctx, x, depth, X509_V_ERR_ERROR_IN_CERT_NOT_AFTER_FIELD) == 0) return 0;
+    if ((i < 0) && verify_cb_cert(ctx, x, depth, X509_V_ERR_CERT_HAS_EXPIRED) == 0) return 0;
     return 1;
 }
 
@@ -1971,7 +1971,7 @@ private int internal_verify(X509_STORE_CTX *ctx)
 
     /* For RPK: just do the verify callback */
     if (ctx->rpk != nullptr) {
-        if (!ctx->verify_cb(ctx->error == 0, ctx))
+        if (!ctx->verify_cb(ctx->error == X509_V_OK, ctx))
             return 0;
         return 1;
     }
@@ -1987,15 +1987,15 @@ private int internal_verify(X509_STORE_CTX *ctx)
          * We report the issuer as NULL because all we have is a bare key.
          */
         xi = nullptr;
-    } else if (ossl_x509_likely_issued(xi, xi) != 0
+    } else if (ossl_x509_likely_issued(xi, xi) != X509_V_OK
         /* exceptional case: last cert in the chain is not self-issued */
-        && ((ctx->param->flags & 0x80000) == 0)) {
+        && ((ctx->param->flags & X509_V_FLAG_PARTIAL_CHAIN) == 0)) {
         if (n > 0) {
             n--;
             ctx->error_depth = n;
             xs = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(ctx->chain), (n)));
         } else {
-            if ((1) && verify_cb_cert(ctx, xi, 0, 21) == 0) return 0;
+            if ((1) && verify_cb_cert(ctx, xi, 0, X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE) == 0) return 0;
         }
         /*
          * The below code will certainly not do a
@@ -2022,8 +2022,8 @@ private int internal_verify(X509_STORE_CTX *ctx)
          */
         if (xi != nullptr
             && (xs != xi
-                || ((ctx->param->flags & 0x4000) != 0
-                    && (xi->ex_flags & 0x2000) != 0))) {
+                || ((ctx->param->flags & X509_V_FLAG_CHECK_SS_SIGNATURE) != 0
+                    && (xi->ex_flags & EXFLAG_SS) != 0))) {
             EVP_PKEY *pkey;
             /*
              * If the issuer's public key is not available or its key usage
@@ -2044,15 +2044,15 @@ private int internal_verify(X509_STORE_CTX *ctx)
              * (see https://tools.ietf.org/html/rfc6818#section-2) and thus
              * we are free to ignore any key usage restrictions on such certs.
              */
-            int ret = xs == xi && (xi->ex_flags & 0x10) == 0
-                ? 0
+            int ret = xs == xi && (xi->ex_flags & EXFLAG_CA) == 0
+                ? X509_V_OK
                 : ossl_x509_signing_allowed(xi, xs);
 
-            if ((ret != 0) && verify_cb_cert(ctx, xi, issuer_depth, ret) == 0) return 0;
+            if ((ret != X509_V_OK) && verify_cb_cert(ctx, xi, issuer_depth, ret) == 0) return 0;
             if ((pkey = X509_get0_pubkey(xi)) == nullptr) {
-                if ((1) && verify_cb_cert(ctx, xi, issuer_depth, 6) == 0) return 0;
+                if ((1) && verify_cb_cert(ctx, xi, issuer_depth, X509_V_ERR_UNABLE_TO_DECODE_ISSUER_PUBLIC_KEY) == 0) return 0;
             } else {
-                if ((X509_verify(xs, pkey) <= 0) && verify_cb_cert(ctx, xs, n, 7) == 0) return 0;
+                if ((X509_verify(xs, pkey) <= 0) && verify_cb_cert(ctx, xs, n, X509_V_ERR_CERT_SIGNATURE_FAILURE) == 0) return 0;
             }
         }
 
@@ -2105,10 +2105,10 @@ extern "C" int X509_cmp_time(const ASN1_TIME *ctm, time_t *cmp_time)
      *  dates in 2050 or later MUST be encoded as GeneralizedTime."
      */
     switch (ctm->type) {
-    case 23:
+    case V_ASN1_UTCTIME:
         if (ctm->length != (int)(utctime_length))
             return 0;
-    case 24:
+    case V_ASN1_GENERALIZEDTIME:
         if (ctm->length != (int)(generalizedtime_length))
             return 0;
     default:
@@ -2160,10 +2160,10 @@ extern "C" int X509_cmp_timeframe(const X509_VERIFY_PARAM *vpm,
     time_t *time = nullptr;
     unsigned long flags = vpm == nullptr ? 0 : X509_VERIFY_PARAM_get_flags(vpm);
 
-    if ((flags & 0x2) != 0) {
+    if ((flags & X509_V_FLAG_USE_CHECK_TIME) != 0) {
         ref_time = X509_VERIFY_PARAM_get_time(vpm);
         time = &ref_time;
-    } else if ((flags & 0x200000) != 0) {
+    } else if ((flags & X509_V_FLAG_NO_CHECK_TIME) != 0) {
         return 0; /* this means ok */
     } /* else reference time is the current time */
 
@@ -2194,10 +2194,10 @@ extern "C" ASN1_TIME *X509_time_adj_ex(ASN1_TIME *s,
     else
         time(&t);
 
-    if (s != nullptr && (s->flags & 0x040) == 0) {
-        if (s->type == 23)
+    if (s != nullptr && (s->flags & ASN1_STRING_FLAG_MSTRING) == 0) {
+        if (s->type == V_ASN1_UTCTIME)
             return ASN1_UTCTIME_adj(s, t, offset_day, offset_sec);
-        if (s->type == 24)
+        if (s->type == V_ASN1_GENERALIZEDTIME)
             return ASN1_GENERALIZEDTIME_adj(s, t, offset_day, offset_sec);
     }
     return ASN1_TIME_adj(s, t, offset_day, offset_sec);
@@ -2268,11 +2268,11 @@ extern "C" X509_CRL *X509_CRL_diff(X509_CRL *base, X509_CRL *newer,
         return nullptr;
     }
     /* AKID and IDP must match */
-    if (!crl_extension_match(base, newer, 90)) {
+    if (!crl_extension_match(base, newer, NID_authority_key_identifier)) {
         (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 2397, "X509_CRL_diff"),          ERR_set_error)((11), (110), nullptr);
         return nullptr;
     }
-    if (!crl_extension_match(base, newer, 770)) {
+    if (!crl_extension_match(base, newer, NID_issuing_distribution_point)) {
         (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 2401, "X509_CRL_diff"),          ERR_set_error)((11), (128), nullptr);
         return nullptr;
     }
@@ -2288,7 +2288,7 @@ extern "C" X509_CRL *X509_CRL_diff(X509_CRL *base, X509_CRL *newer,
     }
     /* Create new CRL */
     crl = X509_CRL_new_ex(base->libctx, base->propq);
-    if (crl == nullptr || !X509_CRL_set_version(crl, 1)) {
+    if (crl == nullptr || !X509_CRL_set_version(crl, X509_CRL_VERSION_2)) {
         (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 2417, "X509_CRL_diff"),          ERR_set_error)((11), ((11          | (0x2 << 18L))), nullptr);
         goto err;
     }
@@ -2308,7 +2308,7 @@ extern "C" X509_CRL *X509_CRL_diff(X509_CRL *base, X509_CRL *newer,
     }
 
     /* Set base CRL number: must be critical */
-    if (X509_CRL_add1_ext_i2d(crl, 140, base->crl_number, 1, 0) <= 0) {
+    if (X509_CRL_add1_ext_i2d(crl, NID_delta_crl, base->crl_number, 1, 0) <= 0) {
         (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 2437, "X509_CRL_diff"),          ERR_set_error)((11), ((11          | (0x2 << 18L))), nullptr);
         goto err;
     }
@@ -2499,7 +2499,7 @@ extern "C" int X509_STORE_CTX_purpose_inherit(X509_STORE_CTX *ctx, int def_purpo
             return 0;
         }
         ptmp = X509_PURPOSE_get0(idx);
-        if (ptmp->trust == 0) {
+        if (ptmp->trust == X509_TRUST_DEFAULT) {
             idx = X509_PURPOSE_get_by_id(def_purpose);
             if (idx == -1) {
                 (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 2630, "X509_STORE_CTX_purpose_inherit"),          ERR_set_error)((11), (121), nullptr);
@@ -2587,7 +2587,7 @@ extern "C" int X509_STORE_CTX_init(X509_STORE_CTX *ctx, X509_STORE *store, X509 
     ctx->other_ctx = nullptr;
     ctx->valid = 0;
     ctx->chain = nullptr;
-    ctx->error = 0;
+    ctx->error = X509_V_OK;
     ctx->explicit_policy = 0;
     ctx->error_depth = 0;
     ctx->current_cert = nullptr;
@@ -2672,7 +2672,7 @@ extern "C" int X509_STORE_CTX_init(X509_STORE_CTX *ctx, X509_STORE *store, X509 
 
     /* Inherit callbacks and flags from X509_STORE if not set use defaults. */
     if (store == nullptr)
-        ctx->param->inh_flags |= 0x1 | 0x10;
+        ctx->param->inh_flags |= X509_VP_FLAG_DEFAULT | X509_VP_FLAG_ONCE;
     else if (X509_VERIFY_PARAM_inherit(ctx->param, store->param) == 0)
         goto err;
 
@@ -2683,7 +2683,7 @@ extern "C" int X509_STORE_CTX_init(X509_STORE_CTX *ctx, X509_STORE *store, X509 
      * XXX: For now, continue to inherit trust from VPM, but infer from the
      * purpose if this still yields the default value.
      */
-    if (ctx->param->trust == 0) {
+    if (ctx->param->trust == X509_TRUST_DEFAULT) {
         int idx = X509_PURPOSE_get_by_id(ctx->param->purpose);
         X509_PURPOSE *xp = X509_PURPOSE_get0(idx);
 
@@ -2691,7 +2691,7 @@ extern "C" int X509_STORE_CTX_init(X509_STORE_CTX *ctx, X509_STORE *store, X509 
             ctx->param->trust = X509_PURPOSE_get_trust(xp);
     }
 
-    if (CRYPTO_new_ex_data(5, ctx,
+    if (CRYPTO_new_ex_data(CRYPTO_EX_INDEX_X509_STORE_CTX, ctx,
             &ctx->ex_data))
         return 1;
     (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 2822, "X509_STORE_CTX_init"),          ERR_set_error)((11), ((15          | (0x2 << 18L))), nullptr);
@@ -2738,7 +2738,7 @@ extern "C" void X509_STORE_CTX_cleanup(X509_STORE_CTX *ctx)
     ctx->tree = nullptr;
     OSSL_STACK_OF_X509_free(ctx->chain);
     ctx->chain = nullptr;
-    CRYPTO_free_ex_data(5, ctx, &(ctx->ex_data));
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_X509_STORE_CTX, ctx, &(ctx->ex_data));
     memset(&ctx->ex_data, 0, sizeof(ctx->ex_data));
 }
 
@@ -2858,7 +2858,7 @@ extern "C" int X509_STORE_CTX_set_default(X509_STORE_CTX *ctx, const char *name)
 
     param = X509_VERIFY_PARAM_lookup(name);
     if (param == nullptr) {
-        (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 3025, "X509_STORE_CTX_set_default"),          ERR_set_error)(11, 121, "name=%s", name);
+        (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 3025, "X509_STORE_CTX_set_default"),          ERR_set_error)(ERR_LIB_X509, X509_R_UNKNOWN_PURPOSE_ID, "name=%s", name);
         return 0;
     }
     return X509_VERIFY_PARAM_inherit(ctx->param, param);
@@ -2920,7 +2920,7 @@ private int dane_match_cert(X509_STORE_CTX *ctx, X509 *cert, int depth)
     unsigned mtype = DANETLS_NONE;
     unsigned char *i2dbuf = nullptr;
     unsigned int i2dlen = 0;
-    unsigned char mdbuf[64];
+    unsigned char mdbuf[EVP_MAX_MD_SIZE];
     unsigned char *cmpbuf = nullptr;
     unsigned int cmplen = 0;
     int i;
@@ -3064,7 +3064,7 @@ private int check_dane_issuer(X509_STORE_CTX *ctx, int depth)
     X509 *cert;
 
     if (!((dane) && ((dane)->umask & (((((uint32_t)1) << 0)) | ((((uint32_t)1) << 2))))) || depth == 0)
-        return 3;
+        return X509_TRUST_UNTRUSTED;
 
     /*
      * Record any DANE trust anchor matches, for the first depth to test, if
@@ -3076,10 +3076,10 @@ private int check_dane_issuer(X509_STORE_CTX *ctx, int depth)
         return matched;
     if (matched > 0) {
         ctx->num_untrusted = depth - 1;
-        return 1;
+        return X509_TRUST_TRUSTED;
     }
 
-    return 3;
+    return X509_TRUST_UNTRUSTED;
 }
 
 /*
@@ -3101,7 +3101,7 @@ private int check_dane_pkeys(X509_STORE_CTX *ctx)
     ix = ctx->num_untrusted > 0 ? ctx->num_untrusted - 1 : 0;
     cert = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(ctx->chain), (ix)));
     if (!__builtin_expect(!!((cert != nullptr) != 0), 1))
-        return 3;
+        return X509_TRUST_UNTRUSTED;
 
     for (i = 0; i < recnum; ++i) {
         t = sk_danetls_record_value(dane->trecs, i);
@@ -3121,10 +3121,10 @@ private int check_dane_pkeys(X509_STORE_CTX *ctx)
         for (i = OPENSSL_sk_num(ossl_check_const_X509_sk_type(ctx->chain)) - 1; i > ix; --i)
             X509_free(((X509 *)OPENSSL_sk_pop(ossl_check_X509_sk_type(ctx->chain))));
 
-        return 1;
+        return X509_TRUST_TRUSTED;
     }
 
-    return 3;
+    return X509_TRUST_UNTRUSTED;
 }
 
 /*
@@ -3138,7 +3138,7 @@ private int dane_match_rpk(X509_STORE_CTX *ctx, EVP_PKEY *rpk)
     int mtype = 0;
     unsigned char *i2dbuf = nullptr;
     unsigned int i2dlen = 0;
-    unsigned char mdbuf[64];
+    unsigned char mdbuf[EVP_MAX_MD_SIZE];
     unsigned char *cmpbuf;
     unsigned int cmplen = 0;
     int len;
@@ -3198,7 +3198,7 @@ private int check_leaf_suiteb(X509_STORE_CTX *ctx, X509 *cert)
 {
     int err = X509_chain_check_suiteb(nullptr, cert, nullptr, ctx->param->flags);
 
-    if ((err != 0) && verify_cb_cert(ctx, cert, 0, err) == 0) return 0;
+    if ((err != X509_V_OK) && verify_cb_cert(ctx, cert, 0, err) == 0) return 0;
     return 1;
 }
 
@@ -3220,14 +3220,14 @@ private int dane_verify_rpk(X509_STORE_CTX *ctx)
     ctx->error_depth = 0;
 
     if (matched < 0) {
-        ctx->error = 1;
+        ctx->error = X509_V_ERR_UNSPECIFIED;
         return -1;
     }
 
     if (matched > 0)
-        ctx->error = 0;
+        ctx->error = X509_V_OK;
     else
-        ctx->error = 65;
+        ctx->error = X509_V_ERR_DANE_NO_MATCH;
 
     return verify_rpk(ctx);
 }
@@ -3265,7 +3265,7 @@ private int dane_verify(X509_STORE_CTX *ctx)
         if (!check_leaf_suiteb(ctx, cert))
             return 0;
         /* Callback invoked as needed */
-        if ((dane->flags & (1L << 0)) == 0 && !check_id(ctx))
+        if ((dane->flags & DANE_FLAG_NO_DANE_EE_NAMECHECKS) == 0 && !check_id(ctx))
             return 0;
         /* Bypass internal_verify(), issue depth 0 success callback */
         ctx->error_depth = 0;
@@ -3276,7 +3276,7 @@ private int dane_verify(X509_STORE_CTX *ctx)
     if (matched < 0) {
         ctx->error_depth = 0;
         ctx->current_cert = cert;
-        ctx->error = 17;
+        ctx->error = X509_V_ERR_OUT_OF_MEM;
         return -1;
     }
 
@@ -3284,7 +3284,7 @@ private int dane_verify(X509_STORE_CTX *ctx)
         /* Fail early, TA-based success is not possible */
         if (!check_leaf_suiteb(ctx, cert))
             return 0;
-        return verify_cb_cert(ctx, cert, 0, 65);
+        return verify_cb_cert(ctx, cert, 0, X509_V_ERR_DANE_NO_MATCH);
     }
 
     /*
@@ -3322,7 +3322,7 @@ private int build_chain(X509_STORE_CTX *ctx)
     unsigned int search;
     int may_trusted = 0;
     int may_alternate = 0;
-    int trust = 3;
+    int trust = X509_TRUST_UNTRUSTED;
     int alt_untrusted = 0;
     int max_depth;
     int ok = 0;
@@ -3342,9 +3342,9 @@ private int build_chain(X509_STORE_CTX *ctx)
      */
     search = ctx->untrusted != nullptr ? (1 << 0) : 0;
     if (((dane) && ((dane)->umask & (((((uint32_t)1) << 0)) | ((((uint32_t)1) << 1))))) || !((dane) && ((dane)->umask & (((((uint32_t)1) << 2)) | ((((uint32_t)1) << 3)))))) {
-        if (search == 0 || (ctx->param->flags & 0x8000) != 0)
+        if (search == 0 || (ctx->param->flags & X509_V_FLAG_TRUSTED_FIRST) != 0)
             search |= (1 << 1);
-        else if (!(ctx->param->flags & 0x100000))
+        else if (!(ctx->param->flags & X509_V_FLAG_NO_ALT_CHAINS))
             may_alternate = 1;
         may_trusted = 1;
     }
@@ -3360,7 +3360,7 @@ private int build_chain(X509_STORE_CTX *ctx)
      * to our working copy of the untrusted certificate stack.
      */
     if (((dane) != nullptr && sk_danetls_record_num((dane)->trecs) > 0) && dane->certs != nullptr
-        && !X509_add_certs(sk_untrusted, dane->certs, 0)) {
+        && !X509_add_certs(sk_untrusted, dane->certs, X509_ADD_FLAG_DEFAULT)) {
         (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 3533, "build_chain"),          ERR_set_error)((11), ((11          | (0x2 << 18L))), nullptr);
         goto memerr;
     }
@@ -3370,7 +3370,7 @@ private int build_chain(X509_STORE_CTX *ctx)
      * typically the content of the peer's certificate message) so we can make
      * multiple passes over it, while free to remove elements as we go.
      */
-    if (!X509_add_certs(sk_untrusted, ctx->untrusted, 0)) {
+    if (!X509_add_certs(sk_untrusted, ctx->untrusted, X509_ADD_FLAG_DEFAULT)) {
         (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 3543, "build_chain"),          ERR_set_error)((11), ((11          | (0x2 << 18L))), nullptr);
         goto memerr;
     }
@@ -3435,7 +3435,7 @@ private int build_chain(X509_STORE_CTX *ctx)
 
             if (ok < 0) {
                 trust = -1;
-                ctx->error = 70;
+                ctx->error = X509_V_ERR_STORE_LOOKUP;
                 break;
             }
 
@@ -3528,7 +3528,7 @@ private int build_chain(X509_STORE_CTX *ctx)
                         goto int_err;
                     search &= ~(1 << 0);
                     trust = check_trust(ctx, num);
-                    if (trust != 3)
+                    if (trust != X509_TRUST_UNTRUSTED)
                         break;
                     if (!self_signed)
                         continue;
@@ -3579,14 +3579,14 @@ private int build_chain(X509_STORE_CTX *ctx)
             (void)((X509 *)OPENSSL_sk_delete_ptr(ossl_check_X509_sk_type(sk_untrusted), ossl_check_X509_type(issuer)));
 
             /* Grow the chain by untrusted issuer */
-            if (!X509_add_cert(ctx->chain, issuer, 0x1))
+            if (!X509_add_cert(ctx->chain, issuer, X509_ADD_FLAG_UP_REF))
                 goto int_err;
 
             ++ctx->num_untrusted;
 
             /* Check for DANE-TA trust of the topmost untrusted certificate. */
             trust = check_dane_issuer(ctx, ctx->num_untrusted - 1);
-            if (trust == 1 || trust == 2)
+            if (trust == X509_TRUST_TRUSTED || trust == X509_TRUST_REJECTED)
                 break;
         }
     }
@@ -3601,51 +3601,52 @@ private int build_chain(X509_STORE_CTX *ctx)
      */
     num = OPENSSL_sk_num(ossl_check_const_X509_sk_type(ctx->chain));
     if (num <= max_depth) {
-        if (trust == 3 && ((dane) && ((dane)->umask & ((((uint32_t)1) << 2)))))
+        if (trust == X509_TRUST_UNTRUSTED && ((dane) && ((dane)->umask & ((((uint32_t)1) << 2)))))
             trust = check_dane_pkeys(ctx);
-        if (trust == 3 && num == ctx->num_untrusted)
+        if (trust == X509_TRUST_UNTRUSTED && num == ctx->num_untrusted)
             trust = check_trust(ctx, num);
     }
 
     switch (trust) {
-    case 1:
+    case X509_TRUST_TRUSTED:
         return 1;
-    case 2:
+    case X509_TRUST_REJECTED:
         /* Callback already issued */
         return 0;
-    case 3:
+    case X509_TRUST_UNTRUSTED:
         fallthrough;
     default:
         switch (ctx->error) {
-        case 13, 9, 14, 10:
+        case X509_V_ERR_ERROR_IN_CERT_NOT_BEFORE_FIELD, X509_V_ERR_CERT_NOT_YET_VALID, X509_V_ERR_ERROR_IN_CERT_NOT_AFTER_FIELD,
+             X509_V_ERR_CERT_HAS_EXPIRED:
             return 0; /* Callback already done by ossl_x509_check_cert_time() */
         default: /* A preliminary error has become final */
             return verify_cb_cert(ctx, nullptr, num - 1, ctx->error);
-        case 0:
+        case X509_V_OK:
         }
-        if ((num > max_depth) && verify_cb_cert(ctx, nullptr, num - 1, 22) == 0) return 0;
+        if ((num > max_depth) && verify_cb_cert(ctx, nullptr, num - 1, X509_V_ERR_CERT_CHAIN_TOO_LONG) == 0) return 0;
 
-        if ((((dane) != nullptr && sk_danetls_record_num((dane)->trecs) > 0) && (!((dane) && ((dane)->umask & (((((uint32_t)1) << 0)) | ((((uint32_t)1) << 1))))) || dane->pdpth >= 0)) && verify_cb_cert(ctx, nullptr, num - 1, 65) == 0) return 0;
+        if ((((dane) != nullptr && sk_danetls_record_num((dane)->trecs) > 0) && (!((dane) && ((dane)->umask & (((((uint32_t)1) << 0)) | ((((uint32_t)1) << 1))))) || dane->pdpth >= 0)) && verify_cb_cert(ctx, nullptr, num - 1, X509_V_ERR_DANE_NO_MATCH) == 0) return 0;
 
         if (X509_self_signed(((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(ctx->chain), (num - 1))), 0) > 0)
             return verify_cb_cert(ctx, nullptr, num - 1,
                 num == 1
-                    ? 18
-                    : 19);
+                    ? X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT
+                    : X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN);
         return verify_cb_cert(ctx, nullptr, num - 1,
             ctx->num_untrusted < num
-                ? 2
-                : 20);
+                ? X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT
+                : X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY);
     }
 
 int_err:
     (ERR_new(),                                                           ERR_set_debug("x509_vfy.c", 3815, "build_chain"),          ERR_set_error)((11), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
-    ctx->error = 1;
+    ctx->error = X509_V_ERR_UNSPECIFIED;
     OPENSSL_sk_free(ossl_check_X509_sk_type(sk_untrusted));
     return -1;
 
 memerr:
-    ctx->error = 17;
+    ctx->error = X509_V_ERR_OUT_OF_MEM;
     OPENSSL_sk_free(ossl_check_X509_sk_type(sk_untrusted));
     return -1;
 }
@@ -3656,7 +3657,7 @@ extern "C" struct stack_st_X509 *X509_build_chain(X509 *target, struct stack_st_
 {
     int finish_chain = store != nullptr;
     X509_STORE_CTX *ctx;
-    int flags = 0x1;
+    int flags = X509_ADD_FLAG_UP_REF;
     struct stack_st_X509 *result = nullptr;
 
     if (target == nullptr) {
@@ -3670,8 +3671,8 @@ extern "C" struct stack_st_X509 *X509_build_chain(X509 *target, struct stack_st_
         goto err;
     if (!finish_chain)
         X509_STORE_CTX_set0_trusted_stack(ctx, certs);
-    if (!ossl_x509_add_cert_new(&ctx->chain, target, 0x1)) {
-        ctx->error = 17;
+    if (!ossl_x509_add_cert_new(&ctx->chain, target, X509_ADD_FLAG_UP_REF)) {
+        ctx->error = X509_V_ERR_OUT_OF_MEM;
         goto err;
     }
     ctx->num_untrusted = 1;
@@ -3681,7 +3682,7 @@ extern "C" struct stack_st_X509 *X509_build_chain(X509 *target, struct stack_st_
 
     /* result list to store the up_ref'ed certificates */
     if (OPENSSL_sk_num(ossl_check_const_X509_sk_type(ctx->chain)) > 1 && !with_self_signed)
-        flags |= 0x8;
+        flags |= X509_ADD_FLAG_NO_SS;
     if (!ossl_x509_add_certs_new(&result, ctx->chain, flags)) {
         OPENSSL_sk_free(ossl_check_X509_sk_type(result));
         result = nullptr;
@@ -3746,7 +3747,7 @@ private int check_curve(X509 *cert)
     /* Unsupported or malformed key */
     if (pkey == nullptr)
         return -1;
-    if (EVP_PKEY_get_id(pkey) != 408)
+    if (EVP_PKEY_get_id(pkey) != EVP_PKEY_EC)
         return 1;
 
     ret = EVP_PKEY_get_int_param(pkey,

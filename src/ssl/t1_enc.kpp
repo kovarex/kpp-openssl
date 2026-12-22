@@ -80,8 +80,8 @@ private int tls1_generate_key_block(SSL_CONNECTION *s, unsigned char *km,
     /* Calls SSLfatal() as required */
     ret = tls1_PRF(s,
         "\x6b\x65\x79\x20\x65\x78\x70\x61\x6e\x73\x69\x6f\x6e",
-        13, s->s3.server_random,
-        32, s->s3.client_random, 32,
+        TLS_MD_KEY_EXPANSION_CONST_SIZE, s->s3.server_random,
+        SSL3_RANDOM_SIZE, s->s3.client_random, SSL3_RANDOM_SIZE,
         nullptr, 0, nullptr, 0, s->session->master_key,
         s->session->master_key_length, km, num, 1);
 
@@ -91,10 +91,10 @@ private int tls1_generate_key_block(SSL_CONNECTION *s, unsigned char *km,
 private int tls_iv_length_within_key_block(const EVP_CIPHER *c)
 {
     /* If GCM/CCM mode only part of IV comes from PRF */
-    if (EVP_CIPHER_get_mode(c) == 0x6)
-        return 4;
-    else if (EVP_CIPHER_get_mode(c) == 0x7)
-        return 4;
+    if (EVP_CIPHER_get_mode(c) == EVP_CIPH_GCM_MODE)
+        return EVP_GCM_TLS_FIXED_IV_LEN;
+    else if (EVP_CIPHER_get_mode(c) == EVP_CIPH_CCM_MODE)
+        return EVP_CCM_TLS_FIXED_IV_LEN;
     else
         return EVP_CIPHER_get_iv_length(c);
 }
@@ -133,7 +133,7 @@ extern "C" int tls1_change_cipher_state(SSL_CONNECTION *s, int which)
         goto err;
     }
     k = iivlen;
-    if ((which == (0x010 | 0x002)) || (which == (0x020 | 0x001))) {
+    if ((which == SSL3_CHANGE_CIPHER_CLIENT_WRITE) || (which == SSL3_CHANGE_CIPHER_SERVER_READ)) {
         mac_secret = &(p[0]);
         n = i + i;
         key = &(p[n]);
@@ -156,56 +156,56 @@ extern "C" int tls1_change_cipher_state(SSL_CONNECTION *s, int which)
     }
 
     switch (EVP_CIPHER_get_mode(c)) {
-    case 0x6:
-        taglen = 16;
-    case 0x7:
+    case EVP_CIPH_GCM_MODE:
+        taglen = EVP_GCM_TLS_TAG_LEN;
+    case EVP_CIPH_CCM_MODE:
         if ((s->s3.tmp.new_cipher->algorithm_enc
                 & (0x00010000U | 0x00020000U))
             != 0)
-            taglen = 8;
+            taglen = EVP_CCM8_TLS_TAG_LEN;
         else
-            taglen = 16;
+            taglen = EVP_CCM_TLS_TAG_LEN;
     default:
         if (EVP_CIPHER_is_a(c, "CHACHA20-POLY1305")) {
-            taglen = 16;
+            taglen = EVP_CHACHAPOLY_TLS_TAG_LEN;
         } else {
             /* MAC secret size corresponds to the MAC output size */
             taglen = s->s3.tmp.new_mac_secret_size;
         }
     }
 
-    if (which & 0x001) {
+    if (which & SSL3_CC_READ) {
         if (s->ext.use_etm)
-            s->s3.flags |= 0x0100;
+            s->s3.flags |= TLS1_FLAGS_ENCRYPT_THEN_MAC_READ;
         else
-            s->s3.flags &= ~0x0100;
+            s->s3.flags &= ~TLS1_FLAGS_ENCRYPT_THEN_MAC_READ;
 
         if (s->s3.tmp.new_cipher->algorithm2 & 0x10000)
-            s->mac_flags |= 1;
+            s->mac_flags |= SSL_MAC_FLAG_READ_MAC_STREAM;
         else
-            s->mac_flags &= ~1;
+            s->mac_flags &= ~SSL_MAC_FLAG_READ_MAC_STREAM;
 
         if (s->s3.tmp.new_cipher->algorithm2 & 0x20000)
-            s->mac_flags |= 4;
+            s->mac_flags |= SSL_MAC_FLAG_READ_MAC_TLSTREE;
         else
-            s->mac_flags &= ~4;
+            s->mac_flags &= ~SSL_MAC_FLAG_READ_MAC_TLSTREE;
 
         direction = 0;
     } else {
         if (s->ext.use_etm)
-            s->s3.flags |= 0x0400;
+            s->s3.flags |= TLS1_FLAGS_ENCRYPT_THEN_MAC_WRITE;
         else
-            s->s3.flags &= ~0x0400;
+            s->s3.flags &= ~TLS1_FLAGS_ENCRYPT_THEN_MAC_WRITE;
 
         if (s->s3.tmp.new_cipher->algorithm2 & 0x10000)
-            s->mac_flags |= 2;
+            s->mac_flags |= SSL_MAC_FLAG_WRITE_MAC_STREAM;
         else
-            s->mac_flags &= ~2;
+            s->mac_flags &= ~SSL_MAC_FLAG_WRITE_MAC_STREAM;
 
         if (s->s3.tmp.new_cipher->algorithm2 & 0x20000)
-            s->mac_flags |= 8;
+            s->mac_flags |= SSL_MAC_FLAG_WRITE_MAC_TLSTREE;
         else
-            s->mac_flags &= ~8;
+            s->mac_flags &= ~SSL_MAC_FLAG_WRITE_MAC_TLSTREE;
 
         direction = 1;
     }
@@ -214,7 +214,7 @@ extern "C" int tls1_change_cipher_state(SSL_CONNECTION *s, int which)
         dtls1_increment_epoch(s, which);
 
     if (!ssl_set_new_record_layer(s, s->version, direction,
-            3,
+            OSSL_RECORD_PROTECTION_LEVEL_APPLICATION,
             nullptr, 0, key, cl, iv, (size_t)k, mac_secret,
             mac_secret_size, c, taglen, mac_type,
             m, comp, nullptr)) {
@@ -242,7 +242,7 @@ extern "C" int tls1_setup_key_block(SSL_CONNECTION *s)
     const EVP_CIPHER *c;
     const EVP_MD *hash;
     SSL_COMP *comp;
-    int mac_type = 0;
+    int mac_type = NID_undef;
     size_t num, mac_secret_size = 0;
     int ret = 0;
     int ivlen;
@@ -286,9 +286,9 @@ extern "C" int tls1_setup_key_block(SSL_CONNECTION *s)
     {
         BIO_printf(trc_out, "key block length: %zu\n", num);
         BIO_printf(trc_out, "client random\n");
-        BIO_dump_indent(trc_out, s->s3.client_random, 32, 4);
+        BIO_dump_indent(trc_out, s->s3.client_random, SSL3_RANDOM_SIZE, 4);
         BIO_printf(trc_out, "server random\n");
-        BIO_dump_indent(trc_out, s->s3.server_random, 32, 4);
+        BIO_dump_indent(trc_out, s->s3.server_random, SSL3_RANDOM_SIZE, 4);
         BIO_printf(trc_out, "master key\n");
         BIO_dump_indent(trc_out,
             s->session->master_key,
@@ -317,8 +317,8 @@ extern "C" size_t tls1_final_finish_mac(SSL_CONNECTION *s, const char *str,
     size_t slen, unsigned char *out)
 {
     size_t hashlen;
-    unsigned char hash[64];
-    size_t finished_size = 12;
+    unsigned char hash[EVP_MAX_MD_SIZE];
+    size_t finished_size = TLS1_FINISH_MAC_LENGTH;
 
     if (s->s3.tmp.new_cipher->algorithm_mkey & 0x00000200U)
         finished_size = 32;
@@ -348,7 +348,7 @@ extern "C" int tls1_generate_master_secret(SSL_CONNECTION *s, unsigned char *out
                size_t *secret_size)
 {
     if (s->session->flags & 0x1) {
-        unsigned char hash[64 * 2];
+        unsigned char hash[EVP_MAX_MD_SIZE * 2];
         size_t hashlen;
         /*
          * Digest cached records keeping record buffer (if present): this won't
@@ -368,12 +368,12 @@ extern "C" int tls1_generate_master_secret(SSL_CONNECTION *s, unsigned char *out
         } while (0);
         if (!tls1_PRF(s,
                 "\x65\x78\x74\x65\x6e\x64\x65\x64\x20\x6d\x61\x73\x74\x65\x72\x20\x73\x65\x63\x72\x65\x74",
-                22,
+                TLS_MD_EXTENDED_MASTER_SECRET_CONST_SIZE,
                 hash, hashlen,
                 nullptr, 0,
                 nullptr, 0,
                 nullptr, 0, p, len, out,
-                48, 1)) {
+                SSL3_MASTER_SECRET_SIZE, 1)) {
             /* SSLfatal() already called */
             return 0;
         }
@@ -381,12 +381,12 @@ extern "C" int tls1_generate_master_secret(SSL_CONNECTION *s, unsigned char *out
     } else {
         if (!tls1_PRF(s,
                 "\x6d\x61\x73\x74\x65\x72\x20\x73\x65\x63\x72\x65\x74",
-                13,
-                s->s3.client_random, 32,
+                TLS_MD_MASTER_SECRET_CONST_SIZE,
+                s->s3.client_random, SSL3_RANDOM_SIZE,
                 nullptr, 0,
-                s->s3.server_random, 32,
+                s->s3.server_random, SSL3_RANDOM_SIZE,
                 nullptr, 0, p, len, out,
-                48, 1)) {
+                SSL3_MASTER_SECRET_SIZE, 1)) {
             /* SSLfatal() already called */
             return 0;
         }
@@ -397,17 +397,17 @@ extern "C" int tls1_generate_master_secret(SSL_CONNECTION *s, unsigned char *out
         BIO_printf(trc_out, "Premaster Secret:\n");
         BIO_dump_indent(trc_out, p, len, 4);
         BIO_printf(trc_out, "Client Random:\n");
-        BIO_dump_indent(trc_out, s->s3.client_random, 32, 4);
+        BIO_dump_indent(trc_out, s->s3.client_random, SSL3_RANDOM_SIZE, 4);
         BIO_printf(trc_out, "Server Random:\n");
-        BIO_dump_indent(trc_out, s->s3.server_random, 32, 4);
+        BIO_dump_indent(trc_out, s->s3.server_random, SSL3_RANDOM_SIZE, 4);
         BIO_printf(trc_out, "Master Secret:\n");
         BIO_dump_indent(trc_out,
             s->session->master_key,
-            48, 4);
+            SSL3_MASTER_SECRET_SIZE, 4);
     }
     } while (0);
 
-    *secret_size = 48;
+    *secret_size = SSL3_MASTER_SECRET_SIZE;
     return 1;
 }
 
@@ -434,7 +434,7 @@ extern "C" int tls1_export_keying_material(SSL_CONNECTION *s, unsigned char *out
      * than passing separate values into the TLS PRF to ensure that the
      * concatenation of values does not create a prohibited label.
      */
-    vallen = llen + 32 * 2;
+    vallen = llen + SSL3_RANDOM_SIZE * 2;
     if (use_context) {
         vallen += 2 + contextlen;
     }
@@ -445,10 +445,10 @@ extern "C" int tls1_export_keying_material(SSL_CONNECTION *s, unsigned char *out
     currentvalpos = 0;
     memcpy(val + currentvalpos, (unsigned char *)label, llen);
     currentvalpos += llen;
-    memcpy(val + currentvalpos, s->s3.client_random, 32);
-    currentvalpos += 32;
-    memcpy(val + currentvalpos, s->s3.server_random, 32);
-    currentvalpos += 32;
+    memcpy(val + currentvalpos, s->s3.client_random, SSL3_RANDOM_SIZE);
+    currentvalpos += SSL3_RANDOM_SIZE;
+    memcpy(val + currentvalpos, s->s3.server_random, SSL3_RANDOM_SIZE);
+    currentvalpos += SSL3_RANDOM_SIZE;
 
     if (use_context) {
         val[currentvalpos] = (contextlen >> 8) & 0xff;
@@ -466,23 +466,23 @@ extern "C" int tls1_export_keying_material(SSL_CONNECTION *s, unsigned char *out
      * the comparisons won't have buffer overflow
      */
     if (memcmp(val, "\x63\x6c\x69\x65\x6e\x74\x20\x66\x69\x6e\x69\x73\x68\x65\x64",
-            15)
+            TLS_MD_CLIENT_FINISH_CONST_SIZE)
         == 0)
         goto err1;
     if (memcmp(val, "\x73\x65\x72\x76\x65\x72\x20\x66\x69\x6e\x69\x73\x68\x65\x64",
-            15)
+            TLS_MD_SERVER_FINISH_CONST_SIZE)
         == 0)
         goto err1;
     if (memcmp(val, "\x6d\x61\x73\x74\x65\x72\x20\x73\x65\x63\x72\x65\x74",
-            13)
+            TLS_MD_MASTER_SECRET_CONST_SIZE)
         == 0)
         goto err1;
     if (memcmp(val, "\x65\x78\x74\x65\x6e\x64\x65\x64\x20\x6d\x61\x73\x74\x65\x72\x20\x73\x65\x63\x72\x65\x74",
-            22)
+            TLS_MD_EXTENDED_MASTER_SECRET_CONST_SIZE)
         == 0)
         goto err1;
     if (memcmp(val, "\x6b\x65\x79\x20\x65\x78\x70\x61\x6e\x73\x69\x6f\x6e",
-            13)
+            TLS_MD_KEY_EXPANSION_CONST_SIZE)
         == 0)
         goto err1;
 
@@ -506,74 +506,74 @@ ret:
 extern "C" int tls1_alert_code(int code)
 {
     switch (code) {
-    case 0:
-        return 0;
-    case 10:
-        return 10;
-    case 20:
-        return 20;
-    case 21:
-        return 21;
-    case 22:
-        return 22;
-    case 30:
-        return 30;
-    case 40:
-        return 40;
-    case 41:
+    case SSL_AD_CLOSE_NOTIFY:
+        return SSL3_AD_CLOSE_NOTIFY;
+    case SSL_AD_UNEXPECTED_MESSAGE:
+        return SSL3_AD_UNEXPECTED_MESSAGE;
+    case SSL_AD_BAD_RECORD_MAC:
+        return SSL3_AD_BAD_RECORD_MAC;
+    case SSL_AD_DECRYPTION_FAILED:
+        return TLS1_AD_DECRYPTION_FAILED;
+    case SSL_AD_RECORD_OVERFLOW:
+        return TLS1_AD_RECORD_OVERFLOW;
+    case SSL_AD_DECOMPRESSION_FAILURE:
+        return SSL3_AD_DECOMPRESSION_FAILURE;
+    case SSL_AD_HANDSHAKE_FAILURE:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_NO_CERTIFICATE:
         return -1;
-    case 42:
-        return 42;
-    case 43:
-        return 43;
-    case 44:
-        return 44;
-    case 45:
-        return 45;
-    case 46:
-        return 46;
-    case 47:
-        return 47;
-    case 48:
-        return 48;
-    case 49:
-        return 49;
-    case 50:
-        return 50;
-    case 51:
-        return 51;
-    case 60:
-        return 60;
-    case 70:
-        return 70;
-    case 71:
-        return 71;
-    case 80:
-        return 80;
-    case 90:
-        return 90;
-    case 100:
-        return 100;
-    case 110:
-        return 110;
-    case 111:
-        return 111;
-    case 112:
-        return 112;
-    case 113:
-        return 113;
-    case 114:
-        return 114;
-    case 115:
-        return 115;
-    case 86:
-        return 86;
-    case 120:
-        return 120;
-    case 116:
-        return 40;
-    case 109:
-        return 40;
+    case SSL_AD_BAD_CERTIFICATE:
+        return SSL3_AD_BAD_CERTIFICATE;
+    case SSL_AD_UNSUPPORTED_CERTIFICATE:
+        return SSL3_AD_UNSUPPORTED_CERTIFICATE;
+    case SSL_AD_CERTIFICATE_REVOKED:
+        return SSL3_AD_CERTIFICATE_REVOKED;
+    case SSL_AD_CERTIFICATE_EXPIRED:
+        return SSL3_AD_CERTIFICATE_EXPIRED;
+    case SSL_AD_CERTIFICATE_UNKNOWN:
+        return SSL3_AD_CERTIFICATE_UNKNOWN;
+    case SSL_AD_ILLEGAL_PARAMETER:
+        return SSL3_AD_ILLEGAL_PARAMETER;
+    case SSL_AD_UNKNOWN_CA:
+        return TLS1_AD_UNKNOWN_CA;
+    case SSL_AD_ACCESS_DENIED:
+        return TLS1_AD_ACCESS_DENIED;
+    case SSL_AD_DECODE_ERROR:
+        return TLS1_AD_DECODE_ERROR;
+    case SSL_AD_DECRYPT_ERROR:
+        return TLS1_AD_DECRYPT_ERROR;
+    case SSL_AD_EXPORT_RESTRICTION:
+        return TLS1_AD_EXPORT_RESTRICTION;
+    case SSL_AD_PROTOCOL_VERSION:
+        return TLS1_AD_PROTOCOL_VERSION;
+    case SSL_AD_INSUFFICIENT_SECURITY:
+        return TLS1_AD_INSUFFICIENT_SECURITY;
+    case SSL_AD_INTERNAL_ERROR:
+        return TLS1_AD_INTERNAL_ERROR;
+    case SSL_AD_USER_CANCELLED:
+        return TLS1_AD_USER_CANCELLED;
+    case SSL_AD_NO_RENEGOTIATION:
+        return TLS1_AD_NO_RENEGOTIATION;
+    case SSL_AD_UNSUPPORTED_EXTENSION:
+        return TLS1_AD_UNSUPPORTED_EXTENSION;
+    case SSL_AD_CERTIFICATE_UNOBTAINABLE:
+        return TLS1_AD_CERTIFICATE_UNOBTAINABLE;
+    case SSL_AD_UNRECOGNIZED_NAME:
+        return TLS1_AD_UNRECOGNIZED_NAME;
+    case SSL_AD_BAD_CERTIFICATE_STATUS_RESPONSE:
+        return TLS1_AD_BAD_CERTIFICATE_STATUS_RESPONSE;
+    case SSL_AD_BAD_CERTIFICATE_HASH_VALUE:
+        return TLS1_AD_BAD_CERTIFICATE_HASH_VALUE;
+    case SSL_AD_UNKNOWN_PSK_IDENTITY:
+        return TLS1_AD_UNKNOWN_PSK_IDENTITY;
+    case SSL_AD_INAPPROPRIATE_FALLBACK:
+        return TLS1_AD_INAPPROPRIATE_FALLBACK;
+    case SSL_AD_NO_APPLICATION_PROTOCOL:
+        return TLS1_AD_NO_APPLICATION_PROTOCOL;
+    case SSL_AD_CERTIFICATE_REQUIRED:
+        return SSL_AD_HANDSHAKE_FAILURE;
+    case TLS13_AD_MISSING_EXTENSION:
+        return SSL_AD_HANDSHAKE_FAILURE;
     default:
         return -1;
     }

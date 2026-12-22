@@ -76,7 +76,7 @@ private const auto OHS_ERROR_CONTENT = 9;
 private int no_crlf(const char *component, const char *value)
 {
     if (value != nullptr && strpbrk(value, "\r\n") != nullptr) {
-        (ERR_new(),                                                           ERR_set_debug("http_client.c", 101, "no_crlf"),          ERR_set_error)(61, (262 | (0x2 << 18L)),
+        (ERR_new(),                                                           ERR_set_debug("http_client.c", 101, "no_crlf"),          ERR_set_error)(ERR_LIB_HTTP, ERR_R_PASSED_INVALID_ARGUMENT,
             "CR or LF character in %s", component);
         return 0;
     }
@@ -95,16 +95,16 @@ extern "C" OSSL_HTTP_REQ_CTX *OSSL_HTTP_REQ_CTX_new(BIO *wbio, BIO *rbio, int bu
     if ((rctx = (OSSL_HTTP_REQ_CTX*)CRYPTO_zalloc(sizeof(*rctx), "http_client.c", 117)) == nullptr)
         return nullptr;
     rctx->state = OHS_ERROR;
-    rctx->buf_size = buf_size > 0 ? buf_size : (4 * 1024);
+    rctx->buf_size = buf_size > 0 ? buf_size : OSSL_HTTP_DEFAULT_MAX_LINE_LEN;
     rctx->buf = (unsigned char*)CRYPTO_malloc(rctx->buf_size, "http_client.c", 121);
     rctx->wbio = wbio;
     rctx->rbio = rbio;
-    rctx->max_hdr_lines = 256;
+    rctx->max_hdr_lines = OSSL_HTTP_DEFAULT_MAX_RESP_HDR_LINES;
     if (rctx->buf == nullptr) {
         CRYPTO_free(rctx, "http_client.c", 126);
         return nullptr;
     }
-    rctx->max_resp_len = (100 * 1024);
+    rctx->max_resp_len = OSSL_HTTP_DEFAULT_MAX_RESP_LEN;
     /* everything else is 0, e.g. rctx->len_to_send, or NULL, e.g. rctx->mem  */
     return rctx;
 }
@@ -156,7 +156,7 @@ extern "C" void OSSL_HTTP_REQ_CTX_set_max_response_length(OSSL_HTTP_REQ_CTX *rct
         (ERR_new(),                                                           ERR_set_debug("http_client.c", 178, "OSSL_HTTP_REQ_CTX_set_max_response_length"),          ERR_set_error)((61), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         return;
     }
-    rctx->max_resp_len = len != 0 ? (size_t)len : (100 * 1024);
+    rctx->max_resp_len = len != 0 ? (size_t)len : OSSL_HTTP_DEFAULT_MAX_RESP_LEN;
 }
 
 /*
@@ -311,7 +311,7 @@ private int set1_content(OSSL_HTTP_REQ_CTX *rctx,
      * BIO_CTRL_INFO yields the data length at least for memory BIOs, but for
      * file-based BIOs it gives the current position, which is not what we need.
      */
-    if (BIO_method_type(req) == (2 | 0x0400)) {
+    if (BIO_method_type(req) == BIO_TYPE_FILE) {
         if (BIO_ctrl(req, 107, 0, (char *)(&fp)) == 1 && fseek(fp, 0, SEEK_END) == 0) {
             req_len = ftell(fp);
             (void)fseek(fp, 0, SEEK_SET);
@@ -319,7 +319,7 @@ private int set1_content(OSSL_HTTP_REQ_CTX *rctx,
             fp = nullptr;
         }
     } else {
-        req_len = BIO_ctrl(req, 3, 0, nullptr);
+        req_len = BIO_ctrl(req, BIO_CTRL_INFO, 0, nullptr);
         /*
          * Streaming BIOs likely will not support querying the size at all,
          * and we assume we got a correct value if req_len > 0.
@@ -477,7 +477,7 @@ private int parse_http_line1(char *line, int *found_keep_alive)
     default:
         if (retcode == HTTP_STATUS_CODE_NOT_FOUND
             || retcode < HTTP_STATUS_CODES_NONFATAL_ERROR) {
-            (ERR_new(),                                                           ERR_set_debug("http_client.c", 510, "parse_http_line1"),          ERR_set_error)(61, 114, "code=%s", code);
+            (ERR_new(),                                                           ERR_set_debug("http_client.c", 510, "parse_http_line1"),          ERR_set_error)(ERR_LIB_HTTP, HTTP_R_STATUS_CODE_UNSUPPORTED, "code=%s", code);
             if (*reason != '\0')
                 ERR_add_error_data(2, ", reason=", reason);
         } /* must return content normally if status >= 400, still tentatively raised error on 404 */
@@ -489,14 +489,14 @@ err:
         if (!(ossl_ctype_check((line[i]), 0x100)))
             line[i] = ' ';
     line[i] = '\0';
-    (ERR_new(),                                                           ERR_set_debug("http_client.c", 522, "parse_http_line1"),          ERR_set_error)(61, 126, "content=%s", line);
+    (ERR_new(),                                                           ERR_set_debug("http_client.c", 522, "parse_http_line1"),          ERR_set_error)(ERR_LIB_HTTP, HTTP_R_HEADER_PARSE_ERROR, "content=%s", line);
     return 0;
 }
 
 private int check_max_len(const char *desc, size_t max_len, size_t len)
 {
     if (max_len != 0 && len > max_len) {
-        (ERR_new(),                                                           ERR_set_debug("http_client.c", 529, "check_max_len"),          ERR_set_error)(61, 117,
+        (ERR_new(),                                                           ERR_set_debug("http_client.c", 529, "check_max_len"),          ERR_set_error)(ERR_LIB_HTTP, HTTP_R_MAX_RESP_LEN_EXCEEDED,
             "%s length=%zu, max=%zu", desc, len, max_len);
         return 0;
     }
@@ -508,7 +508,7 @@ private int check_set_resp_len(const char *desc, OSSL_HTTP_REQ_CTX *rctx, size_t
     if (!check_max_len(desc, rctx->max_resp_len, len))
         return 0;
     if (rctx->resp_len != 0 && rctx->resp_len != len) {
-        (ERR_new(),                                                           ERR_set_debug("http_client.c", 541, "check_set_resp_len"),          ERR_set_error)(61, 120,
+        (ERR_new(),                                                           ERR_set_debug("http_client.c", 541, "check_set_resp_len"),          ERR_set_error)(ERR_LIB_HTTP, HTTP_R_INCONSISTENT_CONTENT_LENGTH,
             "%s length=%zu, Content-Length=%zu", desc, len, rctx->resp_len);
         return 0;
     }
@@ -786,7 +786,7 @@ next_io:
                     && rctx->expect_asn1
                     && (status_code >= HTTP_STATUS_CODES_NONFATAL_ERROR
                         || status_code == HTTP_STATUS_CODE_OK)) {
-                    (ERR_new(),                                                           ERR_set_debug("http_client.c", 823, "OSSL_HTTP_REQ_CTX_nbio"),          ERR_set_error)(61, 131,
+                    (ERR_new(),                                                           ERR_set_debug("http_client.c", 823, "OSSL_HTTP_REQ_CTX_nbio"),          ERR_set_error)(ERR_LIB_HTTP, HTTP_R_CONTENT_TYPE_MISMATCH,
                         "expected ASN.1 content but got http code %d with Content-Type: %s",
                         status_code, value);
                     rctx->state = OHS_HEADERS_ERROR;
@@ -804,8 +804,8 @@ next_io:
                             || OPENSSL_strncasecmp(rctx->expected_ct, value,
                                    semicolon - value)
                                 != 0)) {
-                        (ERR_new(),                                                           ERR_set_debug("http_client.c", 841, "OSSL_HTTP_REQ_CTX_nbio"),          ERR_set_error)(61,
-                            118,
+                        (ERR_new(),                                                           ERR_set_debug("http_client.c", 841, "OSSL_HTTP_REQ_CTX_nbio"),          ERR_set_error)(ERR_LIB_HTTP,
+                            HTTP_R_UNEXPECTED_CONTENT_TYPE,
                             "expected=%s, actual=%s",
                             rctx->expected_ct, value);
                         return 0;
@@ -824,8 +824,8 @@ next_io:
                 size_t content_len = (size_t)strtoul(value, &line_end, 10);
 
                 if (line_end == value || *line_end != '\0') {
-                    (ERR_new(),                                                           ERR_set_debug("http_client.c", 861, "OSSL_HTTP_REQ_CTX_nbio"),          ERR_set_error)(61,
-                        119,
+                    (ERR_new(),                                                           ERR_set_debug("http_client.c", 861, "OSSL_HTTP_REQ_CTX_nbio"),          ERR_set_error)(ERR_LIB_HTTP,
+                        HTTP_R_ERROR_PARSING_CONTENT_LENGTH,
                         "input=%s", value);
                     return 0;
                 }
@@ -868,7 +868,7 @@ next_io:
         }
 
         if (rctx->expected_ct != nullptr && !found_expected_ct) {
-            (ERR_new(),                                                           ERR_set_debug("http_client.c", 906, "OSSL_HTTP_REQ_CTX_nbio"),          ERR_set_error)(61, 121,
+            (ERR_new(),                                                           ERR_set_debug("http_client.c", 906, "OSSL_HTTP_REQ_CTX_nbio"),          ERR_set_error)(ERR_LIB_HTTP, HTTP_R_MISSING_CONTENT_TYPE,
                 "expected=%s", rctx->expected_ct);
             return 0;
         }
@@ -903,7 +903,7 @@ next_io:
             goto next_io;
 
         /* Check it is an ASN1 SEQUENCE */
-        if (*p++ != (16 | 0x20)) {
+        if (*p++ != (V_ASN1_SEQUENCE | V_ASN1_CONSTRUCTED)) {
             (ERR_new(),                                                           ERR_set_debug("http_client.c", 941, "OSSL_HTTP_REQ_CTX_nbio"),          ERR_set_error)((61), (110), nullptr);
             return 0;
         }
@@ -1192,11 +1192,11 @@ extern "C" BIO *OSSL_HTTP_exchange(OSSL_HTTP_REQ_CTX *rctx, char **redirection_u
             int lib = ERR_GET_LIB(err);
             int reason = ERR_GET_REASON(err);
 
-            if (lib == 20 || lib == 61
-                || (lib == 32 && reason == 147)
-                || (lib == 32 && reason == 103)
-                || (lib == 58
-                    && reason == 147)
+            if (lib == ERR_LIB_SSL || lib == ERR_LIB_HTTP
+                || (lib == ERR_LIB_BIO && reason == BIO_R_CONNECT_TIMEOUT)
+                || (lib == ERR_LIB_BIO && reason == BIO_R_CONNECT_ERROR)
+                || (lib == ERR_LIB_CMP
+                    && reason == CMP_R_POTENTIALLY_INVALID_CERTIFICATE)
             ) {
                 if (rctx->server != nullptr && *rctx->server != '\0') {
                     BIO_snprintf(buf, sizeof(buf), "server=http%s://%s%s%s",
@@ -1532,7 +1532,7 @@ extern "C" int OSSL_HTTP_proxy_connect(BIO *bio, const char *server, const char 
             while (read_len > 0 && (ossl_ctype_check((mbuf[read_len - 1]), 0x8)))
                 read_len--;
             mbuf[read_len] = '\0';
-            (ERR_new(),                                                           ERR_set_debug("http_client.c", 1580, "OSSL_HTTP_proxy_connect"),          ERR_set_error)(61, 100,
+            (ERR_new(),                                                           ERR_set_debug("http_client.c", 1580, "OSSL_HTTP_proxy_connect"),          ERR_set_error)(ERR_LIB_HTTP, HTTP_R_CONNECT_FAILURE,
                 "reason=%s", mbufp);
             BIO_printf(bio_err, "%s: HTTP CONNECT failed, reason=%s\n",
                 prog, mbufp);

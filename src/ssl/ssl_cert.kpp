@@ -10,7 +10,7 @@
 
 if constexpr (config::platform == Platform::Windows)
 {
-  private CRYPTO_ONCE ssl_x509_store_ctx_once = 0;
+  private CRYPTO_ONCE ssl_x509_store_ctx_once = CRYPTO_ONCE_STATIC_INIT;
 }
 
 if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
@@ -57,7 +57,7 @@ extern "C" CERT *ssl_cert_new(size_t ssl_pkey_num)
 
     ret->key = &(ret->pkeys[0]);
     ret->sec_cb = ssl_security_default_callback;
-    ret->sec_level = 2;
+    ret->sec_level = OPENSSL_TLS_SECURITY_LEVEL;
     ret->sec_ex = nullptr;
     if (!CRYPTO_NEW_REF(&ret->references, 1)) {
         CRYPTO_free(ret->pkeys, "ssl_cert.c", 85);
@@ -342,9 +342,9 @@ extern "C" int ssl_cert_set_current(CERT *c, long op)
 
     if (!c)
         return 0;
-    if (op == 1)
+    if (op == SSL_CERT_SET_FIRST)
         idx = 0;
-    else if (op == 2) {
+    else if (op == SSL_CERT_SET_NEXT) {
         idx = (size_t)(c->key - c->pkeys + 1);
         if (idx >= c->ssl_pkey_num)
             return 0;
@@ -927,12 +927,12 @@ extern "C" int SSL_add_dir_cert_subjects_to_stack(struct stack_st_X509_NAME *sta
     if ((*std::platform::errnoLocation())) {
         if constexpr (config::platform == Platform::Windows)
         {
-          (ERR_new(),                                                           ERR_set_debug("ssl_cert.c", 979, "SSL_add_dir_cert_subjects_to_stack"),          ERR_set_error)(2, GetLastError(),
+          (ERR_new(),                                                           ERR_set_debug("ssl_cert.c", 979, "SSL_add_dir_cert_subjects_to_stack"),          ERR_set_error)(ERR_LIB_SYS, GetLastError(),
               "calling OPENSSL_dir_read(%s)", dir);
         }
         if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
         {
-          (ERR_new(),                                                           ERR_set_debug("ssl_cert.c", 979, "SSL_add_dir_cert_subjects_to_stack"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+          (ERR_new(),                                                           ERR_set_debug("ssl_cert.c", 979, "SSL_add_dir_cert_subjects_to_stack"),          ERR_set_error)(ERR_LIB_SYS, (*std::platform::errnoLocation()),
               "calling OPENSSL_dir_read(%s)", dir);
         }
         (ERR_new(),                                                           ERR_set_debug("ssl_cert.c", 981, "SSL_add_dir_cert_subjects_to_stack"),          ERR_set_error)((20), ((2         | (0x2 << 18L))), nullptr);
@@ -968,7 +968,7 @@ private int add_uris_recursive(struct stack_st_X509_NAME *stack,
             continue;
         infotype = OSSL_STORE_INFO_get_type(info);
 
-        if (infotype == 1) {
+        if (infotype == OSSL_STORE_INFO_NAME) {
             /*
              * This is an entry in the "directory" represented by the current
              * uri.  if |depth| allows, dive into it.
@@ -976,7 +976,7 @@ private int add_uris_recursive(struct stack_st_X509_NAME *stack,
             if (depth > 0)
                 ok = add_uris_recursive(stack, OSSL_STORE_INFO_get0_NAME(info),
                     depth - 1);
-        } else if (infotype == 5) {
+        } else if (infotype == OSSL_STORE_INFO_CERT) {
             if ((x = OSSL_STORE_INFO_get0_CERT(info)) == nullptr
                 || (xn = X509_get_subject_name(x)) == nullptr
                 || (xn = X509_NAME_dup(xn)) == nullptr)
@@ -1034,7 +1034,7 @@ extern "C" int ssl_build_cert_chain(SSL_CONNECTION *s, SSL_CTX *ctx, int flags)
         goto err;
     }
     /* Rearranging and check the chain: add everything to a store */
-    if (flags & 0x4) {
+    if (flags & SSL_BUILD_CHAIN_FLAG_CHECK) {
         chain_store = X509_STORE_new();
         if (chain_store == nullptr)
             goto err;
@@ -1052,7 +1052,7 @@ extern "C" int ssl_build_cert_chain(SSL_CONNECTION *s, SSL_CTX *ctx, int flags)
         else
             chain_store = real_ctx->cert_store;
 
-        if (flags & 0x1)
+        if (flags & SSL_BUILD_CHAIN_FLAG_UNTRUSTED)
             untrusted = cpk->chain;
     }
 
@@ -1067,11 +1067,11 @@ extern "C" int ssl_build_cert_chain(SSL_CONNECTION *s, SSL_CTX *ctx, int flags)
     }
     /* Set suite B flags if needed */
     X509_STORE_CTX_set_flags(xs_ctx,
-        c->cert_flags & 0x30000);
+        c->cert_flags & SSL_CERT_FLAG_SUITEB_128_LOS);
 
     i = X509_verify_cert(xs_ctx);
-    if (i <= 0 && flags & 0x8) {
-        if (flags & 0x10)
+    if (i <= 0 && flags & SSL_BUILD_CHAIN_FLAG_IGNORE_ERROR) {
+        if (flags & SSL_BUILD_CHAIN_FLAG_CLEAR_ERROR)
             ERR_clear_error();
         i = 1;
         rv = 2;
@@ -1080,7 +1080,7 @@ extern "C" int ssl_build_cert_chain(SSL_CONNECTION *s, SSL_CTX *ctx, int flags)
         chain = X509_STORE_CTX_get1_chain(xs_ctx);
     if (i <= 0) {
         i = X509_STORE_CTX_get_error(xs_ctx);
-        (ERR_new(),                                                           ERR_set_debug("ssl_cert.c", 1126, "ssl_build_cert_chain"),          ERR_set_error)(20, 134,
+        (ERR_new(),                                                           ERR_set_debug("ssl_cert.c", 1126, "ssl_build_cert_chain"),          ERR_set_error)(ERR_LIB_SSL, SSL_R_CERTIFICATE_VERIFY_FAILED,
             "Verify error:%s", X509_verify_cert_error_string(i));
 
         goto err;
@@ -1088,11 +1088,11 @@ extern "C" int ssl_build_cert_chain(SSL_CONNECTION *s, SSL_CTX *ctx, int flags)
     /* Remove EE certificate from chain */
     x = ((X509 *)OPENSSL_sk_shift(ossl_check_X509_sk_type(chain)));
     X509_free(x);
-    if (flags & 0x2) {
+    if (flags & SSL_BUILD_CHAIN_FLAG_NO_ROOT) {
         if (OPENSSL_sk_num(ossl_check_const_X509_sk_type(chain)) > 0) {
             /* See if last cert is self signed */
             x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(chain), (OPENSSL_sk_num(ossl_check_const_X509_sk_type(chain)) - 1)));
-            if (X509_get_extension_flags(x) & 0x2000) {
+            if (X509_get_extension_flags(x) & EXFLAG_SS) {
                 x = ((X509 *)OPENSSL_sk_pop(ossl_check_X509_sk_type(chain)));
                 X509_free(x);
             }
@@ -1117,7 +1117,7 @@ extern "C" int ssl_build_cert_chain(SSL_CONNECTION *s, SSL_CTX *ctx, int flags)
     if (rv == 0)
         rv = 1;
 err:
-    if (flags & 0x4)
+    if (flags & SSL_BUILD_CHAIN_FLAG_CHECK)
         X509_STORE_free(chain_store);
     X509_STORE_CTX_free(xs_ctx);
 
@@ -1187,12 +1187,12 @@ private int ssl_security_default_callback(const SSL *s, const SSL_CTX *ctx,
          * No EDH keys weaker than 1024-bits even at level 0, otherwise,
          * anything goes.
          */
-        if (op == (7 | (4 << 16)) && bits < 80)
+        if (op == SSL_SECOP_TMP_DH && bits < 80)
             return 0;
         return 1;
     }
     switch (op) {
-    case (1 | (1 << 16)), (2 | (1 << 16)), (3 | (1 << 16)): {
+    case SSL_SECOP_CIPHER_SUPPORTED, SSL_SECOP_CIPHER_SHARED, SSL_SECOP_CIPHER_CHECK: {
         const SSL_CIPHER *c = (const SSL_CIPHER*)other;
         /* No ciphers below security level */
         if (bits < minbits)
@@ -1208,15 +1208,15 @@ private int ssl_security_default_callback(const SSL *s, const SSL_CTX *ctx,
             return 0;
         /* Level 3: forward secure ciphersuites only */
         pfs_mask = 0x00000002U | 0x00000004U | 0x00000100U | 0x00000080U;
-        if (level >= 3 && c->min_tls != 0x0304 && !(c->algorithm_mkey & pfs_mask))
+        if (level >= 3 && c->min_tls != TLS1_3_VERSION && !(c->algorithm_mkey & pfs_mask))
             return 0;
     }
-    case (9 | 0):
+    case SSL_SECOP_VERSION:
         if ((sc = ((s) == nullptr ? nullptr : ((s)->type == 0 ? (const SSL_CONNECTION *)(s) : (((((s)->type) & 0x80) != 0) ? (const SSL_CONNECTION *)ossl_quic_obj_get0_handshake_layer((QUIC_OBJ *)(s)) : nullptr)))) == nullptr)
             return 0;
         if (!((&(sc)->ssl)->method->ssl3_enc->enc_flags & 0x8)) {
             /* SSLv3, TLS v1.0 and TLS v1.1 only allowed at level 0 */
-            if (nid <= 0x0302 && level > 0)
+            if (nid <= TLS1_1_VERSION && level > 0)
                 return 0;
         } else {
             /* DTLS v1.0 only allowed at level 0 */
@@ -1224,10 +1224,10 @@ private int ssl_security_default_callback(const SSL *s, const SSL_CTX *ctx,
                 return 0;
         }
 
-    case (15 | 0):
+    case SSL_SECOP_COMPRESSION:
         if (level >= 2)
             return 0;
-    case (10 | 0):
+    case SSL_SECOP_TICKET:
         if (level >= 3)
             return 0;
     default:

@@ -13,22 +13,22 @@ private int ssl3_generate_key_block(SSL_CONNECTION *s, unsigned char *km, int nu
     const EVP_MD *md5 = nullptr, *sha1 = nullptr;
     EVP_MD_CTX *m5;
     EVP_MD_CTX *s1;
-    unsigned char buf[16], smd[20];
+    unsigned char buf[16], smd[SHA_DIGEST_LENGTH];
     unsigned char c = 'A';
     unsigned int i, k;
     int ret = 0;
     SSL_CTX *sctx = ((s)->ssl.ctx);
 
     k = 0;
-    md5 = ssl_evp_md_fetch(sctx->libctx, 4, sctx->propq);
-    sha1 = ssl_evp_md_fetch(sctx->libctx, 64, sctx->propq);
+    md5 = ssl_evp_md_fetch(sctx->libctx, NID_md5, sctx->propq);
+    sha1 = ssl_evp_md_fetch(sctx->libctx, NID_sha1, sctx->propq);
     m5 = EVP_MD_CTX_new();
     s1 = EVP_MD_CTX_new();
     if (md5 == nullptr || sha1 == nullptr || m5 == nullptr || s1 == nullptr) {
         (ERR_new(),                                                           ERR_set_debug("s3_enc.c", 39, "ssl3_generate_key_block"),          ossl_statem_fatal)((s), (80), ((6         | (0x2 << 18L))), nullptr);
         goto err;
     }
-    for (i = 0; (int)i < num; i += 16) {
+    for (i = 0; (int)i < num; i += MD5_DIGEST_LENGTH) {
         k++;
         if (k > sizeof(buf)) {
             /* bug: 'buf' is too small for this ciphersuite */
@@ -42,17 +42,17 @@ private int ssl3_generate_key_block(SSL_CONNECTION *s, unsigned char *km, int nu
             || !EVP_DigestUpdate(s1, buf, k)
             || !EVP_DigestUpdate(s1, s->session->master_key,
                 s->session->master_key_length)
-            || !EVP_DigestUpdate(s1, s->s3.server_random, 32)
-            || !EVP_DigestUpdate(s1, s->s3.client_random, 32)
+            || !EVP_DigestUpdate(s1, s->s3.server_random, SSL3_RANDOM_SIZE)
+            || !EVP_DigestUpdate(s1, s->s3.client_random, SSL3_RANDOM_SIZE)
             || !EVP_DigestFinal_ex(s1, smd, nullptr)
             || !EVP_DigestInit_ex(m5, md5, nullptr)
             || !EVP_DigestUpdate(m5, s->session->master_key,
                 s->session->master_key_length)
-            || !EVP_DigestUpdate(m5, smd, 20)) {
+            || !EVP_DigestUpdate(m5, smd, SHA_DIGEST_LENGTH)) {
             (ERR_new(),                                                           ERR_set_debug("s3_enc.c", 63, "ssl3_generate_key_block"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
             goto err;
         }
-        if ((int)(i + 16) > num) {
+        if ((int)(i + MD5_DIGEST_LENGTH) > num) {
             if (!EVP_DigestFinal_ex(m5, smd, nullptr)) {
                 (ERR_new(),                                                           ERR_set_debug("s3_enc.c", 68, "ssl3_generate_key_block"),          ossl_statem_fatal)((s), (80), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
                 goto err;
@@ -65,7 +65,7 @@ private int ssl3_generate_key_block(SSL_CONNECTION *s, unsigned char *km, int nu
             }
         }
 
-        km += 16;
+        km += MD5_DIGEST_LENGTH;
     }
     OPENSSL_cleanse(smd, sizeof(smd));
     ret = 1;
@@ -87,7 +87,7 @@ extern "C" int ssl3_change_cipher_state(SSL_CONNECTION *s, int which)
     const EVP_MD *md;
     int mdi;
     size_t n, iv_len, key_len;
-    int direction = (which & 0x001) != 0 ? 0
+    int direction = (which & SSL3_CC_READ) != 0 ? 0
                                                 : 1;
 
     ciph = s->s3.tmp.new_sym_enc;
@@ -109,7 +109,7 @@ extern "C" int ssl3_change_cipher_state(SSL_CONNECTION *s, int which)
     key_len = EVP_CIPHER_get_key_length(ciph);
     iv_len = EVP_CIPHER_get_iv_length(ciph);
 
-    if ((which == (0x010 | 0x002)) || (which == (0x020 | 0x001))) {
+    if ((which == SSL3_CHANGE_CIPHER_CLIENT_WRITE) || (which == SSL3_CHANGE_CIPHER_SERVER_READ)) {
         mac_secret = &(p[0]);
         n = md_len + md_len;
         key = &(p[n]);
@@ -131,11 +131,11 @@ extern "C" int ssl3_change_cipher_state(SSL_CONNECTION *s, int which)
         goto err;
     }
 
-    if (!ssl_set_new_record_layer(s, 0x0300,
+    if (!ssl_set_new_record_layer(s, SSL3_VERSION,
             direction,
-            3,
+            OSSL_RECORD_PROTECTION_LEVEL_APPLICATION,
             nullptr, 0, key, key_len, iv, iv_len, mac_secret,
-            md_len, ciph, 0, 0, md, comp, nullptr)) {
+            md_len, ciph, 0, NID_undef, md, comp, nullptr)) {
         /* SSLfatal already called */
         goto err;
     }
@@ -311,7 +311,7 @@ extern "C" size_t ssl3_final_finish_mac(SSL_CONNECTION *s, const char *sender, s
         return 0;
     }
 
-    if (EVP_MD_get_type(EVP_MD_CTX_get0_md(s->s3.handshake_dgst)) != 114) {
+    if (EVP_MD_get_type(EVP_MD_CTX_get0_md(s->s3.handshake_dgst)) != NID_md5_sha1) {
         (ERR_new(),                                                           ERR_set_debug("s3_enc.c", 333, "ssl3_final_finish_mac"),          ossl_statem_fatal)((s), (80), (324), nullptr);
         return 0;
     }
@@ -362,7 +362,7 @@ extern "C" int ssl3_generate_master_secret(SSL_CONNECTION *s, unsigned char *out
         (const unsigned char *)"BB",
         (const unsigned char *)"CCC",
     };
-    unsigned char buf[64];
+    unsigned char buf[EVP_MAX_MD_SIZE];
     EVP_MD_CTX *ctx = EVP_MD_CTX_new();
     int i, ret = 1;
     unsigned int n;
@@ -379,10 +379,10 @@ extern "C" int ssl3_generate_master_secret(SSL_CONNECTION *s, unsigned char *out
                 <= 0
             || EVP_DigestUpdate(ctx, p, len) <= 0
             || EVP_DigestUpdate(ctx, &(s->s3.client_random[0]),
-                   32)
+                   SSL3_RANDOM_SIZE)
                 <= 0
             || EVP_DigestUpdate(ctx, &(s->s3.server_random[0]),
-                   32)
+                   SSL3_RANDOM_SIZE)
                 <= 0
             || EVP_DigestFinal_ex(ctx, buf, &n) <= 0
             || EVP_DigestInit_ex(ctx, ((s)->ssl.ctx)->md5, nullptr) <= 0
@@ -407,74 +407,74 @@ extern "C" int ssl3_generate_master_secret(SSL_CONNECTION *s, unsigned char *out
 extern "C" int ssl3_alert_code(int code)
 {
     switch (code) {
-    case 0:
-        return 0;
-    case 10:
-        return 10;
-    case 20:
-        return 20;
-    case 21:
-        return 20;
-    case 22:
-        return 20;
-    case 30:
-        return 30;
-    case 40:
-        return 40;
-    case 41:
-        return 41;
-    case 42:
-        return 42;
-    case 43:
-        return 43;
-    case 44:
-        return 44;
-    case 45:
-        return 45;
-    case 46:
-        return 46;
-    case 47:
-        return 47;
-    case 48:
-        return 42;
-    case 49:
-        return 40;
-    case 50:
-        return 40;
-    case 51:
-        return 40;
-    case 60:
-        return 40;
-    case 70:
-        return 40;
-    case 71:
-        return 40;
-    case 80:
-        return 40;
-    case 90:
-        return 40;
-    case 100:
+    case SSL_AD_CLOSE_NOTIFY:
+        return SSL3_AD_CLOSE_NOTIFY;
+    case SSL_AD_UNEXPECTED_MESSAGE:
+        return SSL3_AD_UNEXPECTED_MESSAGE;
+    case SSL_AD_BAD_RECORD_MAC:
+        return SSL3_AD_BAD_RECORD_MAC;
+    case SSL_AD_DECRYPTION_FAILED:
+        return SSL3_AD_BAD_RECORD_MAC;
+    case SSL_AD_RECORD_OVERFLOW:
+        return SSL3_AD_BAD_RECORD_MAC;
+    case SSL_AD_DECOMPRESSION_FAILURE:
+        return SSL3_AD_DECOMPRESSION_FAILURE;
+    case SSL_AD_HANDSHAKE_FAILURE:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_NO_CERTIFICATE:
+        return SSL3_AD_NO_CERTIFICATE;
+    case SSL_AD_BAD_CERTIFICATE:
+        return SSL3_AD_BAD_CERTIFICATE;
+    case SSL_AD_UNSUPPORTED_CERTIFICATE:
+        return SSL3_AD_UNSUPPORTED_CERTIFICATE;
+    case SSL_AD_CERTIFICATE_REVOKED:
+        return SSL3_AD_CERTIFICATE_REVOKED;
+    case SSL_AD_CERTIFICATE_EXPIRED:
+        return SSL3_AD_CERTIFICATE_EXPIRED;
+    case SSL_AD_CERTIFICATE_UNKNOWN:
+        return SSL3_AD_CERTIFICATE_UNKNOWN;
+    case SSL_AD_ILLEGAL_PARAMETER:
+        return SSL3_AD_ILLEGAL_PARAMETER;
+    case SSL_AD_UNKNOWN_CA:
+        return SSL3_AD_BAD_CERTIFICATE;
+    case SSL_AD_ACCESS_DENIED:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_DECODE_ERROR:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_DECRYPT_ERROR:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_EXPORT_RESTRICTION:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_PROTOCOL_VERSION:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_INSUFFICIENT_SECURITY:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_INTERNAL_ERROR:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_USER_CANCELLED:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_NO_RENEGOTIATION:
         return -1; /* Don't send it :-) */
-    case 110:
-        return 40;
-    case 111:
-        return 40;
-    case 112:
-        return 40;
-    case 113:
-        return 40;
-    case 114:
-        return 40;
-    case 115:
-        return 115;
-    case 86:
-        return 86;
-    case 120:
-        return 120;
-    case 116:
-        return 40;
-    case 109:
-        return 40;
+    case SSL_AD_UNSUPPORTED_EXTENSION:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_CERTIFICATE_UNOBTAINABLE:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_UNRECOGNIZED_NAME:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_BAD_CERTIFICATE_STATUS_RESPONSE:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_BAD_CERTIFICATE_HASH_VALUE:
+        return SSL3_AD_HANDSHAKE_FAILURE;
+    case SSL_AD_UNKNOWN_PSK_IDENTITY:
+        return TLS1_AD_UNKNOWN_PSK_IDENTITY;
+    case SSL_AD_INAPPROPRIATE_FALLBACK:
+        return TLS1_AD_INAPPROPRIATE_FALLBACK;
+    case SSL_AD_NO_APPLICATION_PROTOCOL:
+        return TLS1_AD_NO_APPLICATION_PROTOCOL;
+    case SSL_AD_CERTIFICATE_REQUIRED:
+        return SSL_AD_HANDSHAKE_FAILURE;
+    case TLS13_AD_MISSING_EXTENSION:
+        return SSL_AD_HANDSHAKE_FAILURE;
     default:
         return -1;
     }

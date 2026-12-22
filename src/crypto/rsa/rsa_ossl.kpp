@@ -23,7 +23,7 @@ private RSA_METHOD rsa_pkcs1_ossl_meth = {
                       * if e == 3 */
     rsa_ossl_init,
     rsa_ossl_finish,
-    0x0400, /* flags */
+    RSA_FLAG_FIPS_METHOD, /* flags */
     nullptr,
     nullptr, /* rsa_sign */
     nullptr, /* rsa_verify */
@@ -61,7 +61,7 @@ private int rsa_ossl_public_encrypt(int flen, const unsigned char *from,
     unsigned char *buf = nullptr;
     BN_CTX *ctx = nullptr;
 
-    if (BN_num_bits(rsa->n) > 16384) {
+    if (BN_num_bits(rsa->n) > OPENSSL_RSA_MAX_MODULUS_BITS) {
         (ERR_new(),                                                           ERR_set_debug("rsa_ossl.c", 108, "rsa_ossl_public_encrypt"),          ERR_set_error)((4), (105), nullptr);
         return -1;
     }
@@ -72,8 +72,8 @@ private int rsa_ossl_public_encrypt(int flen, const unsigned char *from,
     }
 
     /* for large moduli, enforce exponent limit */
-    if (BN_num_bits(rsa->n) > 3072) {
-        if (BN_num_bits(rsa->e) > 64) {
+    if (BN_num_bits(rsa->n) > OPENSSL_RSA_SMALL_MODULUS_BITS) {
+        if (BN_num_bits(rsa->e) > OPENSSL_RSA_MAX_PUBEXP_BITS) {
             (ERR_new(),                                                           ERR_set_debug("rsa_ossl.c", 120, "rsa_ossl_public_encrypt"),          ERR_set_error)((4), (101), nullptr);
             return -1;
         }
@@ -90,14 +90,14 @@ private int rsa_ossl_public_encrypt(int flen, const unsigned char *from,
         goto err;
 
     switch (padding) {
-    case 1:
+    case RSA_PKCS1_PADDING:
         i = ossl_rsa_padding_add_PKCS1_type_2_ex(rsa->libctx, buf, num,
             from, flen);
-    case 4:
+    case RSA_PKCS1_OAEP_PADDING:
         i = ossl_rsa_padding_add_PKCS1_OAEP_mgf1_ex(rsa->libctx, buf, num,
             from, flen, nullptr, 0,
             nullptr, nullptr);
-    case 3:
+    case RSA_NO_PADDING:
         i = RSA_padding_add_none(buf, num, from, flen);
     default:
         (ERR_new(),                                                           ERR_set_debug("rsa_ossl.c", 149, "rsa_ossl_public_encrypt"),          ERR_set_error)((4), (118), nullptr);
@@ -117,7 +117,7 @@ private int rsa_ossl_public_encrypt(int flen, const unsigned char *from,
         }
     }
 
-    if (rsa->flags & 0x0002)
+    if (rsa->flags & RSA_FLAG_CACHE_PUBLIC)
         if (!BN_MONT_CTX_set_locked(&rsa->_method_mod_n, rsa->lock,
                 rsa->n, ctx))
             goto err;
@@ -227,7 +227,7 @@ private int rsa_blinding_invert(BN_BLINDING *b, BIGNUM *f, BIGNUM *unblind,
      * will only read the modulus from BN_BLINDING. In both cases it's safe
      * to access the blinding without a lock.
      */
-    BN_set_flags(f, 0x04);
+    BN_set_flags(f, BN_FLG_CONSTTIME);
     return BN_BLINDING_invert_ex(f, unblind, b, ctx);
 }
 
@@ -259,11 +259,11 @@ private int rsa_ossl_private_encrypt(int flen, const unsigned char *from,
         goto err;
 
     switch (padding) {
-    case 1:
+    case RSA_PKCS1_PADDING:
         i = RSA_padding_add_PKCS1_type_1(buf, num, from, flen);
-    case 5:
+    case RSA_X931_PADDING:
         i = RSA_padding_add_X931(buf, num, from, flen);
-    case 3:
+    case RSA_NO_PADDING:
         i = RSA_padding_add_none(buf, num, from, flen);
     default:
         (ERR_new(),                                                           ERR_set_debug("rsa_ossl.c", 349, "rsa_ossl_private_encrypt"),          ERR_set_error)((4), (118), nullptr);
@@ -281,12 +281,12 @@ private int rsa_ossl_private_encrypt(int flen, const unsigned char *from,
         goto err;
     }
 
-    if (rsa->flags & 0x0002)
+    if (rsa->flags & RSA_FLAG_CACHE_PUBLIC)
         if (!BN_MONT_CTX_set_locked(&rsa->_method_mod_n, rsa->lock,
                 rsa->n, ctx))
             goto err;
 
-    if (!(rsa->flags & 0x0080)) {
+    if (!(rsa->flags & RSA_FLAG_NO_BLINDING)) {
         blinding = rsa_get_blinding(rsa, &local_blinding, ctx);
         if (blinding == nullptr) {
             (ERR_new(),                                                           ERR_set_debug("rsa_ossl.c", 372, "rsa_ossl_private_encrypt"),          ERR_set_error)((4), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -303,7 +303,7 @@ private int rsa_ossl_private_encrypt(int flen, const unsigned char *from,
             goto err;
     }
 
-    if ((rsa->flags & 0x0020) || (rsa->version == 1) || ((rsa->p != nullptr) && (rsa->q != nullptr) && (rsa->dmp1 != nullptr) && (rsa->dmq1 != nullptr) && (rsa->iqmp != nullptr))) {
+    if ((rsa->flags & RSA_FLAG_EXT_PKEY) || (rsa->version == RSA_ASN1_VERSION_MULTI) || ((rsa->p != nullptr) && (rsa->q != nullptr) && (rsa->dmp1 != nullptr) && (rsa->dmq1 != nullptr) && (rsa->iqmp != nullptr))) {
         if (!rsa->meth->rsa_mod_exp(ret, f, rsa, ctx))
             goto err;
     } else {
@@ -317,7 +317,7 @@ private int rsa_ossl_private_encrypt(int flen, const unsigned char *from,
             BN_free(d);
             goto err;
         }
-        BN_with_flags(d, rsa->d, 0x04);
+        BN_with_flags(d, rsa->d, BN_FLG_CONSTTIME);
 
         if (!rsa->meth->bn_mod_exp(ret, f, d, rsa->n, ctx,
                 rsa->_method_mod_n)) {
@@ -332,7 +332,7 @@ private int rsa_ossl_private_encrypt(int flen, const unsigned char *from,
         if (!rsa_blinding_invert(blinding, ret, unblind, ctx))
             goto err;
 
-    if (padding == 5) {
+    if (padding == RSA_X931_PADDING) {
         if (!BN_sub(f, rsa->n, ret))
             goto err;
         if (BN_cmp(ret, f) > 0)
@@ -361,8 +361,8 @@ private int derive_kdk(int flen, const unsigned char *from, RSA *rsa,
     int ret = 0;
     HMAC_CTX *hmac = nullptr;
     EVP_MD *md = nullptr;
-    unsigned int md_len = 32;
-    unsigned char d_hash[32] = { 0 };
+    unsigned int md_len = SHA256_DIGEST_LENGTH;
+    unsigned char d_hash[SHA256_DIGEST_LENGTH] = { 0 };
     /*
      * because we use d as a handle to rsa->d we need to keep it local and
      * free before any further use of rsa->d
@@ -378,7 +378,7 @@ private int derive_kdk(int flen, const unsigned char *from, RSA *rsa,
         BN_free(d);
         goto err;
     }
-    BN_with_flags(d, rsa->d, 0x04);
+    BN_with_flags(d, rsa->d, BN_FLG_CONSTTIME);
     if (BN_bn2binpad(d, buf, num) < 0) {
         (ERR_new(),                                                           ERR_set_debug("rsa_ossl.c", 463, "derive_kdk"),          ERR_set_error)((4), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         BN_free(d);
@@ -427,7 +427,7 @@ private int derive_kdk(int flen, const unsigned char *from, RSA *rsa,
         goto err;
     }
 
-    md_len = 32;
+    md_len = SHA256_DIGEST_LENGTH;
     if (HMAC_Final(hmac, kdk, &md_len) <= 0) {
         (ERR_new(),                                                           ERR_set_debug("rsa_ossl.c", 512, "derive_kdk"),          ERR_set_error)((4), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         goto err;
@@ -446,7 +446,7 @@ private int rsa_ossl_private_decrypt(int flen, const unsigned char *from,
     BIGNUM *f, *ret;
     int j, num = 0, r = -1;
     unsigned char *buf = nullptr;
-    unsigned char kdk[32] = { 0 };
+    unsigned char kdk[SHA256_DIGEST_LENGTH] = { 0 };
     BN_CTX *ctx = nullptr;
     int local_blinding = 0;
     /*
@@ -460,8 +460,8 @@ private int rsa_ossl_private_decrypt(int flen, const unsigned char *from,
     /*
      * we need the value of the private exponent to perform implicit rejection
      */
-    if ((rsa->flags & 0x0020) && (padding == 1))
-        padding = 8;
+    if ((rsa->flags & RSA_FLAG_EXT_PKEY) && (padding == RSA_PKCS1_PADDING))
+        padding = RSA_PKCS1_NO_IMPLICIT_REJECT_PADDING;
 
     if ((ctx = BN_CTX_new_ex(rsa->libctx)) == nullptr)
         goto err;
@@ -501,12 +501,12 @@ private int rsa_ossl_private_decrypt(int flen, const unsigned char *from,
             goto err;
         }
     }
-    if (rsa->flags & 0x0002)
+    if (rsa->flags & RSA_FLAG_CACHE_PUBLIC)
         if (!BN_MONT_CTX_set_locked(&rsa->_method_mod_n, rsa->lock,
                 rsa->n, ctx))
             goto err;
 
-    if (!(rsa->flags & 0x0080)) {
+    if (!(rsa->flags & RSA_FLAG_NO_BLINDING)) {
         blinding = rsa_get_blinding(rsa, &local_blinding, ctx);
         if (blinding == nullptr) {
             (ERR_new(),                                                           ERR_set_debug("rsa_ossl.c", 621, "rsa_ossl_private_decrypt"),          ERR_set_error)((4), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -524,7 +524,7 @@ private int rsa_ossl_private_decrypt(int flen, const unsigned char *from,
     }
 
     /* do the decrypt */
-    if ((rsa->flags & 0x0020) || (rsa->version == 1) || ((rsa->p != nullptr) && (rsa->q != nullptr) && (rsa->dmp1 != nullptr) && (rsa->dmq1 != nullptr) && (rsa->iqmp != nullptr))) {
+    if ((rsa->flags & RSA_FLAG_EXT_PKEY) || (rsa->version == RSA_ASN1_VERSION_MULTI) || ((rsa->p != nullptr) && (rsa->q != nullptr) && (rsa->dmp1 != nullptr) && (rsa->dmq1 != nullptr) && (rsa->iqmp != nullptr))) {
         if (!rsa->meth->rsa_mod_exp(ret, f, rsa, ctx))
             goto err;
     } else {
@@ -538,7 +538,7 @@ private int rsa_ossl_private_decrypt(int flen, const unsigned char *from,
             BN_free(d);
             goto err;
         }
-        BN_with_flags(d, rsa->d, 0x04);
+        BN_with_flags(d, rsa->d, BN_FLG_CONSTTIME);
         if (!rsa->meth->bn_mod_exp(ret, f, d, rsa->n, ctx,
                 rsa->_method_mod_n)) {
             BN_free(d);
@@ -556,7 +556,7 @@ private int rsa_ossl_private_decrypt(int flen, const unsigned char *from,
      * derive the Key Derivation Key from private exponent and public
      * ciphertext
      */
-    if (padding == 1) {
+    if (padding == RSA_PKCS1_PADDING) {
         if (derive_kdk(flen, from, rsa, buf, num, kdk) == 0)
             goto err;
     }
@@ -566,13 +566,13 @@ private int rsa_ossl_private_decrypt(int flen, const unsigned char *from,
         goto err;
 
     switch (padding) {
-    case 8:
+    case RSA_PKCS1_NO_IMPLICIT_REJECT_PADDING:
         r = RSA_padding_check_PKCS1_type_2(to, num, buf, j, num);
-    case 1:
+    case RSA_PKCS1_PADDING:
         r = ossl_rsa_padding_check_PKCS1_type_2(rsa->libctx, to, num, buf, j, num, kdk);
-    case 4:
+    case RSA_PKCS1_OAEP_PADDING:
         r = RSA_padding_check_PKCS1_OAEP(to, num, buf, j, num, nullptr, 0);
-    case 3:
+    case RSA_NO_PADDING:
         memcpy(to, buf, (r = j));
     default:
         (ERR_new(),                                                           ERR_set_debug("rsa_ossl.c", 691, "rsa_ossl_private_decrypt"),          ERR_set_error)((4), (118), nullptr);
@@ -602,7 +602,7 @@ private int rsa_ossl_public_decrypt(int flen, const unsigned char *from,
     unsigned char *buf = nullptr;
     BN_CTX *ctx = nullptr;
 
-    if (BN_num_bits(rsa->n) > 16384) {
+    if (BN_num_bits(rsa->n) > OPENSSL_RSA_MAX_MODULUS_BITS) {
         (ERR_new(),                                                           ERR_set_debug("rsa_ossl.c", 721, "rsa_ossl_public_decrypt"),          ERR_set_error)((4), (105), nullptr);
         return -1;
     }
@@ -613,8 +613,8 @@ private int rsa_ossl_public_decrypt(int flen, const unsigned char *from,
     }
 
     /* for large moduli, enforce exponent limit */
-    if (BN_num_bits(rsa->n) > 3072) {
-        if (BN_num_bits(rsa->e) > 64) {
+    if (BN_num_bits(rsa->n) > OPENSSL_RSA_SMALL_MODULUS_BITS) {
+        if (BN_num_bits(rsa->e) > OPENSSL_RSA_MAX_PUBEXP_BITS) {
             (ERR_new(),                                                           ERR_set_debug("rsa_ossl.c", 733, "rsa_ossl_public_decrypt"),          ERR_set_error)((4), (101), nullptr);
             return -1;
         }
@@ -651,7 +651,7 @@ private int rsa_ossl_public_decrypt(int flen, const unsigned char *from,
         goto err;
     }
 
-    if (rsa->flags & 0x0002)
+    if (rsa->flags & RSA_FLAG_CACHE_PUBLIC)
         if (!BN_MONT_CTX_set_locked(&rsa->_method_mod_n, rsa->lock,
                 rsa->n, ctx))
             goto err;
@@ -661,7 +661,7 @@ private int rsa_ossl_public_decrypt(int flen, const unsigned char *from,
         goto err;
 
     /* For X9.31: Assuming e is odd it does a 12 mod 16 test */
-    if ((padding == 5) && ((bn_get_words(ret)[0] & 0xf) != 12))
+    if ((padding == RSA_X931_PADDING) && ((bn_get_words(ret)[0] & 0xf) != 12))
         if (!BN_sub(ret, rsa->n, ret))
             goto err;
 
@@ -670,11 +670,11 @@ private int rsa_ossl_public_decrypt(int flen, const unsigned char *from,
         goto err;
 
     switch (padding) {
-    case 1:
+    case RSA_PKCS1_PADDING:
         r = RSA_padding_check_PKCS1_type_1(to, num, buf, i, num);
-    case 5:
+    case RSA_X931_PADDING:
         r = RSA_padding_check_X931(to, num, buf, i, num);
-    case 3:
+    case RSA_NO_PADDING:
         memcpy(to, buf, (r = i));
     default:
         (ERR_new(),                                                           ERR_set_debug("rsa_ossl.c", 798, "rsa_ossl_public_decrypt"),          ERR_set_error)((4), (118), nullptr);
@@ -707,12 +707,12 @@ private int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
     if (vrfy == nullptr)
         goto err;
 
-    if (rsa->version == 1
+    if (rsa->version == RSA_ASN1_VERSION_MULTI
         && ((ex_primes = sk_RSA_PRIME_INFO_num(rsa->prime_infos)) <= 0
             || ex_primes > 5 - 2))
         goto err;
 
-    if (rsa->flags & 0x0004) {
+    if (rsa->flags & RSA_FLAG_CACHE_PRIVATE) {
         BIGNUM *factor = BN_new();
 
         if (factor == nullptr)
@@ -722,10 +722,10 @@ private int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
          * Make sure BN_mod_inverse in Montgomery initialization uses the
          * BN_FLG_CONSTTIME flag
          */
-        if (!(BN_with_flags(factor, rsa->p, 0x04),
+        if (!(BN_with_flags(factor, rsa->p, BN_FLG_CONSTTIME),
                 BN_MONT_CTX_set_locked(&rsa->_method_mod_p, rsa->lock,
                     factor, ctx))
-            || !(BN_with_flags(factor, rsa->q, 0x04),
+            || !(BN_with_flags(factor, rsa->q, BN_FLG_CONSTTIME),
                 BN_MONT_CTX_set_locked(&rsa->_method_mod_q, rsa->lock,
                     factor, ctx))) {
             BN_free(factor);
@@ -733,7 +733,7 @@ private int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
         }
         for (i = 0; i < ex_primes; i++) {
             pinfo = sk_RSA_PRIME_INFO_value(rsa->prime_infos, i);
-            BN_with_flags(factor, pinfo->r, 0x04);
+            BN_with_flags(factor, pinfo->r, BN_FLG_CONSTTIME);
             if (!BN_MONT_CTX_set_locked(&pinfo->m, rsa->lock, factor, ctx)) {
                 BN_free(factor);
                 goto err;
@@ -749,7 +749,7 @@ private int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
             && (BN_num_bits(rsa->q) == BN_num_bits(rsa->p));
     }
 
-    if (rsa->flags & 0x0002)
+    if (rsa->flags & RSA_FLAG_CACHE_PUBLIC)
         if (!BN_MONT_CTX_set_locked(&rsa->_method_mod_n, rsa->lock,
                 rsa->n, ctx))
             goto err;
@@ -805,7 +805,7 @@ private int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
         BIGNUM *c = BN_new();
         if (c == nullptr)
             goto err;
-        BN_with_flags(c, I, 0x04);
+        BN_with_flags(c, I, BN_FLG_CONSTTIME);
 
         if (!BN_div(nullptr, (r1), (c), (rsa->q), (ctx))) {
             BN_free(c);
@@ -818,7 +818,7 @@ private int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
                 BN_free(c);
                 goto err;
             }
-            BN_with_flags(dmq1, rsa->dmq1, 0x04);
+            BN_with_flags(dmq1, rsa->dmq1, BN_FLG_CONSTTIME);
 
             /* compute r1^dmq1 mod q */
             if (!rsa->meth->bn_mod_exp(m1, r1, dmq1, rsa->q, ctx,
@@ -844,7 +844,7 @@ private int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
         BIGNUM *dmp1 = BN_new();
         if (dmp1 == nullptr)
             goto err;
-        BN_with_flags(dmp1, rsa->dmp1, 0x04);
+        BN_with_flags(dmp1, rsa->dmp1, BN_FLG_CONSTTIME);
 
         /* compute r1^dmp1 mod p */
         if (!rsa->meth->bn_mod_exp(r0, r1, dmp1, rsa->p, ctx,
@@ -876,8 +876,8 @@ private int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
             pinfo = sk_RSA_PRIME_INFO_value(rsa->prime_infos, i);
 
             /* prepare c and d_i */
-            BN_with_flags(cc, I, 0x04);
-            BN_with_flags(di, pinfo->d, 0x04);
+            BN_with_flags(cc, I, BN_FLG_CONSTTIME);
+            BN_with_flags(di, pinfo->d, BN_FLG_CONSTTIME);
 
             if (!BN_div(nullptr, (r1), (cc), (pinfo->r), (ctx))) {
                 BN_free(cc);
@@ -913,7 +913,7 @@ private int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
         BIGNUM *pr1 = BN_new();
         if (pr1 == nullptr)
             goto err;
-        BN_with_flags(pr1, r1, 0x04);
+        BN_with_flags(pr1, r1, BN_FLG_CONSTTIME);
 
         if (!BN_div(nullptr, (r0), (pr1), (rsa->p), (ctx))) {
             BN_free(pr1);
@@ -957,7 +957,7 @@ private int rsa_ossl_mod_exp(BIGNUM *r0, const BIGNUM *I, RSA *rsa, BN_CTX *ctx)
                 goto err;
             }
 
-            BN_with_flags(pr2, r2, 0x04);
+            BN_with_flags(pr2, r2, BN_FLG_CONSTTIME);
 
             if (!BN_div(nullptr, (r1), (pr2), (pinfo->r), (ctx))) {
                 BN_free(pr2);
@@ -1021,7 +1021,7 @@ tail:
             BIGNUM *d = BN_new();
             if (d == nullptr)
                 goto err;
-            BN_with_flags(d, rsa->d, 0x04);
+            BN_with_flags(d, rsa->d, BN_FLG_CONSTTIME);
 
             if (!rsa->meth->bn_mod_exp(r0, I, d, rsa->n, ctx,
                     rsa->_method_mod_n)) {
@@ -1049,7 +1049,7 @@ err:
 
 private int rsa_ossl_init(RSA *rsa)
 {
-    rsa->flags |= 0x0002 | 0x0004;
+    rsa->flags |= RSA_FLAG_CACHE_PUBLIC | RSA_FLAG_CACHE_PRIVATE;
     return 1;
 }
 

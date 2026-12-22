@@ -151,11 +151,11 @@ inline sk_MEMPACKET_compfunc sk_MEMPACKET_set_cmp_func(struct stack_st_MEMPACKET
 private const auto OSSL_USE_SOCKETS = 1;
 
 /* Choose a sufficiently large type likely to be unused for this custom BIO */
-private const auto BIO_TYPE_TLS_DUMP_FILTER = (0x80 | 0x0200);
+private const auto BIO_TYPE_TLS_DUMP_FILTER = (0x80 | BIO_TYPE_FILTER);
 private const auto BIO_TYPE_MEMPACKET_TEST = 0x81;
 private const auto BIO_TYPE_ALWAYS_RETRY = 0x82;
-private const auto BIO_TYPE_MAYBE_RETRY = (0x83 | 0x0200);
-private const auto BIO_TYPE_NO_RETRY_ZERO = (0x84 | 0x0200);
+private const auto BIO_TYPE_MAYBE_RETRY = (0x83 | BIO_TYPE_FILTER);
+private const auto BIO_TYPE_NO_RETRY_ZERO = (0x84 | BIO_TYPE_FILTER);
 
 private BIO_METHOD *method_tls_dump = nullptr;
 private BIO_METHOD *meth_mem = nullptr;
@@ -206,8 +206,8 @@ private void copy_flags(BIO *bio)
     int flags;
     BIO *next = BIO_next(bio);
 
-    flags = BIO_test_flags(next, 0x08 | (0x01 | 0x02 | 0x04));
-    BIO_clear_flags(bio, 0x08 | (0x01 | 0x02 | 0x04));
+    flags = BIO_test_flags(next, BIO_FLAGS_SHOULD_RETRY | BIO_FLAGS_RWS);
+    BIO_clear_flags(bio, BIO_FLAGS_SHOULD_RETRY | BIO_FLAGS_RWS);
     BIO_set_flags(bio, flags);
 }
 
@@ -246,7 +246,7 @@ private void dump_data(const char *data, int len)
         if (rem != len)
             std::print("*\n");
         std::print("*---- START OF RECORD ----\n");
-        if (rem < 13) {
+        if (rem < DTLS1_RT_HEADER_LENGTH) {
             std::print("*---- RECORD TRUNCATED ----\n");
             break;
         }
@@ -262,14 +262,14 @@ private void dump_data(const char *data, int len)
         std::print("\n** Record Length: ", reclen, "\n");
 
         /* Now look at message */
-        rec += 13;
-        rem -= 13;
-        if (content == 22) {
+        rec += DTLS1_RT_HEADER_LENGTH;
+        rem -= DTLS1_RT_HEADER_LENGTH;
+        if (content == SSL3_RT_HANDSHAKE) {
             std::print("**---- START OF HANDSHAKE MESSAGE FRAGMENT ----\n");
             if (epoch > 0) {
                 std::print("**---- HANDSHAKE MESSAGE FRAGMENT ENCRYPTED ----\n");
-            } else if (rem < 12
-                || reclen < 12) {
+            } else if (rem < DTLS1_HM_HEADER_LENGTH
+                || reclen < DTLS1_HM_HEADER_LENGTH) {
                 std::print("**---- HANDSHAKE MESSAGE FRAGMENT TRUNCATED ----\n");
             } else {
                 std::print("*** Message Type: ", int32_t(rec[MSG_TYPE]), "\n");
@@ -341,7 +341,7 @@ private long tls_dump_ctrl(BIO *bio, int cmd, long num, void *ptr)
         return 0;
 
     switch (cmd) {
-    case 12:
+    case BIO_CTRL_DUP:
         ret = 0L;
     default:
         ret = BIO_ctrl(next, cmd, num, ptr);
@@ -471,7 +471,7 @@ private int mempacket_test_read(BIO *bio, char *out, int outl)
          * with any packets that have been injected
          */
         for (rem = thispkt->len, rec = thispkt->data; rem > 0; rem -= len) {
-            if (rem < 13)
+            if (rem < DTLS1_RT_HEADER_LENGTH)
                 return -1;
             epoch = (rec[EPOCH_HI] << 8) | rec[EPOCH_LO];
             if (epoch != ctx->epoch) {
@@ -487,7 +487,7 @@ private int mempacket_test_read(BIO *bio, char *out, int outl)
             } while (seq > 0);
 
             len = ((rec[11] << 8) | rec[12])
-                + 13;
+                + DTLS1_RT_HEADER_LENGTH;
             if (rem < (int)len)
                 return -1;
             if (ctx->droprec == (int)ctx->currrec && ctx->dropepoch == epoch) {
@@ -535,11 +535,11 @@ extern "C" int mempacket_swap_epoch(BIO *bio)
         return 0;
 
     for (rem = thispkt->len, rec = thispkt->data; rem > 0; rem -= len, rec += len) {
-        if (rem < 13)
+        if (rem < DTLS1_RT_HEADER_LENGTH)
             return 0;
         epoch = (rec[EPOCH_HI] << 8) | rec[EPOCH_LO];
         len = ((rec[11] << 8) | rec[12])
-            + 13;
+            + DTLS1_RT_HEADER_LENGTH;
         if (rem < len)
             return 0;
 
@@ -671,7 +671,7 @@ extern "C" int mempacket_test_inject(BIO *bio, const char *in, int inl, int pktn
     int i, duprec;
     const unsigned char *inu = (const unsigned char *)in;
     size_t len = ((inu[11] << 8) | inu[12])
-        + 13;
+        + DTLS1_RT_HEADER_LENGTH;
 
     if (ctx == nullptr)
         return -1;
@@ -788,21 +788,21 @@ private long mempacket_test_ctrl(BIO *bio, int cmd, long num, [[maybe_unused]] v
     MEMPACKET *thispkt;
 
     switch (cmd) {
-    case 2:
+    case BIO_CTRL_EOF:
         ret = (long)(sk_MEMPACKET_num(ctx->pkts) == 0);
-    case 8:
+    case BIO_CTRL_GET_CLOSE:
         ret = BIO_get_shutdown(bio);
-    case 9:
+    case BIO_CTRL_SET_CLOSE:
         BIO_set_shutdown(bio, (int)num);
-    case 13:
+    case BIO_CTRL_WPENDING:
         ret = 0L;
-    case 10:
+    case BIO_CTRL_PENDING:
         thispkt = sk_MEMPACKET_value(ctx->pkts, 0);
         if (thispkt == nullptr)
             ret = 0;
         else
             ret = thispkt->len;
-    case 11:
+    case BIO_CTRL_FLUSH:
         ret = 1;
     case (1 << 15):
         ctx->dropepoch = (unsigned int)num;
@@ -812,7 +812,7 @@ private long mempacket_test_ctrl(BIO *bio, int cmd, long num, [[maybe_unused]] v
         ret = ctx->droprec;
     case (4 << 15):
         ctx->duprec = (int)num;
-    case 1, 12, 6, 7:
+    case BIO_CTRL_RESET, BIO_CTRL_DUP, BIO_CTRL_PUSH, BIO_CTRL_POP:
         fallthrough;
     default:
         ret = 0;
@@ -892,11 +892,11 @@ private long always_retry_ctrl(BIO *bio, int cmd, [[maybe_unused]] long num, [[m
     long ret = 1;
 
     switch (cmd) {
-    case 11:
+    case BIO_CTRL_FLUSH:
         BIO_set_flags(bio, (0x02 | 0x08));
         /* fall through */
         fallthrough;
-    case 2, 1, 12, 6, 7:
+    case BIO_CTRL_EOF, BIO_CTRL_RESET, BIO_CTRL_DUP, BIO_CTRL_PUSH, BIO_CTRL_POP:
         fallthrough;
     default:
         ret = 0;
@@ -993,7 +993,7 @@ private long maybe_retry_ctrl(BIO *bio, int cmd, long num, void *ptr)
         data->retrycnt = num;
         return 1;
 
-    case 11:
+    case BIO_CTRL_FLUSH:
         if (data->retrycnt == 0) {
             BIO_set_flags(bio, (0x02 | 0x08));
             return -1;
@@ -1053,7 +1053,7 @@ private long no_retry_zero_ctrl(BIO *bio, int cmd, long num, void *ptr)
     BIO *next = BIO_next(bio);
 
     switch (cmd) {
-    case 11:
+    case BIO_CTRL_FLUSH:
         return next == nullptr ? 1 : BIO_ctrl(next, cmd, num, ptr);
 
     default:
@@ -1103,9 +1103,9 @@ extern "C" int create_ssl_ctx_pair(OSSL_LIB_CTX *libctx, const SSL_METHOD *sm,
         goto err;
 
     if (serverctx != nullptr && certfile != nullptr && privkeyfile != nullptr) {
-        if (!test_int_eq("ssltestlib.c", 1062, "SSL_CTX_use_certificate_file(serverctx, certfile, SSL_FILETYPE_PEM)", "1", SSL_CTX_use_certificate_file(serverctx, certfile, 1), 1)
+        if (!test_int_eq("ssltestlib.c", 1062, "SSL_CTX_use_certificate_file(serverctx, certfile, SSL_FILETYPE_PEM)", "1", SSL_CTX_use_certificate_file(serverctx, certfile, SSL_FILETYPE_PEM), 1)
 
-            || !test_int_eq("ssltestlib.c", 1066, "SSL_CTX_use_PrivateKey_file(serverctx, privkeyfile, SSL_FILETYPE_PEM)", "1", SSL_CTX_use_PrivateKey_file(serverctx, privkeyfile, 1), 1)
+            || !test_int_eq("ssltestlib.c", 1066, "SSL_CTX_use_PrivateKey_file(serverctx, privkeyfile, SSL_FILETYPE_PEM)", "1", SSL_CTX_use_PrivateKey_file(serverctx, privkeyfile, SSL_FILETYPE_PEM), 1)
 
             || !test_int_eq("ssltestlib.c", 1067, "SSL_CTX_check_private_key(serverctx)", "1", SSL_CTX_check_private_key(serverctx), 1))
             goto err;
@@ -1240,8 +1240,8 @@ if constexpr (config::platform == Platform::Windows)
       else if (!test_ptr("ssltestlib.c", 1197, "clientssl = SSL_new(clientctx)", clientssl = SSL_new(clientctx)))
           goto error;
 
-      if (!test_ptr("ssltestlib.c", 1200, "s_to_c_bio = BIO_new_socket(sfd, BIO_NOCLOSE)", s_to_c_bio = BIO_new_socket(sfd, 0x00))
-          || !test_ptr("ssltestlib.c", 1201, "c_to_s_bio = BIO_new_socket(cfd, BIO_NOCLOSE)", c_to_s_bio = BIO_new_socket(cfd, 0x00)))
+      if (!test_ptr("ssltestlib.c", 1200, "s_to_c_bio = BIO_new_socket(sfd, BIO_NOCLOSE)", s_to_c_bio = BIO_new_socket(sfd, BIO_NOCLOSE))
+          || !test_ptr("ssltestlib.c", 1201, "c_to_s_bio = BIO_new_socket(cfd, BIO_NOCLOSE)", c_to_s_bio = BIO_new_socket(cfd, BIO_NOCLOSE)))
           goto error;
 
       if (!test_false("ssltestlib.c", 1204, "SSL_get_rpoll_descriptor(clientssl, &rdesc) || !TEST_false(SSL_get_wpoll_descriptor(clientssl, &wdesc))",
@@ -1253,16 +1253,16 @@ if constexpr (config::platform == Platform::Windows)
 
       if (!test_true("ssltestlib.c", 1211, "SSL_get_rpoll_descriptor(clientssl, &rdesc)", (SSL_get_rpoll_descriptor(clientssl, &rdesc)) != 0)
           || !test_true("ssltestlib.c", 1212, "SSL_get_wpoll_descriptor(clientssl, &wdesc)", (SSL_get_wpoll_descriptor(clientssl, &wdesc)) != 0)
-          || !test_int_eq("ssltestlib.c", 1213, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, 1)
-          || !test_int_eq("ssltestlib.c", 1214, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, 1)
+          || !test_int_eq("ssltestlib.c", 1213, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD)
+          || !test_int_eq("ssltestlib.c", 1214, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD)
           || !test_int_eq("ssltestlib.c", 1215, "rdesc.value.fd", "cfd", rdesc.value.fd, cfd)
           || !test_int_eq("ssltestlib.c", 1216, "wdesc.value.fd", "cfd", wdesc.value.fd, cfd))
           goto error;
 
       if (!test_true("ssltestlib.c", 1219, "SSL_get_rpoll_descriptor(serverssl, &rdesc)", (SSL_get_rpoll_descriptor(serverssl, &rdesc)) != 0)
           || !test_true("ssltestlib.c", 1220, "SSL_get_wpoll_descriptor(serverssl, &wdesc)", (SSL_get_wpoll_descriptor(serverssl, &wdesc)) != 0)
-          || !test_int_eq("ssltestlib.c", 1221, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, 1)
-          || !test_int_eq("ssltestlib.c", 1222, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, 1)
+          || !test_int_eq("ssltestlib.c", 1221, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD)
+          || !test_int_eq("ssltestlib.c", 1222, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD)
           || !test_int_eq("ssltestlib.c", 1223, "rdesc.value.fd", "sfd", rdesc.value.fd, sfd)
           || !test_int_eq("ssltestlib.c", 1224, "wdesc.value.fd", "sfd", wdesc.value.fd, sfd))
           goto error;
@@ -1400,8 +1400,8 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
       else if (!test_ptr("ssltestlib.c", 1197, "clientssl = SSL_new(clientctx)", clientssl = SSL_new(clientctx)))
           goto error;
 
-      if (!test_ptr("ssltestlib.c", 1200, "s_to_c_bio = BIO_new_socket(sfd, BIO_NOCLOSE)", s_to_c_bio = BIO_new_socket(sfd, 0x00))
-          || !test_ptr("ssltestlib.c", 1201, "c_to_s_bio = BIO_new_socket(cfd, BIO_NOCLOSE)", c_to_s_bio = BIO_new_socket(cfd, 0x00)))
+      if (!test_ptr("ssltestlib.c", 1200, "s_to_c_bio = BIO_new_socket(sfd, BIO_NOCLOSE)", s_to_c_bio = BIO_new_socket(sfd, BIO_NOCLOSE))
+          || !test_ptr("ssltestlib.c", 1201, "c_to_s_bio = BIO_new_socket(cfd, BIO_NOCLOSE)", c_to_s_bio = BIO_new_socket(cfd, BIO_NOCLOSE)))
           goto error;
 
       if (!test_false("ssltestlib.c", 1204, "SSL_get_rpoll_descriptor(clientssl, &rdesc) || !TEST_false(SSL_get_wpoll_descriptor(clientssl, &wdesc))",
@@ -1413,16 +1413,16 @@ if constexpr (config::platform == Platform::Linux || config::platform == Platfor
 
       if (!test_true("ssltestlib.c", 1211, "SSL_get_rpoll_descriptor(clientssl, &rdesc)", (SSL_get_rpoll_descriptor(clientssl, &rdesc)) != 0)
           || !test_true("ssltestlib.c", 1212, "SSL_get_wpoll_descriptor(clientssl, &wdesc)", (SSL_get_wpoll_descriptor(clientssl, &wdesc)) != 0)
-          || !test_int_eq("ssltestlib.c", 1213, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, 1)
-          || !test_int_eq("ssltestlib.c", 1214, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, 1)
+          || !test_int_eq("ssltestlib.c", 1213, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD)
+          || !test_int_eq("ssltestlib.c", 1214, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD)
           || !test_int_eq("ssltestlib.c", 1215, "rdesc.value.fd", "cfd", rdesc.value.fd, cfd)
           || !test_int_eq("ssltestlib.c", 1216, "wdesc.value.fd", "cfd", wdesc.value.fd, cfd))
           goto error;
 
       if (!test_true("ssltestlib.c", 1219, "SSL_get_rpoll_descriptor(serverssl, &rdesc)", (SSL_get_rpoll_descriptor(serverssl, &rdesc)) != 0)
           || !test_true("ssltestlib.c", 1220, "SSL_get_wpoll_descriptor(serverssl, &wdesc)", (SSL_get_wpoll_descriptor(serverssl, &wdesc)) != 0)
-          || !test_int_eq("ssltestlib.c", 1221, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, 1)
-          || !test_int_eq("ssltestlib.c", 1222, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, 1)
+          || !test_int_eq("ssltestlib.c", 1221, "rdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", rdesc.type, BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD)
+          || !test_int_eq("ssltestlib.c", 1222, "wdesc.type", "BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD", wdesc.type, BIO_POLL_DESCRIPTOR_TYPE_SOCK_FD)
           || !test_int_eq("ssltestlib.c", 1223, "rdesc.value.fd", "sfd", rdesc.value.fd, sfd)
           || !test_int_eq("ssltestlib.c", 1224, "wdesc.value.fd", "sfd", wdesc.value.fd, sfd))
           goto error;
@@ -1534,31 +1534,31 @@ extern "C" int create_bare_ssl_connection_ex(SSL *serverssl, SSL *clientssl, int
     }
 
     do {
-        err = 3;
-        while (!clienterr && retc <= 0 && err == 3) {
+        err = SSL_ERROR_WANT_WRITE;
+        while (!clienterr && retc <= 0 && err == SSL_ERROR_WANT_WRITE) {
             retc = SSL_connect(clientssl);
             if (retc <= 0)
                 err = SSL_get_error(clientssl, retc);
             icm_count++;
         }
 
-        if (!clienterr && retc <= 0 && err != 2) {
+        if (!clienterr && retc <= 0 && err != SSL_ERROR_WANT_READ) {
             test_info("ssltestlib.c", 1358, "SSL_connect() failed %d, %d", retc, err);
-            if (want != 1)
+            if (want != SSL_ERROR_SSL)
                 test_openssl_errors();
             clienterr = 1;
         }
-        if (want != 0 && err == want)
+        if (want != SSL_ERROR_NONE && err == want)
             goto err;
 
-        err = 3;
-        while (!servererr && rets <= 0 && err == 3) {
+        err = SSL_ERROR_WANT_WRITE;
+        while (!servererr && rets <= 0 && err == SSL_ERROR_WANT_WRITE) {
             if (listen) {
                 rets = DTLSv1_listen(serverssl, peer);
                 if (rets < 0) {
-                    err = 1;
+                    err = SSL_ERROR_SSL;
                 } else if (rets == 0) {
-                    err = 2;
+                    err = SSL_ERROR_WANT_READ;
                 } else {
                     /* Success - stop listening and call SSL_accept from now on */
                     listen = 0;
@@ -1575,14 +1575,14 @@ extern "C" int create_bare_ssl_connection_ex(SSL *serverssl, SSL *clientssl, int
         }
 
         if (!servererr && rets <= 0
-            && err != 2
-            && err != 4) {
+            && err != SSL_ERROR_WANT_READ
+            && err != SSL_ERROR_WANT_X509_LOOKUP) {
             test_info("ssltestlib.c", 1394, "SSL_accept() failed %d, %d", rets, err);
-            if (want != 1)
+            if (want != SSL_ERROR_SSL)
                 test_openssl_errors();
             servererr = 1;
         }
-        if (want != 0 && err == want)
+        if (want != SSL_ERROR_NONE && err == want)
             goto err;
         if (clienterr && servererr)
             goto err;
@@ -1662,7 +1662,7 @@ extern "C" int create_ssl_connection_ex(SSL *serverssl, SSL *clientssl, int want
         if (SSL_read_ex(clientssl, &buf, sizeof(buf), &readbytes) > 0) {
             if (!test_ulong_eq("ssltestlib.c", 1479, "readbytes", "0", readbytes, 0))
                 return 0;
-        } else if (!test_int_eq("ssltestlib.c", 1482, "SSL_get_error(clientssl, 0)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, 0), 2)
+        } else if (!test_int_eq("ssltestlib.c", 1482, "SSL_get_error(clientssl, 0)", "SSL_ERROR_WANT_READ", SSL_get_error(clientssl, 0), SSL_ERROR_WANT_READ)
 ) {
             return 0;
         }
@@ -1689,7 +1689,7 @@ extern "C" void shutdown_ssl_connection(SSL *serverssl, SSL *clientssl)
 extern "C" SSL_SESSION *create_a_psk(SSL *ssl, size_t mdsize)
 {
     const SSL_CIPHER *cipher = nullptr;
-    const unsigned char key[48] = {
+    const unsigned char key[SHA384_DIGEST_LENGTH] = {
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
         0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15,
         0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
@@ -1698,9 +1698,9 @@ extern "C" SSL_SESSION *create_a_psk(SSL *ssl, size_t mdsize)
     };
     SSL_SESSION *sess = nullptr;
 
-    if (mdsize == 48) {
+    if (mdsize == SHA384_DIGEST_LENGTH) {
         cipher = SSL_CIPHER_find(ssl, ((const unsigned char *)"\x13\x02"));
-    } else if (mdsize == 32) {
+    } else if (mdsize == SHA256_DIGEST_LENGTH) {
         /*
          * Any ciphersuite using SHA256 will do - it will be compatible with
          * the actual ciphersuite selected as long as it too is based on SHA256
@@ -1715,7 +1715,7 @@ extern "C" SSL_SESSION *create_a_psk(SSL *ssl, size_t mdsize)
         || !test_ptr("ssltestlib.c", 1531, "cipher", cipher)
         || !test_true("ssltestlib.c", 1532, "SSL_SESSION_set1_master_key(sess, key, mdsize)", (SSL_SESSION_set1_master_key(sess, key, mdsize)) != 0)
         || !test_true("ssltestlib.c", 1533, "SSL_SESSION_set_cipher(sess, cipher)", (SSL_SESSION_set_cipher(sess, cipher)) != 0)
-        || !test_true("ssltestlib.c", 1536, "SSL_SESSION_set_protocol_version(sess, TLS1_3_VERSION)", (SSL_SESSION_set_protocol_version(sess, 0x0304)) != 0)
+        || !test_true("ssltestlib.c", 1536, "SSL_SESSION_set_protocol_version(sess, TLS1_3_VERSION)", (SSL_SESSION_set_protocol_version(sess, TLS1_3_VERSION)) != 0)
 
 ) {
         SSL_SESSION_free(sess);

@@ -39,7 +39,7 @@ extern "C" int i2d_ASN1_bio_stream(BIO *out, ASN1_VALUE *val, BIO *in, int flags
     int rv = 1;
 
     /* If streaming create stream BIO and copy all content through it */
-    if (flags & 0x1000) {
+    if (flags & SMIME_STREAM) {
         BIO *bio, *tbio;
         bio = BIO_new_NDEF(out, val, it);
         if (!bio) {
@@ -137,12 +137,12 @@ private int asn1_write_micalg(BIO *out, struct stack_st_X509_ALGOR *mdalgs)
         md_nid = OBJ_obj2nid(((X509_ALGOR *)OPENSSL_sk_value(ossl_check_const_X509_ALGOR_sk_type(mdalgs), (i)))->algorithm);
 
         /* RFC 8702 does not define a micalg for SHAKE, assuming "shake-<bitlen>" */
-        if (md_nid == 1100) {
+        if (md_nid == NID_shake128) {
             if (BIO_puts(out, "shake-128") < 0)
                 goto err;
             continue;
         }
-        if (md_nid == 1101) {
+        if (md_nid == NID_shake256) {
             if (BIO_puts(out, "shake-256") < 0)
                 goto err;
             continue;
@@ -152,7 +152,7 @@ private int asn1_write_micalg(BIO *out, struct stack_st_X509_ALGOR *mdalgs)
         if (md && md->md_ctrl) {
             int rv;
             char *micstr;
-            rv = md->md_ctrl(nullptr, 0x2, 0, &micstr);
+            rv = md->md_ctrl(nullptr, EVP_MD_CTRL_MICALG, 0, &micstr);
             if (rv > 0) {
                 BIO_puts(out, micstr);
                 CRYPTO_free(micstr, "asn_mime.c", 191);
@@ -162,28 +162,28 @@ private int asn1_write_micalg(BIO *out, struct stack_st_X509_ALGOR *mdalgs)
                 goto err;
         }
         switch (md_nid) {
-        case 64:
+        case NID_sha1:
             BIO_puts(out, "sha1");
 
-        case 4:
+        case NID_md5:
             BIO_puts(out, "md5");
 
-        case 672:
+        case NID_sha256:
             BIO_puts(out, "sha-256");
 
-        case 673:
+        case NID_sha384:
             BIO_puts(out, "sha-384");
 
-        case 674:
+        case NID_sha512:
             BIO_puts(out, "sha-512");
 
-        case 809:
+        case NID_id_GostR3411_94:
             BIO_puts(out, "gostr3411-94");
 
-        case 982:
+        case NID_id_GostR3411_2012_256:
             BIO_puts(out, "gostr3411-2012-256");
 
-        case 983:
+        case NID_id_GostR3411_2012_512:
             BIO_puts(out, "gostr3411-2012-512");
 
         default:
@@ -214,16 +214,16 @@ extern "C" int SMIME_write_ASN1_ex(BIO *bio, ASN1_VALUE *val, BIO *data, int fla
     const char *mime_prefix, *mime_eol, *cname = "smime.p7m";
     const char *msg_type = nullptr;
 
-    if (flags & 0x400)
+    if (flags & SMIME_OLDMIME)
         mime_prefix = "application/x-pkcs7-";
     else
         mime_prefix = "application/pkcs7-";
 
-    if (flags & 0x800)
+    if (flags & SMIME_CRLFEOL)
         mime_eol = "\r\n";
     else
         mime_eol = "\n";
-    if ((flags & 0x40) && data) {
+    if ((flags & SMIME_DETACHED) && data) {
         /* We want multipart/signed */
         /* Generate a random boundary */
         if (RAND_bytes_ex(libctx, (unsigned char *)bound, 32, 0) <= 0)
@@ -268,18 +268,18 @@ extern "C" int SMIME_write_ASN1_ex(BIO *bio, ASN1_VALUE *val, BIO *data, int fla
 
     /* Determine smime-type header */
 
-    if (ctype_nid == 23) {
+    if (ctype_nid == NID_pkcs7_enveloped) {
         msg_type = "enveloped-data";
-    } else if (ctype_nid == 1059) {
+    } else if (ctype_nid == NID_id_smime_ct_authEnvelopedData) {
         msg_type = "authEnveloped-data";
-    } else if (ctype_nid == 22) {
-        if (econt_nid == 204)
+    } else if (ctype_nid == NID_pkcs7_signed) {
+        if (econt_nid == NID_id_smime_ct_receipt)
             msg_type = "signed-receipt";
         else if (OPENSSL_sk_num(ossl_check_const_X509_ALGOR_sk_type(mdalgs)) >= 0)
             msg_type = "signed-data";
         else
             msg_type = "certs-only";
-    } else if (ctype_nid == 786) {
+    } else if (ctype_nid == NID_id_smime_ct_compressedData) {
         msg_type = "compressed-data";
         cname = "smime.p7z";
     }
@@ -322,7 +322,7 @@ private int asn1_output_data(BIO *out, BIO *data, ASN1_VALUE *val, int flags,
      * If data is not detached or resigning then the output BIO is already
      * set up to finalise when it is written through.
      */
-    if (!(flags & 0x40) || (flags & 0x8000)) {
+    if (!(flags & SMIME_DETACHED) || (flags & PKCS7_REUSE_DIGEST)) {
         return SMIME_crlf_copy(data, out, flags);
     }
 
@@ -337,7 +337,7 @@ private int asn1_output_data(BIO *out, BIO *data, ASN1_VALUE *val, int flags,
 
     /* Let ASN1 code prepend any needed BIOs */
 
-    if (aux->asn1_cb(12, &val, it, &sarg) <= 0)
+    if (aux->asn1_cb(ASN1_OP_DETACHED_PRE, &val, it, &sarg) <= 0)
         return 0;
 
     /* Copy data across, passing through filter BIOs for processing */
@@ -345,7 +345,7 @@ private int asn1_output_data(BIO *out, BIO *data, ASN1_VALUE *val, int flags,
         rv = 0;
 
     /* Finalize structure */
-    if (aux->asn1_cb(13, &val, it, &sarg) <= 0)
+    if (aux->asn1_cb(ASN1_OP_DETACHED_POST, &val, it, &sarg) <= 0)
         rv = 0;
 
     /* Now remove any digests prepended to the BIO */
@@ -430,7 +430,7 @@ extern "C" ASN1_VALUE *SMIME_read_ASN1_ex(BIO *bio, int flags, BIO **bcont,
         }
 
         if (strcmp(hdr->value, "application/x-pkcs7-signature") && strcmp(hdr->value, "application/pkcs7-signature")) {
-            (ERR_new(),                                                           ERR_set_debug("asn_mime.c", 475, "SMIME_read_ASN1_ex"),          ERR_set_error)(13, 213,
+            (ERR_new(),                                                           ERR_set_debug("asn_mime.c", 475, "SMIME_read_ASN1_ex"),          ERR_set_error)(ERR_LIB_ASN1, ASN1_R_SIG_INVALID_MIME_TYPE,
                 "type: %s", hdr->value);
             sk_MIME_HEADER_pop_free(headers, mime_hdr_free);
             OPENSSL_sk_pop_free(ossl_check_BIO_sk_type(parts),ossl_check_BIO_freefunc_type(BIO_vfree));
@@ -457,7 +457,7 @@ extern "C" ASN1_VALUE *SMIME_read_ASN1_ex(BIO *bio, int flags, BIO **bcont,
     /* OK, if not multipart/signed try opaque signature */
 
     if (strcmp(hdr->value, "application/x-pkcs7-mime") && strcmp(hdr->value, "application/pkcs7-mime")) {
-        (ERR_new(),                                                           ERR_set_debug("asn_mime.c", 502, "SMIME_read_ASN1_ex"),          ERR_set_error)(13, 205,
+        (ERR_new(),                                                           ERR_set_debug("asn_mime.c", 502, "SMIME_read_ASN1_ex"),          ERR_set_error)(ERR_LIB_ASN1, ASN1_R_INVALID_MIME_TYPE,
             "type: %s", hdr->value);
         sk_MIME_HEADER_pop_free(headers, mime_hdr_free);
         return nullptr;
@@ -501,18 +501,18 @@ extern "C" int SMIME_crlf_copy(BIO *in, BIO *out, int flags)
         return 0;
     }
     out = BIO_push(bf, out);
-    if (flags & 0x80) {
+    if (flags & SMIME_BINARY) {
         while ((len = BIO_read(in, linebuf, MAX_SMLEN)) > 0)
             BIO_write(out, linebuf, len);
     } else {
         int eolcnt = 0;
-        if (flags & 0x1)
+        if (flags & SMIME_TEXT)
             BIO_printf(out, "Content-Type: text/plain\r\n\r\n");
         while ((len = BIO_gets(in, linebuf, MAX_SMLEN)) > 0) {
             eol = strip_eol(linebuf, &len, flags);
             if (len > 0) {
                 /* Not EOF: write out all CRLF */
-                if (flags & 0x80000) {
+                if (flags & SMIME_ASCIICRLF) {
                     int i;
                     for (i = 0; i < eolcnt; i++)
                         BIO_write(out, "\r\n", 2);
@@ -521,7 +521,7 @@ extern "C" int SMIME_crlf_copy(BIO *in, BIO *out, int flags)
                 BIO_write(out, linebuf, len);
                 if (eol)
                     BIO_write(out, "\r\n", 2);
-            } else if (flags & 0x80000) {
+            } else if (flags & SMIME_ASCIICRLF) {
                 eolcnt++;
             } else if (eol) {
                 BIO_write(out, "\r\n", 2);
@@ -556,7 +556,7 @@ extern "C" int SMIME_text(BIO *in, BIO *out)
         return 0;
     }
     if (strcmp(hdr->value, "text/plain")) {
-        (ERR_new(),                                                           ERR_set_debug("asn_mime.c", 601, "SMIME_text"),          ERR_set_error)(13, 205,
+        (ERR_new(),                                                           ERR_set_debug("asn_mime.c", 601, "SMIME_text"),          ERR_set_error)(ERR_LIB_ASN1, ASN1_R_INVALID_MIME_TYPE,
             "type: %s", hdr->value);
         sk_MIME_HEADER_pop_free(headers, mime_hdr_free);
         return 0;
@@ -618,8 +618,8 @@ private int multi_split(BIO *bio, int flags, const char *bound, struct stack_st_
                 BIO_ctrl(bpart, 130, 0, nullptr);
             } else if (eol) {
                 if (
-                    (flags & 0x80) == 0
-                    || (flags & 0x800) != 0) {
+                    (flags & CMS_BINARY) == 0
+                    || (flags & SMIME_CRLFEOL) != 0) {
                     if (BIO_write(bpart, "\r\n", 2) < 2)
                         goto err;
                 } else if (BIO_write(bpart, "\n", 1) < 1)
@@ -960,10 +960,10 @@ private int strip_eol(char *linebuf, int *plen, int flags)
     char *p, c;
     int is_eol = 0;
 
-    if ((flags & 0x80) != 0) {
+    if ((flags & CMS_BINARY) != 0) {
         if (len <= 0 || linebuf[len - 1] != '\n')
             return 0;
-        if ((flags & 0x800) != 0) {
+        if ((flags & SMIME_CRLFEOL) != 0) {
             if (len <= 1 || linebuf[len - 2] != '\r')
                 return 0;
             len--;
@@ -977,7 +977,7 @@ private int strip_eol(char *linebuf, int *plen, int flags)
         c = *p;
         if (c == '\n') {
             is_eol = 1;
-        } else if (is_eol && (flags & 0x80000) != 0 && c == 32) {
+        } else if (is_eol && (flags & SMIME_ASCIICRLF) != 0 && c == 32) {
             /* Strip trailing space on a line; 32 == ASCII for ' ' */
             continue;
         } else if (c != '\r') {

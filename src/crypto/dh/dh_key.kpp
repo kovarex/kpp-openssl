@@ -25,13 +25,13 @@ extern "C" int ossl_dh_compute_key(unsigned char *key, const BIGNUM *pub_key, DH
     BIGNUM *z = nullptr, *pminus1;
     int ret = -1;
 
-    if (BN_num_bits(dh->params.p) > 10000) {
+    if (BN_num_bits(dh->params.p) > OPENSSL_DH_MAX_MODULUS_BITS) {
         (ERR_new(),                                                           ERR_set_debug("dh_key.c", 48, "ossl_dh_compute_key"),          ERR_set_error)((5), (103), nullptr);
         goto err;
     }
 
     if (dh->params.q != nullptr
-        && BN_num_bits(dh->params.q) > 10000) {
+        && BN_num_bits(dh->params.q) > OPENSSL_DH_MAX_MODULUS_BITS) {
         (ERR_new(),                                                           ERR_set_debug("dh_key.c", 54, "ossl_dh_compute_key"),          ERR_set_error)((5), (130), nullptr);
         goto err;
     }
@@ -55,10 +55,10 @@ extern "C" int ossl_dh_compute_key(unsigned char *key, const BIGNUM *pub_key, DH
         goto err;
     }
 
-    if (dh->flags & 0x01) {
+    if (dh->flags & DH_FLAG_CACHE_MONT_P) {
         mont = BN_MONT_CTX_set_locked(&dh->method_mont_p,
             dh->lock, dh->params.p, ctx);
-        BN_set_flags(dh->priv_key, 0x04);
+        BN_set_flags(dh->priv_key, BN_FLG_CONSTTIME);
         if (!mont)
             goto err;
     }
@@ -142,7 +142,7 @@ private DH_METHOD dh_ossl = {
     dh_bn_mod_exp,
     dh_init,
     dh_finish,
-    0x0400,
+    DH_FLAG_FIPS_METHOD,
     nullptr,
     nullptr
 };
@@ -165,7 +165,7 @@ private int dh_bn_mod_exp([[maybe_unused]] const DH *dh, BIGNUM *r,
 
 private int dh_init(DH *dh)
 {
-    dh->flags |= 0x01;
+    dh->flags |= DH_FLAG_CACHE_MONT_P;
     dh->dirty_cnt++;
     return 1;
 }
@@ -197,7 +197,7 @@ extern "C" int ossl_dh_generate_public_key(BN_CTX *ctx, const DH *dh,
     if (prk == nullptr)
         return 0;
 
-    if (dh->flags & 0x01) {
+    if (dh->flags & DH_FLAG_CACHE_MONT_P) {
         /*
          * We take the input DH as const, but we lie, because in some cases we
          * want to get a hold of its Montgomery context.
@@ -211,7 +211,7 @@ extern "C" int ossl_dh_generate_public_key(BN_CTX *ctx, const DH *dh,
         if (mont == nullptr)
             goto err;
     }
-    BN_with_flags(prk, priv_key, 0x04);
+    BN_with_flags(prk, priv_key, BN_FLG_CONSTTIME);
 
     /* pub_key = g^priv_key mod p */
     if (!dh->meth->bn_mod_exp(dh, pub_key, dh->params.g, prk, dh->params.p,
@@ -231,13 +231,13 @@ private int generate_key(DH *dh)
     BN_CTX *ctx = nullptr;
     BIGNUM *pub_key = nullptr, *priv_key = nullptr;
 
-    if (BN_num_bits(dh->params.p) > 10000) {
+    if (BN_num_bits(dh->params.p) > OPENSSL_DH_MAX_MODULUS_BITS) {
         (ERR_new(),                                                           ERR_set_debug("dh_key.c", 277, "generate_key"),          ERR_set_error)((5), (103), nullptr);
         return 0;
     }
 
     if (dh->params.q != nullptr
-        && BN_num_bits(dh->params.q) > 10000) {
+        && BN_num_bits(dh->params.q) > OPENSSL_DH_MAX_MODULUS_BITS) {
         (ERR_new(),                                                           ERR_set_debug("dh_key.c", 283, "generate_key"),          ERR_set_error)((5), (130), nullptr);
         return 0;
     }
@@ -269,7 +269,7 @@ private int generate_key(DH *dh)
     }
     if (generate_new_key) {
         /* Is it an approved safe prime ?*/
-        if (DH_get_nid(dh) != 0) {
+        if (DH_get_nid(dh) != NID_undef) {
             int max_strength = ossl_ifc_ffc_compute_security_bits(BN_num_bits(dh->params.p));
 
             if (dh->params.q == nullptr
@@ -288,14 +288,14 @@ private int generate_key(DH *dh)
                 l -= 2;
                 if (dh->length != 0 && dh->length < l)
                     l = dh->length;
-                if (!BN_priv_rand_ex(priv_key, l, 0,
-                        0, 0, ctx))
+                if (!BN_priv_rand_ex(priv_key, l, BN_RAND_TOP_ONE,
+                        BN_RAND_BOTTOM_ANY, 0, ctx))
                     goto err;
                 /*
                  * We handle just one known case where g is a quadratic non-residue:
                  * for g = 2: p % 8 == 3
                  */
-                if (BN_is_word(dh->params.g, 2)
+                if (BN_is_word(dh->params.g, DH_GENERATOR_2)
                     && !BN_is_bit_set(dh->params.p, 2)) {
                     /* clear bit 0, since it won't be a secret anyway */
                     if (!BN_clear_bit(priv_key, 0))
@@ -342,7 +342,7 @@ err:
 
 extern "C" int ossl_dh_buf2key(DH *dh, const unsigned char *buf, size_t len)
 {
-    int err_reason = 106;
+    int err_reason = DH_R_BN_ERROR;
     BIGNUM *pubkey = nullptr;
     const BIGNUM *p;
     int ret;
@@ -351,12 +351,12 @@ extern "C" int ossl_dh_buf2key(DH *dh, const unsigned char *buf, size_t len)
         goto err;
     DH_get0_pqg(dh, &p, nullptr, nullptr);
     if (p == nullptr || ((BN_num_bits(p) + 7) / 8) == 0) {
-        err_reason = 107;
+        err_reason = DH_R_NO_PARAMETERS_SET;
         goto err;
     }
     /* Prevent small subgroup attacks per RFC 8446 Section 4.2.8.1 */
     if (!ossl_dh_check_pub_key_partial(dh, pubkey, &ret)) {
-        err_reason = 102;
+        err_reason = DH_R_INVALID_PUBKEY;
         goto err;
     }
     if (DH_set0_key(dh, pubkey, nullptr) != 1)

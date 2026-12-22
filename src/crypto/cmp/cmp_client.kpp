@@ -39,7 +39,7 @@ private int unprotected_exception(const OSSL_CMP_CTX *ctx,
 
         if (si == nullptr)
             return -1;
-        if (ossl_cmp_pkisi_get_status(si) == 2)
+        if (ossl_cmp_pkisi_get_status(si) == OSSL_CMP_PKISTATUS_rejection)
             msg_type = "revocation response message with rejection status";
     }
     case 19:
@@ -55,7 +55,7 @@ private int unprotected_exception(const OSSL_CMP_CTX *ctx,
             if (crep == nullptr)
                 return -1;
             if (ossl_cmp_pkisi_get_status(crep->status)
-                == 2)
+                == OSSL_CMP_PKISTATUS_rejection)
                 msg_type = "CertRepMessage with rejection status";
         }
     }
@@ -75,7 +75,7 @@ private int save_statusInfo(OSSL_CMP_CTX *ctx, OSSL_CMP_PKISI *si)
         return 0;
 
     ctx->status = ossl_cmp_pkisi_get_status(si);
-    if (ctx->status < 0)
+    if (ctx->status < OSSL_CMP_PKISTATUS_accepted)
         return 0;
 
     ctx->failInfoCode = ossl_cmp_pkisi_get_pkifailureinfo(si);
@@ -111,7 +111,7 @@ private int is_crep_with_waiting(const OSSL_CMP_MSG *resp, int rid)
 
     return (crep != nullptr
         && ossl_cmp_pkisi_get_status(crep->status)
-            == 3);
+            == OSSL_CMP_PKISTATUS_waiting);
 }
 
 /*-
@@ -133,7 +133,7 @@ private int send_receive_check(OSSL_CMP_CTX *ctx, const OSSL_CMP_MSG *req,
     int time_left;
     OSSL_CMP_transfer_cb_t transfer_cb = ctx->transfer_cb;
 
-    ctx->status = -2;
+    ctx->status = OSSL_CMP_PKISTATUS_trans;
     if (transfer_cb == nullptr)
         transfer_cb = OSSL_CMP_MSG_http_perform;
     *rep = nullptr;
@@ -165,14 +165,14 @@ private int send_receive_check(OSSL_CMP_CTX *ctx, const OSSL_CMP_MSG *req,
     ctx->msg_timeout = bak_msg_timeout;
 
     if (*rep == nullptr) {
-        (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 186, "send_receive_check"),          ERR_set_error)(58,
-            ctx->total_timeout != 0 && time(nullptr) >= ctx->end_time ? 184 : 159,
+        (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 186, "send_receive_check"),          ERR_set_error)(ERR_LIB_CMP,
+            ctx->total_timeout != 0 && time(nullptr) >= ctx->end_time ? CMP_R_TOTAL_TIMEOUT : CMP_R_TRANSFER_ERROR,
             "request sent: %s, expected response: %s",
             req_type_str, expected_type_str);
         return 0;
     }
 
-    ctx->status = -4;
+    ctx->status = OSSL_CMP_PKISTATUS_checking_response;
     bt = OSSL_CMP_MSG_get_bodytype(*rep);
     /*
      * The body type in the 'bt' variable is not yet verified.
@@ -212,7 +212,7 @@ private int send_receive_check(OSSL_CMP_CTX *ctx, const OSSL_CMP_MSG *req,
     } else {
         OSSL_CMP_ERRORMSGCONTENT *emc = (*rep)->body->value.error;
         OSSL_CMP_PKISI *si = emc->pKIStatusInfo;
-        char buf[1024];
+        char buf[OSSL_CMP_PKISI_BUFLEN];
 
         if (save_statusInfo(ctx, si)
             && OSSL_CMP_CTX_snprint_PKIStatus(ctx, buf,
@@ -226,16 +226,16 @@ private int send_receive_check(OSSL_CMP_CTX *ctx, const OSSL_CMP_MSG *req,
             ERR_add_error_data(1, buf);
         if (emc->errorDetails != nullptr) {
             char *text = ossl_sk_ASN1_UTF8STRING2text(emc->errorDetails, ", ",
-                1024 - 1);
+                OSSL_CMP_PKISI_BUFLEN - 1);
 
             if (text != nullptr && *text != '\0')
                 ERR_add_error_data(2, "; errorDetails: ", text);
             CRYPTO_free(text, "cmp_client.c", 252);
         }
-        if (ctx->status != 2) {
+        if (ctx->status != OSSL_CMP_PKISTATUS_rejection) {
             (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 255, "send_receive_check"),          ERR_set_error)((58), (185), nullptr);
-            if (ctx->status == 3)
-                ctx->status = 2;
+            if (ctx->status == OSSL_CMP_PKISTATUS_waiting)
+                ctx->status = OSSL_CMP_PKISTATUS_rejection;
         }
     }
     return 0;
@@ -268,7 +268,7 @@ private int poll_for_response(OSSL_CMP_CTX *ctx, int sleep, int rid,
     for (;;) {
         int bak = ctx->status;
 
-        ctx->status = -3;
+        ctx->status = OSSL_CMP_PKISTATUS_request;
         if ((preq = ossl_cmp_pollReq_new(ctx, rid)) == nullptr)
             goto err;
 
@@ -281,7 +281,7 @@ private int poll_for_response(OSSL_CMP_CTX *ctx, int sleep, int rid,
             OSSL_CMP_POLLREPCONTENT *prc = prep->body->value.pollRep;
             OSSL_CMP_POLLREP *pollRep = nullptr;
             int64_t check_after;
-            char str[1024];
+            char str[OSSL_CMP_PKISI_BUFLEN];
             int len;
 
             if (sk_OSSL_CMP_POLLREP_num(prc) > 1) {
@@ -298,7 +298,7 @@ private int poll_for_response(OSSL_CMP_CTX *ctx, int sleep, int rid,
             }
             if (check_after < 0 || (uint64_t)check_after > (sleep ? ULONG_MAX / 1000 : INT_MAX)) {
                 (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 320, "poll_for_response"),          ERR_set_error)((58), (181), nullptr);
-                if (BIO_snprintf(str, 1024, "value = %jd",
+                if (BIO_snprintf(str, OSSL_CMP_PKISI_BUFLEN, "value = %jd",
                         check_after)
                     >= 0)
                     ERR_add_error_data(1, str);
@@ -306,7 +306,7 @@ private int poll_for_response(OSSL_CMP_CTX *ctx, int sleep, int rid,
             }
 
             if (pollRep->reason == nullptr
-                || (len = BIO_snprintf(str, 1024,
+                || (len = BIO_snprintf(str, OSSL_CMP_PKISI_BUFLEN,
                         " with reason = '"))
                     < 0) {
                 *str = '\0';
@@ -328,7 +328,7 @@ private int poll_for_response(OSSL_CMP_CTX *ctx, int sleep, int rid,
                 int64_t time_left = (int64_t)(ctx->end_time - exp - time(nullptr));
 
                 if (time_left <= 0) {
-                    ctx->status = -2;
+                    ctx->status = OSSL_CMP_PKISTATUS_trans;
                     (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 354, "poll_for_response"),          ERR_set_error)((58), (184), nullptr);
                     goto err;
                 }
@@ -351,8 +351,8 @@ private int poll_for_response(OSSL_CMP_CTX *ctx, int sleep, int rid,
         } else if (is_crep_with_waiting(prep, rid)
             || ossl_cmp_is_error_with_waiting(prep)) {
             /* received status must not be 'waiting' */
-            (void)ossl_cmp_exchange_error(ctx, 2,
-                (1 << 2),
+            (void)ossl_cmp_exchange_error(ctx, OSSL_CMP_PKISTATUS_rejection,
+                OSSL_CMP_CTX_FAILINFO_badRequest,
                 "polling already started",
                 0 /* errorCode */, nullptr);
             (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 380, "poll_for_response"),          ERR_set_error)((58), (185), nullptr);
@@ -442,7 +442,7 @@ extern "C" int ossl_cmp_exchange_certConf(OSSL_CMP_CTX *ctx, int certReqId,
     int res = 0;
     int bak = ctx->status;
 
-    ctx->status = -3;
+    ctx->status = OSSL_CMP_PKISTATUS_request;
     /* OSSL_CMP_certConf_new() also checks if all necessary options are set */
     certConf = ossl_cmp_certConf_new(ctx, certReqId, fail_info, txt);
     if (certConf == nullptr)
@@ -469,7 +469,7 @@ extern "C" int ossl_cmp_exchange_error(OSSL_CMP_CTX *ctx, int status, int fail_i
     OSSL_CMP_MSG *PKIconf = nullptr;
     int res = 0;
 
-    ctx->status = -3;
+    ctx->status = OSSL_CMP_PKISTATUS_request;
     /* not overwriting ctx->status on error exchange */
     if ((si = OSSL_CMP_STATUSINFO_new(status, fail_info, txt)) == nullptr)
         goto err;
@@ -479,7 +479,7 @@ extern "C" int ossl_cmp_exchange_error(OSSL_CMP_CTX *ctx, int status, int fail_i
 
     res = send_receive_also_delayed(ctx, error,
         &PKIconf, 19);
-    ctx->status = -5;
+    ctx->status = OSSL_CMP_PKISTATUS_rejected_by_client;
 
 err:
     OSSL_CMP_MSG_free(error);
@@ -496,30 +496,30 @@ err:
 private X509 *get1_cert_status(OSSL_CMP_CTX *ctx, int bodytype,
     OSSL_CMP_CERTRESPONSE *crep)
 {
-    char buf[1024];
+    char buf[OSSL_CMP_PKISI_BUFLEN];
     X509 *crt = nullptr;
 
     if (!__builtin_expect(!!((ctx != nullptr && crep != nullptr) != 0), 1))
         return nullptr;
 
     switch (ossl_cmp_pkisi_get_status(crep->status)) {
-    case 3:
+    case OSSL_CMP_PKISTATUS_waiting:
         ossl_cmp_print_log(3, ctx, "get1_cert_status", "cmp_client.c", 530, "ERROR", "%s", "received \"waiting\" status for cert when actually aiming to extract cert");
         (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 531, "get1_cert_status"),          ERR_set_error)((58), (162), nullptr);
         goto err;
-    case 1:
+    case OSSL_CMP_PKISTATUS_grantedWithMods:
         ossl_cmp_print_log(4, ctx, "get1_cert_status", "cmp_client.c", 534, "WARN", "%s", "received \"grantedWithMods\" for certificate");
-    case 0:
+    case OSSL_CMP_PKISTATUS_accepted:
         /* get all information in case of a rejection before going to error */
-    case 2:
+    case OSSL_CMP_PKISTATUS_rejection:
         ossl_cmp_print_log(3, ctx, "get1_cert_status", "cmp_client.c", 540, "ERROR", "%s", "received \"rejection\" status rather than cert");
         (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 541, "get1_cert_status"),          ERR_set_error)((58), (182), nullptr);
         goto err;
-    case 4:
+    case OSSL_CMP_PKISTATUS_revocationWarning:
         ossl_cmp_print_log(4, ctx, "get1_cert_status", "cmp_client.c", 545, "WARN", "%s", "received \"revocationWarning\" - a revocation of the cert is imminent");
-    case 5:
+    case OSSL_CMP_PKISTATUS_revocationNotification:
         ossl_cmp_print_log(4, ctx, "get1_cert_status", "cmp_client.c", 549, "WARN", "%s", "received \"revocationNotification\" - a revocation of the cert has occurred");
-    case 6:
+    case OSSL_CMP_PKISTATUS_keyUpdateWarning:
         if (bodytype != 7) {
             (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 553, "get1_cert_status"),          ERR_set_error)((58), (176), nullptr);
             goto err;
@@ -583,16 +583,16 @@ extern "C" int OSSL_CMP_certConf_cb(OSSL_CMP_CTX *ctx, X509 *cert, int fail_info
             goto err;
         /* disable any cert status/revocation checking etc. */
         X509_VERIFY_PARAM_clear_flags(X509_STORE_CTX_get0_param(csc),
-            ~(0x2
-                | 0x200000
-                | 0x80000
-                | 0x80));
+            ~(X509_V_FLAG_USE_CHECK_TIME
+                | X509_V_FLAG_NO_CHECK_TIME
+                | X509_V_FLAG_PARTIAL_CHAIN
+                | X509_V_FLAG_POLICY_CHECK));
         if (X509_verify_cert(csc) <= 0)
             goto err;
 
         if (!ossl_x509_add_certs_new(&chain, X509_STORE_CTX_get0_chain(csc),
-                0x1 | 0x4
-                    | 0x8)) {
+                X509_ADD_FLAG_UP_REF | X509_ADD_FLAG_NO_DUP
+                    | X509_ADD_FLAG_NO_SS)) {
             OPENSSL_sk_free(ossl_check_X509_sk_type(chain));
             chain = nullptr;
         }
@@ -605,7 +605,7 @@ extern "C" int OSSL_CMP_certConf_cb(OSSL_CMP_CTX *ctx, X509 *cert, int fail_info
     if (out_trusted != nullptr) {
         if (chain == nullptr) {
             ossl_cmp_print_log(3, ctx, "OSSL_CMP_certConf_cb", "cmp_client.c", 639, "ERROR", "%s", "failed to validate newly enrolled cert");
-            fail_info = 1 << 7;
+            fail_info = 1 << OSSL_CMP_PKIFAILUREINFO_incorrectData;
         } else {
             ossl_cmp_print_log(7, ctx, "OSSL_CMP_certConf_cb", "cmp_client.c", 643, "DEBUG", "%s", "success validating newly enrolled cert");
         }
@@ -680,7 +680,7 @@ retry:
     if (!save_statusInfo(ctx, si))
         return 0;
 
-    if (ossl_cmp_pkisi_get_status(si) == 3) {
+    if (ossl_cmp_pkisi_get_status(si) == OSSL_CMP_PKISTATUS_waiting) {
         /*
          * Here we allow both and error message with waiting indication
          * as well as a certificate response with waiting indication, where
@@ -732,7 +732,7 @@ retry:
     if (rkey != nullptr
         /* X509_check_private_key() also works if rkey is just public key */
         && !(X509_check_private_key(ctx->newCert, rkey))) {
-        fail_info = 1 << 7;
+        fail_info = 1 << OSSL_CMP_PKIFAILUREINFO_incorrectData;
         txt = "public key in new certificate does not match our enrollment key";
         /*-
          * not calling (void)ossl_cmp_exchange_error(ctx,
@@ -766,10 +766,10 @@ retry:
 
     /* not throwing failure earlier as transfer_cb may call ERR_clear_error() */
     if (fail_info != 0) {
-        (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 804, "cert_response"),          ERR_set_error)(58, 169,
+        (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 804, "cert_response"),          ERR_set_error)(ERR_LIB_CMP, CMP_R_CERTIFICATE_NOT_ACCEPTED,
             "rejecting newly enrolled cert with subject: %s; %s",
             subj, txt);
-        ctx->status = -5;
+        ctx->status = OSSL_CMP_PKISTATUS_rejected_by_client;
         ret = 0;
     }
     CRYPTO_free(subj, "cmp_client.c", 810);
@@ -783,7 +783,7 @@ private int initial_certreq(OSSL_CMP_CTX *ctx,
     OSSL_CMP_MSG *req;
     int res;
 
-    ctx->status = -3;
+    ctx->status = OSSL_CMP_PKISTATUS_request;
     if (!ossl_cmp_ctx_set0_newCert(ctx, nullptr))
         return 0;
 
@@ -810,7 +810,7 @@ extern "C" int OSSL_CMP_try_certreq(OSSL_CMP_CTX *ctx, int req_type,
         return 0;
     }
 
-    if (ctx->status != 3) { /* not polling already */
+    if (ctx->status != OSSL_CMP_PKISTATUS_waiting) { /* not polling already */
         if (!initial_certreq(ctx, req_type, crm, &rep, rep_type))
             goto err;
 
@@ -818,7 +818,7 @@ extern "C" int OSSL_CMP_try_certreq(OSSL_CMP_CTX *ctx, int req_type,
             goto err;
     } else {
         if (req_type < 0)
-            return ossl_cmp_exchange_error(ctx, 2,
+            return ossl_cmp_exchange_error(ctx, OSSL_CMP_PKISTATUS_rejection,
                 0, "polling aborted",
                 0 /* errorCode */, "by application");
         res = poll_for_response(ctx, 0 /* no sleep */, rid, &rep, checkAfter);
@@ -878,14 +878,14 @@ extern "C" int OSSL_CMP_exec_RR_ses(OSSL_CMP_CTX *ctx)
     const int rsid = 0;
     OSSL_CMP_REVREPCONTENT *rrep = nullptr;
     OSSL_CMP_PKISI *si = nullptr;
-    char buf[1024];
+    char buf[OSSL_CMP_PKISI_BUFLEN];
     int ret = 0;
 
     if (ctx == nullptr) {
         (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 920, "OSSL_CMP_exec_RR_ses"),          ERR_set_error)((58), (100), nullptr);
         return 0;
     }
-    ctx->status = -3;
+    ctx->status = OSSL_CMP_PKISTATUS_request;
     if (ctx->oldCert == nullptr && ctx->p10CSR == nullptr
         && (ctx->serialNumber == nullptr || ctx->issuer == nullptr)) {
         (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 926, "OSSL_CMP_exec_RR_ses"),          ERR_set_error)((58), (168), nullptr);
@@ -910,23 +910,23 @@ extern "C" int OSSL_CMP_exec_RR_ses(OSSL_CMP_CTX *ctx)
     if (!save_statusInfo(ctx, si))
         goto err;
     switch (ossl_cmp_pkisi_get_status(si)) {
-    case 0:
+    case OSSL_CMP_PKISTATUS_accepted:
         ossl_cmp_print_log(6, ctx, "OSSL_CMP_exec_RR_ses", "cmp_client.c", 956, "INFO", "%s", "revocation accepted (PKIStatus=accepted)");
         ret = 1;
-    case 1:
+    case OSSL_CMP_PKISTATUS_grantedWithMods:
         ossl_cmp_print_log(6, ctx, "OSSL_CMP_exec_RR_ses", "cmp_client.c", 960, "INFO", "%s", "revocation accepted (PKIStatus=grantedWithMods)");
         ret = 1;
-    case 2:
+    case OSSL_CMP_PKISTATUS_rejection:
         (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 964, "OSSL_CMP_exec_RR_ses"),          ERR_set_error)((58), (182), nullptr);
         goto err;
-    case 4:
+    case OSSL_CMP_PKISTATUS_revocationWarning:
         ossl_cmp_print_log(6, ctx, "OSSL_CMP_exec_RR_ses", "cmp_client.c", 967, "INFO", "%s", "revocation accepted (PKIStatus=revocationWarning)");
         ret = 1;
-    case 5:
+    case OSSL_CMP_PKISTATUS_revocationNotification:
         /* interpretation as warning or error depends on CA */
         ossl_cmp_print_log(4, ctx, "OSSL_CMP_exec_RR_ses", "cmp_client.c", 973, "WARN", "%s", "revocation accepted (PKIStatus=revocationNotification)");
         ret = 1;
-    case 3, 6:
+    case OSSL_CMP_PKISTATUS_waiting, OSSL_CMP_PKISTATUS_keyUpdateWarning:
         (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 978, "OSSL_CMP_exec_RR_ses"),          ERR_set_error)((58), (185), nullptr);
         goto err;
     default:
@@ -1000,14 +1000,14 @@ extern "C" struct stack_st_OSSL_CMP_ITAV *OSSL_CMP_exec_GENM_ses(OSSL_CMP_CTX *c
         (ERR_new(),                                                           ERR_set_debug("cmp_client.c", 1052, "OSSL_CMP_exec_GENM_ses"),          ERR_set_error)((58), (100), nullptr);
         return nullptr;
     }
-    ctx->status = -3;
+    ctx->status = OSSL_CMP_PKISTATUS_request;
 
     if ((genm = ossl_cmp_genm_new(ctx)) == nullptr)
         goto err;
 
     if (!send_receive_also_delayed(ctx, genm, &genp, 22))
         goto err;
-    ctx->status = 0;
+    ctx->status = OSSL_CMP_PKISTATUS_accepted;
 
     itavs = genp->body->value.genp;
     if (itavs == nullptr)

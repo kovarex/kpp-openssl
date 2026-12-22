@@ -385,7 +385,7 @@ private BIGNUM *SRP_gN_place_bn(struct stack_st_SRP_gN_cache *gN_cache, char *ch
 
 extern "C" int SRP_VBASE_init(SRP_VBASE *vb, char *verifier_file)
 {
-    int error_code = 4;
+    int error_code = SRP_ERR_MEMORY;
     struct stack_st_SRP_gN *SRP_gN_tab = ((struct stack_st_SRP_gN *)OPENSSL_sk_new_null());
     char *last_index = nullptr;
     int i;
@@ -400,7 +400,7 @@ extern "C" int SRP_VBASE_init(SRP_VBASE *vb, char *verifier_file)
     if (SRP_gN_tab == nullptr)
         goto err;
 
-    error_code = 3;
+    error_code = SRP_ERR_OPEN_FILE;
 
     if (verifier_file == nullptr) {
         (ERR_new(),                                                           ERR_set_debug("srp_vfy.c", 414, "SRP_VBASE_init"),          ERR_set_error)((11), ((258 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -410,19 +410,19 @@ extern "C" int SRP_VBASE_init(SRP_VBASE *vb, char *verifier_file)
     if (in == nullptr || (int)BIO_ctrl(in, 108, 0x01 | 0x02, (char *)(verifier_file)) <= 0)
         goto err;
 
-    error_code = 1;
+    error_code = SRP_ERR_VBASE_INCOMPLETE_FILE;
 
-    if ((tmpdb = TXT_DB_read(in, 6)) == nullptr)
+    if ((tmpdb = TXT_DB_read(in, DB_NUMBER)) == nullptr)
         goto err;
 
-    error_code = 4;
+    error_code = SRP_ERR_MEMORY;
 
     if (vb->seed_key) {
         last_index = SRP_get_default_gN(nullptr)->id;
     }
     for (i = 0; i < sk_OPENSSL_PSTRING_num(tmpdb->data); i++) {
         pp = sk_OPENSSL_PSTRING_value(tmpdb->data, i);
-        if (pp[0][0] == 'I') {
+        if (pp[DB_srptype][0] == 'I') {
             /*
              * we add this couple in the internal Stack
              */
@@ -430,10 +430,10 @@ extern "C" int SRP_VBASE_init(SRP_VBASE *vb, char *verifier_file)
             if ((gN = (SRP_gN*)CRYPTO_malloc(sizeof(*gN), "srp_vfy.c", 438)) == nullptr)
                 goto err;
 
-            if ((gN->id = CRYPTO_strdup(pp[3], "srp_vfy.c", 441)) == nullptr
-                || (gN->N = SRP_gN_place_bn(vb->gN_cache, pp[1]))
+            if ((gN->id = CRYPTO_strdup(pp[DB_srpid], "srp_vfy.c", 441)) == nullptr
+                || (gN->N = SRP_gN_place_bn(vb->gN_cache, pp[DB_srpverifier]))
                     == nullptr
-                || (gN->g = SRP_gN_place_bn(vb->gN_cache, pp[2]))
+                || (gN->g = SRP_gN_place_bn(vb->gN_cache, pp[DB_srpsalt]))
                     == nullptr
                 || OPENSSL_sk_insert(ossl_check_SRP_gN_sk_type(SRP_gN_tab), ossl_check_SRP_gN_type(gN), (0)) == 0)
                 goto err;
@@ -441,23 +441,23 @@ extern "C" int SRP_VBASE_init(SRP_VBASE *vb, char *verifier_file)
             gN = nullptr;
 
             if (vb->seed_key != nullptr) {
-                last_index = pp[3];
+                last_index = pp[DB_srpid];
             }
-        } else if (pp[0][0] == 'V') {
+        } else if (pp[DB_srptype][0] == 'V') {
             /* it is a user .... */
             const SRP_gN *lgN;
 
-            if ((lgN = SRP_get_gN_by_id(pp[4], SRP_gN_tab)) != nullptr) {
-                error_code = 4;
+            if ((lgN = SRP_get_gN_by_id(pp[DB_srpgN], SRP_gN_tab)) != nullptr) {
+                error_code = SRP_ERR_MEMORY;
                 if ((user_pwd = SRP_user_pwd_new()) == nullptr)
                     goto err;
 
                 SRP_user_pwd_set_gN(user_pwd, lgN->g, lgN->N);
-                if (!SRP_user_pwd_set1_ids(user_pwd, pp[3], pp[5]))
+                if (!SRP_user_pwd_set1_ids(user_pwd, pp[DB_srpid], pp[DB_srpinfo]))
                     goto err;
 
-                error_code = 2;
-                if (!SRP_user_pwd_set_sv(user_pwd, pp[2], pp[1]))
+                error_code = SRP_ERR_VBASE_BN_LIB;
+                if (!SRP_user_pwd_set_sv(user_pwd, pp[DB_srpsalt], pp[DB_srpverifier]))
                     goto err;
 
                 if (OPENSSL_sk_insert(ossl_check_SRP_user_pwd_sk_type(vb->users_pwd), ossl_check_SRP_user_pwd_type(user_pwd), (0)) == 0)
@@ -471,14 +471,14 @@ extern "C" int SRP_VBASE_init(SRP_VBASE *vb, char *verifier_file)
         /* this means that we want to simulate a default user */
 
         if (((gN = SRP_get_gN_by_id(last_index, SRP_gN_tab)) == nullptr)) {
-            error_code = 2;
+            error_code = SRP_ERR_VBASE_BN_LIB;
             goto err;
         }
         vb->default_g = gN->g;
         vb->default_N = gN->N;
         gN = nullptr;
     }
-    error_code = 0;
+    error_code = SRP_NO_ERROR;
 
 err:
     /*
@@ -543,8 +543,8 @@ extern "C" SRP_user_pwd *SRP_VBASE_get_by_user(SRP_VBASE *vb, char *username)
 extern "C" SRP_user_pwd *SRP_VBASE_get1_by_user(SRP_VBASE *vb, char *username)
 {
     SRP_user_pwd *user;
-    unsigned char digv[20];
-    unsigned char digs[20];
+    unsigned char digv[SHA_DIGEST_LENGTH];
+    unsigned char digs[SHA_DIGEST_LENGTH];
     EVP_MD_CTX *ctxt = nullptr;
     EVP_MD *md = nullptr;
 
@@ -567,7 +567,7 @@ extern "C" SRP_user_pwd *SRP_VBASE_get1_by_user(SRP_VBASE *vb, char *username)
     if (!SRP_user_pwd_set1_ids(user, username, nullptr))
         goto err;
 
-    if (RAND_priv_bytes(digv, 20) <= 0)
+    if (RAND_priv_bytes(digv, SHA_DIGEST_LENGTH) <= 0)
         goto err;
     md = EVP_MD_fetch(nullptr, "SHA1", nullptr);
     if (md == nullptr)
@@ -584,8 +584,8 @@ extern "C" SRP_user_pwd *SRP_VBASE_get1_by_user(SRP_VBASE *vb, char *username)
     EVP_MD_free(md);
     md = nullptr;
     if (SRP_user_pwd_set0_sv(user,
-            BN_bin2bn(digs, 20, nullptr),
-            BN_bin2bn(digv, 20, nullptr)))
+            BN_bin2bn(digs, SHA_DIGEST_LENGTH, nullptr),
+            BN_bin2bn(digv, SHA_DIGEST_LENGTH, nullptr)))
         return user;
 
 err:

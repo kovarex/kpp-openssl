@@ -20,7 +20,7 @@ private char *privkey25519 = nullptr;
 private OSSL_LIB_CTX *libctx = nullptr;
 private OSSL_PROVIDER *defctxnull = nullptr;
 
-private const unsigned char cert_type_rpk[] = { 2, 0 };
+private const unsigned char cert_type_rpk[] = { TLSEXT_cert_type_rpk, TLSEXT_cert_type_x509 };
 private const unsigned char SID_CTX[] = { 'r', 'p', 'k' };
 
 /*
@@ -59,7 +59,7 @@ private int rpk_verify_client_cb(int ok, X509_STORE_CTX *ctx)
     int err = X509_STORE_CTX_get_error(ctx);
 
     if (X509_STORE_CTX_get0_rpk(ctx) != nullptr) {
-        if (err != 0) {
+        if (err != X509_V_OK) {
             test_info("rpktest.c", 78, "rpk_verify_client_cb: ok=%d err=%d", ok, err);
             return 0;
         }
@@ -72,7 +72,7 @@ private int rpk_verify_server_cb(int ok, X509_STORE_CTX *ctx)
     int err = X509_STORE_CTX_get_error(ctx);
 
     if (X509_STORE_CTX_get0_rpk(ctx) != nullptr) {
-        if (err != 0) {
+        if (err != X509_V_OK) {
             test_info("rpktest.c", 90, "rpk_verify_server_cb: ok=%d err=%d", ok, err);
             return 0;
         }
@@ -118,7 +118,7 @@ private int test_rpk(int idx)
     EVP_PKEY *pkey = nullptr, *other_pkey = nullptr, *root_pkey = nullptr;
     X509 *x509 = nullptr, *other_x509 = nullptr, *root_x509 = nullptr;
     int testresult = 0, ret, expected = 1;
-    int client_expected = 0;
+    int client_expected = X509_V_OK;
     int verify;
     int tls_version;
     char *cert_file = nullptr;
@@ -131,7 +131,7 @@ private int test_rpk(int idx)
     int idx_cert, idx_prot;
     int client_auth = 0;
     int resumption = 0;
-    int want_error = 0;
+    int want_error = SSL_ERROR_NONE;
     long server_verify_result = 0;
     long client_verify_result = 0;
     OSSL_LIB_CTX *test_libctx = nullptr;
@@ -198,9 +198,9 @@ private int test_rpk(int idx)
 
     switch (idx_prot) {
     case 0:
-        tls_version = 0x0304;
+        tls_version = TLS1_3_VERSION;
     case 1:
-        tls_version = 0x0303;
+        tls_version = TLS1_2_VERSION;
     default:
         goto end;
     }
@@ -239,7 +239,7 @@ private int test_rpk(int idx)
         goto end;
 
     /* NEW */
-    SSL_CTX_set_verify(cctx, 0x01, rpk_verify_client_cb);
+    SSL_CTX_set_verify(cctx, SSL_VERIFY_PEER, rpk_verify_client_cb);
 
     /*
      * Send signature_algorithms_cert in every ClientHello, and in
@@ -261,26 +261,26 @@ private int test_rpk(int idx)
      * 10 etc.); on TLS 1.2 the sigalgs travel inside the
      * CertificateRequest body, not as a separate extension.
      */
-    if (!test_true("rpktest.c", 313, "SSL_CTX_add_custom_ext(cctx, TLSEXT_TYPE_signature_algorithms_cert, SSL_EXT_CLIENT_HELLO, sigalgs_cert_add_cb, NULL, NULL, NULL, NULL)", (SSL_CTX_add_custom_ext(cctx, 50, 0x00080, sigalgs_cert_add_cb, nullptr, nullptr, nullptr, nullptr)) != 0)
+    if (!test_true("rpktest.c", 313, "SSL_CTX_add_custom_ext(cctx, TLSEXT_TYPE_signature_algorithms_cert, SSL_EXT_CLIENT_HELLO, sigalgs_cert_add_cb, NULL, NULL, NULL, NULL)", (SSL_CTX_add_custom_ext(cctx, TLSEXT_TYPE_signature_algorithms_cert, SSL_EXT_CLIENT_HELLO, sigalgs_cert_add_cb, nullptr, nullptr, nullptr, nullptr)) != 0)
 
-        || !test_true("rpktest.c", 318, "SSL_CTX_add_custom_ext(sctx, TLSEXT_TYPE_signature_algorithms_cert, SSL_EXT_TLS1_3_CERTIFICATE_REQUEST, sigalgs_cert_add_cb, NULL, NULL, NULL, NULL)", (SSL_CTX_add_custom_ext(sctx, 50, 0x04000, sigalgs_cert_add_cb, nullptr, nullptr, nullptr, nullptr)) != 0)
+        || !test_true("rpktest.c", 318, "SSL_CTX_add_custom_ext(sctx, TLSEXT_TYPE_signature_algorithms_cert, SSL_EXT_TLS1_3_CERTIFICATE_REQUEST, sigalgs_cert_add_cb, NULL, NULL, NULL, NULL)", (SSL_CTX_add_custom_ext(sctx, TLSEXT_TYPE_signature_algorithms_cert, SSL_EXT_TLS1_3_CERTIFICATE_REQUEST, sigalgs_cert_add_cb, nullptr, nullptr, nullptr, nullptr)) != 0)
 
         || !test_true("rpktest.c", 320, "create_ssl_objects(sctx, cctx, &serverssl, &clientssl, NULL, NULL)", (create_ssl_objects(sctx, cctx, &serverssl, &clientssl, nullptr, nullptr)) != 0)
 
         || !test_int_gt("rpktest.c", 321, "SSL_dane_enable(serverssl, NULL)", "0", SSL_dane_enable(serverssl, nullptr), 0)
         || !test_int_gt("rpktest.c", 322, "SSL_dane_enable(clientssl, \"example.com\")", "0", SSL_dane_enable(clientssl, "example.com"), 0)
-        || !test_int_eq("rpktest.c", 323, "SSL_use_PrivateKey_file(serverssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(serverssl, privkey_file, 1), 1))
+        || !test_int_eq("rpktest.c", 323, "SSL_use_PrivateKey_file(serverssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(serverssl, privkey_file, SSL_FILETYPE_PEM), 1))
         goto end;
 
     /* Only a private key */
     if (idx == 1) {
         if (idx_server_server_rpk == 0 || idx_client_server_rpk == 0) {
             expected = 0;
-            want_error = 1;
+            want_error = SSL_ERROR_SSL;
         }
     } else {
         /* Add certificate */
-        if (!test_int_eq("rpktest.c", 334, "SSL_use_certificate_file(serverssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(serverssl, cert_file, 1), 1))
+        if (!test_int_eq("rpktest.c", 334, "SSL_use_certificate_file(serverssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(serverssl, cert_file, SSL_FILETYPE_PEM), 1))
             goto end;
         if (!test_int_eq("rpktest.c", 336, "SSL_check_private_key(serverssl)", "1", SSL_check_private_key(serverssl), 1))
             goto end;
@@ -302,13 +302,13 @@ private int test_rpk(int idx)
         if (!test_true("rpktest.c", 356, "SSL_add_expected_rpk(serverssl, pkey)", (SSL_add_expected_rpk(serverssl, pkey)) != 0))
             goto end;
         /* Use the same key for client auth */
-        if (!test_int_eq("rpktest.c", 359, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, 1), 1))
+        if (!test_int_eq("rpktest.c", 359, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM), 1))
             goto end;
-        if (!test_int_eq("rpktest.c", 361, "SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(clientssl, cert_file, 1), 1))
+        if (!test_int_eq("rpktest.c", 361, "SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM), 1))
             goto end;
         if (!test_int_eq("rpktest.c", 363, "SSL_check_private_key(clientssl)", "1", SSL_check_private_key(clientssl), 1))
             goto end;
-        SSL_set_verify(serverssl, 0x01 | 0x02, rpk_verify_server_cb);
+        SSL_set_verify(serverssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, rpk_verify_server_cb);
         client_auth = 1;
     case 3:
         if (!test_true("rpktest.c", 369, "SSL_add_expected_rpk(clientssl, pkey)", (SSL_add_expected_rpk(clientssl, pkey)) != 0))
@@ -335,16 +335,16 @@ private int test_rpk(int idx)
             client_expected = -1;
         if (!test_true("rpktest.c", 395, "SSL_add_expected_rpk(clientssl, other_pkey)", (SSL_add_expected_rpk(clientssl, other_pkey)) != 0))
             goto end;
-        SSL_set_verify(clientssl, 0x00, rpk_verify_client_cb);
-        client_verify_result = 65;
+        SSL_set_verify(clientssl, SSL_VERIFY_NONE, rpk_verify_client_cb);
+        client_verify_result = X509_V_ERR_DANE_NO_MATCH;
     case 8:
         if (idx_server_server_rpk == 1 && idx_client_server_rpk == 1)
             client_expected = -1;
         /* no peer keys */
-        SSL_set_verify(clientssl, 0x00, rpk_verify_client_cb);
-        client_verify_result = 95;
+        SSL_set_verify(clientssl, SSL_VERIFY_NONE, rpk_verify_client_cb);
+        client_verify_result = X509_V_ERR_RPK_UNTRUSTED;
     case 9:
-        if (tls_version != 0x0304) {
+        if (tls_version != TLS1_3_VERSION) {
             testresult = test_skip("rpktest.c", 409, "PHA requires TLSv1.3");
             goto end;
         }
@@ -353,13 +353,13 @@ private int test_rpk(int idx)
         if (!test_true("rpktest.c", 414, "SSL_add_expected_rpk(serverssl, pkey)", (SSL_add_expected_rpk(serverssl, pkey)) != 0))
             goto end;
         /* Use the same key for client auth */
-        if (!test_int_eq("rpktest.c", 417, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, 1), 1))
+        if (!test_int_eq("rpktest.c", 417, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM), 1))
             goto end;
-        if (!test_int_eq("rpktest.c", 419, "SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(clientssl, cert_file, 1), 1))
+        if (!test_int_eq("rpktest.c", 419, "SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM), 1))
             goto end;
         if (!test_int_eq("rpktest.c", 421, "SSL_check_private_key(clientssl)", "1", SSL_check_private_key(clientssl), 1))
             goto end;
-        SSL_set_verify(serverssl, 0x01 | 0x02 | 0x08, rpk_verify_server_cb);
+        SSL_set_verify(serverssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT | SSL_VERIFY_POST_HANDSHAKE, rpk_verify_server_cb);
         SSL_set_post_handshake_auth(clientssl, 1);
         client_auth = 1;
     case 10:
@@ -368,15 +368,15 @@ private int test_rpk(int idx)
         if (!test_true("rpktest.c", 430, "SSL_add_expected_rpk(serverssl, pkey)", (SSL_add_expected_rpk(serverssl, pkey)) != 0))
             goto end;
         /* Use the same key for client auth */
-        if (!test_int_eq("rpktest.c", 433, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, 1), 1))
+        if (!test_int_eq("rpktest.c", 433, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM), 1))
             goto end;
         /* Since there's no cert, this is expected to fail without RPK support */
         if (!idx_server_client_rpk || !idx_client_client_rpk) {
             expected = 0;
-            want_error = 1;
-            SSL_set_verify(serverssl, 0x01 | 0x02, nullptr);
+            want_error = SSL_ERROR_SSL;
+            SSL_set_verify(serverssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
         } else {
-            SSL_set_verify(serverssl, 0x01 | 0x02, rpk_verify_server_cb);
+            SSL_set_verify(serverssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, rpk_verify_server_cb);
         }
         client_auth = 1;
     case 11:
@@ -411,13 +411,13 @@ private int test_rpk(int idx)
         if (!test_true("rpktest.c", 476, "SSL_add_expected_rpk(serverssl, pkey)", (SSL_add_expected_rpk(serverssl, pkey)) != 0))
             goto end;
         /* Use the same key for client auth */
-        if (!test_int_eq("rpktest.c", 479, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, 1), 1))
+        if (!test_int_eq("rpktest.c", 479, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM), 1))
             goto end;
-        if (!test_int_eq("rpktest.c", 481, "SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(clientssl, cert_file, 1), 1))
+        if (!test_int_eq("rpktest.c", 481, "SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM), 1))
             goto end;
         if (!test_int_eq("rpktest.c", 483, "SSL_check_private_key(clientssl)", "1", SSL_check_private_key(clientssl), 1))
             goto end;
-        SSL_set_verify(serverssl, 0x01 | 0x02, rpk_verify_server_cb);
+        SSL_set_verify(serverssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, rpk_verify_server_cb);
         client_auth = 1;
         resumption = 1;
     case 14:
@@ -434,13 +434,13 @@ private int test_rpk(int idx)
         if (!test_true("rpktest.c", 500, "SSL_add_expected_rpk(serverssl, pkey)", (SSL_add_expected_rpk(serverssl, pkey)) != 0))
             goto end;
         /* Use the same key for client auth */
-        if (!test_int_eq("rpktest.c", 503, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, 1), 1))
+        if (!test_int_eq("rpktest.c", 503, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM), 1))
             goto end;
-        if (!test_int_eq("rpktest.c", 505, "SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(clientssl, cert_file, 1), 1))
+        if (!test_int_eq("rpktest.c", 505, "SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM), 1))
             goto end;
         if (!test_int_eq("rpktest.c", 507, "SSL_check_private_key(clientssl)", "1", SSL_check_private_key(clientssl), 1))
             goto end;
-        SSL_set_verify(serverssl, 0x01 | 0x02, rpk_verify_server_cb);
+        SSL_set_verify(serverssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, rpk_verify_server_cb);
         SSL_set_options(serverssl, ((uint64_t)1 << (uint64_t)14));
         SSL_set_options(clientssl, ((uint64_t)1 << (uint64_t)14));
         client_auth = 1;
@@ -452,8 +452,8 @@ private int test_rpk(int idx)
         if (idx_server_server_rpk == 1 && idx_client_server_rpk == 1) {
             /* wrong expected server key */
             expected = 0;
-            want_error = 1;
-            SSL_set_verify(serverssl, 0x01, nullptr);
+            want_error = SSL_ERROR_SSL;
+            SSL_set_verify(serverssl, SSL_VERIFY_PEER, nullptr);
         }
         if (!test_true("rpktest.c", 526, "SSL_add_expected_rpk(clientssl, other_pkey)", (SSL_add_expected_rpk(clientssl, other_pkey)) != 0))
             goto end;
@@ -461,8 +461,8 @@ private int test_rpk(int idx)
         if (idx_server_server_rpk == 1 && idx_client_server_rpk == 1) {
             /* no expected server keys */
             expected = 0;
-            want_error = 1;
-            SSL_set_verify(serverssl, 0x01, nullptr);
+            want_error = SSL_ERROR_SSL;
+            SSL_set_verify(serverssl, SSL_VERIFY_PEER, nullptr);
         }
     }
 
@@ -481,16 +481,16 @@ private int test_rpk(int idx)
             goto end;
         if (!test_ptr("rpktest.c", 552, "SSL_get0_peer_rpk(clientssl)", SSL_get0_peer_rpk(clientssl)))
             goto end;
-        if (!test_int_eq("rpktest.c", 554, "SSL_get_negotiated_server_cert_type(serverssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_server_cert_type(serverssl), 2))
+        if (!test_int_eq("rpktest.c", 554, "SSL_get_negotiated_server_cert_type(serverssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_server_cert_type(serverssl), TLSEXT_cert_type_rpk))
             goto end;
-        if (!test_int_eq("rpktest.c", 556, "SSL_get_negotiated_server_cert_type(clientssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_server_cert_type(clientssl), 2))
+        if (!test_int_eq("rpktest.c", 556, "SSL_get_negotiated_server_cert_type(clientssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_server_cert_type(clientssl), TLSEXT_cert_type_rpk))
             goto end;
     } else {
         if (!test_ptr("rpktest.c", 559, "SSL_get0_peer_certificate(clientssl)", SSL_get0_peer_certificate(clientssl)))
             goto end;
-        if (!test_int_eq("rpktest.c", 561, "SSL_get_negotiated_server_cert_type(serverssl)", "TLSEXT_cert_type_x509", SSL_get_negotiated_server_cert_type(serverssl), 0))
+        if (!test_int_eq("rpktest.c", 561, "SSL_get_negotiated_server_cert_type(serverssl)", "TLSEXT_cert_type_x509", SSL_get_negotiated_server_cert_type(serverssl), TLSEXT_cert_type_x509))
             goto end;
-        if (!test_int_eq("rpktest.c", 563, "SSL_get_negotiated_server_cert_type(clientssl)", "TLSEXT_cert_type_x509", SSL_get_negotiated_server_cert_type(clientssl), 0))
+        if (!test_int_eq("rpktest.c", 563, "SSL_get_negotiated_server_cert_type(clientssl)", "TLSEXT_cert_type_x509", SSL_get_negotiated_server_cert_type(clientssl), TLSEXT_cert_type_x509))
             goto end;
     }
 
@@ -513,16 +513,16 @@ private int test_rpk(int idx)
                 goto end;
             if (!test_ptr("rpktest.c", 584, "SSL_get0_peer_rpk(serverssl)", SSL_get0_peer_rpk(serverssl)))
                 goto end;
-            if (!test_int_eq("rpktest.c", 586, "SSL_get_negotiated_client_cert_type(serverssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_client_cert_type(serverssl), 2))
+            if (!test_int_eq("rpktest.c", 586, "SSL_get_negotiated_client_cert_type(serverssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_client_cert_type(serverssl), TLSEXT_cert_type_rpk))
                 goto end;
-            if (!test_int_eq("rpktest.c", 588, "SSL_get_negotiated_client_cert_type(clientssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_client_cert_type(clientssl), 2))
+            if (!test_int_eq("rpktest.c", 588, "SSL_get_negotiated_client_cert_type(clientssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_client_cert_type(clientssl), TLSEXT_cert_type_rpk))
                 goto end;
         } else {
             if (!test_ptr("rpktest.c", 591, "SSL_get0_peer_certificate(serverssl)", SSL_get0_peer_certificate(serverssl)))
                 goto end;
-            if (!test_int_eq("rpktest.c", 593, "SSL_get_negotiated_client_cert_type(serverssl)", "TLSEXT_cert_type_x509", SSL_get_negotiated_client_cert_type(serverssl), 0))
+            if (!test_int_eq("rpktest.c", 593, "SSL_get_negotiated_client_cert_type(serverssl)", "TLSEXT_cert_type_x509", SSL_get_negotiated_client_cert_type(serverssl), TLSEXT_cert_type_x509))
                 goto end;
-            if (!test_int_eq("rpktest.c", 595, "SSL_get_negotiated_client_cert_type(clientssl)", "TLSEXT_cert_type_x509", SSL_get_negotiated_client_cert_type(clientssl), 0))
+            if (!test_int_eq("rpktest.c", 595, "SSL_get_negotiated_client_cert_type(clientssl)", "TLSEXT_cert_type_x509", SSL_get_negotiated_client_cert_type(clientssl), TLSEXT_cert_type_x509))
                 goto end;
         }
     }
@@ -551,9 +551,9 @@ private int test_rpk(int idx)
             goto end;
 
         /* Set private key (and maybe certificate) */
-        if (!test_int_eq("rpktest.c", 624, "SSL_use_PrivateKey_file(serverssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(serverssl, privkey_file, 1), 1))
+        if (!test_int_eq("rpktest.c", 624, "SSL_use_PrivateKey_file(serverssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(serverssl, privkey_file, SSL_FILETYPE_PEM), 1))
             goto end;
-        if (!test_int_eq("rpktest.c", 626, "SSL_use_certificate_file(serverssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(serverssl, cert_file, 1), 1))
+        if (!test_int_eq("rpktest.c", 626, "SSL_use_certificate_file(serverssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(serverssl, cert_file, SSL_FILETYPE_PEM), 1))
             goto end;
         if (!test_int_eq("rpktest.c", 628, "SSL_check_private_key(serverssl)", "1", SSL_check_private_key(serverssl), 1))
             goto end;
@@ -578,31 +578,31 @@ private int test_rpk(int idx)
             if (!test_true("rpktest.c", 651, "SSL_add_expected_rpk(serverssl, server_pkey)", (SSL_add_expected_rpk(serverssl, server_pkey)) != 0))
                 goto end;
             /* Use the same key for client auth */
-            if (!test_int_eq("rpktest.c", 654, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, 1), 1))
+            if (!test_int_eq("rpktest.c", 654, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM), 1))
                 goto end;
-            if (!test_int_eq("rpktest.c", 656, "SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(clientssl, cert_file, 1), 1))
+            if (!test_int_eq("rpktest.c", 656, "SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM), 1))
                 goto end;
             if (!test_int_eq("rpktest.c", 658, "SSL_check_private_key(clientssl)", "1", SSL_check_private_key(clientssl), 1))
                 goto end;
-            SSL_set_verify(serverssl, 0x01 | 0x02, rpk_verify_server_cb);
+            SSL_set_verify(serverssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, rpk_verify_server_cb);
         case 14:
             if (!test_true("rpktest.c", 663, "SSL_add_expected_rpk(clientssl, client_pkey)", (SSL_add_expected_rpk(clientssl, client_pkey)) != 0))
                 goto end;
             if (!test_true("rpktest.c", 665, "SSL_add_expected_rpk(serverssl, server_pkey)", (SSL_add_expected_rpk(serverssl, server_pkey)) != 0))
                 goto end;
             /* Use the same key for client auth */
-            if (!test_int_eq("rpktest.c", 668, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, 1), 1))
+            if (!test_int_eq("rpktest.c", 668, "SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM)", "1", SSL_use_PrivateKey_file(clientssl, privkey_file, SSL_FILETYPE_PEM), 1))
                 goto end;
-            if (!test_int_eq("rpktest.c", 670, "SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(clientssl, cert_file, 1), 1))
+            if (!test_int_eq("rpktest.c", 670, "SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM)", "1", SSL_use_certificate_file(clientssl, cert_file, SSL_FILETYPE_PEM), 1))
                 goto end;
             if (!test_int_eq("rpktest.c", 672, "SSL_check_private_key(clientssl)", "1", SSL_check_private_key(clientssl), 1))
                 goto end;
-            SSL_set_verify(serverssl, 0x01 | 0x02, rpk_verify_server_cb);
+            SSL_set_verify(serverssl, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, rpk_verify_server_cb);
             SSL_set_options(serverssl, ((uint64_t)1 << (uint64_t)14));
             SSL_set_options(clientssl, ((uint64_t)1 << (uint64_t)14));
         }
 
-        ret = create_ssl_connection(serverssl, clientssl, 0);
+        ret = create_ssl_connection(serverssl, clientssl, SSL_ERROR_NONE);
         if (!test_true("rpktest.c", 681, "ret", (ret) != 0))
             goto end;
         verify = SSL_get_verify_result(clientssl);
@@ -613,17 +613,17 @@ private int test_rpk(int idx)
 
         if (!test_ptr("rpktest.c", 689, "SSL_get0_peer_rpk(clientssl)", SSL_get0_peer_rpk(clientssl)))
             goto end;
-        if (!test_int_eq("rpktest.c", 691, "SSL_get_negotiated_server_cert_type(serverssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_server_cert_type(serverssl), 2))
+        if (!test_int_eq("rpktest.c", 691, "SSL_get_negotiated_server_cert_type(serverssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_server_cert_type(serverssl), TLSEXT_cert_type_rpk))
             goto end;
-        if (!test_int_eq("rpktest.c", 693, "SSL_get_negotiated_server_cert_type(clientssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_server_cert_type(clientssl), 2))
+        if (!test_int_eq("rpktest.c", 693, "SSL_get_negotiated_server_cert_type(clientssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_server_cert_type(clientssl), TLSEXT_cert_type_rpk))
             goto end;
 
         if (client_auth) {
             if (!test_ptr("rpktest.c", 697, "SSL_get0_peer_rpk(serverssl)", SSL_get0_peer_rpk(serverssl)))
                 goto end;
-            if (!test_int_eq("rpktest.c", 699, "SSL_get_negotiated_client_cert_type(serverssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_client_cert_type(serverssl), 2))
+            if (!test_int_eq("rpktest.c", 699, "SSL_get_negotiated_client_cert_type(serverssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_client_cert_type(serverssl), TLSEXT_cert_type_rpk))
                 goto end;
-            if (!test_int_eq("rpktest.c", 701, "SSL_get_negotiated_client_cert_type(clientssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_client_cert_type(clientssl), 2))
+            if (!test_int_eq("rpktest.c", 701, "SSL_get_negotiated_client_cert_type(clientssl)", "TLSEXT_cert_type_rpk", SSL_get_negotiated_client_cert_type(clientssl), TLSEXT_cert_type_rpk))
                 goto end;
         }
     }
@@ -653,19 +653,19 @@ private int test_rpk_api(void)
 {
     int ret = 0;
     SSL_CTX *cctx = nullptr, *sctx = nullptr;
-    unsigned char cert_type_dups[] = { 2,
-        0,
-        0 };
+    unsigned char cert_type_dups[] = { TLSEXT_cert_type_rpk,
+        TLSEXT_cert_type_x509,
+        TLSEXT_cert_type_x509 };
     unsigned char cert_type_bad[] = { 0xFF };
-    unsigned char cert_type_extra[] = { 2,
-        0,
+    unsigned char cert_type_extra[] = { TLSEXT_cert_type_rpk,
+        TLSEXT_cert_type_x509,
         0xFF };
-    unsigned char cert_type_unsup[] = { 1,
-        3 };
-    unsigned char cert_type_just_x509[] = { 0 };
-    unsigned char cert_type_just_rpk[] = { 2 };
+    unsigned char cert_type_unsup[] = { TLSEXT_cert_type_pgp,
+        TLSEXT_cert_type_1609dot2 };
+    unsigned char cert_type_just_x509[] = { TLSEXT_cert_type_x509 };
+    unsigned char cert_type_just_rpk[] = { TLSEXT_cert_type_rpk };
 
-    if (!test_true("rpktest.c", 749, "create_ssl_ctx_pair(NULL, TLS_server_method(), TLS_client_method(), TLS1_2_VERSION, TLS1_2_VERSION, &sctx, &cctx, NULL, NULL)", (create_ssl_ctx_pair(nullptr, TLS_server_method(), TLS_client_method(), 0x0303, 0x0303, &sctx, &cctx, nullptr, nullptr)) != 0)
+    if (!test_true("rpktest.c", 749, "create_ssl_ctx_pair(NULL, TLS_server_method(), TLS_client_method(), TLS1_2_VERSION, TLS1_2_VERSION, &sctx, &cctx, NULL, NULL)", (create_ssl_ctx_pair(nullptr, TLS_server_method(), TLS_client_method(), TLS1_2_VERSION, TLS1_2_VERSION, &sctx, &cctx, nullptr, nullptr)) != 0)
 
 )
         goto end;

@@ -26,23 +26,23 @@ private int ocsp_verify_signer(X509 *signer, int response,
     }
     if ((vp = X509_STORE_CTX_get0_param(ctx)) == nullptr)
         goto end;
-    if ((flags & 0x1000) != 0)
-        X509_VERIFY_PARAM_set_flags(vp, 0x80000);
+    if ((flags & OCSP_PARTIAL_CHAIN) != 0)
+        X509_VERIFY_PARAM_set_flags(vp, X509_V_FLAG_PARTIAL_CHAIN);
     if (response
-        && X509_get_ext_by_NID(signer, 369, -1) >= 0)
+        && X509_get_ext_by_NID(signer, NID_id_pkix_OCSP_noCheck, -1) >= 0)
         /*
          * Locally disable revocation status checking for OCSP responder cert.
          * Done here for CRLs; should be done also for OCSP-based checks.
          */
-        X509_VERIFY_PARAM_clear_flags(vp, 0x4);
-    X509_STORE_CTX_set_purpose(ctx, 8);
-    X509_STORE_CTX_set_trust(ctx, 7);
+        X509_VERIFY_PARAM_clear_flags(vp, X509_V_FLAG_CRL_CHECK);
+    X509_STORE_CTX_set_purpose(ctx, X509_PURPOSE_OCSP_HELPER);
+    X509_STORE_CTX_set_trust(ctx, X509_TRUST_OCSP_REQUEST);
 
     ret = X509_verify_cert(ctx);
     if (ret <= 0) {
         int err = X509_STORE_CTX_get_error(ctx);
 
-        (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 64, "ocsp_verify_signer"),          ERR_set_error)(39, 101,
+        (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 64, "ocsp_verify_signer"),          ERR_set_error)(ERR_LIB_OCSP, OCSP_R_CERTIFICATE_VERIFY_ERROR,
             "Verify error: %s", X509_verify_cert_error_string(err));
         goto end;
     }
@@ -60,7 +60,7 @@ private int ocsp_verify(OCSP_REQUEST *req, OCSP_BASICRESP *bs,
     EVP_PKEY *skey;
     int ret = 1;
 
-    if ((flags & 0x4) == 0) {
+    if ((flags & OCSP_NOSIGS) == 0) {
         if ((skey = X509_get0_pubkey(signer)) == nullptr) {
             (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 84, "ocsp_verify"),          ERR_set_error)((39), (130), nullptr);
             return -1;
@@ -88,23 +88,23 @@ extern "C" int OCSP_basic_verify(OCSP_BASICRESP *bs, struct stack_st_X509 *certs
         (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 107, "OCSP_basic_verify"),          ERR_set_error)((39), (118), nullptr);
         goto end;
     }
-    if ((ret == 2) && (flags & 0x200) != 0)
-        flags |= 0x10;
+    if ((ret == 2) && (flags & OCSP_TRUSTOTHER) != 0)
+        flags |= OCSP_NOVERIFY;
 
     if ((ret = ocsp_verify(nullptr, bs, signer, flags)) <= 0)
         goto end;
-    if ((flags & 0x10) == 0) {
+    if ((flags & OCSP_NOVERIFY) == 0) {
         ret = -1;
-        if ((flags & 0x8) == 0) {
+        if ((flags & OCSP_NOCHAIN) == 0) {
             if ((untrusted = ((struct stack_st_X509 *)OPENSSL_sk_dup(ossl_check_const_X509_sk_type(bs->certs)))) == nullptr)
                 goto end;
-            if (!X509_add_certs(untrusted, certs, 0))
+            if (!X509_add_certs(untrusted, certs, X509_ADD_FLAG_DEFAULT))
                 goto end;
         }
         ret = ocsp_verify_signer(signer, 1, st, flags, untrusted, &chain);
         if (ret <= 0)
             goto end;
-        if ((flags & 0x100) != 0) {
+        if ((flags & OCSP_NOCHECKS) != 0) {
             ret = 1;
             goto end;
         }
@@ -122,11 +122,11 @@ extern "C" int OCSP_basic_verify(OCSP_BASICRESP *bs, struct stack_st_X509 *certs
          * Easy case: explicitly trusted. Get root CA and check for explicit
          * trust
          */
-        if ((flags & 0x20) != 0)
+        if ((flags & OCSP_NOEXPLICIT) != 0)
             goto end;
 
         x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(chain), (OPENSSL_sk_num(ossl_check_const_X509_sk_type(chain)) - 1)));
-        if (X509_check_trust(x, 180, 0) != 1) {
+        if (X509_check_trust(x, NID_OCSP_sign, 0) != X509_TRUST_TRUSTED) {
             (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 149, "OCSP_basic_verify"),          ERR_set_error)((39), (112), nullptr);
             ret = 0;
             goto end;
@@ -153,7 +153,7 @@ private int ocsp_find_signer(X509 **psigner, OCSP_BASICRESP *bs,
         *psigner = signer;
         return 2;
     }
-    if ((flags & 0x2) == 0 && (signer = ocsp_find_signer_sk(bs->certs, rid))) {
+    if ((flags & OCSP_NOINTERN) == 0 && (signer = ocsp_find_signer_sk(bs->certs, rid))) {
         *psigner = signer;
         return 1;
     }
@@ -166,18 +166,18 @@ private int ocsp_find_signer(X509 **psigner, OCSP_BASICRESP *bs,
 private X509 *ocsp_find_signer_sk(struct stack_st_X509 *certs, OCSP_RESPID *id)
 {
     int i, r;
-    unsigned char tmphash[20], *keyhash;
+    unsigned char tmphash[SHA_DIGEST_LENGTH], *keyhash;
     EVP_MD *md;
     X509 *x;
 
     /* Easy if lookup by name */
-    if (id->type == 0)
+    if (id->type == V_OCSP_RESPID_NAME)
         return X509_find_by_subject(certs, id->value.byName);
 
     /* Lookup by key hash */
 
     /* If key hash isn't SHA1 length then forget it */
-    if (id->value.byKey->length != 20)
+    if (id->value.byKey->length != SHA_DIGEST_LENGTH)
         return nullptr;
     keyhash = id->value.byKey->data;
     /* Calculate hash of each key and compare */
@@ -189,7 +189,7 @@ private X509 *ocsp_find_signer_sk(struct stack_st_X509 *certs, OCSP_RESPID *id)
             EVP_MD_free(md);
             if (!r)
                 break;
-            if (memcmp(keyhash, tmphash, 20) == 0)
+            if (memcmp(keyhash, tmphash, SHA_DIGEST_LENGTH) == 0)
                 return x;
         }
     }
@@ -288,7 +288,7 @@ private int ocsp_match_issuerid(X509 *cert, OCSP_CERTID *cid,
         char name[50];
         const X509_NAME *iname;
         int mdlen;
-        unsigned char md[64];
+        unsigned char md[EVP_MAX_MD_SIZE];
 
         OBJ_obj2txt(name, sizeof(name), cid->hashAlgorithm.algorithm, 0);
 
@@ -346,8 +346,8 @@ end:
 
 private int ocsp_check_delegated(X509 *x)
 {
-    if ((X509_get_extension_flags(x) & 0x4)
-        && (X509_get_extended_key_usage(x) & 0x20))
+    if ((X509_get_extension_flags(x) & EXFLAG_XKUSAGE)
+        && (X509_get_extended_key_usage(x) & XKU_OCSP_SIGN))
         return 1;
     (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 374, "ocsp_check_delegated"),          ERR_set_error)((39), (103), nullptr);
     return 0;
@@ -381,15 +381,15 @@ extern "C" int OCSP_request_verify(OCSP_REQUEST *req, struct stack_st_X509 *cert
         (ERR_new(),                                                           ERR_set_debug("ocsp_vfy.c", 403, "OCSP_request_verify"),          ERR_set_error)((39), (118), nullptr);
         return 0; /* not returning -1 here for backward compatibility*/
     }
-    if ((ret == 2) && (flags & 0x200) != 0)
-        flags |= 0x10;
+    if ((ret == 2) && (flags & OCSP_TRUSTOTHER) != 0)
+        flags |= OCSP_NOVERIFY;
 
     if ((ret = ocsp_verify(req, nullptr, signer, flags)) <= 0)
         return 0; /* not returning 'ret' here for backward compatibility*/
-    if ((flags & 0x10) != 0)
+    if ((flags & OCSP_NOVERIFY) != 0)
         return 1;
     return ocsp_verify_signer(signer, 0, store, flags,
-               (flags & 0x8) != 0 ? nullptr : req->optionalSignature->certs, nullptr)
+               (flags & OCSP_NOCHAIN) != 0 ? nullptr : req->optionalSignature->certs, nullptr)
         > 0;
     /* using '> 0' here to avoid breaking backward compatibility returning -1 */
 }
@@ -400,7 +400,7 @@ private int ocsp_req_find_signer(X509 **psigner, OCSP_REQUEST *req,
 {
     X509 *signer;
 
-    if ((flags & 0x2) == 0) {
+    if ((flags & OCSP_NOINTERN) == 0) {
         signer = X509_find_by_subject(req->optionalSignature->certs, nm);
         if (signer != nullptr) {
             *psigner = signer;

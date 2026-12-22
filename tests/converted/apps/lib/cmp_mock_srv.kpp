@@ -220,12 +220,12 @@ private int delayed_delivery(OSSL_CMP_SRV_CTX *srv_ctx, const OSSL_CMP_MSG *req)
      * For ir/cr/p10cr/kur delayed delivery is handled separately in
      * process_cert_request
      */
-    if (req_type == 0
-        || req_type == 2
-        || req_type == 4
-        || req_type == 7
+    if (req_type == OSSL_CMP_IR
+        || req_type == OSSL_CMP_CR
+        || req_type == OSSL_CMP_P10CR
+        || req_type == OSSL_CMP_KUR
         /* Client may use error to abort the ongoing polling */
-        || req_type == 23)
+        || req_type == OSSL_CMP_ERROR)
         return 0;
 
     if (ctx->pollCount > 0 && ctx->curr_pollCount == 0) {
@@ -305,14 +305,14 @@ private OSSL_CMP_PKISI *process_cert_request(OSSL_CMP_SRV_CTX *srv_ctx,
         /* start polling */
         if ((ctx->req = OSSL_CMP_MSG_dup(cert_req)) == nullptr)
             return nullptr;
-        return OSSL_CMP_STATUSINFO_new(3, 0, nullptr);
+        return OSSL_CMP_STATUSINFO_new(OSSL_CMP_PKISTATUS_waiting, 0, nullptr);
     }
     if (ctx->curr_pollCount >= ctx->pollCount)
         /* give final response after polling */
         ctx->curr_pollCount = 0;
 
     /* accept cert profile for cr messages only with the configured name */
-    if (OSSL_CMP_MSG_get_bodytype(cert_req) == 2) {
+    if (OSSL_CMP_MSG_get_bodytype(cert_req) == OSSL_CMP_CR) {
         struct stack_st_OSSL_CMP_ITAV *itavs = OSSL_CMP_HDR_get0_geninfo_ITAVs(OSSL_CMP_MSG_get0_header(cert_req));
         int i;
 
@@ -324,7 +324,7 @@ private OSSL_CMP_PKISI *process_cert_request(OSSL_CMP_SRV_CTX *srv_ctx,
             const char *data;
             int len;
 
-            if (OBJ_obj2nid(obj) == 1255) {
+            if (OBJ_obj2nid(obj) == NID_id_it_certProfile) {
                 if (!OSSL_CMP_ITAV_get0_certProfile(itav, &strs))
                     return nullptr;
                 if (OPENSSL_sk_num(ossl_check_const_ASN1_UTF8STRING_sk_type(strs)) < 1) {
@@ -348,7 +348,7 @@ private OSSL_CMP_PKISI *process_cert_request(OSSL_CMP_SRV_CTX *srv_ctx,
     }
 
     /* accept cert update request only for the reference cert, if given */
-    if (bodytype == 7
+    if (bodytype == OSSL_CMP_KUR
         && crm != nullptr /* thus not p10cr */ && ctx->refCert != nullptr) {
         const OSSL_CRMF_CERTID *cid = OSSL_CRMF_MSG_get0_regCtrl_oldCertID(crm);
 
@@ -427,7 +427,7 @@ private OSSL_CMP_PKISI *process_rr(OSSL_CMP_SRV_CTX *srv_ctx,
     if ((issuer != nullptr || serial != nullptr)
         /* accept revocation only for the reference cert, if given */
         && !refcert_cmp(ctx->refCert, issuer, serial)) {
-        (ERR_new(),                                                           ERR_set_debug("cmp_mock_srv.c", 456, "process_rr"),          ERR_set_error)(58, 149,
+        (ERR_new(),                                                           ERR_set_debug("cmp_mock_srv.c", 456, "process_rr"),          ERR_set_error)(ERR_LIB_CMP, CMP_R_REQUEST_NOT_ACCEPTED,
             "wrong certificate to revoke");
         return nullptr;
     }
@@ -480,9 +480,9 @@ private OSSL_CMP_ITAV *process_genm_itav(mock_srv_ctx *ctx, int req_nid,
     OSSL_CMP_ITAV *rsp = nullptr;
 
     switch (req_nid) {
-    case 1223:
+    case NID_id_it_caCerts:
         rsp = OSSL_CMP_ITAV_new_caCerts(ctx->caPubsOut);
-    case 1254: {
+    case NID_id_it_rootCaCert: {
         X509 *rootcacert = nullptr;
 
         if (!OSSL_CMP_ITAV_get0_rootCaCert(req, &rootcacert))
@@ -499,7 +499,7 @@ private OSSL_CMP_ITAV *process_genm_itav(mock_srv_ctx *ctx, int req_nid,
                 ctx->newWithOld,
                 ctx->oldWithNew);
     }
-    case 1256: {
+    case NID_id_it_crlStatusList: {
         struct stack_st_OSSL_CMP_CRLSTATUS *crlstatuslist = nullptr;
         int res = 0;
 
@@ -512,7 +512,7 @@ private OSSL_CMP_ITAV *process_genm_itav(mock_srv_ctx *ctx, int req_nid,
         else
             rsp = OSSL_CMP_ITAV_new_crls(res == 0 ? nullptr : ctx->crlOut);
     }
-    case 1225: {
+    case NID_id_it_certReqTemplate: {
         OSSL_CRMF_CERTTEMPLATE *reqtemp;
         OSSL_CMP_ATAVS *keyspec = nullptr;
         X509_ALGOR *keyalg = nullptr;
@@ -530,8 +530,8 @@ private OSSL_CMP_ITAV *process_genm_itav(mock_srv_ctx *ctx, int req_nid,
         if ((keyalg = X509_ALGOR_new()) == nullptr)
             goto crt_err;
 
-        (void)X509_ALGOR_set0(keyalg, OBJ_nid2obj(408),
-            -1, nullptr); /* cannot fail */
+        (void)X509_ALGOR_set0(keyalg, OBJ_nid2obj(NID_X9_62_id_ecPublicKey),
+            V_ASN1_UNDEF, nullptr); /* cannot fail */
 
         eckeyalg = OSSL_CMP_ATAV_new_algId(keyalg);
         rsakeylen = OSSL_CMP_ATAV_new_rsaKeyLen(4096);
@@ -599,7 +599,7 @@ private void process_error(OSSL_CMP_SRV_CTX *srv_ctx, const OSSL_CMP_MSG *error,
     const OSSL_CMP_PKIFREETEXT *errorDetails)
 {
     mock_srv_ctx *ctx = (mock_srv_ctx*)OSSL_CMP_SRV_CTX_get0_custom_ctx(srv_ctx);
-    char buf[1024];
+    char buf[OSSL_CMP_PKISI_BUFLEN];
     char *sibuf;
     int i;
 
@@ -632,7 +632,7 @@ private void process_error(OSSL_CMP_SRV_CTX *srv_ctx, const OSSL_CMP_MSG *error,
                 BIO_printf(bio_err, ", ");
             ASN1_STRING_print_ex(bio_err,
                 ((ASN1_UTF8STRING *)OPENSSL_sk_value(ossl_check_const_ASN1_UTF8STRING_sk_type(errorDetails), (i))),
-                8);
+                ASN1_STRFLGS_ESC_QUOTE);
         }
         BIO_printf(bio_err, "\n");
     }

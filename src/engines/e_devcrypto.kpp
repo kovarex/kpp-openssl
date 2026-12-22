@@ -62,7 +62,7 @@ private struct driver_info_st {
 private int clean_devcrypto_session(session_op_t *sess)
 {
     if (ioctl(cfd, CIOCFSESSION, &sess->ses) < 0) {
-        (ERR_new(),                                                           ERR_set_debug("e_devcrypto.c", 92, "clean_devcrypto_session"),          ERR_set_error)(2, (*std::platform::errnoLocation()), "calling ioctl()");
+        (ERR_new(),                                                           ERR_set_debug("e_devcrypto.c", 92, "clean_devcrypto_session"),          ERR_set_error)(ERR_LIB_SYS, (*std::platform::errnoLocation()), "calling ioctl()");
         return 0;
     }
     memset(sess, 0, sizeof(*sess));
@@ -85,7 +85,7 @@ struct cipher_ctx {
     unsigned long mode; /* EVP_CIPH_*_MODE */
 
     /* to handle ctr mode being a stream cipher */
-    unsigned char partial[32];
+    unsigned char partial[EVP_MAX_BLOCK_LENGTH];
     unsigned int blocksize, num;
 };
 
@@ -97,19 +97,19 @@ private const struct cipher_data_st {
     int flags;
     int devcryptoid;
 } cipher_data[] = {
-    { 31, 8, 8, 8, 0x2, CRYPTO_DES_CBC },
-    { 44, 8, 24, 8, 0x2, CRYPTO_3DES_CBC },
-    { 91, 8, 16, 8, 0x2, CRYPTO_BLF_CBC },
-    { 108, 8, 16, 8, 0x2, CRYPTO_CAST_CBC },
-    { 419, 16, 128 / 8, 16, 0x2, CRYPTO_AES_CBC },
-    { 423, 16, 192 / 8, 16, 0x2, CRYPTO_AES_CBC },
-    { 427, 16, 256 / 8, 16, 0x2, CRYPTO_AES_CBC },
-    { 5, 1, 16, 0, 0x0, CRYPTO_ARC4 },
-    { 751, 16, 128 / 8, 16, 0x2,
+    { NID_des_cbc, 8, 8, 8, EVP_CIPH_CBC_MODE, CRYPTO_DES_CBC },
+    { NID_des_ede3_cbc, 8, 24, 8, EVP_CIPH_CBC_MODE, CRYPTO_3DES_CBC },
+    { NID_bf_cbc, 8, 16, 8, EVP_CIPH_CBC_MODE, CRYPTO_BLF_CBC },
+    { NID_cast5_cbc, 8, 16, 8, EVP_CIPH_CBC_MODE, CRYPTO_CAST_CBC },
+    { NID_aes_128_cbc, 16, 128 / 8, 16, EVP_CIPH_CBC_MODE, CRYPTO_AES_CBC },
+    { NID_aes_192_cbc, 16, 192 / 8, 16, EVP_CIPH_CBC_MODE, CRYPTO_AES_CBC },
+    { NID_aes_256_cbc, 16, 256 / 8, 16, EVP_CIPH_CBC_MODE, CRYPTO_AES_CBC },
+    { NID_rc4, 1, 16, 0, EVP_CIPH_STREAM_CIPHER, CRYPTO_ARC4 },
+    { NID_camellia_128_cbc, 16, 128 / 8, 16, EVP_CIPH_CBC_MODE,
         CRYPTO_CAMELLIA_CBC },
-    { 752, 16, 192 / 8, 16, 0x2,
+    { NID_camellia_192_cbc, 16, 192 / 8, 16, EVP_CIPH_CBC_MODE,
         CRYPTO_CAMELLIA_CBC },
-    { 753, 16, 256 / 8, 16, 0x2,
+    { NID_camellia_256_cbc, 16, 256 / 8, 16, EVP_CIPH_CBC_MODE,
         CRYPTO_CAMELLIA_CBC },
 };
 
@@ -161,12 +161,12 @@ private int cipher_init(EVP_CIPHER_CTX *ctx, const unsigned char *key,
     cipher_ctx->sess.keylen = cipher_d->keylen;
     cipher_ctx->sess.key = (void *)key;
     cipher_ctx->op = enc ? COP_ENCRYPT : COP_DECRYPT;
-    cipher_ctx->mode = cipher_d->flags & 0xF0007;
+    cipher_ctx->mode = cipher_d->flags & EVP_CIPH_MODE;
     cipher_ctx->blocksize = cipher_d->blocksize;
     cipher_ctx->sess.crid = (use_softdrivers == DEVCRYPTO_USE_SOFTWARE) ? CRYPTO_FLAG_SOFTWARE | CRYPTO_FLAG_HARDWARE : CRYPTO_FLAG_HARDWARE;
     ret = ioctl(cfd, CIOCGSESSION2, &cipher_ctx->sess);
     if (ret < 0) {
-        (ERR_new(),                                                           ERR_set_debug("e_devcrypto.c", 232, "cipher_init"),          ERR_set_error)(2, (*std::platform::errnoLocation()), "calling ioctl()");
+        (ERR_new(),                                                           ERR_set_debug("e_devcrypto.c", 232, "cipher_init"),          ERR_set_error)(ERR_LIB_SYS, (*std::platform::errnoLocation()), "calling ioctl()");
         return 0;
     }
 
@@ -179,7 +179,7 @@ private int cipher_do_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
     struct cipher_ctx *cipher_ctx = (struct cipher_ctx *)EVP_CIPHER_CTX_get_cipher_data(ctx);
     struct crypt_op cryp;
     unsigned char *iv = EVP_CIPHER_CTX_iv_noconst(ctx);
-    unsigned char saved_iv[16];
+    unsigned char saved_iv[EVP_MAX_IV_LENGTH];
     const unsigned char *ivptr;
     size_t nblocks, ivlen;
 
@@ -195,27 +195,27 @@ private int cipher_do_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
     ivlen = EVP_CIPHER_CTX_get_iv_length(ctx);
     if (ivlen > 0)
         switch (cipher_ctx->mode) {
-        case 0x2:
+        case EVP_CIPH_CBC_MODE:
             assert(inl >= ivlen);
             if (!EVP_CIPHER_CTX_is_encrypting(ctx)) {
                 ivptr = in + inl - ivlen;
                 memcpy(saved_iv, ivptr, ivlen);
             }
 
-        case 0x5:
+        case EVP_CIPH_CTR_MODE:
 
         default: /* should not happen */
             return 0;
         }
 
     if (ioctl(cfd, CIOCCRYPT, &cryp) < 0) {
-        (ERR_new(),                                                           ERR_set_debug("e_devcrypto.c", 283, "cipher_do_cipher"),          ERR_set_error)(2, (*std::platform::errnoLocation()), "calling ioctl()");
+        (ERR_new(),                                                           ERR_set_debug("e_devcrypto.c", 283, "cipher_do_cipher"),          ERR_set_error)(ERR_LIB_SYS, (*std::platform::errnoLocation()), "calling ioctl()");
         return 0;
     }
 
     if (ivlen > 0)
         switch (cipher_ctx->mode) {
-        case 0x2:
+        case EVP_CIPH_CBC_MODE:
             assert(inl >= ivlen);
             if (EVP_CIPHER_CTX_is_encrypting(ctx))
                 ivptr = out + inl - ivlen;
@@ -224,7 +224,7 @@ private int cipher_do_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
 
             memcpy(iv, ivptr, ivlen);
 
-        case 0x5:
+        case EVP_CIPH_CTR_MODE:
             nblocks = (inl + cipher_ctx->blocksize - 1)
                 / cipher_ctx->blocksize;
             do {
@@ -289,7 +289,7 @@ private int cipher_ctrl(EVP_CIPHER_CTX *ctx, int type, [[maybe_unused]] int p1, 
     struct cipher_ctx *to_cipher_ctx;
 
     switch (type) {
-    case 0x8:
+    case EVP_CTRL_COPY:
         if (cipher_ctx == nullptr)
             return 1;
         /* when copying the context, a new session needs to be initialized */
@@ -298,7 +298,7 @@ private int cipher_ctrl(EVP_CIPHER_CTX *ctx, int type, [[maybe_unused]] int p1, 
         return cipher_init(to_ctx, (const unsigned char*)((void *)cipher_ctx->sess.key), EVP_CIPHER_CTX_iv(ctx),
             (cipher_ctx->op == COP_ENCRYPT));
 
-    case 0x0:
+    case EVP_CTRL_INIT:
         memset(&cipher_ctx->sess, 0, sizeof(cipher_ctx->sess));
         return 1;
 
@@ -379,22 +379,22 @@ private void prepare_cipher_methods(void)
             accelerated = DEVCRYPTO_NOT_ACCELERATED;
         }
 
-        cipher_mode = cipher_data[i].flags & 0xF0007;
+        cipher_mode = cipher_data[i].flags & EVP_CIPH_MODE;
 
         if ((known_cipher_methods[i] = EVP_CIPHER_meth_new(cipher_data[i].nid,
-                 cipher_mode == 0x5 ? 1 : cipher_data[i].blocksize,
+                 cipher_mode == EVP_CIPH_CTR_MODE ? 1 : cipher_data[i].blocksize,
                  cipher_data[i].keylen))
                 == nullptr
             || !EVP_CIPHER_meth_set_iv_length(known_cipher_methods[i],
                 cipher_data[i].ivlen)
             || !EVP_CIPHER_meth_set_flags(known_cipher_methods[i],
                 cipher_data[i].flags
-                    | 0x400
-                    | 0x40
-                    | 0)
+                    | EVP_CIPH_CUSTOM_COPY
+                    | EVP_CIPH_CTRL_INIT
+                    | EVP_CIPH_FLAG_DEFAULT_ASN1)
             || !EVP_CIPHER_meth_set_init(known_cipher_methods[i], cipher_init)
             || !EVP_CIPHER_meth_set_do_cipher(known_cipher_methods[i],
-                cipher_mode == 0x5 ? ctr_do_cipher : cipher_do_cipher)
+                cipher_mode == EVP_CIPH_CTR_MODE ? ctr_do_cipher : cipher_do_cipher)
             || !EVP_CIPHER_meth_set_ctrl(known_cipher_methods[i], cipher_ctrl)
             || !EVP_CIPHER_meth_set_cleanup(known_cipher_methods[i],
                 cipher_cleanup)
@@ -546,13 +546,12 @@ private void dump_cipher_info(void)
  *
  *****/
 
-private const auto DEVCRYPTO_CMD_USE_SOFTDRIVERS = 200;
-private const auto DEVCRYPTO_CMD_CIPHERS = (200 + 1);
-private const auto DEVCRYPTO_CMD_DIGESTS = (200 + 2);
-private const auto DEVCRYPTO_CMD_DUMP_INFO = (200 + 3);
+private const auto DEVCRYPTO_CMD_CIPHERS = (ENGINE_CMD_BASE + 1);
+private const auto DEVCRYPTO_CMD_DIGESTS = (ENGINE_CMD_BASE + 2);
+private const auto DEVCRYPTO_CMD_DUMP_INFO = (ENGINE_CMD_BASE + 3);
 
 private const ENGINE_CMD_DEFN devcrypto_cmds[] = {
-    { DEVCRYPTO_CMD_USE_SOFTDRIVERS,
+    { 200,
         "USE_SOFTDRIVERS",
         "specifies whether to use software (not accelerated) drivers (" "0" "=use only accelerated drivers, " "1" "=allow all drivers, " "2" "=use if acceleration can't be determined) [default=" "2" "]",
         (unsigned int)0x0001 },
@@ -574,7 +573,7 @@ private int devcrypto_ctrl(ENGINE *e, int cmd, long i, void *p, [[maybe_unused]]
 {
     int *new_list;
     switch (cmd) {
-    case DEVCRYPTO_CMD_USE_SOFTDRIVERS:
+    case 200:
         switch (i) {
         case DEVCRYPTO_REQUIRE_ACCELERATED, DEVCRYPTO_USE_SOFTWARE, DEVCRYPTO_REJECT_SOFTWARE:
         default:

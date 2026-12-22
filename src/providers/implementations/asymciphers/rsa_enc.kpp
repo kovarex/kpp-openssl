@@ -15,10 +15,10 @@
 /* Just for SSL_MAX_MASTER_KEY_LENGTH */
 
 private OSSL_ITEM padding_item[] = {
-    { 1, (void*)"pkcs1" },
-    { 3, (void*)"none" },
-    { 4, (void*)"oaep" }, /* Correct spelling first */
-    { 4, (void*)"oeap" },
+    { RSA_PKCS1_PADDING, (void*)"pkcs1" },
+    { RSA_NO_PADDING, (void*)"none" },
+    { RSA_PKCS1_OAEP_PADDING, (void*)"oaep" }, /* Correct spelling first */
+    { RSA_PKCS1_OAEP_PADDING, (void*)"oeap" },
     { 0, nullptr }
 };
 
@@ -79,9 +79,9 @@ private int rsa_init(void *vprsactx, void *vrsa, const OSSL_PARAM *params,
     prsactx->operation = operation;
     prsactx->implicit_rejection = 1;
 
-    switch (RSA_test_flags(prsactx->rsa, 0xF000)) {
-    case 0x0000:
-        prsactx->pad_mode = 1;
+    switch (RSA_test_flags(prsactx->rsa, RSA_FLAG_TYPE_MASK)) {
+    case RSA_FLAG_TYPE_RSA:
+        prsactx->pad_mode = RSA_PKCS1_PADDING;
     default:
         /* This should not happen due to the check above */
         (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 120, "rsa_init"),          ERR_set_error)((57), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -96,14 +96,14 @@ private int rsa_init(void *vprsactx, void *vrsa, const OSSL_PARAM *params,
 private int rsa_encrypt_init(void *vprsactx, void *vrsa,
     const OSSL_PARAM *params)
 {
-    return rsa_init(vprsactx, vrsa, params, (1 << 9),
+    return rsa_init(vprsactx, vrsa, params, EVP_PKEY_OP_ENCRYPT,
         "RSA Encrypt Init");
 }
 
 private int rsa_decrypt_init(void *vprsactx, void *vrsa,
     const OSSL_PARAM *params)
 {
-    return rsa_init(vprsactx, vrsa, params, (1 << 10),
+    return rsa_init(vprsactx, vrsa, params, EVP_PKEY_OP_DECRYPT,
         "RSA Decrypt Init");
 }
 
@@ -132,7 +132,7 @@ private int rsa_encrypt(void *vprsactx, unsigned char *out, size_t *outlen,
         return 0;
     }
 
-    if (prsactx->pad_mode == 4) {
+    if (prsactx->pad_mode == RSA_PKCS1_OAEP_PADDING) {
         int rsasize = RSA_size(prsactx->rsa);
         unsigned char *tbuf;
 
@@ -158,7 +158,7 @@ private int rsa_encrypt(void *vprsactx, unsigned char *out, size_t *outlen,
             return 0;
         }
         ret = RSA_public_encrypt(rsasize, tbuf, out, prsactx->rsa,
-            3);
+            RSA_NO_PADDING);
         CRYPTO_free(tbuf, "rsa_enc.c", 214);
     } else {
         ret = RSA_public_encrypt(inlen, in, out, prsactx->rsa,
@@ -182,12 +182,12 @@ private int rsa_decrypt(void *vprsactx, unsigned char *out, size_t *outlen,
     if (!ossl_prov_is_running())
         return 0;
 
-    if (prsactx->pad_mode == 7) {
+    if (prsactx->pad_mode == RSA_PKCS1_WITH_TLS_PADDING) {
         if (out == nullptr) {
-            *outlen = 48;
+            *outlen = SSL_MAX_MASTER_KEY_LENGTH;
             return 1;
         }
-        if (outsize < 48) {
+        if (outsize < SSL_MAX_MASTER_KEY_LENGTH) {
             (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 243, "rsa_decrypt"),          ERR_set_error)((57), (142), nullptr);
             return 0;
         }
@@ -207,14 +207,14 @@ private int rsa_decrypt(void *vprsactx, unsigned char *out, size_t *outlen,
         }
     }
 
-    if (prsactx->pad_mode == 4
-        || prsactx->pad_mode == 7) {
+    if (prsactx->pad_mode == RSA_PKCS1_OAEP_PADDING
+        || prsactx->pad_mode == RSA_PKCS1_WITH_TLS_PADDING) {
         unsigned char *tbuf;
 
         if ((tbuf = (unsigned char*)CRYPTO_malloc(len, "rsa_enc.c", 266)) == nullptr)
             return 0;
         ret = RSA_private_decrypt(inlen, in, tbuf, prsactx->rsa,
-            3);
+            RSA_NO_PADDING);
         /*
          * With no padding then, on success ret should be len, otherwise an
          * error occurred (non-constant time)
@@ -224,7 +224,7 @@ private int rsa_decrypt(void *vprsactx, unsigned char *out, size_t *outlen,
             (ERR_new(),                                                           ERR_set_debug("rsa_enc.c", 276, "rsa_decrypt"),          ERR_set_error)((57), (162), nullptr);
             return 0;
         }
-        if (prsactx->pad_mode == 4) {
+        if (prsactx->pad_mode == RSA_PKCS1_OAEP_PADDING) {
             if (prsactx->oaep_md == nullptr) {
                 prsactx->oaep_md = EVP_MD_fetch(prsactx->libctx, "SHA-1", nullptr);
                 if (prsactx->oaep_md == nullptr) {
@@ -252,8 +252,8 @@ private int rsa_decrypt(void *vprsactx, unsigned char *out, size_t *outlen,
         }
         CRYPTO_free(tbuf, "rsa_enc.c", 305);
     } else {
-        if ((prsactx->implicit_rejection == 0) && (prsactx->pad_mode == 1))
-            pad_mode = 8;
+        if ((prsactx->implicit_rejection == 0) && (prsactx->pad_mode == RSA_PKCS1_PADDING))
+            pad_mode = RSA_PKCS1_NO_IMPLICIT_REJECT_PADDING;
         else
             pad_mode = prsactx->pad_mode;
         ret = RSA_private_decrypt(inlen, in, out, prsactx->rsa, pad_mode);
@@ -327,10 +327,10 @@ private int rsa_get_ctx_params(void *vprsactx, OSSL_PARAM *params)
     p = OSSL_PARAM_locate(params, "pad-mode");
     if (p != nullptr)
         switch (p->data_type) {
-        case 1: /* Support for legacy pad mode number */
+        case OSSL_PARAM_INTEGER: /* Support for legacy pad mode number */
             if (!OSSL_PARAM_set_int(p, prsactx->pad_mode))
                 return 0;
-        case 4: {
+        case OSSL_PARAM_UTF8_STRING: {
             int i;
             const char *word = nullptr;
 
@@ -444,10 +444,10 @@ private int rsa_set_ctx_params(void *vprsactx, const OSSL_PARAM *params)
         int pad_mode = 0;
 
         switch (p->data_type) {
-        case 1: /* Support for legacy pad mode number */
+        case OSSL_PARAM_INTEGER: /* Support for legacy pad mode number */
             if (!OSSL_PARAM_get_int(p, &pad_mode))
                 return 0;
-        case 4: {
+        case OSSL_PARAM_UTF8_STRING: {
             int i;
 
             if (p->data == nullptr)
@@ -468,9 +468,9 @@ private int rsa_set_ctx_params(void *vprsactx, const OSSL_PARAM *params)
          * PSS padding is for signatures only so is not compatible with
          * asymmetric cipher use.
          */
-        if (pad_mode == 6)
+        if (pad_mode == RSA_PKCS1_PSS_PADDING)
             return 0;
-        if (pad_mode == 4 && prsactx->oaep_md == nullptr) {
+        if (pad_mode == RSA_PKCS1_OAEP_PADDING && prsactx->oaep_md == nullptr) {
             prsactx->oaep_md = EVP_MD_fetch(prsactx->libctx, "SHA1", mdprops);
             if (prsactx->oaep_md == nullptr)
                 return 0;
@@ -559,20 +559,20 @@ private const OSSL_PARAM *rsa_settable_ctx_params( [[maybe_unused]] void *vprsac
      [[maybe_unused]] void *provctx) { return known_settable_ctx_params; }
 
 extern "C" const OSSL_DISPATCH ossl_rsa_asym_cipher_functions[] = {
-    { 1, (void (*)(void))rsa_newctx },
-    { 2, (void (*)(void))rsa_encrypt_init },
-    { 3, (void (*)(void))rsa_encrypt },
-    { 4, (void (*)(void))rsa_decrypt_init },
-    { 5, (void (*)(void))rsa_decrypt },
-    { 6, (void (*)(void))rsa_freectx },
-    { 7, (void (*)(void))rsa_dupctx },
-    { 8,
+    { OSSL_FUNC_ASYM_CIPHER_NEWCTX, (void (*)(void))rsa_newctx },
+    { OSSL_FUNC_ASYM_CIPHER_ENCRYPT_INIT, (void (*)(void))rsa_encrypt_init },
+    { OSSL_FUNC_ASYM_CIPHER_ENCRYPT, (void (*)(void))rsa_encrypt },
+    { OSSL_FUNC_ASYM_CIPHER_DECRYPT_INIT, (void (*)(void))rsa_decrypt_init },
+    { OSSL_FUNC_ASYM_CIPHER_DECRYPT, (void (*)(void))rsa_decrypt },
+    { OSSL_FUNC_ASYM_CIPHER_FREECTX, (void (*)(void))rsa_freectx },
+    { OSSL_FUNC_ASYM_CIPHER_DUPCTX, (void (*)(void))rsa_dupctx },
+    { OSSL_FUNC_ASYM_CIPHER_GET_CTX_PARAMS,
         (void (*)(void))rsa_get_ctx_params },
-    { 9,
+    { OSSL_FUNC_ASYM_CIPHER_GETTABLE_CTX_PARAMS,
         (void (*)(void))rsa_gettable_ctx_params },
-    { 10,
+    { OSSL_FUNC_ASYM_CIPHER_SET_CTX_PARAMS,
         (void (*)(void))rsa_set_ctx_params },
-    { 11,
+    { OSSL_FUNC_ASYM_CIPHER_SETTABLE_CTX_PARAMS,
         (void (*)(void))rsa_settable_ctx_params },
     { 0, nullptr }
            };

@@ -25,7 +25,7 @@ extern "C" int X509_verify(X509 *a, EVP_PKEY *r)
 extern "C" int X509_REQ_verify_ex(X509_REQ *a, EVP_PKEY *r, OSSL_LIB_CTX *libctx,
                const char *propq)
 {
-    if (X509_REQ_get_version(a) != 0) {
+    if (X509_REQ_get_version(a) != X509_REQ_VERSION_1) {
         (ERR_new(),                                                           ERR_set_debug("x_all.c", 47, "X509_REQ_verify_ex"),          ERR_set_error)((11), (145), nullptr);
         return -1;
     }
@@ -63,7 +63,7 @@ extern "C" int X509_sign(X509 *x, EVP_PKEY *pkey, const EVP_MD *md)
         return 0;
     }
     if (OPENSSL_sk_num(ossl_check_const_X509_EXTENSION_sk_type(X509_get0_extensions(x))) > 0
-        && !X509_set_version(x, 2))
+        && !X509_set_version(x, X509_VERSION_3))
         return 0;
 
     /*
@@ -86,7 +86,7 @@ extern "C" int X509_sign_ctx(X509 *x, EVP_MD_CTX *ctx)
         return 0;
     }
     if (OPENSSL_sk_num(ossl_check_const_X509_EXTENSION_sk_type(X509_get0_extensions(x))) > 0
-        && !X509_set_version(x, 2))
+        && !X509_set_version(x, X509_VERSION_3))
         return 0;
     x->cert_info.enc.modified = 1;
     return ASN1_item_sign_ctx((X509_CINF_it()),
@@ -97,7 +97,7 @@ extern "C" int X509_sign_ctx(X509 *x, EVP_MD_CTX *ctx)
 private ASN1_VALUE *simple_get_asn1(const char *url, BIO *bio, BIO *rbio,
     int timeout, const ASN1_ITEM *it)
 {
-    size_t max_resp_len = (it == (X509_CRL_it())) ? (32 * 1024 * 1024) : (100 * 1024);
+    size_t max_resp_len = (it == (X509_CRL_it())) ? OSSL_HTTP_DEFAULT_MAX_CRL_LEN : OSSL_HTTP_DEFAULT_MAX_RESP_LEN;
     BIO *mem = OSSL_HTTP_get(url, nullptr /* proxy */, nullptr /* no_proxy */,
         bio, rbio, nullptr /* cb */, nullptr /* arg */,
         1024 /* buf_size */, nullptr /* headers */,
@@ -458,8 +458,8 @@ extern "C" int X509_pubkey_digest(const X509 *data, const EVP_MD *type,
 extern "C" int X509_digest(const X509 *cert, const EVP_MD *md, unsigned char *data,
                unsigned int *len)
 {
-    if (EVP_MD_is_a(md, "SHA1") && (cert->ex_flags & 0x100) != 0
-        && (cert->ex_flags & 0x100000) == 0) {
+    if (EVP_MD_is_a(md, "SHA1") && (cert->ex_flags & EXFLAG_SET) != 0
+        && (cert->ex_flags & EXFLAG_NO_FINGERPRINT) == 0) {
         /* Asking for SHA1 and we already computed it. */
         if (len != nullptr)
             *len = sizeof(cert->sha1_hash);
@@ -475,7 +475,7 @@ extern "C" ASN1_OCTET_STRING *X509_digest_sig(const X509 *cert,
     EVP_MD **md_used, int *md_is_fallback)
 {
     unsigned int len;
-    unsigned char hash[64];
+    unsigned char hash[EVP_MAX_MD_SIZE];
     int mdnid, pknid;
     EVP_MD *md = nullptr;
     const char *md_name;
@@ -496,8 +496,8 @@ extern "C" ASN1_OCTET_STRING *X509_digest_sig(const X509 *cert,
         return nullptr;
     }
 
-    if (mdnid == 0) {
-        if (pknid == 912) {
+    if (mdnid == NID_undef) {
+        if (pknid == EVP_PKEY_RSA_PSS) {
             RSA_PSS_PARAMS *pss = ossl_rsa_pss_decode(&cert->sig_alg);
             const EVP_MD *mgf1md, *mmd = nullptr;
             int saltlen, trailerfield;
@@ -518,12 +518,12 @@ extern "C" ASN1_OCTET_STRING *X509_digest_sig(const X509 *cert,
                 == nullptr)
                 /* Error code from fetch is sufficient */
                 return nullptr;
-        } else if (pknid != 0) {
+        } else if (pknid != NID_undef) {
             /* A known algorithm, but without a digest */
             switch (pknid) {
-            case 1087: /* Follow CMS default given in RFC8419 */
+            case NID_ED25519: /* Follow CMS default given in RFC8419 */
                 md_name = "SHA512";
-            case 1088: /* Follow CMS default given in RFC8419 */
+            case NID_ED448: /* Follow CMS default given in RFC8419 */
                 md_name = "SHAKE256";
             default: /* Fall back to SHA-256 */
                 md_name = "SHA256";
@@ -570,8 +570,8 @@ extern "C" int X509_CRL_digest(const X509_CRL *data, const EVP_MD *type,
         return 0;
     }
     if (EVP_MD_is_a(type, "SHA1")
-        && (data->flags & 0x100) != 0
-        && (data->flags & 0x100000) == 0) {
+        && (data->flags & EXFLAG_SET) != 0
+        && (data->flags & EXFLAG_NO_FINGERPRINT) == 0) {
         /* Asking for SHA1; always computed in CRL d2i. */
         if (len != nullptr)
             *len = sizeof(data->sha1_hash);

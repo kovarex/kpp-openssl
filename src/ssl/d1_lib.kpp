@@ -15,8 +15,8 @@ extern "C" const SSL3_ENC_METHOD DTLSv1_enc_data = {
     tls1_generate_master_secret,
     tls1_change_cipher_state,
     tls1_final_finish_mac,
-    "\x63\x6c\x69\x65\x6e\x74\x20\x66\x69\x6e\x69\x73\x68\x65\x64", 15,
-    "\x73\x65\x72\x76\x65\x72\x20\x66\x69\x6e\x69\x73\x68\x65\x64", 15,
+    "\x63\x6c\x69\x65\x6e\x74\x20\x66\x69\x6e\x69\x73\x68\x65\x64", TLS_MD_CLIENT_FINISH_CONST_SIZE,
+    "\x73\x65\x72\x76\x65\x72\x20\x66\x69\x6e\x69\x73\x68\x65\x64", TLS_MD_SERVER_FINISH_CONST_SIZE,
     tls1_alert_code,
     tls1_export_keying_material,
     0x8,
@@ -30,8 +30,8 @@ extern "C" const SSL3_ENC_METHOD DTLSv1_2_enc_data = {
     tls1_generate_master_secret,
     tls1_change_cipher_state,
     tls1_final_finish_mac,
-    "\x63\x6c\x69\x65\x6e\x74\x20\x66\x69\x6e\x69\x73\x68\x65\x64", 15,
-    "\x73\x65\x72\x76\x65\x72\x20\x66\x69\x6e\x69\x73\x68\x65\x64", 15,
+    "\x63\x6c\x69\x65\x6e\x74\x20\x66\x69\x6e\x69\x73\x68\x65\x64", TLS_MD_CLIENT_FINISH_CONST_SIZE,
+    "\x73\x65\x72\x76\x65\x72\x20\x66\x69\x6e\x69\x73\x68\x65\x64", TLS_MD_SERVER_FINISH_CONST_SIZE,
     tls1_alert_code,
     tls1_export_keying_material,
     0x8 | 0x2
@@ -202,10 +202,10 @@ extern "C" int dtls1_clear(SSL *ssl)
     if (!ssl3_clear(ssl))
         return 0;
 
-    if (ssl->method->version == 0x1FFFF)
+    if (ssl->method->version == DTLS_ANY_VERSION)
         s->version = 0xFEFD;
     else if (s->options & ((uint64_t)1 << (uint64_t)15))
-        s->client_version = s->version = 0x0100;
+        s->client_version = s->version = DTLS1_BAD_VER;
     else
         s->version = ssl->method->version;
 
@@ -222,21 +222,21 @@ extern "C" long dtls1_ctrl(SSL *ssl, int cmd, long larg, void *parg)
         return 0;
 
     switch (cmd) {
-    case 73:
+    case DTLS_CTRL_GET_TIMEOUT:
         if (dtls1_get_timeout(s, &t)) {
             *(struct timeval *)parg = ossl_time_to_timeval(t);
             ret = 1;
         }
-    case 74:
+    case DTLS_CTRL_HANDLE_TIMEOUT:
         ret = dtls1_handle_timeout(s);
-    case 120:
+    case DTLS_CTRL_SET_LINK_MTU:
         if (larg < (long)dtls1_link_min_mtu())
             return 0;
         s->d1->link_mtu = larg;
         return 1;
-    case 121:
+    case DTLS_CTRL_GET_LINK_MIN_MTU:
         return (long)dtls1_link_min_mtu();
-    case 17:
+    case SSL_CTRL_SET_MTU:
         /*
          *  We may not have a BIO set yet so can't call dtls1_min_mtu()
          *  We'll have to make do with dtls1_link_min_mtu() and max overhead
@@ -255,7 +255,7 @@ private void dtls1_bio_set_next_timeout(BIO *bio, const DTLS1_STATE *d1)
 {
     struct timeval tv = ossl_time_to_timeval(d1->next_timeout);
 
-    BIO_ctrl(bio, 45, 0, &tv);
+    BIO_ctrl(bio, BIO_CTRL_DGRAM_SET_NEXT_TIMEOUT, 0, &tv);
 }
 
 extern "C" void dtls1_start_timer(SSL_CONNECTION *s)
@@ -348,12 +348,12 @@ extern "C" int dtls1_check_timeout_num(SSL_CONNECTION *s)
     /* Reduce MTU after 2 unsuccessful retransmissions */
     if (s->d1->timeout_num_alerts > 2
         && !(SSL_get_options(ssl) & ((uint64_t)1 << (uint64_t)12))) {
-        mtu = BIO_ctrl(SSL_get_wbio(ssl), 47, 0, nullptr);
+        mtu = BIO_ctrl(SSL_get_wbio(ssl), BIO_CTRL_DGRAM_GET_FALLBACK_MTU, 0, nullptr);
         if (mtu < s->d1->mtu)
             s->d1->mtu = mtu;
     }
 
-    if (s->d1->timeout_num_alerts > 12) {
+    if (s->d1->timeout_num_alerts > DTLS1_TMO_ALERT_COUNT) {
         /* fail the connection, enough alerts have been sent */
         (ERR_new(),                                                           ERR_set_debug("d1_lib.c", 383, "dtls1_check_timeout_num"),          ossl_statem_fatal)((s), (-1), (312), nullptr);
         return -1;
@@ -408,7 +408,7 @@ private const auto LISTEN_SEND_VERIFY_REQUEST = 1;
 extern "C" int DTLSv1_listen(SSL *ssl, BIO_ADDR *client)
 {
     int next, n, ret = 0;
-    unsigned char cookie[255];
+    unsigned char cookie[DTLS1_COOKIE_LENGTH];
     unsigned char seq[8];
     const unsigned char *data;
     unsigned char *buf = nullptr, *wbuf;
@@ -448,15 +448,15 @@ extern "C" int DTLSv1_listen(SSL *ssl, BIO_ADDR *client)
      * supported. DTLS1_BAD_VER must use cookies in a stateful manner (e.g. via
      * SSL_accept)
      */
-    if ((s->version & 0xff00) != (0xFEFF & 0xff00)) {
+    if ((s->version & 0xff00) != (DTLS1_VERSION & 0xff00)) {
         (ERR_new(),                                                           ERR_set_debug("d1_lib.c", 478, "DTLSv1_listen"),          ERR_set_error)((20), (259), nullptr);
         return -1;
     }
 
-    buf = (unsigned char*)CRYPTO_malloc(13 + 16384, "d1_lib.c", 482);
+    buf = (unsigned char*)CRYPTO_malloc(DTLS1_RT_HEADER_LENGTH + SSL3_RT_MAX_PLAIN_LENGTH, "d1_lib.c", 482);
     if (buf == nullptr)
         return -1;
-    wbuf = (unsigned char*)CRYPTO_malloc(13 + 16384, "d1_lib.c", 485);
+    wbuf = (unsigned char*)CRYPTO_malloc(DTLS1_RT_HEADER_LENGTH + SSL3_RT_MAX_PLAIN_LENGTH, "d1_lib.c", 485);
     if (wbuf == nullptr) {
         CRYPTO_free(buf, "d1_lib.c", 487);
         return -1;
@@ -466,7 +466,7 @@ extern "C" int DTLSv1_listen(SSL *ssl, BIO_ADDR *client)
         /* Get a packet */
 
         if constexpr (config::platform == Platform::Windows) { SetLastError(0); } else { (*std::platform::errnoLocation()) = 0; }
-        n = BIO_read(rbio, buf, 16384 + 13);
+        n = BIO_read(rbio, buf, SSL3_RT_MAX_PLAIN_LENGTH + DTLS1_RT_HEADER_LENGTH);
         if (n <= 0) {
             if (BIO_test_flags(rbio, 0x08)) {
                 /* Non-blocking IO */
@@ -492,7 +492,7 @@ extern "C" int DTLSv1_listen(SSL *ssl, BIO_ADDR *client)
          */
 
         /* this packet contained a partial record, dump it */
-        if (n < 13) {
+        if (n < DTLS1_RT_HEADER_LENGTH) {
             (ERR_new(),                                                           ERR_set_debug("d1_lib.c", 522, "DTLSv1_listen"),          ERR_set_error)((20), (298), nullptr);
             goto end;
         }
@@ -506,10 +506,10 @@ extern "C" int DTLSv1_listen(SSL *ssl, BIO_ADDR *client)
         }
 
         if (s->msg_callback)
-            s->msg_callback(0, (versmajor << 8) | versminor, 0x100, buf,
-                13, ssl, s->msg_callback_arg);
+            s->msg_callback(0, (versmajor << 8) | versminor, SSL3_RT_HEADER, buf,
+                DTLS1_RT_HEADER_LENGTH, ssl, s->msg_callback_arg);
 
-        if (rectype != 22) {
+        if (rectype != SSL3_RT_HANDSHAKE) {
             (ERR_new(),                                                           ERR_set_debug("d1_lib.c", 539, "DTLSv1_listen"),          ERR_set_error)((20), (244), nullptr);
             goto end;
         }
@@ -518,7 +518,7 @@ extern "C" int DTLSv1_listen(SSL *ssl, BIO_ADDR *client)
          * Check record version number. We only check that the major version is
          * the same.
          */
-        if (versmajor != 0xFE) {
+        if (versmajor != DTLS1_VERSION_MAJOR) {
             (ERR_new(),                                                           ERR_set_debug("d1_lib.c", 548, "DTLSv1_listen"),          ERR_set_error)((20), (116), nullptr);
             goto end;
         }
@@ -555,7 +555,7 @@ extern "C" int DTLSv1_listen(SSL *ssl, BIO_ADDR *client)
             goto end;
         }
 
-        if (msgtype != 1) {
+        if (msgtype != SSL3_MT_CLIENT_HELLO) {
             (ERR_new(),                                                           ERR_set_debug("d1_lib.c", 585, "DTLSv1_listen"),          ERR_set_error)((20), (244), nullptr);
             goto end;
         }
@@ -580,8 +580,8 @@ extern "C" int DTLSv1_listen(SSL *ssl, BIO_ADDR *client)
         }
 
         if (s->msg_callback)
-            s->msg_callback(0, s->version, 22, data,
-                fraglen + 12, ssl,
+            s->msg_callback(0, s->version, SSL3_RT_HANDSHAKE, data,
+                fraglen + DTLS1_HM_HEADER_LENGTH, ssl,
                 s->msg_callback_arg);
 
         if (!PACKET_get_net_2(&msgpayload, &clientvers)) {
@@ -592,12 +592,12 @@ extern "C" int DTLSv1_listen(SSL *ssl, BIO_ADDR *client)
         /*
          * Verify client version is supported
          */
-        if (((((clientvers) == 0x0100) ? 0xff00 : (clientvers)) > ((((unsigned int)ssl->method->version) == 0x0100) ? 0xff00 : ((unsigned int)ssl->method->version))) && ssl->method->version != 0x1FFFF) {
+        if (((((clientvers) == 0x0100) ? 0xff00 : (clientvers)) > ((((unsigned int)ssl->method->version) == 0x0100) ? 0xff00 : ((unsigned int)ssl->method->version))) && ssl->method->version != DTLS_ANY_VERSION) {
             (ERR_new(),                                                           ERR_set_debug("d1_lib.c", 622, "DTLSv1_listen"),          ERR_set_error)((20), (267), nullptr);
             goto end;
         }
 
-        if (!PACKET_forward(&msgpayload, 32)
+        if (!PACKET_forward(&msgpayload, SSL3_RANDOM_SIZE)
             || !PACKET_get_length_prefixed_1(&msgpayload, &session)
             || !PACKET_get_length_prefixed_1(&msgpayload, &cookiepkt)) {
             /*
@@ -662,14 +662,14 @@ extern "C" int DTLSv1_listen(SSL *ssl, BIO_ADDR *client)
              * haven't decided which version to use yet send back using version
              * 1.0 header: otherwise some clients will ignore it.
              */
-            version = (ssl->method->version == 0x1FFFF) ? 0xFEFF
+            version = (ssl->method->version == DTLS_ANY_VERSION) ? DTLS1_VERSION
                                                                  : s->version;
 
             /* Construct the record and message headers */
             if (!WPACKET_init_static_len(&wpkt,
                     wbuf,
                     ssl_get_max_send_fragment(s)
-                        + 13,
+                        + DTLS1_RT_HEADER_LENGTH,
                     0)
                 || !WPACKET_put_bytes__((&wpkt), (22), 1)
                 || !WPACKET_put_bytes__((&wpkt), (version), 2)
@@ -728,13 +728,13 @@ extern "C" int DTLSv1_listen(SSL *ssl, BIO_ADDR *client)
              * plus one byte for the message content type. The source is the
              * last 3 bytes of the message header
              */
-            memcpy(&wbuf[13 + 1],
-                &wbuf[13 + 12 - 3],
+            memcpy(&wbuf[DTLS1_RT_HEADER_LENGTH + 1],
+                &wbuf[DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH - 3],
                 3);
 
             if (s->msg_callback)
-                s->msg_callback(1, version, 0x100, wbuf,
-                    13, ssl,
+                s->msg_callback(1, version, SSL3_RT_HEADER, wbuf,
+                    DTLS1_RT_HEADER_LENGTH, ssl,
                     s->msg_callback_arg);
 
             if ((tmpclient = BIO_ADDR_new()) == nullptr) {
@@ -817,11 +817,11 @@ extern "C" int DTLSv1_listen(SSL *ssl, BIO_ADDR *client)
      * buffered in s->rlayer.rrlnext
      */
     if (!ssl_set_new_record_layer(s,
-            0x1FFFF,
+            DTLS_ANY_VERSION,
             0,
-            0, nullptr, 0,
+            OSSL_RECORD_PROTECTION_LEVEL_NONE, nullptr, 0,
             nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
-            0, nullptr, nullptr, nullptr)) {
+            NID_undef, nullptr, nullptr, nullptr)) {
         /* SSLfatal already called */
         ret = -1;
         goto end;
@@ -835,7 +835,7 @@ end:
     return ret;
 }
 
-private int dtls1_handshake_write(SSL_CONNECTION *s) { return dtls1_do_write(s, 22); }
+private int dtls1_handshake_write(SSL_CONNECTION *s) { return dtls1_do_write(s, SSL3_RT_HANDSHAKE); }
 
 extern "C" int dtls1_shutdown(SSL *s)
 {
@@ -856,7 +856,7 @@ extern "C" int dtls1_query_mtu(SSL_CONNECTION *s)
     /* AHA!  Figure out the MTU, and stick to the right size */
     if (s->d1->mtu < dtls1_min_mtu(s)) {
         if (!(SSL_get_options(ssl) & ((uint64_t)1 << (uint64_t)12))) {
-            s->d1->mtu = BIO_ctrl(SSL_get_wbio(ssl), 40, 0, nullptr);
+            s->d1->mtu = BIO_ctrl(SSL_get_wbio(ssl), BIO_CTRL_DGRAM_QUERY_MTU, 0, nullptr);
 
             /*
              * I've seen the kernel return bogus numbers when it doesn't know
@@ -865,7 +865,7 @@ extern "C" int dtls1_query_mtu(SSL_CONNECTION *s)
             if (s->d1->mtu < dtls1_min_mtu(s)) {
                 /* Set to min mtu */
                 s->d1->mtu = dtls1_min_mtu(s);
-                BIO_ctrl(SSL_get_wbio(ssl), 42,
+                BIO_ctrl(SSL_get_wbio(ssl), BIO_CTRL_DGRAM_SET_MTU,
                     (long)s->d1->mtu, nullptr);
             }
         } else
@@ -908,9 +908,9 @@ extern "C" size_t DTLS_get_data_mtu(const SSL *ssl)
         int_overhead += mac_overhead;
 
     /* Subtract external overhead (e.g. IV/nonce, separate MAC) */
-    if (ext_overhead + 13 >= mtu)
+    if (ext_overhead + DTLS1_RT_HEADER_LENGTH >= mtu)
         return 0;
-    mtu -= ext_overhead + 13;
+    mtu -= ext_overhead + DTLS1_RT_HEADER_LENGTH;
 
     /* Round encrypted payload down to cipher block size (for CBC etc.)
      * No check for overflow since 'mtu % blocksize' cannot exceed mtu. */

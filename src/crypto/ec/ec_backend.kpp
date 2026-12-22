@@ -14,14 +14,14 @@
 
 /* Mapping between a flag and a name */
 private const OSSL_ITEM encoding_nameid_map[] = {
-    { 0x000, (void*)"explicit" },
-    { 0x001, (void*)"named_curve" },
+    { OPENSSL_EC_EXPLICIT_CURVE, (void*)"explicit" },
+    { OPENSSL_EC_NAMED_CURVE, (void*)"named_curve" },
 };
 
 private const OSSL_ITEM check_group_type_nameid_map[] = {
     { 0, (void*)"default" },
-    { 0x2000, (void*)"named" },
-    { 0x4000, (void*)"named-nist" },
+    { EC_FLAG_CHECK_NAMED_GROUP, (void*)"named" },
+    { EC_FLAG_CHECK_NAMED_GROUP_NIST, (void*)"named-nist" },
 };
 
 private const OSSL_ITEM format_nameid_map[] = {
@@ -36,7 +36,7 @@ extern "C" int ossl_ec_encoding_name2id(const char *name)
 
     /* Return the default value if there is no name */
     if (name == nullptr)
-        return 0x001;
+        return OPENSSL_EC_NAMED_CURVE;
 
     for (i = 0, sz = (sizeof(encoding_nameid_map) / sizeof((encoding_nameid_map)[0])); i < sz; i++) {
         if (OPENSSL_strcasecmp(name, (const char*)encoding_nameid_map[i].ptr) == 0)
@@ -88,7 +88,7 @@ extern "C" int ossl_ec_set_check_group_type_from_name(EC_KEY *ec, const char *na
 
     if (flags == -1)
         return 0;
-    EC_KEY_clear_flags(ec, (0x2000 | 0x4000));
+    EC_KEY_clear_flags(ec, EC_FLAG_CHECK_NAMED_GROUP_MASK);
     EC_KEY_set_flags(ec, flags);
     return 1;
 }
@@ -99,10 +99,10 @@ private int ec_set_check_group_type_from_param(EC_KEY *ec, const OSSL_PARAM *p)
     int status = 0;
 
     switch (p->data_type) {
-    case 4:
+    case OSSL_PARAM_UTF8_STRING:
         name = (const char*)p->data;
         status = (name != nullptr);
-    case 6:
+    case OSSL_PARAM_UTF8_PTR:
         status = OSSL_PARAM_get_utf8_ptr(p, &name);
     }
     if (status)
@@ -149,9 +149,9 @@ private int ec_group_explicit_todata(const EC_GROUP *group, OSSL_PARAM_BLD *tmpl
 
     fid = EC_GROUP_get_field_type(group);
 
-    if (fid == 406) {
+    if (fid == NID_X9_62_prime_field) {
         field_type = "prime-field";
-    } else if (fid == 407) {
+    } else if (fid == NID_X9_62_characteristic_two_field) {
         field_type = "characteristic-two-field";
     } else {
         (ERR_new(),                                                           ERR_set_debug("ec_backend.c", 180, "ec_group_explicit_todata"),          ERR_set_error)((16), (103), nullptr);
@@ -285,7 +285,7 @@ extern "C" int ossl_ec_group_todata(const EC_GROUP *group, OSSL_PARAM_BLD *tmpl,
         (ERR_new(),                                                           ERR_set_debug("ec_backend.c", 308, "ossl_ec_group_todata"),          ERR_set_error)((16), (104), nullptr);
         return 0;
     }
-    encoding_flag = EC_GROUP_get_asn1_flag(group) & 0x001;
+    encoding_flag = EC_GROUP_get_asn1_flag(group) & OPENSSL_EC_NAMED_CURVE;
     encoding_name = ec_param_encoding_id2name(encoding_flag);
     if (encoding_name == nullptr
         || !ossl_param_build_set_utf8_string(tmpl, params,
@@ -307,11 +307,11 @@ extern "C" int ossl_ec_group_todata(const EC_GROUP *group, OSSL_PARAM_BLD *tmpl,
      * - We do not have a template, i.e. specific parameters are requested
      * - The curve is not a named curve
      */
-    if (tmpl == nullptr || curve_nid == 0)
+    if (tmpl == nullptr || curve_nid == NID_undef)
         if (!ec_group_explicit_todata(group, tmpl, params, bnctx, genbuf))
             goto err;
 
-    if (curve_nid != 0) {
+    if (curve_nid != NID_undef) {
         /* Named curve */
         const char *curve_name = OSSL_EC_curve_nid2name(curve_nid);
 
@@ -355,9 +355,9 @@ extern "C" int ossl_ec_set_ecdh_cofactor_mode(EC_KEY *ec, int mode)
         return 1;
 
     if (mode == 1)
-        EC_KEY_set_flags(ec, 0x1000);
+        EC_KEY_set_flags(ec, EC_FLAG_COFACTOR_ECDH);
     else if (mode == 0)
-        EC_KEY_clear_flags(ec, 0x1000);
+        EC_KEY_clear_flags(ec, EC_FLAG_COFACTOR_ECDH);
 
     return 1;
 }
@@ -447,7 +447,7 @@ extern "C" int ossl_ec_key_fromdata(EC_KEY *ec, const OSSL_PARAM *params, int in
             goto err;
         if (bn_wexpand(priv_key, fixed_words) == nullptr)
             goto err;
-        BN_set_flags(priv_key, 0x04);
+        BN_set_flags(priv_key, BN_FLG_CONSTTIME);
 
         if (!OSSL_PARAM_get_BN(param_priv_key, &priv_key))
             goto err;
@@ -521,9 +521,9 @@ private int ec_set_include_public(EC_KEY *ec, int include)
     int flags = EC_KEY_get_enc_flags(ec);
 
     if (!include)
-        flags |= 0x002;
+        flags |= EC_PKEY_NO_PUBKEY;
     else
-        flags &= ~0x002;
+        flags &= ~EC_PKEY_NO_PUBKEY;
     EC_KEY_set_enc_flags(ec, flags);
     return 1;
 }
@@ -582,7 +582,7 @@ extern "C" EC_KEY *ossl_ec_key_dup(const EC_KEY *src, int selection)
 
     /* copy the parameters */
     if (src->group != nullptr
-        && (selection & 0x04) != 0) {
+        && (selection & OSSL_KEYMGMT_SELECT_DOMAIN_PARAMETERS) != 0) {
         ret->group = ossl_ec_group_new_ex(src->libctx, src->propq,
             src->group->meth);
         if (ret->group == nullptr
@@ -595,7 +595,7 @@ extern "C" EC_KEY *ossl_ec_key_dup(const EC_KEY *src, int selection)
 
     /*  copy the public key */
     if (src->pub_key != nullptr
-        && (selection & 0x02) != 0) {
+        && (selection & OSSL_KEYMGMT_SELECT_PUBLIC_KEY) != 0) {
         if (ret->group == nullptr)
             /* no parameter-less keys allowed */
             goto err;
@@ -607,7 +607,7 @@ extern "C" EC_KEY *ossl_ec_key_dup(const EC_KEY *src, int selection)
 
     /* copy the private key */
     if (src->priv_key != nullptr
-        && (selection & 0x01) != 0) {
+        && (selection & OSSL_KEYMGMT_SELECT_PRIVATE_KEY) != 0) {
         if (ret->group == nullptr)
             /* no parameter-less keys allowed */
             goto err;
@@ -620,7 +620,7 @@ extern "C" EC_KEY *ossl_ec_key_dup(const EC_KEY *src, int selection)
     }
 
     /* copy the rest */
-    if ((selection & 0x80) != 0) {
+    if ((selection & OSSL_KEYMGMT_SELECT_OTHER_PARAMETERS) != 0) {
         ret->enc_flag = src->enc_flag;
         ret->conv_form = src->conv_form;
     }
@@ -628,14 +628,14 @@ extern "C" EC_KEY *ossl_ec_key_dup(const EC_KEY *src, int selection)
     ret->version = src->version;
     ret->flags = src->flags;
 
-    if (!CRYPTO_dup_ex_data(8,
+    if (!CRYPTO_dup_ex_data(CRYPTO_EX_INDEX_EC_KEY,
             &ret->ex_data, &src->ex_data))
         goto err;
 
     if (ret->meth != nullptr && ret->meth->copy != nullptr) {
         if ((selection
-                & (0x01 | 0x02))
-            != (0x01 | 0x02))
+                & OSSL_KEYMGMT_SELECT_KEYPAIR)
+            != OSSL_KEYMGMT_SELECT_KEYPAIR)
             goto err;
         if (ret->meth->copy(ret, src) == 0)
             goto err;
@@ -653,11 +653,11 @@ extern "C" int ossl_ec_encoding_param2id(const OSSL_PARAM *p, int *id)
     int status = 0;
 
     switch (p->data_type) {
-    case 4:
+    case OSSL_PARAM_UTF8_STRING:
         /* The OSSL_PARAM functions have no support for this */
         name = (const char*)p->data;
         status = (name != nullptr);
-    case 6:
+    case OSSL_PARAM_UTF8_PTR:
         status = OSSL_PARAM_get_utf8_ptr(p, &name);
     }
     if (status) {
@@ -677,11 +677,11 @@ extern "C" int ossl_ec_pt_format_param2id(const OSSL_PARAM *p, int *id)
     int status = 0;
 
     switch (p->data_type) {
-    case 4:
+    case OSSL_PARAM_UTF8_STRING:
         /* The OSSL_PARAM functions have no support for this */
         name = (const char*)p->data;
         status = (name != nullptr);
-    case 6:
+    case OSSL_PARAM_UTF8_PTR:
         status = OSSL_PARAM_get_utf8_ptr(p, &name);
     }
     if (status) {
@@ -702,10 +702,10 @@ extern "C" int ossl_x509_algor_is_sm2(const X509_ALGOR *palg)
 
     X509_ALGOR_get0(nullptr, &ptype, &pval, palg);
 
-    if (ptype == 6)
-        return OBJ_obj2nid((ASN1_OBJECT *)pval) == 1172;
+    if (ptype == V_ASN1_OBJECT)
+        return OBJ_obj2nid((ASN1_OBJECT *)pval) == NID_sm2;
 
-    if (ptype == 16) {
+    if (ptype == V_ASN1_SEQUENCE) {
         const ASN1_STRING *str = (const ASN1_STRING*)pval;
         const unsigned char *der = str->data;
         int derlen = str->length;
@@ -715,7 +715,7 @@ extern "C" int ossl_x509_algor_is_sm2(const X509_ALGOR *palg)
         if ((group = d2i_ECPKParameters(nullptr, &der, derlen)) == nullptr)
             ret = 0;
         else
-            ret = (EC_GROUP_get_curve_name(group) == 1172);
+            ret = (EC_GROUP_get_curve_name(group) == NID_sm2);
 
         EC_GROUP_free(group);
         return ret;
@@ -738,7 +738,7 @@ extern "C" EC_KEY *ossl_ec_key_param_from_x509_algor(const X509_ALGOR *palg,
         goto ecerr;
     }
 
-    if (ptype == 16) {
+    if (ptype == V_ASN1_SEQUENCE) {
         const ASN1_STRING *pstr = (const ASN1_STRING*)pval;
         const unsigned char *pm = pstr->data;
         int pmlen = pstr->length;
@@ -747,7 +747,7 @@ extern "C" EC_KEY *ossl_ec_key_param_from_x509_algor(const X509_ALGOR *palg,
             (ERR_new(),                                                           ERR_set_debug("ec_backend.c", 779, "ossl_ec_key_param_from_x509_algor"),          ERR_set_error)((16), (142), nullptr);
             goto ecerr;
         }
-    } else if (ptype == 6) {
+    } else if (ptype == V_ASN1_OBJECT) {
         const ASN1_OBJECT *poid = (const ASN1_OBJECT*)pval;
 
         /*
@@ -757,7 +757,7 @@ extern "C" EC_KEY *ossl_ec_key_param_from_x509_algor(const X509_ALGOR *palg,
         group = EC_GROUP_new_by_curve_name_ex(libctx, propq, OBJ_obj2nid(poid));
         if (group == nullptr)
             goto ecerr;
-        EC_GROUP_set_asn1_flag(group, 0x001);
+        EC_GROUP_set_asn1_flag(group, OPENSSL_EC_NAMED_CURVE);
         if (EC_KEY_set_group(eckey, group) == 0)
             goto ecerr;
         EC_GROUP_free(group);

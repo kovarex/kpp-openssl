@@ -129,7 +129,7 @@ private ASN1_INTEGER *def_serial_cb(struct TS_resp_ctx *ctx, [[maybe_unused]] vo
 
 err:
     (ERR_new(),                                                           ERR_set_debug("ts_rsp_sign.c", 54, "def_serial_cb"),          ERR_set_error)((47), ((13          | (0x2 << 18L))), nullptr);
-    TS_RESP_CTX_set_status_info(ctx, 2,
+    TS_RESP_CTX_set_status_info(ctx, TS_STATUS_REJECTION,
         "Error during serial number generation.");
     ASN1_INTEGER_free(serial);
     return nullptr;
@@ -144,9 +144,9 @@ private int def_time_cb(struct TS_resp_ctx *ctx, [[maybe_unused]] void *data,
     t = ossl_time_now();
     if (ossl_time_is_zero(t)) {
         (ERR_new(),                                                           ERR_set_debug("ts_rsp_sign.c", 69, "def_time_cb"),          ERR_set_error)((47), (122), nullptr);
-        TS_RESP_CTX_set_status_info(ctx, 2,
+        TS_RESP_CTX_set_status_info(ctx, TS_STATUS_REJECTION,
             "Time is not available.");
-        TS_RESP_CTX_add_failure_info(ctx, 14);
+        TS_RESP_CTX_add_failure_info(ctx, TS_INFO_TIME_NOT_AVAILABLE);
         return 0;
     }
     tv = ossl_time_to_timeval(t);
@@ -159,9 +159,9 @@ private int def_time_cb(struct TS_resp_ctx *ctx, [[maybe_unused]] void *data,
 private int def_extension_cb(struct TS_resp_ctx *ctx, [[maybe_unused]] X509_EXTENSION *ext,
     [[maybe_unused]] void *data)
 {
-    TS_RESP_CTX_set_status_info(ctx, 2,
+    TS_RESP_CTX_set_status_info(ctx, TS_STATUS_REJECTION,
         "Unsupported extension.");
-    TS_RESP_CTX_add_failure_info(ctx, 16);
+    TS_RESP_CTX_add_failure_info(ctx, TS_INFO_UNACCEPTED_EXTENSION);
     return 0;
 }
 
@@ -214,7 +214,7 @@ extern "C" void TS_RESP_CTX_free(TS_RESP_CTX *ctx)
 
 extern "C" int TS_RESP_CTX_set_signer_cert(TS_RESP_CTX *ctx, X509 *signer)
 {
-    if (X509_check_purpose(signer, 9, 0) != 1) {
+    if (X509_check_purpose(signer, X509_PURPOSE_TIMESTAMP_SIGN, 0) != 1) {
         (ERR_new(),                                                           ERR_set_debug("ts_rsp_sign.c", 141, "TS_RESP_CTX_set_signer_cert"),          ERR_set_error)((47), (117), nullptr);
         return 0;
     }
@@ -409,7 +409,7 @@ extern "C" int TS_RESP_CTX_set_status_info_cond(TS_RESP_CTX *ctx,
     int ret = 1;
     TS_STATUS_INFO *si = ctx->response->status_info;
 
-    if (ASN1_INTEGER_get(si->status) == 0) {
+    if (ASN1_INTEGER_get(si->status) == TS_STATUS_GRANTED) {
         ret = TS_RESP_CTX_set_status_info(ctx, status, text);
     }
     return ret;
@@ -442,7 +442,7 @@ extern "C" TS_TST_INFO *TS_RESP_CTX_get_tst_info(TS_RESP_CTX *ctx)
 extern "C" int TS_RESP_CTX_set_clock_precision_digits(TS_RESP_CTX *ctx,
                unsigned precision)
 {
-    if (precision > 6)
+    if (precision > TS_MAX_CLOCK_PRECISION_DIGITS)
         return 0;
     ctx->clock_precision_digits = precision;
     return 1;
@@ -462,12 +462,12 @@ extern "C" TS_RESP *TS_RESP_create_response(TS_RESP_CTX *ctx, BIO *req_bio)
         goto end;
     }
     if ((ctx->request = d2i_TS_REQ_bio(req_bio, nullptr)) == nullptr) {
-        TS_RESP_CTX_set_status_info(ctx, 2,
+        TS_RESP_CTX_set_status_info(ctx, TS_STATUS_REJECTION,
             "Bad request format or system error.");
-        TS_RESP_CTX_add_failure_info(ctx, 5);
+        TS_RESP_CTX_add_failure_info(ctx, TS_INFO_BAD_DATA_FORMAT);
         goto end;
     }
-    if (!TS_RESP_CTX_set_status_info(ctx, 0, nullptr))
+    if (!TS_RESP_CTX_set_status_info(ctx, TS_STATUS_GRANTED, nullptr))
         goto end;
     if (!ts_RESP_check_request(ctx))
         goto end;
@@ -486,7 +486,7 @@ end:
         (ERR_new(),                                                           ERR_set_debug("ts_rsp_sign.c", 407, "TS_RESP_create_response"),          ERR_set_error)((47), (121), nullptr);
         if (ctx->response != nullptr) {
             if (TS_RESP_CTX_set_status_info_cond(ctx,
-                    2,
+                    TS_STATUS_REJECTION,
                     "Error during response "
                     "generation.")
                 == 0) {
@@ -532,9 +532,9 @@ private int ts_RESP_check_request(TS_RESP_CTX *ctx)
     int i, md_size;
 
     if (TS_REQ_get_version(request) != 1) {
-        TS_RESP_CTX_set_status_info(ctx, 2,
+        TS_RESP_CTX_set_status_info(ctx, TS_STATUS_REJECTION,
             "Bad request version.");
-        TS_RESP_CTX_add_failure_info(ctx, 2);
+        TS_RESP_CTX_add_failure_info(ctx, TS_INFO_BAD_REQUEST);
         return 0;
     }
 
@@ -547,10 +547,10 @@ private int ts_RESP_check_request(TS_RESP_CTX *ctx)
             md = current_md;
     }
     if (!md) {
-        TS_RESP_CTX_set_status_info(ctx, 2,
+        TS_RESP_CTX_set_status_info(ctx, TS_STATUS_REJECTION,
             "Message digest algorithm is "
             "not supported.");
-        TS_RESP_CTX_add_failure_info(ctx, 0);
+        TS_RESP_CTX_add_failure_info(ctx, TS_INFO_BAD_ALG);
         return 0;
     }
 
@@ -558,18 +558,18 @@ private int ts_RESP_check_request(TS_RESP_CTX *ctx)
     if (md_size <= 0)
         return 0;
 
-    if (md_alg->parameter && ASN1_TYPE_get(md_alg->parameter) != 5) {
-        TS_RESP_CTX_set_status_info(ctx, 2,
+    if (md_alg->parameter && ASN1_TYPE_get(md_alg->parameter) != V_ASN1_NULL) {
+        TS_RESP_CTX_set_status_info(ctx, TS_STATUS_REJECTION,
             "Superfluous message digest "
             "parameter.");
-        TS_RESP_CTX_add_failure_info(ctx, 0);
+        TS_RESP_CTX_add_failure_info(ctx, TS_INFO_BAD_ALG);
         return 0;
     }
     digest = msg_imprint->hashed_msg;
     if (digest->length != md_size) {
-        TS_RESP_CTX_set_status_info(ctx, 2,
+        TS_RESP_CTX_set_status_info(ctx, TS_STATUS_REJECTION,
             "Bad message digest.");
-        TS_RESP_CTX_add_failure_info(ctx, 5);
+        TS_RESP_CTX_add_failure_info(ctx, TS_INFO_BAD_DATA_FORMAT);
         return 0;
     }
 
@@ -598,10 +598,10 @@ private ASN1_OBJECT *ts_RESP_get_policy(TS_RESP_CTX *ctx)
     }
     if (policy == nullptr) {
         (ERR_new(),                                                           ERR_set_debug("ts_rsp_sign.c", 521, "ts_RESP_get_policy"),          ERR_set_error)((47), (125), nullptr);
-        TS_RESP_CTX_set_status_info(ctx, 2,
+        TS_RESP_CTX_set_status_info(ctx, TS_STATUS_REJECTION,
             "Requested policy is not "
             "supported.");
-        TS_RESP_CTX_add_failure_info(ctx, 15);
+        TS_RESP_CTX_add_failure_info(ctx, TS_INFO_UNACCEPTED_POLICY);
     }
     return policy;
 }
@@ -649,7 +649,7 @@ private TS_TST_INFO *ts_RESP_create_tst_info(TS_RESP_CTX *ctx,
     if (accuracy && !TS_TST_INFO_set_accuracy(tst_info, accuracy))
         goto end;
 
-    if ((ctx->flags & 0x02)
+    if ((ctx->flags & TS_ORDERING)
         && !TS_TST_INFO_set_ordering(tst_info, 1))
         goto end;
 
@@ -657,7 +657,7 @@ private TS_TST_INFO *ts_RESP_create_tst_info(TS_RESP_CTX *ctx,
         && !TS_TST_INFO_set_nonce(tst_info, nonce))
         goto end;
 
-    if (ctx->flags & 0x01) {
+    if (ctx->flags & TS_TSA_NAME) {
         if ((tsa_name = GENERAL_NAME_new()) == nullptr)
             goto end;
         tsa_name->type = 4;
@@ -674,7 +674,7 @@ end:
         TS_TST_INFO_free(tst_info);
         tst_info = nullptr;
         (ERR_new(),                                                           ERR_set_debug("ts_rsp_sign.c", 597, "ts_RESP_create_tst_info"),          ERR_set_error)((47), (123), nullptr);
-        TS_RESP_CTX_set_status_info_cond(ctx, 2,
+        TS_RESP_CTX_set_status_info_cond(ctx, TS_STATUS_REJECTION,
             "Error during TSTInfo "
             "generation.");
     }
@@ -727,8 +727,8 @@ private int ossl_ess_add1_signing_cert(PKCS7_SIGNER_INFO *si,
     }
 
     CRYPTO_free(pp, "ts_rsp_sign.c", 650);
-    if (!PKCS7_add_signed_attribute(si, 223,
-            16, seq)) {
+    if (!PKCS7_add_signed_attribute(si, NID_id_smime_aa_signingCertificate,
+            V_ASN1_SEQUENCE, seq)) {
         ASN1_STRING_free(seq);
         return 0;
     }
@@ -754,8 +754,8 @@ private int ossl_ess_add1_signing_cert_v2(PKCS7_SIGNER_INFO *si,
     }
 
     CRYPTO_free(pp, "ts_rsp_sign.c", 677);
-    if (!PKCS7_add_signed_attribute(si, 1086,
-            16, seq)) {
+    if (!PKCS7_add_signed_attribute(si, NID_id_smime_aa_signingCertificateV2,
+            V_ASN1_SEQUENCE, seq)) {
         ASN1_STRING_free(seq);
         return 0;
     }
@@ -784,7 +784,7 @@ private int ts_RESP_sign(TS_RESP_CTX *ctx)
         (ERR_new(),                                                           ERR_set_debug("ts_rsp_sign.c", 705, "ts_RESP_sign"),          ERR_set_error)((47), ((13          | (0x2 << 18L))), nullptr);
         goto err;
     }
-    if (!PKCS7_set_type(p7, 22))
+    if (!PKCS7_set_type(p7, NID_pkcs7_signed))
         goto err;
     if (!ASN1_INTEGER_set(p7->d.sign->version, 3))
         goto err;
@@ -814,14 +814,14 @@ private int ts_RESP_sign(TS_RESP_CTX *ctx)
         goto err;
     }
 
-    oid = OBJ_nid2obj(207);
-    if (!PKCS7_add_signed_attribute(si, 50,
-            6, oid)) {
+    oid = OBJ_nid2obj(NID_id_smime_ct_TSTInfo);
+    if (!PKCS7_add_signed_attribute(si, NID_pkcs9_contentType,
+            V_ASN1_OBJECT, oid)) {
         (ERR_new(),                                                           ERR_set_debug("ts_rsp_sign.c", 741, "ts_RESP_sign"),          ERR_set_error)((47), (119), nullptr);
         goto err;
     }
 
-    certs = ctx->flags & 0x04 ? ctx->certs : nullptr;
+    certs = ctx->flags & TS_ESS_CERT_ID_CHAIN ? ctx->certs : nullptr;
     if (ctx->ess_cert_id_digest == nullptr
         || EVP_MD_is_a(ctx->ess_cert_id_digest, "SHA1")) {
         if ((sc = OSSL_ESS_signing_cert_new_init(ctx->signer_cert,
@@ -869,7 +869,7 @@ err:
         EVP_MD_free(signer_md);
 
     if (!ret)
-        TS_RESP_CTX_set_status_info_cond(ctx, 2,
+        TS_RESP_CTX_set_status_info_cond(ctx, TS_STATUS_REJECTION,
             "Error during signature "
             "generation.");
     BIO_free_all(p7bio);
@@ -889,10 +889,10 @@ private int ts_TST_INFO_content_new(PKCS7 *p7)
         goto err;
     if ((ret->d.other = ASN1_TYPE_new()) == nullptr)
         goto err;
-    ret->type = OBJ_nid2obj(207);
+    ret->type = OBJ_nid2obj(NID_id_smime_ct_TSTInfo);
     if ((octet_string = ASN1_OCTET_STRING_new()) == nullptr)
         goto err;
-    ASN1_TYPE_set(ret->d.other, 4, octet_string);
+    ASN1_TYPE_set(ret->d.other, V_ASN1_OCTET_STRING, octet_string);
     octet_string = nullptr;
 
     /* Add encapsulated content to signed PKCS7 structure. */
@@ -912,11 +912,11 @@ private ASN1_GENERALIZEDTIME *TS_RESP_set_genTime_with_precision(
 {
     time_t time_sec = (time_t)sec;
     struct tm *tm = nullptr, tm_result;
-    char genTime_str[17 + 6];
+    char genTime_str[17 + TS_MAX_CLOCK_PRECISION_DIGITS];
     char *p = genTime_str;
     char *p_end = genTime_str + sizeof(genTime_str);
 
-    if (precision > 6)
+    if (precision > TS_MAX_CLOCK_PRECISION_DIGITS)
         goto err;
 
     if ((tm = OPENSSL_gmtime(&time_sec, &tm_result)) == nullptr)

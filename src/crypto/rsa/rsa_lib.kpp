@@ -72,7 +72,7 @@ private RSA *rsa_new_intern(ENGINE *engine, OSSL_LIB_CTX *libctx)
 
     ret->libctx = libctx;
     ret->meth = RSA_get_default_method();
-    ret->flags = ret->meth->flags & ~0x0400;
+    ret->flags = ret->meth->flags & ~RSA_FLAG_NON_FIPS_ALLOW;
     if (engine) {
         if (!ENGINE_init(engine)) {
             (ERR_new(),                                                           ERR_set_debug("rsa_lib.c", 101, "rsa_new_intern"),          ERR_set_error)((4), ((38          | (0x2 << 18L))), nullptr);
@@ -90,8 +90,8 @@ private RSA *rsa_new_intern(ENGINE *engine, OSSL_LIB_CTX *libctx)
         }
     }
 
-    ret->flags = ret->meth->flags & ~0x0400;
-    if (!CRYPTO_new_ex_data(9, ret, &ret->ex_data)) {
+    ret->flags = ret->meth->flags & ~RSA_FLAG_NON_FIPS_ALLOW;
+    if (!CRYPTO_new_ex_data(CRYPTO_EX_INDEX_RSA, ret, &ret->ex_data)) {
         goto err;
     }
 
@@ -123,7 +123,7 @@ extern "C" void RSA_free(RSA *r)
         r->meth->finish(r);
     ENGINE_finish(r->engine);
 
-    CRYPTO_free_ex_data(9, r, &r->ex_data);
+    CRYPTO_free_ex_data(CRYPTO_EX_INDEX_RSA, r, &r->ex_data);
 
     CRYPTO_THREAD_lock_free(r->lock);
     CRYPTO_FREE_REF(&r->references);
@@ -336,7 +336,7 @@ extern "C" int RSA_security_bits(const RSA *rsa)
 {
     int bits = BN_num_bits(rsa->n);
 
-    if (rsa->version == 1) {
+    if (rsa->version == RSA_ASN1_VERSION_MULTI) {
         /* This ought to mean that we have private key at hand. */
         int ex_primes = sk_RSA_PRIME_INFO_num(rsa->prime_infos);
 
@@ -367,7 +367,7 @@ extern "C" int RSA_set0_key(RSA *r, BIGNUM *n, BIGNUM *e, BIGNUM *d)
     if (d != nullptr) {
         BN_clear_free(r->d);
         r->d = d;
-        BN_set_flags(r->d, 0x04);
+        BN_set_flags(r->d, BN_FLG_CONSTTIME);
     }
     r->dirty_cnt++;
 
@@ -386,12 +386,12 @@ extern "C" int RSA_set0_factors(RSA *r, BIGNUM *p, BIGNUM *q)
     if (p != nullptr) {
         BN_clear_free(r->p);
         r->p = p;
-        BN_set_flags(r->p, 0x04);
+        BN_set_flags(r->p, BN_FLG_CONSTTIME);
     }
     if (q != nullptr) {
         BN_clear_free(r->q);
         r->q = q;
-        BN_set_flags(r->q, 0x04);
+        BN_set_flags(r->q, BN_FLG_CONSTTIME);
     }
     r->dirty_cnt++;
 
@@ -411,17 +411,17 @@ extern "C" int RSA_set0_crt_params(RSA *r, BIGNUM *dmp1, BIGNUM *dmq1, BIGNUM *i
     if (dmp1 != nullptr) {
         BN_clear_free(r->dmp1);
         r->dmp1 = dmp1;
-        BN_set_flags(r->dmp1, 0x04);
+        BN_set_flags(r->dmp1, BN_FLG_CONSTTIME);
     }
     if (dmq1 != nullptr) {
         BN_clear_free(r->dmq1);
         r->dmq1 = dmq1;
-        BN_set_flags(r->dmq1, 0x04);
+        BN_set_flags(r->dmq1, BN_FLG_CONSTTIME);
     }
     if (iqmp != nullptr) {
         BN_clear_free(r->iqmp);
         r->iqmp = iqmp;
-        BN_set_flags(r->iqmp, 0x04);
+        BN_set_flags(r->iqmp, BN_FLG_CONSTTIME);
     }
     r->dirty_cnt++;
 
@@ -460,9 +460,9 @@ extern "C" int RSA_set0_multi_prime_params(RSA *r, BIGNUM **primes, BIGNUM **exp
             pinfo->r = primes[i];
             pinfo->d = exps[i];
             pinfo->t = coeffs[i];
-            BN_set_flags(pinfo->r, 0x04);
-            BN_set_flags(pinfo->d, 0x04);
-            BN_set_flags(pinfo->t, 0x04);
+            BN_set_flags(pinfo->r, BN_FLG_CONSTTIME);
+            BN_set_flags(pinfo->d, BN_FLG_CONSTTIME);
+            BN_set_flags(pinfo->t, BN_FLG_CONSTTIME);
         } else {
             ossl_rsa_multip_info_free(pinfo);
             goto err;
@@ -487,7 +487,7 @@ extern "C" int RSA_set0_multi_prime_params(RSA *r, BIGNUM **primes, BIGNUM **exp
         sk_RSA_PRIME_INFO_pop_free(old, ossl_rsa_multip_info_free);
     }
 
-    r->version = 1;
+    r->version = RSA_ASN1_VERSION_MULTI;
     r->dirty_cnt++;
 
     return 1;
@@ -673,8 +673,8 @@ extern "C" int RSA_pkey_ctx_ctrl(EVP_PKEY_CTX *ctx, int optype, int cmd, int p1,
 {
     /* If key type not RSA or RSA-PSS return error */
     if (ctx != nullptr && ctx->pmeth != nullptr
-        && ctx->pmeth->pkey_id != 6
-        && ctx->pmeth->pkey_id != 912)
+        && ctx->pmeth->pkey_id != EVP_PKEY_RSA
+        && ctx->pmeth->pkey_id != EVP_PKEY_RSA_PSS)
         return -1;
     return EVP_PKEY_CTX_ctrl(ctx, -1, optype, cmd, p1, p2);
 }
@@ -853,9 +853,9 @@ extern "C" int ossl_rsa_set0_all_params(RSA *r, struct stack_st_BIGNUM *primes,
             pinfo->r = prime;
             pinfo->d = exp;
             pinfo->t = coeff;
-            BN_set_flags(pinfo->r, 0x04);
-            BN_set_flags(pinfo->d, 0x04);
-            BN_set_flags(pinfo->t, 0x04);
+            BN_set_flags(pinfo->r, BN_FLG_CONSTTIME);
+            BN_set_flags(pinfo->d, BN_FLG_CONSTTIME);
+            BN_set_flags(pinfo->t, BN_FLG_CONSTTIME);
             (void)sk_RSA_PRIME_INFO_push(prime_infos, pinfo);
         }
 
@@ -877,7 +877,7 @@ extern "C" int ossl_rsa_set0_all_params(RSA *r, struct stack_st_BIGNUM *primes,
         sk_RSA_PRIME_INFO_pop_free(old_infos, ossl_rsa_multip_info_free);
     }
 
-    r->version = pnum > 2 ? 1 : 0;
+    r->version = pnum > 2 ? RSA_ASN1_VERSION_MULTI : RSA_ASN1_VERSION_DEFAULT;
     r->dirty_cnt++;
 
     return 1;
@@ -1166,7 +1166,7 @@ private int int_get_rsa_md_name(EVP_PKEY_CTX *ctx,
  */
 extern "C" int EVP_PKEY_CTX_set_rsa_padding(EVP_PKEY_CTX *ctx, int pad_mode)
 {
-    return RSA_pkey_ctx_ctrl(ctx, -1, (0x1000 + 1),
+    return RSA_pkey_ctx_ctrl(ctx, -1, EVP_PKEY_CTRL_RSA_PADDING,
         pad_mode, nullptr);
 }
 
@@ -1176,7 +1176,7 @@ extern "C" int EVP_PKEY_CTX_set_rsa_padding(EVP_PKEY_CTX *ctx, int pad_mode)
  */
 extern "C" int EVP_PKEY_CTX_get_rsa_padding(EVP_PKEY_CTX *ctx, int *pad_mode)
 {
-    return RSA_pkey_ctx_ctrl(ctx, -1, (0x1000 + 6),
+    return RSA_pkey_ctx_ctrl(ctx, -1, EVP_PKEY_CTRL_GET_RSA_PADDING,
         0, pad_mode);
 }
 
@@ -1186,15 +1186,15 @@ extern "C" int EVP_PKEY_CTX_get_rsa_padding(EVP_PKEY_CTX *ctx, int *pad_mode)
  */
 extern "C" int EVP_PKEY_CTX_set_rsa_pss_keygen_md(EVP_PKEY_CTX *ctx, const EVP_MD *md)
 {
-    return EVP_PKEY_CTX_ctrl(ctx, 912, (1 << 2),
-        1, 0, (void *)(md));
+    return EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA_PSS, EVP_PKEY_OP_KEYGEN,
+        EVP_PKEY_CTRL_MD, 0, (void *)(md));
 }
 
 extern "C" int EVP_PKEY_CTX_set_rsa_pss_keygen_md_name(EVP_PKEY_CTX *ctx,
                const char *mdname,
                const char *mdprops)
 {
-    return int_set_rsa_md_name(ctx, 912, (1 << 2),
+    return int_set_rsa_md_name(ctx, EVP_PKEY_RSA_PSS, EVP_PKEY_OP_KEYGEN,
         "digest", mdname,
         "properties", mdprops);
 }
@@ -1209,14 +1209,14 @@ extern "C" int EVP_PKEY_CTX_set_rsa_oaep_md(EVP_PKEY_CTX *ctx, const EVP_MD *md)
     if (!EVP_PKEY_CTX_is_a(ctx, "RSA"))
         return -1;
 
-    return EVP_PKEY_CTX_ctrl(ctx, 6, ((1 << 9) | (1 << 10)),
-        (0x1000 + 9), 0, (void *)(md));
+    return EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA, EVP_PKEY_OP_TYPE_CRYPT,
+        EVP_PKEY_CTRL_RSA_OAEP_MD, 0, (void *)(md));
 }
 
 extern "C" int EVP_PKEY_CTX_set_rsa_oaep_md_name(EVP_PKEY_CTX *ctx, const char *mdname,
                const char *mdprops)
 {
-    return int_set_rsa_md_name(ctx, 6, ((1 << 9) | (1 << 10)),
+    return int_set_rsa_md_name(ctx, EVP_PKEY_RSA, EVP_PKEY_OP_TYPE_CRYPT,
         "digest", mdname,
         "digest-props", mdprops);
 }
@@ -1224,7 +1224,7 @@ extern "C" int EVP_PKEY_CTX_set_rsa_oaep_md_name(EVP_PKEY_CTX *ctx, const char *
 extern "C" int EVP_PKEY_CTX_get_rsa_oaep_md_name(EVP_PKEY_CTX *ctx, char *name,
                size_t namesize)
 {
-    return int_get_rsa_md_name(ctx, 6, ((1 << 9) | (1 << 10)),
+    return int_get_rsa_md_name(ctx, EVP_PKEY_RSA, EVP_PKEY_OP_TYPE_CRYPT,
         "digest",
         name, namesize);
 }
@@ -1239,8 +1239,8 @@ extern "C" int EVP_PKEY_CTX_get_rsa_oaep_md(EVP_PKEY_CTX *ctx, const EVP_MD **md
     if (!EVP_PKEY_CTX_is_a(ctx, "RSA"))
         return -1;
 
-    return EVP_PKEY_CTX_ctrl(ctx, 6, ((1 << 9) | (1 << 10)),
-        (0x1000 + 11), 0, (void *)md);
+    return EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA, EVP_PKEY_OP_TYPE_CRYPT,
+        EVP_PKEY_CTRL_GET_RSA_OAEP_MD, 0, (void *)md);
 }
 
 /*
@@ -1249,15 +1249,15 @@ extern "C" int EVP_PKEY_CTX_get_rsa_oaep_md(EVP_PKEY_CTX *ctx, const EVP_MD **md
  */
 extern "C" int EVP_PKEY_CTX_set_rsa_mgf1_md(EVP_PKEY_CTX *ctx, const EVP_MD *md)
 {
-    return RSA_pkey_ctx_ctrl(ctx, ((1 << 4) | (1 << 14)                   | (1 << 5) | (1 << 15)          | (1 << 6)                           | (1 << 7) | (1 << 8)) | ((1 << 9) | (1 << 10)),
-        (0x1000 + 5), 0, (void *)(md));
+    return RSA_pkey_ctx_ctrl(ctx, EVP_PKEY_OP_TYPE_SIG | EVP_PKEY_OP_TYPE_CRYPT,
+        EVP_PKEY_CTRL_RSA_MGF1_MD, 0, (void *)(md));
 }
 
 extern "C" int EVP_PKEY_CTX_set_rsa_mgf1_md_name(EVP_PKEY_CTX *ctx, const char *mdname,
                const char *mdprops)
 {
     return int_set_rsa_md_name(ctx, -1,
-        ((1 << 9) | (1 << 10)) | ((1 << 4) | (1 << 14)                   | (1 << 5) | (1 << 15)          | (1 << 6)                           | (1 << 7) | (1 << 8)),
+        EVP_PKEY_OP_TYPE_CRYPT | EVP_PKEY_OP_TYPE_SIG,
         "mgf1-digest", mdname,
         "mgf1-properties", mdprops);
 }
@@ -1266,7 +1266,7 @@ extern "C" int EVP_PKEY_CTX_get_rsa_mgf1_md_name(EVP_PKEY_CTX *ctx, char *name,
                size_t namesize)
 {
     return int_get_rsa_md_name(ctx, -1,
-        ((1 << 9) | (1 << 10)) | ((1 << 4) | (1 << 14)                   | (1 << 5) | (1 << 15)          | (1 << 6)                           | (1 << 7) | (1 << 8)),
+        EVP_PKEY_OP_TYPE_CRYPT | EVP_PKEY_OP_TYPE_SIG,
         "mgf1-digest", name, namesize);
 }
 
@@ -1276,14 +1276,14 @@ extern "C" int EVP_PKEY_CTX_get_rsa_mgf1_md_name(EVP_PKEY_CTX *ctx, char *name,
  */
 extern "C" int EVP_PKEY_CTX_set_rsa_pss_keygen_mgf1_md(EVP_PKEY_CTX *ctx, const EVP_MD *md)
 {
-    return EVP_PKEY_CTX_ctrl(ctx, 912, (1 << 2),
-        (0x1000 + 5), 0, (void *)(md));
+    return EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA_PSS, EVP_PKEY_OP_KEYGEN,
+        EVP_PKEY_CTRL_RSA_MGF1_MD, 0, (void *)(md));
 }
 
 extern "C" int EVP_PKEY_CTX_set_rsa_pss_keygen_mgf1_md_name(EVP_PKEY_CTX *ctx,
                const char *mdname)
 {
-    return int_set_rsa_md_name(ctx, 912, (1 << 2),
+    return int_set_rsa_md_name(ctx, EVP_PKEY_RSA_PSS, EVP_PKEY_OP_KEYGEN,
         "mgf1-digest", mdname,
         nullptr, nullptr);
 }
@@ -1294,8 +1294,8 @@ extern "C" int EVP_PKEY_CTX_set_rsa_pss_keygen_mgf1_md_name(EVP_PKEY_CTX *ctx,
  */
 extern "C" int EVP_PKEY_CTX_get_rsa_mgf1_md(EVP_PKEY_CTX *ctx, const EVP_MD **md)
 {
-    return RSA_pkey_ctx_ctrl(ctx, ((1 << 4) | (1 << 14)                   | (1 << 5) | (1 << 15)          | (1 << 6)                           | (1 << 7) | (1 << 8)) | ((1 << 9) | (1 << 10)),
-        (0x1000 + 8), 0, (void *)(md));
+    return RSA_pkey_ctx_ctrl(ctx, EVP_PKEY_OP_TYPE_SIG | EVP_PKEY_OP_TYPE_CRYPT,
+        EVP_PKEY_CTRL_GET_RSA_MGF1_MD, 0, (void *)(md));
 }
 
 extern "C" int EVP_PKEY_CTX_set0_rsa_oaep_label(EVP_PKEY_CTX *ctx, void *label, int llen)
@@ -1382,8 +1382,8 @@ extern "C" int EVP_PKEY_CTX_set_rsa_pss_saltlen(EVP_PKEY_CTX *ctx, int saltlen)
      *
      * EVP_PKEY_OP_TYPE_SIG
      */
-    return RSA_pkey_ctx_ctrl(ctx, ((1 << 4) | (1 << 14)                   | (1 << 5) | (1 << 15)          | (1 << 6)                           | (1 << 7) | (1 << 8)),
-        (0x1000 + 2), saltlen, nullptr);
+    return RSA_pkey_ctx_ctrl(ctx, EVP_PKEY_OP_TYPE_SIG,
+        EVP_PKEY_CTRL_RSA_PSS_SALTLEN, saltlen, nullptr);
 }
 
 /*
@@ -1401,8 +1401,8 @@ extern "C" int EVP_PKEY_CTX_get_rsa_pss_saltlen(EVP_PKEY_CTX *ctx, int *saltlen)
      *
      * EVP_PKEY_OP_TYPE_SIG
      */
-    return RSA_pkey_ctx_ctrl(ctx, ((1 << 4) | (1 << 14)                   | (1 << 5) | (1 << 15)          | (1 << 6)                           | (1 << 7) | (1 << 8)),
-        (0x1000 + 7), 0, saltlen);
+    return RSA_pkey_ctx_ctrl(ctx, EVP_PKEY_OP_TYPE_SIG,
+        EVP_PKEY_CTRL_GET_RSA_PSS_SALTLEN, 0, saltlen);
 }
 
 extern "C" int EVP_PKEY_CTX_set_rsa_pss_keygen_saltlen(EVP_PKEY_CTX *ctx, int saltlen)
@@ -1449,8 +1449,8 @@ extern "C" int EVP_PKEY_CTX_set_rsa_keygen_bits(EVP_PKEY_CTX *ctx, int bits)
 
 extern "C" int EVP_PKEY_CTX_set_rsa_keygen_pubexp(EVP_PKEY_CTX *ctx, BIGNUM *pubexp)
 {
-    int ret = RSA_pkey_ctx_ctrl(ctx, (1 << 2),
-        (0x1000 + 4), 0, pubexp);
+    int ret = RSA_pkey_ctx_ctrl(ctx, EVP_PKEY_OP_KEYGEN,
+        EVP_PKEY_CTRL_RSA_KEYGEN_PUBEXP, 0, pubexp);
 
     /*
      * Satisfy memory semantics for pre-3.0 callers of
@@ -1478,8 +1478,8 @@ extern "C" int EVP_PKEY_CTX_set1_rsa_keygen_pubexp(EVP_PKEY_CTX *ctx, BIGNUM *pu
         if (pubexp == nullptr)
             return 0;
     }
-    ret = EVP_PKEY_CTX_ctrl(ctx, 6, (1 << 2),
-        (0x1000 + 4), 0, pubexp);
+    ret = EVP_PKEY_CTX_ctrl(ctx, EVP_PKEY_RSA, EVP_PKEY_OP_KEYGEN,
+        EVP_PKEY_CTRL_RSA_KEYGEN_PUBEXP, 0, pubexp);
     if (((ctx)->keymgmt == nullptr) && ret <= 0)
         BN_free(pubexp);
     return ret;

@@ -15,16 +15,33 @@ each platform's where OpenSSL's `#if` lines choose by platform. On Windows a pro
 // build.kpp
 project.use("openssl", "3.5.10");
 
-// a program
-u8 digest[32];
-unsigned int length = 0;
+// SHA-256 of "abc"
+u8 digest[openssl::EVP_MAX_MD_SIZE];
+u32 length = 0;
 openssl::EVP_Digest("abc", 3, digest, &length, openssl::EVP_sha256(), nullptr);
+
+// a TLS connection to kpp.net, its certificate checked with the system's authorities
+openssl::SSL_CTX* context = openssl::SSL_CTX_new(openssl::TLS_client_method());
+openssl::SSL_CTX_set_min_proto_version(context, openssl::TLS1_2_VERSION);
+openssl::SSL_CTX_set_default_verify_paths(context);
+openssl::SSL_CTX_set_verify(context, openssl::SSL_VERIFY_PEER, nullptr);
+openssl::BIO* connection = openssl::BIO_new_ssl_connect(context);
+openssl::SSL* ssl = nullptr;
+openssl::BIO_get_ssl(connection, &ssl);
+openssl::SSL_set_tlsext_host_name(ssl, "kpp.net");
+openssl::SSL_set1_host(ssl, "kpp.net");
+openssl::BIO_set_conn_hostname(connection, "kpp.net:443");
+if (openssl::BIO_do_connect(connection) != 1)
+  std::println(openssl::ERR_error_string(openssl::ERR_peek_last_error(), nullptr));
 ```
 
 The library is scoped ([kpp's design.md](https://github.com/kovarex/kpp/blob/master/docs/design.md) 16): a program
-writes its names `openssl::EVP_sha256`, `openssl::SSL_CTX_new`, `openssl::EVP_MD_CTX`. Its C functions keep their C
-names, which C code built with the program calls through `include/openssl/` (the library's C include directory,
-`cInclude("include")`), as C code calls C OpenSSL.
+writes its names `openssl::EVP_sha256`, `openssl::SSL_CTX_new`, `openssl::EVP_MD_CTX`. So it writes the macros of
+OpenSSL's headers: a number's or a string's is a constant (`openssl::SSL_VERIFY_PEER`,
+`openssl::OPENSSL_VERSION_TEXT`), and one with arguments a function, which takes the value of each once
+(`openssl::BIO_get_ssl(connection, &ssl)`, `openssl::sk_X509_num(chain)`); some have no name in kpp
+([Known gaps](#known-gaps)). Its C functions keep their C names, which C code built with the program calls through
+`include/openssl/` (the library's C include directory, `cInclude("include")`), as C code calls C OpenSSL.
 
 ## What a release holds, and this repository
 
@@ -47,7 +64,7 @@ recipe](#the-recipe-convert)), this README, LICENSE and LICENSE-kpp. The reposit
 ## How src/ was made
 
 kpp's [tools/ports/convert.py](https://github.com/kovarex/kpp/blob/master/tools/ports/README.md) made it from
-`upstream/` and `convert/`, with kpp 0.2.3143 (the version build.kpp's `converter` names), run in kpp's repository
+`upstream/` and `convert/`, with kpp 0.2.3284 (the version build.kpp's `converter` names), run in kpp's repository
 on Linux, for build.kpp's targets, Linux, FreeBSD and Windows (FreeBSD's builds with kpp's FreeBSD sysroot, Windows'
 for windows-gnu with llvm-mingw's clang, `MINGW` the root that kpp's `sh tools/sysroot/llvm-mingw.sh` prints):
 
@@ -60,14 +77,15 @@ compiles them for each platform (x86-64), the 1,630 files `convert/sources.txt` 
 Linux's build compiles engines/e_afalg.c, FreeBSD's engines/e_devcrypto.c, which the other platforms read empty). It
 reads Windows as clang-cl does, MSVC's C (`_MSC_VER`, no `__MINGW32__`), and kpp's C import reads MinGW-w64's headers
 there. The three conversions are one text, `src/`'s 1,697 files: Linux's and FreeBSD's first, which differ in
-53 places inside OpenSSL's `#if` lines, then Windows' and theirs, which differ in 501. Where they
+55 places inside OpenSSL's `#if` lines, then Windows' and theirs, which differ in 461. Where they
 differ, an `if constexpr (config::platform == ...)` holds each platform's code, and the C headers that some of the
 platforms alone import are in their own files (`c-imports-windows.kpp`, `c-imports-linux-freebsd.kpp`,
 `c-imports-linux.kpp`, `c-imports-freebsd.kpp`). Then two passes, from builds for the three: each literal `0` that is
 a pointer written `nullptr` (1,092 of them, in 162 files), and every name the unused checks report kept
 with `[[maybe_unused]]` (2,366). Last, the result builds for Linux, FreeBSD and Windows, debug and release, with the
 unused checks on. Then it converts OpenSSL's tests the same way into `tests/converted/` ([Tests](#tests)). `--check`
-makes both again and compares: this `src/` and `tests/converted/` are what it gives.
+makes both again and compares: this `src/` and `tests/converted/` are what it gives. The repository's CI does so with
+the kpp that `converter` names (`.github/workflows/conversion.yml`).
 
 ### The C build it mirrors
 
@@ -119,7 +137,8 @@ with MinGW-w64's headers: no Windows C library is built), with `-DPEDANTIC -D__S
   assembly, debug switches), and those one platform's build alone defines, in a section each; each was checked against
   the C builds' preprocessing of their compiles, Linux's and FreeBSD's 1,108 and Windows' 1,107. The conversion fails
   on any other undefined name.
-- `interface.txt`: the public headers, the library's scope.
+- `interface.txt`: the public headers, whose names are the library's interface, each by its path, as many have the name
+  of another of OpenSSL's headers (`include/openssl/evp.h`, `include/crypto/evp.h`).
 - `written-out-macros.txt`: OpenSSL's macros written out at each use before the converter reads the code, as C expands
   them there: types and declarations a parse cannot read through a macro (`STACK_OF(X509) *chain;`, the ASN.1
   templates' `ASN1_SEQUENCE(X509_ALGOR) = { ... } ASN1_SEQUENCE_END(X509_ALGOR)`, the provider dispatch tables).
@@ -169,7 +188,8 @@ with MinGW-w64's headers: no Windows C library is built), with `-DPEDANTIC -D__S
 
 - `tests/KnownAnswers.kpp`: the interface as a program calls it, each result against a published check value: SHA-1,
   SHA-256 and SHA-512 of "abc" (FIPS 180-2), HMAC-SHA-256 (RFC 4231's test case 2) and AES-128 (FIPS-197's appendix
-  C.1).
+  C.1); and its headers' macros by their names: constants, a TLS context's settings, a memory BIO, a raised error's
+  place and a stack of names.
 - OpenSSL's own tests: its test programs (upstream's `test/*.c`) converted to kpp with testutil, its test framework,
   each test that a program's `setup_tests` registers a kpp test (`ADD_TEST`'s, and `ADD_ALL_TESTS`', whose kpp test
   runs all its cases), in a suite for each run of a program. So far 398 runs of 214 programs, 2,416 tests: the runs
@@ -177,8 +197,9 @@ with MinGW-w64's headers: no Windows C library is built), with `-DPEDANTIC -D__S
   `test/recipes/30-test_evp_data/` files, with the environment their recipe gives them (`TEST_CERTS_DIR`, an
   `OPENSSL_CONF` of their own).
 
-They pass on Linux and on FreeBSD 14.3, debug and release: 2,421 tests. On FreeBSD the repository's CI runs them
-(`.github/workflows/freebsd.yml`): kpp's latest release builds them for FreeBSD on Linux, and a FreeBSD 14.3 virtual
+They pass on Linux and on FreeBSD 14.3, debug and release: 2,426 tests. The repository's CI runs them with kpp's latest
+release: on Linux (`.github/workflows/linux.yml`), where `kpp publish` then writes the release into a store of the run's
+own, and on FreeBSD (`.github/workflows/freebsd.yml`), for which kpp builds them on Linux and a FreeBSD 14.3 virtual
 machine runs them from the checkout, as kpp's own CI runs its libraries' tests there.
 
 On Windows the tests are KnownAnswers.kpp's: OpenSSL's tests' runner starts its runs' processes with fork and execv and
@@ -304,6 +325,17 @@ Seed 909's survivors:
 
 ## Known gaps
 
+- Some macros of the public headers have no name in kpp, 1,668 on Linux, as no function or constant can be what they
+  are:
+  - lists: the 1,374 `OBJ_` ones, the numbers of an object's identifier, for which a program uses the object's `NID_`
+    constant (`openssl::OBJ_nid2obj(openssl::NID_sha256)`), and initializers such as `OSSL_PARAM_int(key, address)`, for
+    which it calls `openssl::OSSL_PARAM_construct_int(key, address)`;
+  - those that make a name or a string of an argument: `STACK_OF(X509)`, which is `openssl::stack_st_X509`,
+    `OPENSSL_assert(condition)`, and those that write declarations (`DEFINE_STACK_OF`, `DECLARE_ASN1_FUNCTIONS`,
+    `ASN1_SEQUENCE`);
+  - those that take a type (`ASN1_dup_of`), and `ERR_raise_data`, which takes any number of arguments: a program calls
+    `openssl::ERR_raise(library, reason)`, or the three functions of the macro's text, `openssl::ERR_new`,
+    `openssl::ERR_set_debug` and `openssl::ERR_set_error`.
 - `strtoul`'s C23 behaviour: kpp's C import reads glibc with `_GNU_SOURCE`, whose `strtoul` takes a `0b` prefix in
   base 0, so a configuration value such as `0b11` reads 3 where OpenSSL's C build reads 0 (`OPENSSL_strtoul`: record
   padding, the string table's, the string mask's and the address family's values; import-differences-linux.txt).

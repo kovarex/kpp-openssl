@@ -119,7 +119,7 @@ quic_new_record_layer([[maybe_unused]] OSSL_LIB_CTX *libctx, [[maybe_unused]] co
         }
     }
 
-    if (level == 0)
+    if (level == OSSL_RECORD_PROTECTION_LEVEL_NONE)
         return 1;
 
     if (direction == 0)
@@ -227,15 +227,15 @@ private int quic_write_records(quic_ossl_record_layer_st *rl,
     BIO_clear_flags(rl->dummybio, ((0x01 | 0x02 | 0x04) | 0x08));
 
     if (rl->msg_callback != nullptr) {
-        unsigned char dummyrec[5];
+        unsigned char dummyrec[SSL3_RT_HEADER_LENGTH];
 
         /*
          * For the purposes of the callback we "pretend" to be normal TLS,
          * and manufacture a dummy record header
          */
-        dummyrec[0] = (rl->level == 0)
+        dummyrec[0] = (rl->level == OSSL_RECORD_PROTECTION_LEVEL_NONE)
             ? template_->type
-            : 23;
+            : SSL3_RT_APPLICATION_DATA;
         dummyrec[1] = (unsigned char)((template_->version >> 8) & 0xff);
         dummyrec[2] = (unsigned char)(template_->version & 0xff);
         /*
@@ -247,17 +247,17 @@ private int quic_write_records(quic_ossl_record_layer_st *rl,
         dummyrec[3] = (unsigned char)((template_->buflen >> 8) & 0xff);
         dummyrec[4] = (unsigned char)(template_->buflen & 0xff);
 
-        rl->msg_callback(1, 0x0304, 0x100, dummyrec,
-            5, rl->cbarg);
+        rl->msg_callback(1, TLS1_3_VERSION, SSL3_RT_HEADER, dummyrec,
+            SSL3_RT_HEADER_LENGTH, rl->cbarg);
 
-        if (rl->level != 0) {
-            rl->msg_callback(1, 0x0304, 0x101,
+        if (rl->level != OSSL_RECORD_PROTECTION_LEVEL_NONE) {
+            rl->msg_callback(1, TLS1_3_VERSION, SSL3_RT_INNER_CONTENT_TYPE,
                 &template_->type, 1, rl->cbarg);
         }
     }
 
     switch (template_->type) {
-    case 21:
+    case SSL3_RT_ALERT:
         if (template_->buflen != 2) {
             /*
              * We assume that libssl always sends both bytes of an alert to
@@ -278,7 +278,7 @@ private int quic_write_records(quic_ossl_record_layer_st *rl,
             return -2;
         }
 
-    case 22:
+    case SSL3_RT_HANDSHAKE:
         /*
          * We expect this to only fail on some fatal error (e.g. malloc
          * failure)
@@ -347,23 +347,23 @@ private int quic_read_record(quic_ossl_record_layer_st *rl, void **rechandle,
     }
 
     *rechandle = rl;
-    *rversion = 0x0304;
-    *type = 22;
+    *rversion = TLS1_3_VERSION;
+    *type = SSL3_RT_HANDSHAKE;
     rl->recread = rl->recunreleased = *datalen;
     /* epoch/seq_num are not relevant for TLS */
 
     if (rl->msg_callback != nullptr) {
-        unsigned char dummyrec[5];
+        unsigned char dummyrec[SSL3_RT_HEADER_LENGTH];
 
         /*
          * For the purposes of the callback we "pretend" to be normal TLS,
          * and manufacture a dummy record header
          */
-        dummyrec[0] = (rl->level == 0)
-            ? 22
-            : 23;
-        dummyrec[1] = (unsigned char)((0x0303 >> 8) & 0xff);
-        dummyrec[2] = (unsigned char)(0x0303 & 0xff);
+        dummyrec[0] = (rl->level == OSSL_RECORD_PROTECTION_LEVEL_NONE)
+            ? SSL3_RT_HANDSHAKE
+            : SSL3_RT_APPLICATION_DATA;
+        dummyrec[1] = (unsigned char)((TLS1_2_VERSION >> 8) & 0xff);
+        dummyrec[2] = (unsigned char)(TLS1_2_VERSION & 0xff);
         /*
          * *datalen will always fit into 2 bytes because our original buffer
          * size is less than that.
@@ -371,9 +371,9 @@ private int quic_read_record(quic_ossl_record_layer_st *rl, void **rechandle,
         dummyrec[3] = (unsigned char)((*datalen >> 8) & 0xff);
         dummyrec[4] = (unsigned char)(*datalen & 0xff);
 
-        rl->msg_callback(0, 0x0304, 0x100, dummyrec,
-            5, rl->cbarg);
-        rl->msg_callback(0, 0x0304, 0x101, type, 1,
+        rl->msg_callback(0, TLS1_3_VERSION, SSL3_RT_HEADER, dummyrec,
+            SSL3_RT_HEADER_LENGTH, rl->cbarg);
+        rl->msg_callback(0, TLS1_3_VERSION, SSL3_RT_INNER_CONTENT_TYPE, type, 1,
             rl->cbarg);
     }
 
@@ -638,7 +638,7 @@ private int raise_error(QUIC_TLS *qtls, uint64_t error_code,
      */
     ERR_new();
     ERR_set_debug(src_file, src_line, src_func);
-    ERR_set_error(20, 393,
+    ERR_set_error(ERR_LIB_SSL, SSL_R_QUIC_HANDSHAKE_LAYER_ERROR,
         "handshake layer error, error code %llu (0x%llx) (\"%s\")",
         error_code, error_code, error_msg);
 
@@ -682,10 +682,10 @@ extern "C" int ossl_quic_tls_configure(QUIC_TLS *qtls)
     if (!ossl_tls_add_custom_ext_intern(nullptr, &sc->cert->custext,
             qtls->args.is_server ? ENDPOINT_SERVER
                                  : ENDPOINT_CLIENT,
-            57,
-            0x00020
-                | 0x00080
-                | 0x00400,
+            TLSEXT_TYPE_quic_transport_parameters,
+            SSL_EXT_TLS1_3_ONLY
+                | SSL_EXT_CLIENT_HELLO
+                | SSL_EXT_TLS1_3_ENCRYPTED_EXTENSIONS,
             add_transport_params_cb,
             free_transport_params_cb, qtls,
             parse_transport_params_cb, qtls))
@@ -777,7 +777,8 @@ extern "C" int ossl_quic_tls_tick(QUIC_TLS *qtls)
             /*check_err=*/ERR_count_to_mark() > 0);
 
         switch (err) {
-        case 2, 3, 11, 4, 12:
+        case SSL_ERROR_WANT_READ, SSL_ERROR_WANT_WRITE, SSL_ERROR_WANT_CLIENT_HELLO_CB, SSL_ERROR_WANT_X509_LOOKUP,
+             SSL_ERROR_WANT_RETRY_VERIFY:
             ERR_pop_to_mark();
             return 1;
 
@@ -845,7 +846,7 @@ extern "C" int ossl_quic_tls_is_cert_request(QUIC_TLS *qtls)
     if (sc == nullptr)
         return 0;
 
-    return sc->s3.tmp.message_type == 13;
+    return sc->s3.tmp.message_type == SSL3_MT_CERTIFICATE_REQUEST;
 }
 
 /*

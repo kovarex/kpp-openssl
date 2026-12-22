@@ -101,7 +101,7 @@ extern "C" CMS_ContentInfo *ossl_cms_Data_create(OSSL_LIB_CTX *libctx, const cha
     CMS_ContentInfo *cms = CMS_ContentInfo_new_ex(libctx, propq);
 
     if (cms != nullptr) {
-        cms->contentType = OBJ_nid2obj(21);
+        cms->contentType = OBJ_nid2obj(NID_pkcs7_data);
         /* Never detached */
         CMS_set_detached(cms, 0);
     }
@@ -120,7 +120,7 @@ extern "C" BIO *ossl_cms_content_bio(CMS_ContentInfo *cms)
     /*
      * If content not detached and created return memory BIO
      */
-    if (*pos == nullptr || ((*pos)->flags == 0x020))
+    if (*pos == nullptr || ((*pos)->flags == ASN1_STRING_FLAG_CONT))
         return BIO_new(BIO_s_mem());
     /* Else content was read in: return read only BIO for it */
     return BIO_new_mem_buf((*pos)->data, (*pos)->length);
@@ -138,22 +138,22 @@ extern "C" BIO *CMS_dataInit(CMS_ContentInfo *cms, BIO *icont)
         return nullptr;
     }
     switch (OBJ_obj2nid(cms->contentType)) {
-    case 21:
+    case NID_pkcs7_data:
         return cont;
 
-    case 22:
+    case NID_pkcs7_signed:
         cmsbio = ossl_cms_SignedData_init_bio(cms);
 
-    case 25:
+    case NID_pkcs7_digest:
         cmsbio = ossl_cms_DigestedData_init_bio(cms);
 
-    case 26:
+    case NID_pkcs7_encrypted:
         cmsbio = ossl_cms_EncryptedData_init_bio(cms);
 
-    case 23:
+    case NID_pkcs7_enveloped:
         cmsbio = ossl_cms_EnvelopedData_init_bio(cms);
 
-    case 1059:
+    case NID_id_smime_ct_authEnvelopedData:
         cmsbio = ossl_cms_AuthEnvelopedData_init_bio(cms);
 
     default:
@@ -184,38 +184,38 @@ extern "C" int ossl_cms_DataFinal(CMS_ContentInfo *cms, BIO *cmsbio,
     if (pos == nullptr)
         return 0;
     /* If embedded content find memory BIO and set content */
-    if (*pos && ((*pos)->flags & 0x020)) {
+    if (*pos && ((*pos)->flags & ASN1_STRING_FLAG_CONT)) {
         BIO *mbio;
         unsigned char *cont;
         long contlen;
-        mbio = BIO_find_type(cmsbio, (1 | 0x0400));
+        mbio = BIO_find_type(cmsbio, BIO_TYPE_MEM);
         if (!mbio) {
             (ERR_new(),                                                           ERR_set_debug("cms_lib.c", 221, "ossl_cms_DataFinal"),          ERR_set_error)((46), (105), nullptr);
             return 0;
         }
         contlen = BIO_ctrl(mbio, 3, 0, (char *)(&cont));
         /* Set bio as read only so its content can't be clobbered */
-        BIO_set_flags(mbio, 0x200);
+        BIO_set_flags(mbio, BIO_FLAGS_MEM_RDONLY);
         BIO_ctrl(mbio, 130, 0, nullptr);
         ASN1_STRING_set0(*pos, cont, contlen);
-        (*pos)->flags &= ~0x020;
+        (*pos)->flags &= ~ASN1_STRING_FLAG_CONT;
     }
 
     switch (OBJ_obj2nid(cms->contentType)) {
-    case 21, 26, 786:
+    case NID_pkcs7_data, NID_pkcs7_encrypted, NID_id_smime_ct_compressedData:
         /* Nothing to do */
         return 1;
 
-    case 23:
+    case NID_pkcs7_enveloped:
         return ossl_cms_EnvelopedData_final(cms, cmsbio);
 
-    case 1059:
+    case NID_id_smime_ct_authEnvelopedData:
         return ossl_cms_AuthEnvelopedData_final(cms, cmsbio);
 
-    case 22:
+    case NID_pkcs7_signed:
         return ossl_cms_SignedData_final(cms, cmsbio, precomp_md, precomp_mdlen);
 
-    case 25:
+    case NID_pkcs7_digest:
         return ossl_cms_DigestedData_do_final(cms, cmsbio, 0);
 
     default:
@@ -232,33 +232,33 @@ extern "C" int ossl_cms_DataFinal(CMS_ContentInfo *cms, BIO *cmsbio,
 extern "C" ASN1_OCTET_STRING **CMS_get0_content(CMS_ContentInfo *cms)
 {
     switch (OBJ_obj2nid(cms->contentType)) {
-    case 21:
+    case NID_pkcs7_data:
         return &cms->d.data;
 
-    case 22:
+    case NID_pkcs7_signed:
         return &cms->d.signedData->encapContentInfo->eContent;
 
-    case 23:
+    case NID_pkcs7_enveloped:
         return &cms->d.envelopedData->encryptedContentInfo->encryptedContent;
 
-    case 25:
+    case NID_pkcs7_digest:
         return &cms->d.digestedData->encapContentInfo->eContent;
 
-    case 26:
+    case NID_pkcs7_encrypted:
         return &cms->d.encryptedData->encryptedContentInfo->encryptedContent;
 
-    case 1059:
+    case NID_id_smime_ct_authEnvelopedData:
         return &cms->d.authEnvelopedData->authEncryptedContentInfo
                     ->encryptedContent;
 
-    case 205:
+    case NID_id_smime_ct_authData:
         return &cms->d.authenticatedData->encapContentInfo->eContent;
 
-    case 786:
+    case NID_id_smime_ct_compressedData:
         return &cms->d.compressedData->encapContentInfo->eContent;
 
     default:
-        if (cms->d.other->type == 4)
+        if (cms->d.other->type == V_ASN1_OCTET_STRING)
             return &cms->d.other->value.octet_string;
         (ERR_new(),                                                           ERR_set_debug("cms_lib.c", 295, "CMS_get0_content"),          ERR_set_error)((46), (152), nullptr);
         return nullptr;
@@ -273,25 +273,25 @@ extern "C" ASN1_OCTET_STRING **CMS_get0_content(CMS_ContentInfo *cms)
 private ASN1_OBJECT **cms_get0_econtent_type(CMS_ContentInfo *cms)
 {
     switch (OBJ_obj2nid(cms->contentType)) {
-    case 22:
+    case NID_pkcs7_signed:
         return &cms->d.signedData->encapContentInfo->eContentType;
 
-    case 23:
+    case NID_pkcs7_enveloped:
         return &cms->d.envelopedData->encryptedContentInfo->contentType;
 
-    case 25:
+    case NID_pkcs7_digest:
         return &cms->d.digestedData->encapContentInfo->eContentType;
 
-    case 26:
+    case NID_pkcs7_encrypted:
         return &cms->d.encryptedData->encryptedContentInfo->contentType;
 
-    case 1059:
+    case NID_id_smime_ct_authEnvelopedData:
         return &cms->d.authEnvelopedData->authEncryptedContentInfo
                     ->contentType;
-    case 205:
+    case NID_id_smime_ct_authData:
         return &cms->d.authenticatedData->encapContentInfo->eContentType;
 
-    case 786:
+    case NID_id_smime_ct_compressedData:
         return &cms->d.compressedData->encapContentInfo->eContentType;
 
     default:
@@ -356,7 +356,7 @@ extern "C" int CMS_set_detached(CMS_ContentInfo *cms, int detached)
         /*
          * NB: special flag to show content is created and not read in.
          */
-        (*pos)->flags |= 0x020;
+        (*pos)->flags |= ASN1_STRING_FLAG_CONT;
         return 1;
     }
     (ERR_new(),                                                           ERR_set_debug("cms_lib.c", 395, "CMS_set_detached"),          ERR_set_error)((46), ((13          | (0x2 << 18L))), nullptr);
@@ -436,7 +436,7 @@ extern "C" int ossl_cms_DigestAlgorithm_find_ctx(EVP_MD_CTX *mctx, BIO *chain,
     /* Look for digest type to match signature */
     for (;;) {
         EVP_MD_CTX *mtmp;
-        chain = BIO_find_type(chain, (8 | 0x0200));
+        chain = BIO_find_type(chain, BIO_TYPE_MD);
         if (chain == nullptr) {
             (ERR_new(),                                                           ERR_set_debug("cms_lib.c", 474, "ossl_cms_DigestAlgorithm_find_ctx"),          ERR_set_error)((46), (131), nullptr);
             return 0;
@@ -458,15 +458,15 @@ private struct stack_st_CMS_CertificateChoices
     cms_get0_certificate_choices(CMS_ContentInfo *cms)
 {
     switch (OBJ_obj2nid(cms->contentType)) {
-    case 22:
+    case NID_pkcs7_signed:
         return &cms->d.signedData->certificates;
 
-    case 23:
+    case NID_pkcs7_enveloped:
         if (cms->d.envelopedData->originatorInfo == nullptr)
             return nullptr;
         return &cms->d.envelopedData->originatorInfo->certificates;
 
-    case 1059:
+    case NID_id_smime_ct_authEnvelopedData:
         if (cms->d.authEnvelopedData->originatorInfo == nullptr)
             return nullptr;
         return &cms->d.authEnvelopedData->originatorInfo->certificates;
@@ -540,15 +540,15 @@ private struct stack_st_CMS_RevocationInfoChoice
     cms_get0_revocation_choices(CMS_ContentInfo *cms)
 {
     switch (OBJ_obj2nid(cms->contentType)) {
-    case 22:
+    case NID_pkcs7_signed:
         return &cms->d.signedData->crls;
 
-    case 23:
+    case NID_pkcs7_enveloped:
         if (cms->d.envelopedData->originatorInfo == nullptr)
             return nullptr;
         return &cms->d.envelopedData->originatorInfo->crls;
 
-    case 1059:
+    case NID_id_smime_ct_authEnvelopedData:
         if (cms->d.authEnvelopedData->originatorInfo == nullptr)
             return nullptr;
         return &cms->d.authEnvelopedData->originatorInfo->crls;
@@ -637,7 +637,7 @@ extern "C" int ossl_cms_get1_certs_ex(CMS_ContentInfo *cms, struct stack_st_X509
         cch = sk_CMS_CertificateChoices_value(*pcerts, i);
         if (cch->type == 0) {
             if (!X509_add_cert(*certs, cch->d.certificate,
-                    0x1)) {
+                    X509_ADD_FLAG_UP_REF)) {
                 OSSL_STACK_OF_X509_free(*certs);
                 *certs = nullptr;
                 return 0;

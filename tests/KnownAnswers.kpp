@@ -12,20 +12,20 @@ bool sameBytes(const u8* got, const u8* expected, i32 count)
 
 test sha1OfAbc
 {
-  u8 md[64];
+  u8 md[EVP_MAX_MD_SIZE];
   unsigned int length = 0;
   require(EVP_Digest("abc", 3, md, &length, EVP_sha1(), nullptr) == 1);
-  require(length == 20);
+  require(length == SHA_DIGEST_LENGTH);
   const u8 expected[] = {0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d};
   check(sameBytes(md, expected, 20));
 }
 
 test sha256OfAbc
 {
-  u8 md[64];
+  u8 md[EVP_MAX_MD_SIZE];
   unsigned int length = 0;
   require(EVP_Digest("abc", 3, md, &length, EVP_sha256(), nullptr) == 1);
-  require(length == 32);
+  require(length == SHA256_DIGEST_LENGTH);
   const u8 expected[] = {0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22, 0x23,
                          0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61, 0xf2, 0x00, 0x15, 0xad};
   check(sameBytes(md, expected, 32));
@@ -33,10 +33,10 @@ test sha256OfAbc
 
 test sha512OfAbc
 {
-  u8 md[64];
+  u8 md[EVP_MAX_MD_SIZE];
   unsigned int length = 0;
   require(EVP_Digest("abc", 3, md, &length, EVP_sha512(), nullptr) == 1);
-  require(length == 64);
+  require(length == SHA512_DIGEST_LENGTH);
   const u8 expected[] = {0xdd, 0xaf, 0x35, 0xa1, 0x93, 0x61, 0x7a, 0xba, 0xcc, 0x41, 0x73, 0x49, 0xae, 0x20, 0x41, 0x31,
                          0x12, 0xe6, 0xfa, 0x4e, 0x89, 0xa9, 0x7e, 0xa2, 0x0a, 0x9e, 0xee, 0xe6, 0x4b, 0x55, 0xd3, 0x9a,
                          0x21, 0x92, 0x99, 0x2a, 0x27, 0x4f, 0xc1, 0xa8, 0x36, 0xba, 0x3c, 0x23, 0xa3, 0xfe, 0xeb, 0xbd,
@@ -47,10 +47,11 @@ test sha512OfAbc
 test hmacSha256OfRfc4231Case2
 {
   const char* data = "what do ya want for nothing?";
-  u8 mac[64];
+  u8 mac[EVP_MAX_MD_SIZE];
   size_t length = 0;
-  require(EVP_Q_mac(nullptr, "HMAC", nullptr, "SHA256", nullptr, "Jefe", 4, (const u8*)data, 28, mac, 64, &length) != nullptr);
-  require(length == 32);
+  require(EVP_Q_mac(nullptr, "HMAC", nullptr, "SHA256", nullptr, "Jefe", 4, (const u8*)data, 28, mac, sizeof(mac), &length) !=
+          nullptr);
+  require(length == SHA256_DIGEST_LENGTH);
   const u8 expected[] = {0x5b, 0xdc, 0xc1, 0x46, 0xbf, 0x60, 0x75, 0x4e, 0x6a, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xc7,
                          0x5a, 0x00, 0x3f, 0x08, 0x9d, 0x27, 0x39, 0x83, 0x9d, 0xec, 0x58, 0xb9, 0x64, 0xec, 0x38, 0x43};
   check(sameBytes(mac, expected, 32));
@@ -72,4 +73,72 @@ test aes128OfFips197
   require(ok);
   require(written + last == 16);
   check(sameBytes(out, expected, 16));
+}
+
+// The macros of OpenSSL's headers as a program names them: numbers and strings, constants of the library, and those with
+// arguments, functions, which have the values that upstream's manual pages give them.
+test constantsOfTheHeaders
+{
+  check(OPENSSL_VERSION_NUMBER == OpenSSL_version_num());
+  check(std::StringView(OPENSSL_VERSION_STR) == OpenSSL_version(OPENSSL_VERSION_STRING));
+  check(GEN_DNS == 2);
+  check(EVP_ENCODE_LENGTH(48) == 148);
+}
+
+test settingsOfATlsContext
+{
+  SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+  require(ctx != nullptr);
+  SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, nullptr);
+  check(SSL_CTX_get_verify_mode(ctx) == 3);
+  check(SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) == 1);
+  check(SSL_CTX_get_min_proto_version(ctx) == 0x0303);
+  check(SSL_CTX_set1_groups_list(ctx, "X25519:P-256") == 1);
+  SSL* ssl = SSL_new(ctx);
+  SSL_CTX_free(ctx);
+  require(ssl != nullptr);
+  check(SSL_set_tlsext_host_name(ssl, "kpp.net") == 1);
+  check(std::StringView(SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name)) == "kpp.net");
+  SSL_free(ssl);
+}
+
+test bytesInAMemoryBio
+{
+  BIO* bio = BIO_new(BIO_s_mem());
+  require(bio != nullptr);
+  check(BIO_puts(bio, "port") == 4);
+  check(BIO_flush(bio) == 1);
+  char* bytes = nullptr;
+  require(BIO_get_mem_data(bio, &bytes) == 4);
+  check(std::StringView(bytes, 4) == "port");
+  BIO_free(bio);
+}
+
+u32 lineOfCall(std::CallerLocation call = caller) { return call.line(); }
+
+test aRaisedErrorHasItsPlace
+{
+  ERR_clear_error();
+  ERR_raise(ERR_LIB_USER, 7);
+  const u32 line = lineOfCall() - 1;
+  const char* file = nullptr;
+  const char* function = nullptr;
+  int raisedAt = 0;
+  const unsigned long error = ERR_get_error_all(&file, &raisedAt, &function, nullptr, nullptr);
+  check(ERR_GET_LIB(error) == ERR_LIB_USER);
+  check(ERR_GET_REASON(error) == 7);
+  check(u32(raisedAt) == line);
+  check(std::StringView(file).endsWith("KnownAnswers.kpp"));
+}
+
+test aStackOfNames
+{
+  stack_st_X509_NAME* names = sk_X509_NAME_new_null();
+  require(names != nullptr);
+  X509_NAME* name = X509_NAME_new();
+  require(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const u8*)"kpp.net", -1, -1, 0) == 1);
+  check(sk_X509_NAME_push(names, name) == 1);
+  check(sk_X509_NAME_num(names) == 1);
+  check(X509_NAME_entry_count(sk_X509_NAME_value(names, 0)) == 1);
+  sk_X509_NAME_pop_free(names, X509_NAME_free);
 }

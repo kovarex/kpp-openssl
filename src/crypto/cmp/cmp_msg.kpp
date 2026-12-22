@@ -165,7 +165,7 @@ private int add_crl_reason_extension(X509_EXTENSIONS **pexts, int reason_code)
     int res = 0;
 
     if (val != nullptr && ASN1_ENUMERATED_set(val, reason_code))
-        res = add1_extension(pexts, 141, 0 /* non-critical */, val);
+        res = add1_extension(pexts, NID_crl_reason, 0 /* non-critical */, val);
     ASN1_ENUMERATED_free(val);
     return res;
 }
@@ -223,7 +223,7 @@ extern "C" OSSL_CMP_MSG *ossl_cmp_msg_create(OSSL_CMP_CTX *ctx, int bodytype)
     case 19:
         if ((msg->body->value.pkiconf = ASN1_TYPE_new()) == nullptr)
             goto err;
-        ASN1_TYPE_set(msg->body->value.pkiconf, 5, nullptr);
+        ASN1_TYPE_set(msg->body->value.pkiconf, V_ASN1_NULL, nullptr);
         return msg;
 
     case 25:
@@ -274,8 +274,8 @@ private const X509_NAME *determine_subj(OSSL_CMP_CTX *ctx, int for_KUR,
 extern "C" OSSL_CRMF_MSG *OSSL_CMP_CTX_setup_CRM(OSSL_CMP_CTX *ctx, int for_KUR, int rid)
 {
     OSSL_CRMF_MSG *crm = nullptr;
-    int central_keygen = OSSL_CMP_CTX_get_option(ctx, 24)
-        == -1;
+    int central_keygen = OSSL_CMP_CTX_get_option(ctx, OSSL_CMP_OPT_POPO_METHOD)
+        == OSSL_CRMF_POPO_NONE;
     X509 *refcert = ctx->oldCert != nullptr ? ctx->oldCert : ctx->cert;
     /* refcert defaults to current client cert */
     EVP_PKEY *rkey = ossl_cmp_ctx_get0_newPubkey(ctx);
@@ -334,19 +334,19 @@ extern "C" OSSL_CRMF_MSG *OSSL_CMP_CTX_setup_CRM(OSSL_CMP_CTX *ctx, int for_KUR,
         goto err;
     if (!ctx->SubjectAltName_nodefault && !(OPENSSL_sk_num(ossl_check_const_GENERAL_NAME_sk_type((ctx)->subjectAltNames)) > 0 || OSSL_CMP_CTX_reqExtensions_have_SAN(ctx) == 1) && refcert != nullptr
         && (default_sans = (stack_st_GENERAL_NAME*)X509V3_get_d2i(X509_get0_extensions(refcert),
-                85, nullptr, nullptr))
+                NID_subject_alt_name, nullptr, nullptr))
             != nullptr
-        && !add1_extension(&exts, 85, crit, default_sans))
+        && !add1_extension(&exts, NID_subject_alt_name, crit, default_sans))
         goto err;
     if (OPENSSL_sk_num(ossl_check_const_X509_EXTENSION_sk_type(ctx->reqExtensions)) > 0 /* augment/override existing ones */
         && X509v3_add_extensions(&exts, ctx->reqExtensions) == nullptr)
         goto err;
     if (OPENSSL_sk_num(ossl_check_const_GENERAL_NAME_sk_type(ctx->subjectAltNames)) > 0
-        && !add1_extension(&exts, 85,
+        && !add1_extension(&exts, NID_subject_alt_name,
             crit, ctx->subjectAltNames))
         goto err;
     if (ctx->policies != nullptr
-        && !add1_extension(&exts, 89,
+        && !add1_extension(&exts, NID_certificate_policies,
             ctx->setPoliciesCritical, ctx->policies))
         goto err;
     if (!OSSL_CRMF_MSG_set0_extensions(crm, exts))
@@ -412,7 +412,7 @@ extern "C" OSSL_CMP_MSG *ossl_cmp_certreq_new(OSSL_CMP_CTX *ctx, int type,
         EVP_PKEY *privkey = OSSL_CMP_CTX_get0_newPkey(ctx, 1);
 
         /* privkey is ctx->newPkey (if private, else NULL) or ctx->pkey */
-        if (ctx->popoMethod >= 1 && privkey == nullptr) {
+        if (ctx->popoMethod >= OSSL_CRMF_POPO_SIGNATURE && privkey == nullptr) {
             (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 439, "ossl_cmp_certreq_new"),          ERR_set_error)((58), (190), nullptr);
             goto err;
         }
@@ -458,7 +458,7 @@ private OSSL_CRMF_ENCRYPTEDKEY *enc_privkey(OSSL_CMP_CTX *ctx, const EVP_PKEY *p
     struct stack_st_X509 *encryption_recips = ((struct stack_st_X509 *)OPENSSL_sk_new_reserve(ossl_check_X509_compfunc_type(nullptr), (1)));
 
     if (encryption_recips == nullptr
-        || !X509_add_cert(encryption_recips, recip, 0x1))
+        || !X509_add_cert(encryption_recips, recip, X509_ADD_FLAG_UP_REF))
         goto err;
 
     privbio = BIO_new(BIO_s_mem());
@@ -466,8 +466,8 @@ private OSSL_CRMF_ENCRYPTEDKEY *enc_privkey(OSSL_CMP_CTX *ctx, const EVP_PKEY *p
         goto err;
     ossl_cmp_set_own_chain(ctx);
     cipher = EVP_CIPHER_fetch(ctx->libctx, "AES-256-CBC", ctx->propq);
-    envData = ossl_cms_sign_encrypt(privbio, ctx->cert, ctx->chain, ctx->pkey, 0x80,
-        encryption_recips, cipher, 0x80,
+    envData = ossl_cms_sign_encrypt(privbio, ctx->cert, ctx->chain, ctx->pkey, CMS_BINARY,
+        encryption_recips, cipher, CMS_BINARY,
         ctx->libctx, ctx->propq);
     EVP_CIPHER_free(cipher);
     if (envData == nullptr)
@@ -493,7 +493,7 @@ extern "C" OSSL_CMP_MSG *ossl_cmp_certrep_new(OSSL_CMP_CTX *ctx, int bodytype,
     OSSL_CMP_MSG *msg = nullptr;
     OSSL_CMP_CERTREPMESSAGE *repMsg = nullptr;
     OSSL_CMP_CERTRESPONSE *resp = nullptr;
-    int status = -1;
+    int status = OSSL_CMP_PKISTATUS_unspecified;
 
     if (!__builtin_expect(!!((ctx != nullptr && si != nullptr) != 0), 1))
         return nullptr;
@@ -515,8 +515,8 @@ extern "C" OSSL_CMP_MSG *ossl_cmp_certrep_new(OSSL_CMP_CTX *ctx, int bodytype,
         goto err;
 
     status = ossl_cmp_pkisi_get_status(resp->status);
-    if (status != 2
-        && status != 3 && cert != nullptr) {
+    if (status != OSSL_CMP_PKISTATUS_rejection
+        && status != OSSL_CMP_PKISTATUS_waiting && cert != nullptr) {
         if (encryption_recip != nullptr) {
             (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 546, "ossl_cmp_certrep_new"),          ERR_set_error)((58), ((268 | (0x2 << 18L))), nullptr);
             goto err;
@@ -525,7 +525,7 @@ extern "C" OSSL_CMP_MSG *ossl_cmp_certrep_new(OSSL_CMP_CTX *ctx, int bodytype,
         if ((resp->certifiedKeyPair = OSSL_CMP_CERTIFIEDKEYPAIR_new())
             == nullptr)
             goto err;
-        resp->certifiedKeyPair->certOrEncCert->type = 0;
+        resp->certifiedKeyPair->certOrEncCert->type = OSSL_CMP_CERTORENCCERT_CERTIFICATE;
         if (!X509_up_ref(cert))
             goto err;
         resp->certifiedKeyPair->certOrEncCert->value.certificate = cert;
@@ -545,11 +545,11 @@ extern "C" OSSL_CMP_MSG *ossl_cmp_certrep_new(OSSL_CMP_CTX *ctx, int bodytype,
         goto err;
     if (OPENSSL_sk_num(ossl_check_const_X509_sk_type(chain)) > 0
         && !ossl_x509_add_certs_new(&msg->extraCerts, chain,
-            0x1 | 0x4))
+            X509_ADD_FLAG_UP_REF | X509_ADD_FLAG_NO_DUP))
         goto err;
 
     if (!unprotectedErrors
-        || ossl_cmp_pkisi_get_status(si) != 2)
+        || ossl_cmp_pkisi_get_status(si) != OSSL_CMP_PKISTATUS_rejection)
         if (!ossl_cmp_msg_protect(ctx, msg))
             goto err;
 
@@ -600,7 +600,7 @@ extern "C" OSSL_CMP_MSG *ossl_cmp_rr_new(OSSL_CMP_CTX *ctx)
         goto err;
 
     /* revocation reason code is optional */
-    if (ctx->revocationReason != -1
+    if (ctx->revocationReason != CRL_REASON_NONE
         && !add_crl_reason_extension(&rd->crlEntryDetails,
             ctx->revocationReason))
         goto err;
@@ -657,7 +657,7 @@ extern "C" OSSL_CMP_MSG *ossl_cmp_rp_new(OSSL_CMP_CTX *ctx, const OSSL_CMP_PKISI
     }
 
     if (!unprotectedErrors
-        || ossl_cmp_pkisi_get_status(si) != 2)
+        || ossl_cmp_pkisi_get_status(si) != OSSL_CMP_PKISTATUS_rejection)
         if (!ossl_cmp_msg_protect(ctx, msg))
             goto err;
 
@@ -760,14 +760,14 @@ err:
 extern "C" OSSL_CMP_MSG *ossl_cmp_genm_new(OSSL_CMP_CTX *ctx)
 {
     return gen_new(ctx, ctx->genm_ITAVs,
-        21, 119);
+        21, CMP_R_ERROR_CREATING_GENM);
 }
 
 extern "C" OSSL_CMP_MSG *ossl_cmp_genp_new(OSSL_CMP_CTX *ctx,
     const struct stack_st_OSSL_CMP_ITAV *itavs)
 {
     return gen_new(ctx, itavs,
-        22, 120);
+        22, CMP_R_ERROR_CREATING_GENP);
 }
 
 extern "C" OSSL_CMP_MSG *ossl_cmp_error_new(OSSL_CMP_CTX *ctx, const OSSL_CMP_PKISI *si,
@@ -852,7 +852,7 @@ extern "C" OSSL_CMP_MSG *ossl_cmp_certConf_new(OSSL_CMP_CTX *ctx, int certReqId,
                 || certReqId == -1)) != 0), 1))
         return nullptr;
 
-    if ((unsigned)fail_info > ((1 << (26 + 1)) - 1)) {
+    if ((unsigned)fail_info > OSSL_CMP_PKIFAILUREINFO_MAX_BIT_PATTERN) {
         (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 886, "ossl_cmp_certConf_new"),          ERR_set_error)((58), (129), nullptr);
         return nullptr;
     }
@@ -881,7 +881,7 @@ extern "C" OSSL_CMP_MSG *ossl_cmp_certConf_new(OSSL_CMP_CTX *ctx, int certReqId,
     if ((certHash = X509_digest_sig(ctx->newCert, &md, &is_fallback)) == nullptr)
         goto err;
     if (is_fallback) {
-        if (!ossl_cmp_hdr_set_pvno(msg->header, 3))
+        if (!ossl_cmp_hdr_set_pvno(msg->header, OSSL_CMP_PVNO_3))
             goto err;
         if ((certStatus->hashAlg = X509_ALGOR_new()) == nullptr)
             goto err;
@@ -899,7 +899,7 @@ extern "C" OSSL_CMP_MSG *ossl_cmp_certConf_new(OSSL_CMP_CTX *ctx, int certReqId,
      * be provided in the statusInfo field, perhaps for auditing purposes at
      * the CA/RA.
      */
-    sinfo = fail_info != 0 ? OSSL_CMP_STATUSINFO_new(2, fail_info, text) : OSSL_CMP_STATUSINFO_new(0, 0, text);
+    sinfo = fail_info != 0 ? OSSL_CMP_STATUSINFO_new(OSSL_CMP_PKISTATUS_rejection, fail_info, text) : OSSL_CMP_STATUSINFO_new(OSSL_CMP_PKISTATUS_accepted, 0, text);
     if (sinfo == nullptr)
         goto err;
     certStatus->statusInfo = sinfo;
@@ -1055,7 +1055,7 @@ ossl_cmp_pollrepcontent_get0_pollrep(const OSSL_CMP_POLLREPCONTENT *prc,
             return pollRep;
     }
 
-    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1088, "ossl_cmp_pollrepcontent_get0_pollrep"),          ERR_set_error)(58, 113,
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1088, "ossl_cmp_pollrepcontent_get0_pollrep"),          ERR_set_error)(ERR_LIB_CMP, CMP_R_CERTRESPONSE_NOT_FOUND,
         "expected certReqId = %d", rid);
     return nullptr;
 }
@@ -1081,7 +1081,7 @@ ossl_cmp_certrepmessage_get0_certresponse(const OSSL_CMP_CERTREPMESSAGE *crm,
             return crep;
     }
 
-    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1114, "ossl_cmp_certrepmessage_get0_certresponse"),          ERR_set_error)(58, 113,
+    (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1114, "ossl_cmp_certrepmessage_get0_certresponse"),          ERR_set_error)(ERR_LIB_CMP, CMP_R_CERTRESPONSE_NOT_FOUND,
         "expected certReqId = %d", rid);
     return nullptr;
 }
@@ -1098,8 +1098,8 @@ extern "C" X509 *ossl_cmp_certresponse_get1_cert(const OSSL_CMP_CTX *ctx, const 
     X509 *crt = nullptr;
     OSSL_CRMF_ENCRYPTEDKEY *encr_key;
     EVP_PKEY *pkey = nullptr;
-    int central_keygen = OSSL_CMP_CTX_get_option(ctx, 24)
-        == -1;
+    int central_keygen = OSSL_CMP_CTX_get_option(ctx, OSSL_CMP_OPT_POPO_METHOD)
+        == OSSL_CRMF_POPO_NONE;
 
     if (crep->certifiedKeyPair == nullptr) {
         (ERR_new(),                                                           ERR_set_debug("cmp_msg.c", 1135, "ossl_cmp_certresponse_get1_cert"),          ERR_set_error)((58), (112), nullptr);
@@ -1133,9 +1133,9 @@ extern "C" X509 *ossl_cmp_certresponse_get1_cert(const OSSL_CMP_CTX *ctx, const 
 
     if ((coec = crep->certifiedKeyPair->certOrEncCert) != nullptr) {
         switch (coec->type) {
-        case 0:
+        case OSSL_CMP_CERTORENCCERT_CERTIFICATE:
             crt = X509_dup(coec->value.certificate);
-        case 1:
+        case OSSL_CMP_CERTORENCCERT_ENCRYPTEDCERT:
             /* cert encrypted for indirect PoP; RFC 9810, 5.2.8.3.2 */
             pkey = OSSL_CMP_CTX_get0_newPkey(ctx, 1);
             /* pkey is ctx->newPkey (if private, else NULL) or ctx->pkey */
@@ -1275,5 +1275,5 @@ extern "C" int ossl_cmp_is_error_with_waiting(const OSSL_CMP_MSG *msg)
 
     return (OSSL_CMP_MSG_get_bodytype(msg) == 23
         && ossl_cmp_pkisi_get_status(msg->body->value.error->pKIStatusInfo)
-            == 3);
+            == OSSL_CMP_PKISTATUS_waiting);
 }

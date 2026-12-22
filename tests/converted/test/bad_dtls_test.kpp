@@ -29,10 +29,10 @@
  */
 
 /* For DTLS1_BAD_VER packets the MAC doesn't include the handshake header */
-private const auto MAC_OFFSET = (13 + 12);
+private const auto MAC_OFFSET = (DTLS1_RT_HEADER_LENGTH + DTLS1_HM_HEADER_LENGTH);
 
-private unsigned char client_random[32];
-private unsigned char server_random[32];
+private unsigned char client_random[SSL3_RANDOM_SIZE];
+private unsigned char server_random[SSL3_RANDOM_SIZE];
 
 /* These are all generated locally, sized purely according to our own whim */
 private unsigned char session_id[32];
@@ -49,7 +49,7 @@ private int do_PRF(const void *seed1, int seed1_len,
     const void *seed3, int seed3_len,
     unsigned char *out, int olen)
 {
-    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(1021, nullptr);
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_TLS1_PRF, nullptr);
     size_t outlen = olen;
 
     /* No error handling. If it all screws up, the test will fail anyway */
@@ -117,28 +117,28 @@ private int validate_client_hello(BIO *wbio)
         return 0;
 
     /* Check record header type */
-    if (!PACKET_get_1(&pkt, &u) || u != 22)
+    if (!PACKET_get_1(&pkt, &u) || u != SSL3_RT_HANDSHAKE)
         return 0;
     /* Version */
-    if (!PACKET_get_net_2(&pkt, &u) || u != 0x0100)
+    if (!PACKET_get_net_2(&pkt, &u) || u != DTLS1_BAD_VER)
         return 0;
     /* Skip the rest of the record header */
-    if (!PACKET_forward(&pkt, 13 - 3))
+    if (!PACKET_forward(&pkt, DTLS1_RT_HEADER_LENGTH - 3))
         return 0;
 
     /* Check it's a ClientHello */
-    if (!PACKET_get_1(&pkt, &u) || u != 1)
+    if (!PACKET_get_1(&pkt, &u) || u != SSL3_MT_CLIENT_HELLO)
         return 0;
     /* Skip the rest of the handshake message header */
-    if (!PACKET_forward(&pkt, 12 - 1))
+    if (!PACKET_forward(&pkt, DTLS1_HM_HEADER_LENGTH - 1))
         return 0;
 
     /* Check client version */
-    if (!PACKET_get_net_2(&pkt, &u) || u != 0x0100)
+    if (!PACKET_get_net_2(&pkt, &u) || u != DTLS1_BAD_VER)
         return 0;
 
     /* Store random */
-    if (!PACKET_copy_bytes(&pkt, client_random, 32))
+    if (!PACKET_copy_bytes(&pkt, client_random, SSL3_RANDOM_SIZE))
         return 0;
 
     /* Check session id length and content */
@@ -322,8 +322,8 @@ private int send_record(BIO *rbio, unsigned char type, uint64_t seqnr,
     seq[4] = (seqnr >> 8) & 0xff;
     seq[5] = seqnr & 0xff;
 
-    pad = 15 - ((len + 20) % 16);
-    enc = (unsigned char*)CRYPTO_malloc(len + 20 + 1 + pad, "bad_dtls_test.c", 349);
+    pad = 15 - ((len + SHA_DIGEST_LENGTH) % 16);
+    enc = (unsigned char*)CRYPTO_malloc(len + SHA_DIGEST_LENGTH + 1 + pad, "bad_dtls_test.c", 349);
     if (enc == nullptr)
         return 0;
 
@@ -346,11 +346,11 @@ private int send_record(BIO *rbio, unsigned char type, uint64_t seqnr,
         || !EVP_MAC_update(ctx, ver, 2) /* Version */
         || !EVP_MAC_update(ctx, lenbytes, 2) /* Length */
         || !EVP_MAC_update(ctx, enc, len) /* Finally the data itself */
-        || !EVP_MAC_final(ctx, enc + len, nullptr, 20))
+        || !EVP_MAC_final(ctx, enc + len, nullptr, SHA_DIGEST_LENGTH))
         goto end;
 
     /* Append padding bytes */
-    len += 20;
+    len += SHA_DIGEST_LENGTH;
     do {
         enc[len++] = pad;
     } while (len % 16);
@@ -385,7 +385,7 @@ end:
 
 private int send_finished([[maybe_unused]] SSL *s, BIO *rbio)
 {
-    static unsigned char finished_msg[12 + 12] = {
+    static unsigned char finished_msg[DTLS1_HM_HEADER_LENGTH + TLS1_FINISH_MAC_LENGTH] = {
         0x14, /* Finished */
         0x00,
         0x00,
@@ -400,13 +400,13 @@ private int send_finished([[maybe_unused]] SSL *s, BIO *rbio)
         0x0c, /* Fragment length */
         /* Finished MAC (12 bytes) */
     };
-    unsigned char handshake_hash[64];
+    unsigned char handshake_hash[EVP_MAX_MD_SIZE];
     int md_size;
 
     /* Derive key material */
-    do_PRF("\x6b\x65\x79\x20\x65\x78\x70\x61\x6e\x73\x69\x6f\x6e", 13,
-        server_random, 32,
-        client_random, 32,
+    do_PRF("\x6b\x65\x79\x20\x65\x78\x70\x61\x6e\x73\x69\x6f\x6e", TLS_MD_KEY_EXPANSION_CONST_SIZE,
+        server_random, SSL3_RANDOM_SIZE,
+        client_random, SSL3_RANDOM_SIZE,
         key_block, sizeof(key_block));
 
     /* Generate Finished MAC */
@@ -416,12 +416,12 @@ private int send_finished([[maybe_unused]] SSL *s, BIO *rbio)
     md_size = EVP_MD_CTX_get_size_ex(handshake_md);
     if (md_size <= 0)
         return 0;
-    do_PRF("\x73\x65\x72\x76\x65\x72\x20\x66\x69\x6e\x69\x73\x68\x65\x64", 15,
+    do_PRF("\x73\x65\x72\x76\x65\x72\x20\x66\x69\x6e\x69\x73\x68\x65\x64", TLS_MD_SERVER_FINISH_CONST_SIZE,
         handshake_hash, md_size,
         nullptr, 0,
-        finished_msg + 12, 12);
+        finished_msg + DTLS1_HM_HEADER_LENGTH, TLS1_FINISH_MAC_LENGTH);
 
-    return send_record(rbio, 22, 0,
+    return send_record(rbio, SSL3_RT_HANDSHAKE, 0,
         finished_msg, sizeof(finished_msg));
 }
 
@@ -440,17 +440,17 @@ private int validate_ccs(BIO *wbio)
         return 0;
 
     /* Check record header type */
-    if (!PACKET_get_1(&pkt, &u) || u != 20)
+    if (!PACKET_get_1(&pkt, &u) || u != SSL3_RT_CHANGE_CIPHER_SPEC)
         return 0;
     /* Version */
-    if (!PACKET_get_net_2(&pkt, &u) || u != 0x0100)
+    if (!PACKET_get_net_2(&pkt, &u) || u != DTLS1_BAD_VER)
         return 0;
     /* Skip the rest of the record header */
-    if (!PACKET_forward(&pkt, 13 - 3))
+    if (!PACKET_forward(&pkt, DTLS1_RT_HEADER_LENGTH - 3))
         return 0;
 
     /* Check ChangeCipherSpec message */
-    if (!PACKET_get_1(&pkt, &u) || u != 1)
+    if (!PACKET_get_1(&pkt, &u) || u != SSL3_MT_CCS)
         return 0;
     /* A DTLS1_BAD_VER ChangeCipherSpec also contains the
      * handshake sequence number (which is 2 here) */
@@ -458,9 +458,9 @@ private int validate_ccs(BIO *wbio)
         return 0;
 
     /* Now check the Finished packet */
-    if (!PACKET_get_1(&pkt, &u) || u != 22)
+    if (!PACKET_get_1(&pkt, &u) || u != SSL3_RT_HANDSHAKE)
         return 0;
-    if (!PACKET_get_net_2(&pkt, &u) || u != 0x0100)
+    if (!PACKET_get_net_2(&pkt, &u) || u != DTLS1_BAD_VER)
         return 0;
 
     /* Check epoch is now 1 */
@@ -565,21 +565,21 @@ private int test_bad_dtls(void)
     /* Send initial ClientHello */
     ret = SSL_do_handshake(con);
     if (!test_int_le("bad_dtls_test.c", 593, "ret", "0", ret, 0)
-        || !test_int_eq("bad_dtls_test.c", 594, "SSL_get_error(con, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(con, ret), 2)
+        || !test_int_eq("bad_dtls_test.c", 594, "SSL_get_error(con, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(con, ret), SSL_ERROR_WANT_READ)
         || !test_int_eq("bad_dtls_test.c", 595, "validate_client_hello(wbio)", "1", validate_client_hello(wbio), 1)
         || !test_true("bad_dtls_test.c", 596, "send_hello_verify(rbio)", (send_hello_verify(rbio)) != 0))
         goto end;
 
     ret = SSL_do_handshake(con);
     if (!test_int_le("bad_dtls_test.c", 600, "ret", "0", ret, 0)
-        || !test_int_eq("bad_dtls_test.c", 601, "SSL_get_error(con, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(con, ret), 2)
+        || !test_int_eq("bad_dtls_test.c", 601, "SSL_get_error(con, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(con, ret), SSL_ERROR_WANT_READ)
         || !test_int_eq("bad_dtls_test.c", 602, "validate_client_hello(wbio)", "2", validate_client_hello(wbio), 2)
         || !test_true("bad_dtls_test.c", 603, "send_server_hello(rbio)", (send_server_hello(rbio)) != 0))
         goto end;
 
     ret = SSL_do_handshake(con);
     if (!test_int_le("bad_dtls_test.c", 607, "ret", "0", ret, 0)
-        || !test_int_eq("bad_dtls_test.c", 608, "SSL_get_error(con, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(con, ret), 2)
+        || !test_int_eq("bad_dtls_test.c", 608, "SSL_get_error(con, ret)", "SSL_ERROR_WANT_READ", SSL_get_error(con, ret), SSL_ERROR_WANT_READ)
         || !test_true("bad_dtls_test.c", 609, "send_finished(con, rbio)", (send_finished(con, rbio)) != 0))
         goto end;
 
@@ -596,7 +596,7 @@ private int test_bad_dtls(void)
     for (i = 0; i < (int)(sizeof(tests) / sizeof((tests)[0])); i++) {
         uint64_t recv_buf[2];
 
-        if (!test_true("bad_dtls_test.c", 626, "send_record(rbio, SSL3_RT_APPLICATION_DATA, tests[i].seq, &tests[i].seq, sizeof(uint64_t))", (send_record(rbio, 23, tests[i].seq, &tests[i].seq, sizeof(uint64_t))) != 0)
+        if (!test_true("bad_dtls_test.c", 626, "send_record(rbio, SSL3_RT_APPLICATION_DATA, tests[i].seq, &tests[i].seq, sizeof(uint64_t))", (send_record(rbio, SSL3_RT_APPLICATION_DATA, tests[i].seq, &tests[i].seq, sizeof(uint64_t))) != 0)
 ) {
             test_error("bad_dtls_test.c", 628, "Failed to send data seq #0x%x%08x (%d)\n", (unsigned int)(tests[i].seq >> 32), (unsigned int)tests[i].seq, i);
             goto end;

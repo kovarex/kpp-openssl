@@ -14,11 +14,11 @@ private EVP_PKEY *pkey_type2param(int ptype, const void *pval,
     EVP_PKEY_CTX *pctx = nullptr;
     OSSL_DECODER_CTX *ctx = nullptr;
 
-    if (ptype == 16) {
+    if (ptype == V_ASN1_SEQUENCE) {
         const ASN1_STRING *pstr = (const ASN1_STRING*)pval;
         const unsigned char *pm = pstr->data;
         size_t pmlen = (size_t)pstr->length;
-        int selection = (0x04          | 0x80);
+        int selection = OSSL_KEYMGMT_SELECT_ALL_PARAMETERS;
 
         ctx = OSSL_DECODER_CTX_new_for_pkey(&pkey, "DER", nullptr, "EC",
             selection, libctx, propq);
@@ -31,7 +31,7 @@ private EVP_PKEY *pkey_type2param(int ptype, const void *pval,
         }
         OSSL_DECODER_CTX_free(ctx);
         return pkey;
-    } else if (ptype == 6) {
+    } else if (ptype == V_ASN1_OBJECT) {
         const ASN1_OBJECT *poid = (const ASN1_OBJECT*)pval;
         char groupname[50];
 
@@ -72,11 +72,11 @@ private int ecdh_cms_set_peerkey(EVP_PKEY_CTX *pctx,
     int plen;
 
     X509_ALGOR_get0(&aoid, &atype, &aval, alg);
-    if (OBJ_obj2nid(aoid) != 408)
+    if (OBJ_obj2nid(aoid) != NID_X9_62_id_ecPublicKey)
         goto err;
 
     /* If absent parameters get group from main key */
-    if (atype == -1 || atype == 5) {
+    if (atype == V_ASN1_UNDEF || atype == V_ASN1_NULL) {
         EVP_PKEY *pk;
 
         pk = EVP_PKEY_CTX_get0_pkey(pctx);
@@ -117,16 +117,16 @@ private int ecdh_cms_set_kdf_param(EVP_PKEY_CTX *pctx, int eckdf_nid)
     int kdf_nid, kdfmd_nid, cofactor;
     const EVP_MD *kdf_md;
 
-    if (eckdf_nid == 0)
+    if (eckdf_nid == NID_undef)
         return 0;
 
     /* Lookup KDF type, cofactor mode and digest */
     if (!OBJ_find_sigid_algs(eckdf_nid, &kdfmd_nid, &kdf_nid))
         return 0;
 
-    if (kdf_nid == 946)
+    if (kdf_nid == NID_dh_std_kdf)
         cofactor = 0;
-    else if (kdf_nid == 947)
+    else if (kdf_nid == NID_dh_cofactor_kdf)
         cofactor = 1;
     else
         return 0;
@@ -134,7 +134,7 @@ private int ecdh_cms_set_kdf_param(EVP_PKEY_CTX *pctx, int eckdf_nid)
     if (EVP_PKEY_CTX_set_ecdh_cofactor_mode(pctx, cofactor) <= 0)
         return 0;
 
-    if (EVP_PKEY_CTX_set_ecdh_kdf_type(pctx, 2) <= 0)
+    if (EVP_PKEY_CTX_set_ecdh_kdf_type(pctx, EVP_PKEY_ECDH_KDF_X9_63) <= 0)
         return 0;
 
     kdf_md = EVP_get_digestbyname(OBJ_nid2sn(kdfmd_nid));
@@ -172,7 +172,7 @@ private int ecdh_cms_set_shared_info(EVP_PKEY_CTX *pctx, CMS_RecipientInfo *ri)
         return 0;
     }
 
-    if (ptype != 16)
+    if (ptype != V_ASN1_SEQUENCE)
         return 0;
 
     p = ASN1_STRING_get0_data((const ASN1_STRING*)parameter);
@@ -185,7 +185,7 @@ private int ecdh_cms_set_shared_info(EVP_PKEY_CTX *pctx, CMS_RecipientInfo *ri)
         goto err;
     OBJ_obj2txt(name, sizeof(name), kekalg->algorithm, 0);
     kekcipher = EVP_CIPHER_fetch(pctx->libctx, name, pctx->propquery);
-    if (kekcipher == nullptr || EVP_CIPHER_get_mode(kekcipher) != 0x10002)
+    if (kekcipher == nullptr || EVP_CIPHER_get_mode(kekcipher) != EVP_CIPH_WRAP_MODE)
         goto err;
     if (!EVP_EncryptInit_ex(kekctx, kekcipher, nullptr, nullptr, nullptr))
         goto err;
@@ -270,7 +270,7 @@ private int ecdh_cms_encrypt(CMS_RecipientInfo *ri)
         goto err;
     X509_ALGOR_get0(&aoid, nullptr, nullptr, talg);
     /* Is everything uninitialised? */
-    if (aoid == OBJ_nid2obj(0)) {
+    if (aoid == OBJ_nid2obj(NID_undef)) {
         /* Set the key */
         size_t enckeylen;
 
@@ -281,8 +281,8 @@ private int ecdh_cms_encrypt(CMS_RecipientInfo *ri)
         ossl_asn1_string_set_bits_left(pubkey, 0);
 
         penc = nullptr;
-        (void)X509_ALGOR_set0(talg, OBJ_nid2obj(408),
-            -1, nullptr); /* cannot fail */
+        (void)X509_ALGOR_set0(talg, OBJ_nid2obj(NID_X9_62_id_ecPublicKey),
+            V_ASN1_UNDEF, nullptr); /* cannot fail */
     }
 
     /* See if custom parameters set */
@@ -295,12 +295,12 @@ private int ecdh_cms_encrypt(CMS_RecipientInfo *ri)
     if (ecdh_nid < 0)
         goto err;
     else if (ecdh_nid == 0)
-        ecdh_nid = 946;
+        ecdh_nid = NID_dh_std_kdf;
     else if (ecdh_nid == 1)
-        ecdh_nid = 947;
+        ecdh_nid = NID_dh_cofactor_kdf;
 
-    if (kdf_type == 1) {
-        kdf_type = 2;
+    if (kdf_type == EVP_PKEY_ECDH_KDF_NONE) {
+        kdf_type = EVP_PKEY_ECDH_KDF_X9_63;
         if (EVP_PKEY_CTX_set_ecdh_kdf_type(pctx, kdf_type) <= 0)
             goto err;
     } else
@@ -336,7 +336,7 @@ private int ecdh_cms_encrypt(CMS_RecipientInfo *ri)
         goto err;
     if (EVP_CIPHER_param_to_asn1(ctx, wrap_alg->parameter) <= 0)
         goto err;
-    if (ASN1_TYPE_get(wrap_alg->parameter) == 0) {
+    if (ASN1_TYPE_get(wrap_alg->parameter) == NID_undef) {
         ASN1_TYPE_free(wrap_alg->parameter);
         wrap_alg->parameter = nullptr;
     }
@@ -365,7 +365,7 @@ private int ecdh_cms_encrypt(CMS_RecipientInfo *ri)
         goto err;
     ASN1_STRING_set0(wrap_str, penc, penclen);
     penc = nullptr;
-    rv = X509_ALGOR_set0(talg, OBJ_nid2obj(kdf_nid), 16, wrap_str);
+    rv = X509_ALGOR_set0(talg, OBJ_nid2obj(kdf_nid), V_ASN1_SEQUENCE, wrap_str);
     if (!rv)
         ASN1_STRING_free(wrap_str);
 

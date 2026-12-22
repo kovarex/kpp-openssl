@@ -1102,19 +1102,19 @@ err:
 private const char *stream_state_to_str(int state)
 {
     switch (state) {
-    case 0:
+    case SSL_STREAM_STATE_NONE:
         return "none";
-    case 1:
+    case SSL_STREAM_STATE_OK:
         return "OK";
-    case 2:
+    case SSL_STREAM_STATE_WRONG_DIR:
         return "wrong-dir";
-    case 3:
+    case SSL_STREAM_STATE_FINISHED:
         return "finished";
-    case 4:
+    case SSL_STREAM_STATE_RESET_LOCAL:
         return "reset-local";
-    case 5:
+    case SSL_STREAM_STATE_RESET_REMOTE:
         return "reset-remote";
-    case 6:
+    case SSL_STREAM_STATE_CONN_CLOSED:
         return "conn-closed";
     default:
         return "?";
@@ -1171,10 +1171,10 @@ private void report_ssl(SSL *ssl, BIO *bio, const char *pfx)
             (unsigned long long)cc_info.error_code,
             f_str,
             (unsigned long long)cc_info.frame_type,
-            (cc_info.flags & (1U << 0)) != 0
+            (cc_info.flags & SSL_CONN_CLOSE_FLAG_LOCAL) != 0
                 ? "local"
                 : "remote",
-            (cc_info.flags & (1U << 1)) != 0
+            (cc_info.flags & SSL_CONN_CLOSE_FLAG_TRANSPORT) != 0
                 ? "transport"
                 : "app",
             cc_info.reason != nullptr ? cc_info.reason : "-");
@@ -1743,10 +1743,10 @@ private int ssl_ctx_select_alpn([[maybe_unused]] SSL *ssl,
 {
     if (SSL_select_next_proto((unsigned char **)out, out_len,
             alpn_ossltest, sizeof(alpn_ossltest), in, in_len)
-        != 1)
-        return 2;
+        != OPENSSL_NPN_NEGOTIATED)
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
 
-    return 0;
+    return SSL_TLSEXT_ERR_OK;
 }
 
 private void keylog_cb([[maybe_unused]] const SSL *ssl, const char *line)
@@ -1768,9 +1768,9 @@ private int ssl_ctx_configure(SSL_CTX *ctx, int is_server)
     if ((&radix_process)->keylog_out != nullptr)
         SSL_CTX_set_keylog_callback(ctx, keylog_cb);
 
-    if (!test_int_eq("quic_ops.c", 64, "SSL_CTX_use_certificate_file(ctx, cert_file, SSL_FILETYPE_PEM)", "1", SSL_CTX_use_certificate_file(ctx, cert_file, 1), 1)
+    if (!test_int_eq("quic_ops.c", 64, "SSL_CTX_use_certificate_file(ctx, cert_file, SSL_FILETYPE_PEM)", "1", SSL_CTX_use_certificate_file(ctx, cert_file, SSL_FILETYPE_PEM), 1)
 
-        || !test_int_eq("quic_ops.c", 67, "SSL_CTX_use_PrivateKey_file(ctx, key_file, SSL_FILETYPE_PEM)", "1", SSL_CTX_use_PrivateKey_file(ctx, key_file, 1), 1)
+        || !test_int_eq("quic_ops.c", 67, "SSL_CTX_use_PrivateKey_file(ctx, key_file, SSL_FILETYPE_PEM)", "1", SSL_CTX_use_PrivateKey_file(ctx, key_file, SSL_FILETYPE_PEM), 1)
 
 )
         return 0;
@@ -1839,7 +1839,7 @@ private int ssl_attach_bio_dgram(SSL *ssl,
     if (!test_true("quic_ops.c", 128, "ssl_create_bound_socket(local_port, &s_fd, actual_port)", (ssl_create_bound_socket(local_port, &s_fd, actual_port)) != 0))
         return 0;
 
-    if (!test_ptr("quic_ops.c", 131, "bio = BIO_new_dgram(s_fd, BIO_CLOSE)", bio = BIO_new_dgram(s_fd, 0x01))) {
+    if (!test_ptr("quic_ops.c", 131, "bio = BIO_new_dgram(s_fd, BIO_CLOSE)", bio = BIO_new_dgram(s_fd, BIO_CLOSE))) {
         BIO_closesocket(s_fd);
         return 0;
     }
@@ -1872,7 +1872,7 @@ private  int hf_new_ssl(FUNC_CTX *fctx)
     if (!test_ptr("quic_ops.c", 161, "ctx = SSL_CTX_new(method)", ctx = SSL_CTX_new(method)))
         goto err;
 
-    if (!test_true("quic_ops.c", 167, "SSL_CTX_set_domain_flags(ctx, SSL_DOMAIN_FLAG_MULTI_THREAD | SSL_DOMAIN_FLAG_BLOCKING)", (SSL_CTX_set_domain_flags(ctx, (1U << 1) | (1U << 3))) != 0)
+    if (!test_true("quic_ops.c", 167, "SSL_CTX_set_domain_flags(ctx, SSL_DOMAIN_FLAG_MULTI_THREAD | SSL_DOMAIN_FLAG_BLOCKING)", (SSL_CTX_set_domain_flags(ctx, SSL_DOMAIN_FLAG_MULTI_THREAD | SSL_DOMAIN_FLAG_BLOCKING)) != 0)
 
 )
         goto err;
@@ -2029,7 +2029,7 @@ private  int hf_accept_conn_none(FUNC_CTX *fctx)
 
     { ((listener)) = nullptr; /* quiet uninitialized warnings */ if (!test_true("quic_ops.c", 322, "expect_slot_ssl(fctx, (0), &((listener)))", (expect_slot_ssl(fctx, (0), &((listener)))) != 0)) goto err; }
 
-    conn = SSL_accept_connection(listener, (1UL << 0));
+    conn = SSL_accept_connection(listener, SSL_ACCEPT_CONNECTION_NO_BLOCK);
     if (!test_ptr_null("quic_ops.c", 325, "conn", conn)) {
         SSL_free(conn);
         goto err;
@@ -2170,7 +2170,7 @@ private int is_want(SSL *s, int ret)
 {
     int ec = SSL_get_error(s, ret);
 
-    return ec == 2 || ec == 3;
+    return ec == SSL_ERROR_WANT_READ || ec == SSL_ERROR_WANT_WRITE;
 }
 
 private int check_consistent_want(SSL *s, int ret)
@@ -2178,7 +2178,7 @@ private int check_consistent_want(SSL *s, int ret)
     int ec = SSL_get_error(s, ret);
     int w = SSL_want(s);
 
-    int ok = test_true("quic_ops.c", 482, "(ec == SSL_ERROR_NONE && w == SSL_NOTHING) || (ec == SSL_ERROR_ZERO_RETURN && w == SSL_NOTHING) || (ec == SSL_ERROR_SSL && w == SSL_NOTHING) || (ec == SSL_ERROR_SYSCALL && w == SSL_NOTHING) || (ec == SSL_ERROR_WANT_READ && w == SSL_READING) || (ec == SSL_ERROR_WANT_WRITE && w == SSL_WRITING) || (ec == SSL_ERROR_WANT_CLIENT_HELLO_CB && w == SSL_CLIENT_HELLO_CB) || (ec == SSL_ERROR_WANT_X509_LOOKUP && w == SSL_X509_LOOKUP) || (ec == SSL_ERROR_WANT_RETRY_VERIFY && w == SSL_RETRY_VERIFY)", ((ec == 0 && w == 1) || (ec == 6 && w == 1) || (ec == 1 && w == 1) || (ec == 5 && w == 1) || (ec == 2 && w == 3) || (ec == 3 && w == 2) || (ec == 11 && w == 7) || (ec == 4 && w == 4) || (ec == 12 && w == 8)) != 0)
+    int ok = test_true("quic_ops.c", 482, "(ec == SSL_ERROR_NONE && w == SSL_NOTHING) || (ec == SSL_ERROR_ZERO_RETURN && w == SSL_NOTHING) || (ec == SSL_ERROR_SSL && w == SSL_NOTHING) || (ec == SSL_ERROR_SYSCALL && w == SSL_NOTHING) || (ec == SSL_ERROR_WANT_READ && w == SSL_READING) || (ec == SSL_ERROR_WANT_WRITE && w == SSL_WRITING) || (ec == SSL_ERROR_WANT_CLIENT_HELLO_CB && w == SSL_CLIENT_HELLO_CB) || (ec == SSL_ERROR_WANT_X509_LOOKUP && w == SSL_X509_LOOKUP) || (ec == SSL_ERROR_WANT_RETRY_VERIFY && w == SSL_RETRY_VERIFY)", ((ec == SSL_ERROR_NONE && w == SSL_NOTHING) || (ec == SSL_ERROR_ZERO_RETURN && w == SSL_NOTHING) || (ec == SSL_ERROR_SSL && w == SSL_NOTHING) || (ec == SSL_ERROR_SYSCALL && w == SSL_NOTHING) || (ec == SSL_ERROR_WANT_READ && w == SSL_READING) || (ec == SSL_ERROR_WANT_WRITE && w == SSL_WRITING) || (ec == SSL_ERROR_WANT_CLIENT_HELLO_CB && w == SSL_CLIENT_HELLO_CB) || (ec == SSL_ERROR_WANT_X509_LOOKUP && w == SSL_X509_LOOKUP) || (ec == SSL_ERROR_WANT_RETRY_VERIFY && w == SSL_RETRY_VERIFY)) != 0)
 
 ;
 
@@ -2463,11 +2463,11 @@ private  int hf_expect_fin(FUNC_CTX *fctx)
     if (is_want(ssl, 0))
         { ok = F_RET_SPIN_AGAIN; fctx->spin_again = 1; goto err; }
 
-    if (!test_int_eq("quic_ops.c", 766, "SSL_get_error(ssl, 0)", "SSL_ERROR_ZERO_RETURN", SSL_get_error(ssl, 0), 6)
+    if (!test_int_eq("quic_ops.c", 766, "SSL_get_error(ssl, 0)", "SSL_ERROR_ZERO_RETURN", SSL_get_error(ssl, 0), SSL_ERROR_ZERO_RETURN)
 )
         goto err;
 
-    if (!test_int_eq("quic_ops.c", 769, "SSL_want(ssl)", "SSL_NOTHING", SSL_want(ssl), 1))
+    if (!test_int_eq("quic_ops.c", 769, "SSL_want(ssl)", "SSL_NOTHING", SSL_want(ssl), SSL_NOTHING))
         goto err;
 
     ok = 1;
@@ -2491,9 +2491,9 @@ private  int hf_expect_conn_close_info(FUNC_CTX *fctx)
     if (!SSL_get_conn_close_info(ssl, &cc_info, sizeof(cc_info)))
         { ok = F_RET_SPIN_AGAIN; fctx->spin_again = 1; goto err; }
 
-    if (!test_int_eq("quic_ops.c", 794, "(int)expect_app", "(cc_info.flags & SSL_CONN_CLOSE_FLAG_TRANSPORT) == 0", (int)expect_app, (cc_info.flags & (1U << 1)) == 0)
+    if (!test_int_eq("quic_ops.c", 794, "(int)expect_app", "(cc_info.flags & SSL_CONN_CLOSE_FLAG_TRANSPORT) == 0", (int)expect_app, (cc_info.flags & SSL_CONN_CLOSE_FLAG_TRANSPORT) == 0)
 
-        || !test_int_eq("quic_ops.c", 796, "(int)expect_remote", "(cc_info.flags & SSL_CONN_CLOSE_FLAG_LOCAL) == 0", (int)expect_remote, (cc_info.flags & (1U << 0)) == 0)
+        || !test_int_eq("quic_ops.c", 796, "(int)expect_remote", "(cc_info.flags & SSL_CONN_CLOSE_FLAG_LOCAL) == 0", (int)expect_remote, (cc_info.flags & SSL_CONN_CLOSE_FLAG_LOCAL) == 0)
 
         || !test_uint64_t_eq("quic_ops.c", 797, "error_code", "cc_info.error_code", error_code, cc_info.error_code)) {
         test_info("quic_ops.c", 798, "connection close reason: %s", cc_info.reason);
@@ -2550,7 +2550,7 @@ private  int hf_expect_ssl_err(FUNC_CTX *fctx)
     { ((ssl)) = nullptr; /* quiet uninitialized warnings */ if (!test_true("quic_ops.c", 849, "expect_slot_ssl(fctx, (0), &((ssl)))", (expect_slot_ssl(fctx, (0), &((ssl)))) != 0)) goto err; }
 
     if (!test_size_t_eq("quic_ops.c", 851, "(size_t)SSL_get_error(ssl, 0)", "(size_t)expected", (size_t)SSL_get_error(ssl, 0), (size_t)expected)
-        || !test_int_eq("quic_ops.c", 852, "SSL_want(ssl)", "SSL_NOTHING", SSL_want(ssl), 1))
+        || !test_int_eq("quic_ops.c", 852, "SSL_want(ssl)", "SSL_NOTHING", SSL_want(ssl), SSL_NOTHING))
         goto err;
 
     ok = 1;
@@ -2897,8 +2897,8 @@ private  int check_want_read(FUNC_CTX *fctx)
     SSL *ssl;
 
     { ((ssl)) = nullptr; /* quiet uninitialized warnings */ if (!test_true("quic_tests.c", 37, "expect_slot_ssl(fctx, (0), &((ssl)))", (expect_slot_ssl(fctx, (0), &((ssl)))) != 0)) goto err; }
-    if (!test_int_eq("quic_tests.c", 38, "SSL_get_error(ssl, 0)", "SSL_ERROR_WANT_READ", SSL_get_error(ssl, 0), 2)
-        || !test_int_eq("quic_tests.c", 39, "SSL_want(ssl)", "SSL_READING", SSL_want(ssl), 3))
+    if (!test_int_eq("quic_tests.c", 38, "SSL_get_error(ssl, 0)", "SSL_ERROR_WANT_READ", SSL_get_error(ssl, 0), SSL_ERROR_WANT_READ)
+        || !test_int_eq("quic_tests.c", 39, "SSL_want(ssl)", "SSL_READING", SSL_want(ssl), SSL_READING))
         goto err;
 
     ok = 1;
@@ -3007,7 +3007,7 @@ private  int ssl_poll_check(FUNC_CTX *fctx)
 
     for (i = 0; i < 4; ++i) {
         items[i + 1].desc = SSL_as_poll_descriptor(Lax[i]);
-        items[i + 1].events = (1U << 6) | (((1U << 9) | (1U << 10)) | (1U << 8));
+        items[i + 1].events = SSL_POLL_EVENT_R | SSL_POLL_EVENT_I;
         items[i + 1].revents = 0;
     }
 
@@ -3019,27 +3019,27 @@ private  int ssl_poll_check(FUNC_CTX *fctx)
         expected_result_count = 0;
     case 1: /* Various events reported correctly */
         expected_result_count = 5;
-        items[0].events = ((1U << 11) | (1U << 12));
-        expected_items[0].revents = ((1U << 11) | (1U << 12));
+        items[0].events = SSL_POLL_EVENT_OS;
+        expected_items[0].revents = SSL_POLL_EVENT_OS;
 
-        expected_items[1].revents = (1U << 6);
+        expected_items[1].revents = SSL_POLL_EVENT_R;
 
         for (i = 0; i < 4; ++i) {
-            items[i + 1].events |= (1U << 7);
-            expected_items[i + 1].revents |= (1U << 7);
+            items[i + 1].events |= SSL_POLL_EVENT_W;
+            expected_items[i + 1].revents |= SSL_POLL_EVENT_W;
         }
 
     case 3: /* Blocking test */
         expected_result_count = 1;
-        expected_items[1].revents = (1U << 6);
+        expected_items[1].revents = SSL_POLL_EVENT_R;
 
         p_timeout = &timeout;
         timeout.tv_sec = 10;
         timeout.tv_usec = 0;
     case 4: /* Listener test */
         expected_result_count = 1;
-        items[5].events = (1U << 8);
-        expected_items[5].revents = (1U << 8);
+        items[5].events = SSL_POLL_EVENT_IC;
+        expected_items[5].revents = SSL_POLL_EVENT_IC;
     default:
         goto err;
     }
@@ -3232,9 +3232,9 @@ private  int check_poll_abort_blocking(FUNC_CTX *fctx)
     { do { ((C)) = nullptr; /* quiet uninitialized warnings */ if (!test_true("quic_tests.c", 362, "expect_slot_ssl(fctx, (0), &((C)))", (expect_slot_ssl(fctx, (0), &((C)))) != 0)) goto err; } while (0); do { ((C0)) = nullptr; /* quiet uninitialized warnings */ if (!test_true("quic_tests.c", 362, "expect_slot_ssl(fctx, (1), &((C0)))", (expect_slot_ssl(fctx, (1), &((C0)))) != 0)) goto err; } while (0); do { ((Cb0)) = nullptr; /* quiet uninitialized warnings */ if (!test_true("quic_tests.c", 362, "expect_slot_ssl(fctx, (2), &((Cb0)))", (expect_slot_ssl(fctx, (2), &((Cb0)))) != 0)) goto err; } while (0); do { ((Lb0)) = nullptr; /* quiet uninitialized warnings */ if (!test_true("quic_tests.c", 362, "expect_slot_ssl(fctx, (3), &((Lb0)))", (expect_slot_ssl(fctx, (3), &((Lb0)))) != 0)) goto err; } while (0); }
 
     items[0].desc = SSL_as_poll_descriptor(C0);
-    items[0].events = (1U << 6);
+    items[0].events = SSL_POLL_EVENT_R;
     items[1].desc = SSL_as_poll_descriptor(Cb0);
-    items[1].events = (1U << 6);
+    items[1].events = SSL_POLL_EVENT_R;
 
     /* Sanity check: nothing ready yet, so SSL_poll() will need to block. */
     if (!test_true("quic_tests.c", 371, "SSL_poll(items, OSSL_NELEM(items), sizeof(SSL_POLL_ITEM), &z_timeout, 0, &result_count)", (SSL_poll(items, (sizeof(items) / sizeof((items)[0])), sizeof(SSL_POLL_ITEM), &z_timeout, 0, &result_count)) != 0)
@@ -3273,7 +3273,7 @@ private  int check_poll_abort_blocking(FUNC_CTX *fctx)
     ok = 0;
     if (!test_true("quic_tests.c", 404, "ctx.made_ready", (ctx.made_ready) != 0)
         || !test_size_t_ge("quic_tests.c", 405, "result_count", "1", result_count, 1)
-        || !test_true("quic_tests.c", 406, "(items[1].revents & SSL_POLL_EVENT_R) != 0", ((items[1].revents & (1U << 6)) != 0) != 0))
+        || !test_true("quic_tests.c", 406, "(items[1].revents & SSL_POLL_EVENT_R) != 0", ((items[1].revents & SSL_POLL_EVENT_R) != 0) != 0))
         goto err;
 
     /* The first item's blocking-section entry must have been balanced. */
@@ -3441,11 +3441,11 @@ private CRYPTO_THREAD_RETVAL poll_cleanup_thread(void *arg)
     items[2].desc = SSL_as_poll_descriptor(ctx->abort_blocking ? nullptr : d->ssl0);
     items[3].desc = SSL_as_poll_descriptor(ctx->abort_blocking ? d->ssl1 : nullptr);
     for (i = 0; i < (sizeof(d->items) / sizeof((d->items)[0])); ++i)
-        items[i].events = (1U << 6);
+        items[i].events = SSL_POLL_EVENT_R;
 
     /* Do not tick while the other worker may be stopped at the test barrier. */
     rc = SSL_poll(items, (sizeof(d->items) / sizeof((d->items)[0])), sizeof(SSL_POLL_ITEM),
-        &timeout, (1U << 0), &result_count);
+        &timeout, SSL_POLL_FLAG_NO_HANDLE_EVENTS, &result_count);
 
     ossl_crypto_mutex_lock(ctx->mu);
     ctx->rc[d->idx] = rc;
@@ -3532,7 +3532,7 @@ private  int check_poll_multi_reactor_cleanup(FUNC_CTX *fctx)
     /* The workers are at the barrier and cannot read these items yet. */
     if (ctx.abort_blocking)
         for (i = 0; i < 2; ++i)
-            worker[i].items[3].events = (1U << 7);
+            worker[i].items[3].events = SSL_POLL_EVENT_W;
 
     poll_cleanup_release(&ctx, 1);
 
@@ -3803,7 +3803,7 @@ private  int check_writeable(FUNC_CTX *fctx)
     { ((ssl)) = nullptr; /* quiet uninitialized warnings */ if (!test_true("quic_tests.c", 946, "expect_slot_ssl(fctx, (0), &((ssl)))", (expect_slot_ssl(fctx, (0), &((ssl)))) != 0)) goto err; }
 
     item.desc = SSL_as_poll_descriptor(ssl);
-    item.events = (1U << 7);
+    item.events = SSL_POLL_EVENT_W;
     item.revents = 0;
 
     /* Zero-timeout call. */
@@ -3812,7 +3812,7 @@ private  int check_writeable(FUNC_CTX *fctx)
 )
         goto err;
 
-    ok = (!!(item.revents & (1U << 7)) == expect);
+    ok = (!!(item.revents & SSL_POLL_EVENT_W) == expect);
 
 err:
     return ok;
@@ -4103,7 +4103,7 @@ private  int new_listener(FUNC_CTX *fctx)
     if (!test_ptr("quic_tests.c", 1275, "ctx = SSL_CTX_new(OSSL_QUIC_server_method())", ctx = SSL_CTX_new(OSSL_QUIC_server_method())))
         goto err;
 
-    if (!test_true("quic_tests.c", 1281, "SSL_CTX_set_domain_flags(ctx, SSL_DOMAIN_FLAG_MULTI_THREAD | SSL_DOMAIN_FLAG_BLOCKING)", (SSL_CTX_set_domain_flags(ctx, (1U << 1) | (1U << 3))) != 0)
+    if (!test_true("quic_tests.c", 1281, "SSL_CTX_set_domain_flags(ctx, SSL_DOMAIN_FLAG_MULTI_THREAD | SSL_DOMAIN_FLAG_BLOCKING)", (SSL_CTX_set_domain_flags(ctx, SSL_DOMAIN_FLAG_MULTI_THREAD | SSL_DOMAIN_FLAG_BLOCKING)) != 0)
 
 )
         goto err;
@@ -4372,7 +4372,7 @@ private void script_gen_new_connid_retrans(GEN_CTX *ctx)
  * RADIX_FAULT channel mutator can't intercept this datagram; filter the
  * listener's wbio directly instead.
  */
-private const auto BIO_TYPE_SCRIPT_75_FILTER = (0x80 | 0x0200);
+private const auto BIO_TYPE_SCRIPT_75_FILTER = (0x80 | BIO_TYPE_FILTER);
 private BIO_METHOD *script_75_filter_meth;
 private uint32_t script_75_word0;
 private const QUIC_CONN_ID *init_dcid;

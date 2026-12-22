@@ -1,0 +1,53 @@
+# The port's conversion made again, as kpp's docs/library-registry.md plans ("converts upstream's files again"): kpp's
+# tools/ports/convert.py --check, by the kpp that build.kpp's `converter` names (its release, and its repository at that
+# release's tag). It fails, and names the files, where src/ or tests/converted/ is not byte for byte what upstream/ and
+# convert/ give.
+name: conversion
+
+on:
+  push:
+    paths: # what the conversion reads and writes
+      - upstream/**
+      - convert/**
+      - src/**
+      - tests/converted/**
+      - build.kpp
+      - .github/*.sh
+      - .github/workflows/conversion.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: port
+
+      - name: Clang 19 and lld
+        run: sh port/.github/clang-19.sh
+
+      - name: kpp
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^ *openssl\.converter = "\(.*\)";$/\1/p' port/build.kpp)
+          [ -n "$version" ] || { echo "build.kpp names no converter"; exit 1; }
+          sh port/.github/kpp.sh "$RUNNER_TEMP/kpp" "v$version"
+          git clone -q --depth 1 --branch "v$version" https://github.com/kovarex/kpp kpp
+          echo "MINGW=$(sh kpp/tools/sysroot/llvm-mingw.sh "$RUNNER_TEMP/llvm-mingw")" >> "$GITHUB_ENV"
+
+      - name: Conversion
+        run: python3 kpp/tools/ports/convert.py port --check --kpp "$KPP" --work "$RUNNER_TEMP/work"
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: conversion-logs
+          path: ${{ runner.temp }}/work/*.txt
+          retention-days: 7
+          if-no-files-found: ignore

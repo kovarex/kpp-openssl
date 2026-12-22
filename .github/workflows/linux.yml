@@ -1,0 +1,67 @@
+# The port's tests on Linux, and its release as kpp.net would get it: with freebsd.yml, windows.yml and conversion.yml the
+# port's CI that kpp's docs/library-registry.md plans ("builds and tests it with kpp's Latest on Windows, Linux and
+# FreeBSD"). Debug's tests are the ones that `kpp publish` runs before it makes a release: here into a store in a
+# directory, laid out as kpp.net's and signed with a key made for this run. Nothing is sent to kpp.net.
+name: Linux tests
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# (bash's -o pipefail: a pipe into tee fails with its command)
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [debug, release]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Clang 19 and lld
+        run: sh .github/clang-19.sh
+
+      - name: kpp
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh .github/kpp.sh "$RUNNER_TEMP/kpp"
+
+      - name: Tests, and the release into a store
+        if: matrix.configuration == 'debug'
+        run: |
+          ssh-keygen -q -t ed25519 -N '' -C 'a CI run of kpp-openssl' -f "$RUNNER_TEMP/key"
+          "$KPP" publish --store "$RUNNER_TEMP/store" --key "$RUNNER_TEMP/key" 2>&1 | tee "$RUNNER_TEMP/tests.log"
+
+      - name: Tests
+        if: matrix.configuration == 'release'
+        run: |
+          "$KPP" --no-server --release --test 2>&1 | tee "$RUNNER_TEMP/tests.log"
+
+      # The step fails unless the tests say "N tests, 0 failed".
+      - name: Summary
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/tests.log"
+          last=$(grep -E '^[0-9]+ tests?, [0-9]+ failed' "$log" | tail -n 1)
+          {
+            echo "### Linux, ${{ matrix.configuration }}: ${last:-no summary line}"
+            grep '^kpp: .*published' "$log" || true
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$last" | grep -Eq ', 0 failed$'
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.configuration == 'debug'
+        with:
+          name: store
+          path: ${{ runner.temp }}/store
+          retention-days: 14
+          if-no-files-found: error

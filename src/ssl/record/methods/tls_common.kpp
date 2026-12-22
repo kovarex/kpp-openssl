@@ -32,7 +32,7 @@ extern "C" void ossl_rlayer_fatal(methods_ossl_record_layer_st *rl, int al, int 
     va_list args;
 
     va_start(args, fmt);
-    ERR_vset_error(20, reason, fmt, args);
+    ERR_vset_error(ERR_LIB_SSL, reason, fmt, args);
     va_end(args);
 
     rl->alert = al;
@@ -51,7 +51,7 @@ extern "C" int ossl_set_tls_provider_parameters(methods_ossl_record_layer_st *rl
     size_t macsize = 0;
     int imacsize = -1;
 
-    if ((EVP_CIPHER_get_flags(ciph) & 0x200000) == 0
+    if ((EVP_CIPHER_get_flags(ciph) & EVP_CIPH_FLAG_AEAD_CIPHER) == 0
         && !rl->use_etm)
         imacsize = EVP_MD_get_size(md);
     if (imacsize > 0)
@@ -78,7 +78,7 @@ extern "C" int ossl_set_tls_provider_parameters(methods_ossl_record_layer_st *rl
 extern "C" char ssl3_cbc_record_digest_supported(const EVP_MD_CTX *ctx)
 {
     switch (EVP_MD_get_type(EVP_MD_CTX_get0_md(ctx))) {
-    case 4, 64, 675, 672, 673, 674:
+    case NID_md5, NID_sha1, NID_sha224, NID_sha256, NID_sha384, NID_sha512:
         return 1;
     default:
         return 0;
@@ -91,7 +91,7 @@ private int tls_allow_compression(methods_ossl_record_layer_st *rl)
         return 0;
 
     return rl->security == nullptr
-        || rl->security(rl->cbarg, (15 | 0), 0, 0, nullptr);
+        || rl->security(rl->cbarg, SSL_SECOP_COMPRESSION, 0, 0, nullptr);
 }
 
 private void tls_release_write_buffer_int(methods_ossl_record_layer_st *rl, size_t start)
@@ -125,27 +125,27 @@ extern "C" int tls_setup_write_buffer(methods_ossl_record_layer_st *rl, size_t n
 
     if (firstlen == 0 || (numwpipes > 1 && nextlen == 0)) {
         if (rl->isdtls)
-            headerlen = 13 + 1;
+            headerlen = DTLS1_RT_HEADER_LENGTH + 1;
         else
-            headerlen = 5;
+            headerlen = SSL3_RT_HEADER_LENGTH;
 
         /* TLSv1.3 adds an extra content type byte after payload data */
-        if (rl->version == 0x0304)
+        if (rl->version == TLS1_3_VERSION)
             contenttypelen = 1;
 
-        maxalign = 8 - 1;
+        maxalign = SSL3_ALIGN_PAYLOAD - 1;
 
         defltlen = maxalign + headerlen + rl->eivlen + rl->max_frag_len
-            + contenttypelen + (16 + 64);
+            + contenttypelen + SSL3_RT_SEND_MAX_ENCRYPTED_OVERHEAD;
         if (tls_allow_compression(rl))
-            defltlen += 1024;
+            defltlen += SSL3_RT_MAX_COMPRESSED_OVERHEAD;
         /*
          * We don't need to add eivlen here since empty fragments only occur
          * when we don't have an explicit IV. The contenttype byte will also
          * always be 0 in these protocol versions
          */
         if ((rl->options & ((uint64_t)1 << (uint64_t)11)) == 0)
-            defltlen += headerlen + maxalign + (16 + 64);
+            defltlen += headerlen + maxalign + SSL3_RT_SEND_MAX_ENCRYPTED_OVERHEAD;
     }
 
     wb = rl->wbuf;
@@ -205,17 +205,17 @@ extern "C" int tls_setup_read_buffer(methods_ossl_record_layer_st *rl)
     b = &rl->rbuf;
 
     if (rl->isdtls)
-        headerlen = 13;
+        headerlen = DTLS1_RT_HEADER_LENGTH;
     else
-        headerlen = 5;
+        headerlen = SSL3_RT_HEADER_LENGTH;
 
-    maxalign = 8 - 1;
+    maxalign = SSL3_ALIGN_PAYLOAD - 1;
 
     if (b->buf == nullptr) {
         len = rl->max_frag_len
-            + (256 + 64) + headerlen + maxalign;
+            + SSL3_RT_MAX_ENCRYPTED_OVERHEAD + headerlen + maxalign;
         if (tls_allow_compression(rl))
-            len += 1024;
+            len += SSL3_RT_MAX_COMPRESSED_OVERHEAD;
 
         /* Ensure our buffer is large enough to support all our pipelines */
         if (rl->max_pipelines > 1)
@@ -278,8 +278,8 @@ extern "C" int tls_default_read_n(methods_ossl_record_layer_st *rl, size_t n, si
 
     rb = &rl->rbuf;
     left = rb->left;
-    align = (size_t)rb->buf + 5;
-    align = 8 - 1 - ((align - 1) % 8);
+    align = (size_t)rb->buf + SSL3_RT_HEADER_LENGTH;
+    align = SSL3_ALIGN_PAYLOAD - 1 - ((align - 1) % SSL3_ALIGN_PAYLOAD);
 
     if (!extend) {
         /* start with empty packet ... */
@@ -394,7 +394,7 @@ extern "C" int tls_default_read_n(methods_ossl_record_layer_st *rl, size_t n, si
 
         if (ret <= 0) {
             rb->left = left;
-            if ((rl->mode & 0x00000010U) != 0 && !rl->isdtls)
+            if ((rl->mode & SSL_MODE_RELEASE_BUFFERS) != 0 && !rl->isdtls)
                 if (len + left == 0)
                     tls_release_read_buffer(rl);
             return ret;
@@ -437,7 +437,7 @@ private int tls_record_app_data_waiting(methods_ossl_record_layer_st *rl)
 
     left = ((rbuf)->left);
 
-    if (left < 5)
+    if (left < SSL3_RT_HEADER_LENGTH)
         return 0;
 
     p += ((rbuf)->offset);
@@ -446,13 +446,13 @@ private int tls_record_app_data_waiting(methods_ossl_record_layer_st *rl)
      * We only check the type and record length, we will sanity check version
      * etc later
      */
-    if (*p != 23)
+    if (*p != SSL3_RT_APPLICATION_DATA)
         return 0;
 
     p += 3;
     ((len = (((unsigned int)((p)[0])) << 8) | (((unsigned int)((p)[1])))), (p) += 2);
 
-    if (left < 5 + len)
+    if (left < SSL3_RT_HEADER_LENGTH + len)
         return 0;
 
     return 1;
@@ -510,7 +510,7 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
     TLS_RL_RECORD *rr, *thisrr;
     TLS_BUFFER *rbuf;
     unsigned char *p;
-    unsigned char md[64];
+    unsigned char md[EVP_MAX_MD_SIZE];
     unsigned int version;
     size_t mac_size = 0;
     int imac_size;
@@ -537,18 +537,18 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
         thisrr = &rr[num_recs];
 
         /* check if we have the header */
-        if ((rl->rstate != 0xF1) || (rl->packet_length < 5)) {
+        if ((rl->rstate != SSL_ST_READ_BODY) || (rl->packet_length < SSL3_RT_HEADER_LENGTH)) {
             size_t sslv2len;
             unsigned int type;
 
-            rret = rl->funcs->read_n(rl, 5,
+            rret = rl->funcs->read_n(rl, SSL3_RT_HEADER_LENGTH,
                 ((rbuf)->len), 0,
                 num_recs == 0 ? 1 : 0, &n);
 
             if (rret < 1)
                 return rret; /* error or non-blocking */
 
-            rl->rstate = 0xF1;
+            rl->rstate = SSL_ST_READ_BODY;
 
             p = rl->packet;
             if (!PACKET_buf_init(&pkt, p, rl->packet_length)) {
@@ -567,7 +567,7 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
             if (rl->role == 1
                 && rl->is_first_record
                 && (sslv2len & 0x8000) != 0
-                && (type == 1)) {
+                && (type == SSL2_MT_CLIENT_HELLO)) {
                 /*
                  *  SSLv2 style record
                  *
@@ -577,8 +577,8 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
                  * because it is an SSLv2ClientHello. We keep it using
                  * |num_recs| for the sake of consistency
                  */
-                thisrr->type = 22;
-                thisrr->rec_version = 0x0002;
+                thisrr->type = SSL3_RT_HANDSHAKE;
+                thisrr->rec_version = SSL2_VERSION;
 
                 thisrr->length = sslv2len & 0x7fff;
 
@@ -600,7 +600,7 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
                     || !PACKET_get_net_2(&pkt, &version)
                     || !PACKET_get_net_2_len(&pkt, &thisrr->length)) {
                     if (rl->msg_callback != nullptr)
-                        rl->msg_callback(0, 0, 0x100, p, 5, rl->cbarg);
+                        rl->msg_callback(0, 0, SSL3_RT_HEADER, p, 5, rl->cbarg);
                     (ERR_new(),                                                           ERR_set_debug("tls_common.c", 643, "tls_get_more_records"),          ossl_rlayer_fatal)((rl), (50), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
                     return -2;
                 }
@@ -613,20 +613,20 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
                  * to SSL2_VERSION. This way validate_record_header() can know
                  * what format the record was in based on the version.
                  */
-                if (thisrr->rec_version == 0x0002) {
+                if (thisrr->rec_version == SSL2_VERSION) {
                     (ERR_new(),                                                           ERR_set_debug("tls_common.c", 657, "tls_get_more_records"),          ossl_rlayer_fatal)((rl), (70), (267), nullptr);
                     return -2;
                 }
 
                 if (rl->msg_callback != nullptr)
-                    rl->msg_callback(0, version, 0x100, p, 5, rl->cbarg);
+                    rl->msg_callback(0, version, SSL3_RT_HEADER, p, 5, rl->cbarg);
 
                 if (!rl->funcs->validate_record_header(rl, thisrr)) {
                     /* RLAYERfatal already called */
                     return -2;
                 }
 
-                if (thisrr->length > ((rbuf)->len) - 5) {
+                if (thisrr->length > ((rbuf)->len) - SSL3_RT_HEADER_LENGTH) {
                     (ERR_new(),                                                           ERR_set_debug("tls_common.c", 671, "tls_get_more_records"),          ossl_rlayer_fatal)((rl), (22), (198), nullptr);
                     return -2;
                 }
@@ -639,9 +639,9 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
          * rl->rstate == SSL_ST_READ_BODY, get and decode the data. Calculate
          * how much more data we need to read for the rest of the record
          */
-        if (thisrr->rec_version == 0x0002) {
+        if (thisrr->rec_version == SSL2_VERSION) {
             more = thisrr->length + SSL2_RT_HEADER_LENGTH
-                - 5;
+                - SSL3_RT_HEADER_LENGTH;
         } else {
             more = thisrr->length;
         }
@@ -655,17 +655,17 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
         }
 
         /* set state for later operations */
-        rl->rstate = 0xF0;
+        rl->rstate = SSL_ST_READ_HEADER;
 
         /*
          * At this point, rl->packet_length == SSL3_RT_HEADER_LENGTH
          * + thisrr->length, or rl->packet_length == SSL2_RT_HEADER_LENGTH
          * + thisrr->length and we have that many bytes in rl->packet
          */
-        if (thisrr->rec_version == 0x0002)
+        if (thisrr->rec_version == SSL2_VERSION)
             thisrr->input = &(rl->packet[SSL2_RT_HEADER_LENGTH]);
         else
-            thisrr->input = &(rl->packet[5]);
+            thisrr->input = &(rl->packet[SSL3_RT_HEADER_LENGTH]);
 
         /*
          * ok, we can now read from 'rl->packet' data into 'thisrr'.
@@ -690,18 +690,18 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
         rl->packet_length = 0;
         rl->is_first_record = 0;
     } while (num_recs < max_recs
-        && thisrr->type == 23
+        && thisrr->type == SSL3_RT_APPLICATION_DATA
         && ((rl)->version == 0x0302 || (rl)->version == 0x0303 || (rl)->version == 0x0100 || (rl)->version == 0xFEFF || (rl)->version == 0xFEFD)
         && rl->enc_ctx != nullptr
         && (EVP_CIPHER_get_flags(EVP_CIPHER_CTX_get0_cipher(rl->enc_ctx))
-               & 0X800000)
+               & EVP_CIPH_FLAG_PIPELINE)
             != 0
         && tls_record_app_data_waiting(rl));
 
     if (num_recs == 1
-        && thisrr->type == 20
+        && thisrr->type == SSL3_RT_CHANGE_CIPHER_SPEC
         /* The following can happen in tlsany_meth after HRR */
-        && rl->version == 0x0304
+        && rl->version == TLS1_3_VERSION
         && rl->is_first_handshake) {
         /*
          * CCS messages must be exactly 1 byte long, containing the value 0x01
@@ -715,9 +715,9 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
          * handshake record - but we still call the msg_callback
          */
         if (rl->msg_callback != nullptr)
-            rl->msg_callback(0, 0x0304, 20,
+            rl->msg_callback(0, TLS1_3_VERSION, SSL3_RT_CHANGE_CIPHER_SPEC,
                 thisrr->data, 1, rl->cbarg);
-        thisrr->type = 22;
+        thisrr->type = SSL3_RT_HANDSHAKE;
         if (++(rl->empty_record_count) > MAX_EMPTY_RECORDS) {
             (ERR_new(),                                                           ERR_set_debug("tls_common.c", 765, "tls_get_more_records"),          ossl_rlayer_fatal)((rl), (10), (262), nullptr);
             return -2;
@@ -851,7 +851,7 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
             if (i == 0 || thismb == nullptr || thismb->mac == nullptr
                 || CRYPTO_memcmp(md, thismb->mac, (size_t)mac_size) != 0)
                 enc_err = 0;
-            if (thisrr->length > (16384 + 1024) + mac_size)
+            if (thisrr->length > SSL3_RT_MAX_COMPRESSED_LENGTH + mac_size)
                 enc_err = 0;
         }
     }
@@ -890,7 +890,7 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
          * mutually exclusive. Also note that with KTLS thisrr->length can
          * be > SSL3_RT_MAX_PLAIN_LENGTH (and rl->max_frag_len must be ignored)
          */
-        if (rl->max_frag_len != 16384
+        if (rl->max_frag_len != SSL3_RT_MAX_PLAIN_LENGTH
             && thisrr->length > rl->max_frag_len) {
             (ERR_new(),                                                           ERR_set_debug("tls_common.c", 946, "tls_get_more_records"),          ossl_rlayer_fatal)((rl), (22), (146), nullptr);
             goto end;
@@ -916,9 +916,9 @@ extern "C" int tls_get_more_records(methods_ossl_record_layer_st *rl)
         }
     }
 
-    if (rl->level == 1) {
+    if (rl->level == OSSL_RECORD_PROTECTION_LEVEL_EARLY) {
         thisrr = &rr[0];
-        if (thisrr->type == 23
+        if (thisrr->type == SSL3_RT_APPLICATION_DATA
             && !rlayer_early_data_count_ok(rl, thisrr->length, 0, 0)) {
             /* RLAYERfatal already called */
             goto end;
@@ -943,7 +943,7 @@ end:
 /* Shared by ssl3_meth and tls1_meth */
 extern "C" int tls_default_validate_record_header(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *rec)
 {
-    size_t len = ((256 + 64) + (16384 + 1024));
+    size_t len = SSL3_RT_MAX_ENCRYPTED_LENGTH;
 
     if (rec->rec_version != rl->version) {
         (ERR_new(),                                                           ERR_set_debug("tls_common.c", 1001, "tls_default_validate_record_header"),          ossl_rlayer_fatal)((rl), (70), (267), nullptr);
@@ -955,7 +955,7 @@ extern "C" int tls_default_validate_record_header(methods_ossl_record_layer_st *
      * does not include the compression overhead anyway.
      */
     if (rl->compctx == nullptr)
-        len -= 1024;
+        len -= SSL3_RT_MAX_COMPRESSED_OVERHEAD;
 
     if (rec->length > len) {
         (ERR_new(),                                                           ERR_set_debug("tls_common.c", 1016, "tls_default_validate_record_header"),          ossl_rlayer_fatal)((rl), (22), (150), nullptr);
@@ -970,7 +970,7 @@ extern "C" int tls_do_compress(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *
     int i;
 
     i = COMP_compress_block(rl->compctx, wr->data,
-        (int)(wr->length + 1024),
+        (int)(wr->length + SSL3_RT_MAX_COMPRESSED_OVERHEAD),
         wr->input, (int)wr->length);
     if (i < 0)
         return 0;
@@ -986,12 +986,12 @@ extern "C" int tls_do_uncompress(methods_ossl_record_layer_st *rl, TLS_RL_RECORD
 
     if (rec->comp == nullptr) {
         rec->comp = (unsigned char *)
-            CRYPTO_malloc(((256 + 64) + (16384 + 1024)), "tls_common.c", 1049);
+            CRYPTO_malloc(SSL3_RT_MAX_ENCRYPTED_LENGTH, "tls_common.c", 1049);
     }
     if (rec->comp == nullptr)
         return 0;
 
-    i = COMP_expand_block(rl->compctx, rec->comp, 16384,
+    i = COMP_expand_block(rl->compctx, rec->comp, SSL3_RT_MAX_PLAIN_LENGTH,
         rec->data, (int)rec->length);
     if (i < 0)
         return 0;
@@ -1005,7 +1005,7 @@ extern "C" int tls_do_uncompress(methods_ossl_record_layer_st *rl, TLS_RL_RECORD
 extern "C" int tls_default_post_process_record(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *rec)
 {
     if (rl->compctx != nullptr) {
-        if (rec->length > (16384 + 1024)) {
+        if (rec->length > SSL3_RT_MAX_COMPRESSED_LENGTH) {
             (ERR_new(),                                                           ERR_set_debug("tls_common.c", 1073, "tls_default_post_process_record"),          ossl_rlayer_fatal)((rl), (22), (140), nullptr);
             return 0;
         }
@@ -1015,7 +1015,7 @@ extern "C" int tls_default_post_process_record(methods_ossl_record_layer_st *rl,
         }
     }
 
-    if (rec->length > 16384) {
+    if (rec->length > SSL3_RT_MAX_PLAIN_LENGTH) {
         (ERR_new(),                                                           ERR_set_debug("tls_common.c", 1084, "tls_default_post_process_record"),          ossl_rlayer_fatal)((rl), (22), (146), nullptr);
         return 0;
     }
@@ -1026,9 +1026,9 @@ extern "C" int tls_default_post_process_record(methods_ossl_record_layer_st *rl,
 /* Shared by tls13_meth and ktls_meth */
 extern "C" int tls13_common_post_process_record(methods_ossl_record_layer_st *rl, TLS_RL_RECORD *rec)
 {
-    if (rec->type != 23
-        && rec->type != 21
-        && rec->type != 22) {
+    if (rec->type != SSL3_RT_APPLICATION_DATA
+        && rec->type != SSL3_RT_ALERT
+        && rec->type != SSL3_RT_HANDSHAKE) {
         (ERR_new(),                                                           ERR_set_debug("tls_common.c", 1097, "tls13_common_post_process_record"),          ossl_rlayer_fatal)((rl), (10), (443), nullptr);
         return 0;
     }
@@ -1036,7 +1036,7 @@ extern "C" int tls13_common_post_process_record(methods_ossl_record_layer_st *rl
     if (rl->msg_callback != nullptr) {
         unsigned char ctype = (unsigned char)rec->type;
 
-        rl->msg_callback(0, rl->version, 0x101, &ctype,
+        rl->msg_callback(0, rl->version, SSL3_RT_INNER_CONTENT_TYPE, &ctype,
             1, rl->cbarg);
     }
 
@@ -1044,7 +1044,7 @@ extern "C" int tls13_common_post_process_record(methods_ossl_record_layer_st *rl
      * TLSv1.3 alert and handshake records are required to be non-zero in
      * length.
      */
-    if ((rec->type == 22 || rec->type == 21)
+    if ((rec->type == SSL3_RT_HANDSHAKE || rec->type == SSL3_RT_ALERT)
         && rec->length == 0) {
         (ERR_new(),                                                           ERR_set_debug("tls_common.c", 1114, "tls13_common_post_process_record"),          ossl_rlayer_fatal)((rl), (10), (271), nullptr);
         return 0;
@@ -1127,7 +1127,7 @@ extern "C" int tls_release_record(methods_ossl_record_layer_st *rl, void *rechan
     rl->num_released++;
 
     if (rl->curr_rec == rl->num_released
-        && (rl->mode & 0x00000010U) != 0
+        && (rl->mode & SSL_MODE_RELEASE_BUFFERS) != 0
         && ((&rl->rbuf)->left) == 0)
         tls_release_read_buffer(rl);
 
@@ -1172,7 +1172,7 @@ extern "C" int tls_set_options(methods_ossl_record_layer_st *rl, const OSSL_PARA
         }
     }
 
-    if (rl->level == 3) {
+    if (rl->level == OSSL_RECORD_PROTECTION_LEVEL_APPLICATION) {
         /*
          * We ignore any read_ahead setting prior to the application protection
          * level. Otherwise we may read ahead data in a lower protection level
@@ -1211,7 +1211,7 @@ extern "C" int tls_int_new_record_layer(OSSL_LIB_CTX *libctx, const char *propq,
      * Default the value for max_frag_len. This may be overridden by the
      * settings
      */
-    rl->max_frag_len = 16384;
+    rl->max_frag_len = SSL3_RT_MAX_PLAIN_LENGTH;
 
     /* Loop through all the settings since they must all be understood */
     if (settings != nullptr) {
@@ -1267,9 +1267,9 @@ extern "C" int tls_int_new_record_layer(OSSL_LIB_CTX *libctx, const char *propq,
     rl->md = md;
 
     rl->alert = -1;
-    rl->rstate = 0xF0;
+    rl->rstate = SSL_ST_READ_HEADER;
 
-    if (level == 0)
+    if (level == OSSL_RECORD_PROTECTION_LEVEL_NONE)
         rl->is_first_record = 1;
 
     if (!tls_set1_bio(rl, transport))
@@ -1308,7 +1308,7 @@ extern "C" int tls_int_new_record_layer(OSSL_LIB_CTX *libctx, const char *propq,
     }
 
     if ((rl->options & ((uint64_t)1 << (uint64_t)11)) == 0
-        && rl->version <= 0x0301
+        && rl->version <= TLS1_VERSION
         && !EVP_CIPHER_is_a(ciph, "NULL")
         && !EVP_CIPHER_is_a(ciph, "RC4")) {
         /*
@@ -1351,13 +1351,13 @@ tls_new_record_layer(OSSL_LIB_CTX *libctx, const char *propq, int vers,
         return ret;
 
     switch (vers) {
-    case 0x10000:
+    case TLS_ANY_VERSION:
         (*retrl)->funcs = &tls_any_funcs;
-    case 0x0304:
+    case TLS1_3_VERSION:
         (*retrl)->funcs = &tls_1_3_funcs;
-    case 0x0303, 0x0302, 0x0301:
+    case TLS1_2_VERSION, TLS1_1_VERSION, TLS1_VERSION:
         (*retrl)->funcs = &tls_1_funcs;
-    case 0x0300:
+    case SSL3_VERSION:
         (*retrl)->funcs = &ssl_3_0_funcs;
     default:
         /* Should not happen */
@@ -1393,10 +1393,10 @@ private void tls_int_free(methods_ossl_record_layer_st *rl)
     COMP_CTX_free(rl->compctx);
     CRYPTO_free(rl->iv, "tls_common.c", 1470);
     CRYPTO_free(rl->nonce, "tls_common.c", 1471);
-    if (rl->version == 0x0300)
+    if (rl->version == SSL3_VERSION)
         OPENSSL_cleanse(rl->mac_secret, sizeof(rl->mac_secret));
 
-    TLS_RL_RECORD_release(rl->rrec, 32);
+    TLS_RL_RECORD_release(rl->rrec, SSL_MAX_PIPELINES);
 
     CRYPTO_free(rl, "tls_common.c", 1477);
 }
@@ -1441,7 +1441,7 @@ extern "C" size_t tls_app_data_pending(methods_ossl_record_layer_st *rl)
     size_t num = 0;
 
     for (i = rl->curr_rec; i < rl->num_recs; i++) {
-        if (rl->rrec[i].type != 23)
+        if (rl->rrec[i].type != SSL3_RT_APPLICATION_DATA)
             return num;
         num += rl->rrec[i].length;
     }
@@ -1459,7 +1459,7 @@ extern "C" size_t tls_get_max_records_default(methods_ossl_record_layer_st *rl, 
     if (rl->max_pipelines > 0
         && rl->enc_ctx != nullptr
         && (EVP_CIPHER_get_flags(EVP_CIPHER_CTX_get0_cipher(rl->enc_ctx))
-               & 0X800000)
+               & EVP_CIPH_FLAG_PIPELINE)
             != 0
         && ((rl)->version == 0x0302 || (rl)->version == 0x0303 || (rl)->version == 0x0100 || (rl)->version == 0xFEFF || (rl)->version == 0xFEFD)) {
         size_t pipes;
@@ -1509,9 +1509,9 @@ extern "C" int tls_initialise_write_packets_default(methods_ossl_record_layer_st
         wb->type = templates[j].type;
 
         align = (size_t)((wb)->buf);
-        align += rl->isdtls ? 13 : 5;
-        align = 8 - 1
-            - ((align - 1) % 8);
+        align += rl->isdtls ? DTLS1_RT_HEADER_LENGTH : SSL3_RT_HEADER_LENGTH;
+        align = SSL3_ALIGN_PAYLOAD - 1
+            - ((align - 1) % SSL3_ALIGN_PAYLOAD);
         ((wb)->offset = (align));
 
         if (!WPACKET_init_static_len(thispkt, ((wb)->buf),
@@ -1541,7 +1541,7 @@ extern "C" int tls_prepare_record_header_default(methods_ossl_record_layer_st *r
 
     maxcomplen = templ->buflen;
     if (rl->compctx != nullptr)
-        maxcomplen += 1024;
+        maxcomplen += SSL3_RT_MAX_COMPRESSED_OVERHEAD;
 
     if (!WPACKET_put_bytes__((thispkt), (rectype), 1)
         || !WPACKET_put_bytes__((thispkt), (templ->version), 2)
@@ -1588,7 +1588,7 @@ extern "C" int tls_prepare_for_encryption_default(methods_ossl_record_layer_st *
      * max encrypted overhead does not need to include an allocation for that
      * MAC
      */
-    if (!WPACKET_reserve_bytes(thispkt, (16 + 64) - mac_size, nullptr)
+    if (!WPACKET_reserve_bytes(thispkt, SSL3_RT_SEND_MAX_ENCRYPTED_OVERHEAD - mac_size, nullptr)
         /*
          * We also need next the amount of bytes written to this
          * sub-packet
@@ -1614,8 +1614,8 @@ extern "C" int tls_post_encryption_processing_default(methods_ossl_record_layer_
                TLS_RL_RECORD *thiswr)
 {
     size_t origlen, len;
-    size_t headerlen = rl->isdtls ? 13
-                                  : 5;
+    size_t headerlen = rl->isdtls ? DTLS1_RT_HEADER_LENGTH
+                                  : SSL3_RT_HEADER_LENGTH;
 
     /* Allocate bytes for the encryption overhead */
     if (!WPACKET_get_length(thispkt, &origlen)
@@ -1654,13 +1654,13 @@ extern "C" int tls_post_encryption_processing_default(methods_ossl_record_layer_
         unsigned char *recordstart;
 
         recordstart = WPACKET_get_curr(thispkt) - len - headerlen;
-        rl->msg_callback(1, thiswr->rec_version, 0x100, recordstart,
+        rl->msg_callback(1, thiswr->rec_version, SSL3_RT_HEADER, recordstart,
             headerlen, rl->cbarg);
 
-        if (rl->version == 0x0304 && rl->enc_ctx != nullptr) {
+        if (rl->version == TLS1_3_VERSION && rl->enc_ctx != nullptr) {
             unsigned char ctype = thistempl->type;
 
-            rl->msg_callback(1, thiswr->rec_version, 0x101,
+            rl->msg_callback(1, thiswr->rec_version, SSL3_RT_INNER_CONTENT_TYPE,
                 &ctype, 1, rl->cbarg);
         }
     }
@@ -1679,8 +1679,8 @@ extern "C" int tls_write_records_default(methods_ossl_record_layer_st *rl,
                OSSL_RECORD_TEMPLATE *templates,
                size_t numtempl)
 {
-    WPACKET pkt[32 + 1];
-    TLS_RL_RECORD wr[32 + 1];
+    WPACKET pkt[SSL_MAX_PIPELINES + 1];
+    TLS_RL_RECORD wr[SSL_MAX_PIPELINES + 1];
     WPACKET *thispkt;
     TLS_RL_RECORD *thiswr;
     int mac_size = 0, ret = 0;
@@ -1879,12 +1879,12 @@ extern "C" int tls_retry_write_records(methods_ossl_record_layer_st *rl)
                 } else {
                     if constexpr (config::platform == Platform::Windows)
                     {
-                      (ERR_new(),                                                           ERR_set_debug("tls_common.c", 1961, "tls_retry_write_records"),          ERR_set_error)(2, GetLastError(),
+                      (ERR_new(),                                                           ERR_set_debug("tls_common.c", 1961, "tls_retry_write_records"),          ERR_set_error)(ERR_LIB_SYS, GetLastError(),
                           "tls_retry_write_records failure");
                     }
                     if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
                     {
-                      (ERR_new(),                                                           ERR_set_debug("tls_common.c", 1961, "tls_retry_write_records"),          ERR_set_error)(2, (*std::platform::errnoLocation()),
+                      (ERR_new(),                                                           ERR_set_debug("tls_common.c", 1961, "tls_retry_write_records"),          ERR_set_error)(ERR_LIB_SYS, (*std::platform::errnoLocation()),
                           "tls_retry_write_records failure");
                     }
                     ret = -2;
@@ -1910,7 +1910,7 @@ extern "C" int tls_retry_write_records(methods_ossl_record_layer_st *rl)
                 continue;
 
             if (rl->nextwbuf == rl->numwpipes
-                && (rl->mode & 0x00000010U) != 0)
+                && (rl->mode & SSL_MODE_RELEASE_BUFFERS) != 0)
                 tls_release_write_buffer(rl);
             return 1;
         } else if (i <= 0) {
@@ -1920,7 +1920,7 @@ extern "C" int tls_retry_write_records(methods_ossl_record_layer_st *rl)
              * buffer can be safely released.
              */
             if (((thiswb)->app_buffer)
-                && (rl->mode & 0x00000002U) != 0) {
+                && (rl->mode & SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER) != 0) {
                 unsigned char *buf;
 
                 left = ((thiswb)->left);
@@ -1943,7 +1943,7 @@ extern "C" int tls_retry_write_records(methods_ossl_record_layer_st *rl)
                  */
                 ((thiswb)->left = (0));
                 if (++(rl->nextwbuf) == rl->numwpipes
-                    && (rl->mode & 0x00000010U) != 0)
+                    && (rl->mode & SSL_MODE_RELEASE_BUFFERS) != 0)
                     tls_release_write_buffer(rl);
             }
             return ret;
@@ -2005,10 +2005,10 @@ extern "C" void tls_get_state(methods_ossl_record_layer_st *rl, const char **sho
     const char *shrt, *lng;
 
     switch (rl->rstate) {
-    case 0xF0:
+    case SSL_ST_READ_HEADER:
         shrt = "RH";
         lng = "read header";
-    case 0xF1:
+    case SSL_ST_READ_BODY:
         shrt = "RB";
         lng = "read body";
     default:
@@ -2112,7 +2112,7 @@ extern "C" int tls_free_buffers(methods_ossl_record_layer_st *rl)
     if (rl->curr_rec < rl->num_recs
         || rl->curr_rec != rl->num_released
         || ((&rl->rbuf)->left) != 0
-        || rl->rstate == 0xF1)
+        || rl->rstate == SSL_ST_READ_BODY)
         return 0;
 
     return tls_release_read_buffer(rl);

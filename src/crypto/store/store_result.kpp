@@ -65,7 +65,7 @@ extern "C" int ossl_store_handle_load_result(const OSSL_PARAM *params, void *arg
     struct extracted_param_data_st helper_data;
 
     memset(&helper_data, 0, sizeof(helper_data));
-    helper_data.object_type = 0;
+    helper_data.object_type = OSSL_OBJECT_UNKNOWN;
 
     if ((p = OSSL_PARAM_locate_const(params, "type")) != nullptr
         && !OSSL_PARAM_get_int(p, &helper_data.object_type))
@@ -126,10 +126,10 @@ extern "C" int ossl_store_handle_load_result(const OSSL_PARAM *params, void *arg
         if (!OSSL_PROVIDER_available(libctx, "default"))
             hint = ":maybe need to load the default provider?";
         if (provider != nullptr)
-            (ERR_new(),                                                           ERR_set_debug("store_result.c", 160, "ossl_store_handle_load_result"),          ERR_set_error)(44, (268 | (0x2 << 18L)), "provider=%s%s",
+            (ERR_new(),                                                           ERR_set_debug("store_result.c", 160, "ossl_store_handle_load_result"),          ERR_set_error)(ERR_LIB_OSSL_STORE, ERR_R_UNSUPPORTED, "provider=%s%s",
                 OSSL_PROVIDER_get0_name(provider), hint);
         else if (hint[0] != '\0')
-            (ERR_new(),                                                           ERR_set_debug("store_result.c", 163, "ossl_store_handle_load_result"),          ERR_set_error)(44, (268 | (0x2 << 18L)), "%s", hint);
+            (ERR_new(),                                                           ERR_set_debug("store_result.c", 163, "ossl_store_handle_load_result"),          ERR_set_error)(ERR_LIB_OSSL_STORE, ERR_R_UNSUPPORTED, "%s", hint);
         else
             (ERR_new(),                                                           ERR_set_debug("store_result.c", 165, "ossl_store_handle_load_result"),          ERR_set_error)((44), ((268 | (0x2 << 18L))), nullptr);
     }
@@ -142,7 +142,7 @@ err:
 
 private int try_name(struct extracted_param_data_st *data, OSSL_STORE_INFO **v)
 {
-    if (data->object_type == 1) {
+    if (data->object_type == OSSL_OBJECT_NAME) {
         char *newname = nullptr, *newdesc = nullptr;
 
         if (data->utf8_data == nullptr)
@@ -202,7 +202,7 @@ private EVP_PKEY *try_key_ref(struct extracted_param_data_st *data,
 
             import_data.keymgmt = keymgmt;
             import_data.keydata = nullptr;
-            import_data.selection = ((0x01 | 0x02) | (0x04          | 0x80));
+            import_data.selection = OSSL_KEYMGMT_SELECT_ALL;
 
             if (export_object != nullptr) {
                 /*
@@ -253,13 +253,13 @@ private EVP_PKEY *try_key_value(struct extracted_param_data_st *data,
 
     switch (ctx->expected_type) {
     case 0:
-    case 2:
-        selection = (0x04          | 0x80);
-    case 3:
-        selection = 0x02
-            | (0x04          | 0x80);
-    case 4:
-        selection = ((0x01 | 0x02) | (0x04          | 0x80));
+    case OSSL_STORE_INFO_PARAMS:
+        selection = OSSL_KEYMGMT_SELECT_ALL_PARAMETERS;
+    case OSSL_STORE_INFO_PUBKEY:
+        selection = OSSL_KEYMGMT_SELECT_PUBLIC_KEY
+            | OSSL_KEYMGMT_SELECT_ALL_PARAMETERS;
+    case OSSL_STORE_INFO_PKEY:
+        selection = OSSL_KEYMGMT_SELECT_ALL;
     default:
         return nullptr;
     }
@@ -293,7 +293,7 @@ private EVP_PKEY *try_key_value_legacy(struct extracted_param_data_st *data,
 
     /* Try PUBKEY first, that's a real easy target */
     if (ctx->expected_type == 0
-        || ctx->expected_type == 3) {
+        || ctx->expected_type == OSSL_STORE_INFO_PUBKEY) {
         derp = der;
         pk = d2i_PUBKEY_ex(nullptr, &derp, der_len, libctx, propq);
 
@@ -304,7 +304,7 @@ private EVP_PKEY *try_key_value_legacy(struct extracted_param_data_st *data,
     /* Try private keys next */
     if (pk == nullptr
         && (ctx->expected_type == 0
-            || ctx->expected_type == 4)) {
+            || ctx->expected_type == OSSL_STORE_INFO_PKEY)) {
         unsigned char *new_der = nullptr;
         X509_SIG *p8 = nullptr;
         PKCS8_PRIV_KEY_INFO *p8info = nullptr;
@@ -314,7 +314,7 @@ private EVP_PKEY *try_key_value_legacy(struct extracted_param_data_st *data,
         p8 = d2i_X509_SIG(nullptr, &derp, der_len);
 
         if (p8 != nullptr) {
-            char pbuf[1024];
+            char pbuf[PEM_BUFSIZE];
             size_t plen = 0;
 
             if (!cb(pbuf, sizeof(pbuf), &plen, nullptr, cbarg)) {
@@ -370,12 +370,12 @@ private int try_key(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
     store_info_new_fn *store_info_new = nullptr;
     int harderr = 0;
 
-    if (data->object_type == 0
-        || data->object_type == 2) {
+    if (data->object_type == OSSL_OBJECT_UNKNOWN
+        || data->object_type == OSSL_OBJECT_PKEY) {
         EVP_PKEY *pk = nullptr;
 
         /* Prefer key by reference than key by value */
-        if (data->object_type == 2 && data->ref != nullptr) {
+        if (data->object_type == OSSL_OBJECT_PKEY && data->ref != nullptr) {
             pk = try_key_ref(data, ctx, provider, libctx, propq);
 
             /*
@@ -405,7 +405,7 @@ private int try_key(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
         }
 
         if (pk != nullptr) {
-            data->object_type = 2;
+            data->object_type = OSSL_OBJECT_PKEY;
 
             if (store_info_new == nullptr) {
                 /*
@@ -416,10 +416,10 @@ private int try_key(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
                  * The logic is that an EVP_PKEY with actual key material
                  * always has the public half.
                  */
-                if (evp_keymgmt_util_has(pk, 0x01))
+                if (evp_keymgmt_util_has(pk, OSSL_KEYMGMT_SELECT_PRIVATE_KEY))
                     store_info_new = OSSL_STORE_INFO_new_PKEY;
                 else if (evp_keymgmt_util_has(pk,
-                             0x02))
+                             OSSL_KEYMGMT_SELECT_PUBLIC_KEY))
                     store_info_new = OSSL_STORE_INFO_new_PUBKEY;
                 else
                     store_info_new = OSSL_STORE_INFO_new_PARAMS;
@@ -437,8 +437,8 @@ private int try_key(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
 private int try_cert(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
     OSSL_LIB_CTX *libctx, const char *propq)
 {
-    if (data->object_type == 0
-        || data->object_type == 3) {
+    if (data->object_type == OSSL_OBJECT_UNKNOWN
+        || data->object_type == OSSL_OBJECT_CERT) {
         /*
          * In most cases, we can try to interpret the serialized
          * data as a trusted cert (X509 + X509_AUX) and fall back
@@ -472,7 +472,7 @@ private int try_cert(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
 
         if (cert != nullptr) {
             /* We determined the object type */
-            data->object_type = 3;
+            data->object_type = OSSL_OBJECT_CERT;
             *v = OSSL_STORE_INFO_new_CERT(cert);
             if (*v == nullptr)
                 X509_free(cert);
@@ -485,8 +485,8 @@ private int try_cert(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
 private int try_crl(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
     OSSL_LIB_CTX *libctx, const char *propq)
 {
-    if (data->object_type == 0
-        || data->object_type == 4) {
+    if (data->object_type == OSSL_OBJECT_UNKNOWN
+        || data->object_type == OSSL_OBJECT_CRL) {
         X509_CRL *crl;
 
         crl = d2i_X509_CRL(nullptr, (const unsigned char **)&data->octet_data,
@@ -494,7 +494,7 @@ private int try_crl(struct extracted_param_data_st *data, OSSL_STORE_INFO **v,
 
         if (crl != nullptr)
             /* We determined the object type */
-            data->object_type = 4;
+            data->object_type = OSSL_OBJECT_CRL;
 
         if (crl != nullptr && !ossl_x509_crl_set0_libctx(crl, libctx, propq)) {
             X509_CRL_free(crl);
@@ -517,7 +517,7 @@ private int try_pkcs12(struct extracted_param_data_st *data, OSSL_STORE_INFO **v
     int ok = 1;
 
     /* There is no specific object type for PKCS12 */
-    if (data->object_type == 0) {
+    if (data->object_type == OSSL_OBJECT_UNKNOWN) {
         /* Initial parsing */
         PKCS12 *p12;
 
@@ -526,7 +526,7 @@ private int try_pkcs12(struct extracted_param_data_st *data, OSSL_STORE_INFO **v
 
         if (p12 != nullptr) {
             char *pass = nullptr;
-            char tpass[1024 + 1];
+            char tpass[PEM_BUFSIZE + 1];
             size_t tpass_len;
             EVP_PKEY *pkey = nullptr;
             X509 *cert = nullptr;
@@ -561,8 +561,8 @@ private int try_pkcs12(struct extracted_param_data_st *data, OSSL_STORE_INFO **v
                  */
                 pass[tpass_len] = '\0';
                 if (!PKCS12_verify_mac(p12, pass, tpass_len)) {
-                    (ERR_new(),                                                           ERR_set_debug("store_result.c", 602, "try_pkcs12"),          ERR_set_error)(44,
-                        113,
+                    (ERR_new(),                                                           ERR_set_debug("store_result.c", 602, "try_pkcs12"),          ERR_set_error)(ERR_LIB_OSSL_STORE,
+                        OSSL_STORE_R_ERROR_VERIFYING_PKCS12_MAC,
                         tpass_len == 0 ? "empty password" : "maybe wrong password");
                     goto p12_end;
                 }

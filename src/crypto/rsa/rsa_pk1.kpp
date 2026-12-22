@@ -20,7 +20,7 @@ extern "C" int RSA_padding_add_PKCS1_type_1(unsigned char *to, int tlen,
     int j;
     unsigned char *p;
 
-    if (flen > (tlen - 11)) {
+    if (flen > (tlen - RSA_PKCS1_PADDING_SIZE)) {
         (ERR_new(),                                                           ERR_set_debug("rsa_pk1.c", 38, "RSA_padding_add_PKCS1_type_1"),          ERR_set_error)((4), (110), nullptr);
         return 0;
     }
@@ -55,7 +55,7 @@ extern "C" int RSA_padding_check_PKCS1_type_1(unsigned char *to, int tlen,
      * D  - data.
      */
 
-    if (num < 11)
+    if (num < RSA_PKCS1_PADDING_SIZE)
         return -1;
 
     /* Accept inputs with and without the leading 0-byte. */
@@ -114,7 +114,7 @@ extern "C" int ossl_rsa_padding_add_PKCS1_type_2_ex(OSSL_LIB_CTX *libctx, unsign
     int i, j;
     unsigned char *p;
 
-    if (flen > (tlen - 11)) {
+    if (flen > (tlen - RSA_PKCS1_PADDING_SIZE)) {
         (ERR_new(),                                                           ERR_set_debug("rsa_pk1.c", 132, "ossl_rsa_padding_add_PKCS1_type_2_ex"),          ERR_set_error)((4), (110), nullptr);
         return 0;
     } else if (flen < 0) {
@@ -171,7 +171,7 @@ extern "C" int RSA_padding_check_PKCS1_type_2(unsigned char *to, int tlen,
      * section 7.2.2.
      */
 
-    if (flen > num || num < 11) {
+    if (flen > num || num < RSA_PKCS1_PADDING_SIZE) {
         (ERR_new(),                                                           ERR_set_debug("rsa_pk1.c", 189, "RSA_padding_check_PKCS1_type_2"),          ERR_set_error)((4), (159), nullptr);
         return -1;
     }
@@ -234,16 +234,16 @@ extern "C" int RSA_padding_check_PKCS1_type_2(unsigned char *to, int tlen,
      * length. Clear bits do a non-copy with identical access pattern.
      * The loop below has overall complexity of O(N*log(N)).
      */
-    tlen = constant_time_select_int(constant_time_lt(num - 11, tlen),
-        num - 11, tlen);
-    for (msg_index = 1; msg_index < num - 11; msg_index <<= 1) {
-        mask = ~constant_time_eq(msg_index & (num - 11 - mlen), 0);
-        for (i = 11; i < num - msg_index; i++)
+    tlen = constant_time_select_int(constant_time_lt(num - RSA_PKCS1_PADDING_SIZE, tlen),
+        num - RSA_PKCS1_PADDING_SIZE, tlen);
+    for (msg_index = 1; msg_index < num - RSA_PKCS1_PADDING_SIZE; msg_index <<= 1) {
+        mask = ~constant_time_eq(msg_index & (num - RSA_PKCS1_PADDING_SIZE - mlen), 0);
+        for (i = RSA_PKCS1_PADDING_SIZE; i < num - msg_index; i++)
             em[i] = constant_time_select_8(mask, em[i + msg_index], em[i]);
     }
     for (i = 0; i < tlen; i++) {
         mask = good & constant_time_lt(i, mlen);
-        to[i] = constant_time_select_8(mask, em[i + 11], to[i]);
+        to[i] = constant_time_select_8(mask, em[i + RSA_PKCS1_PADDING_SIZE], to[i]);
     }
 
     CRYPTO_clear_free(em, num, "rsa_pk1.c", 263);
@@ -271,7 +271,7 @@ private int ossl_rsa_prf(OSSL_LIB_CTX *ctx,
     unsigned char be_bitlen[sizeof(bitlen)];
     HMAC_CTX *hmac = nullptr;
     EVP_MD *md = nullptr;
-    unsigned char hmac_out[32];
+    unsigned char hmac_out[SHA256_DIGEST_LENGTH];
     unsigned int md_len;
 
     if (tlen * 8 != bitlen) {
@@ -301,12 +301,12 @@ private int ossl_rsa_prf(OSSL_LIB_CTX *ctx,
         goto err;
     }
 
-    if (HMAC_Init_ex(hmac, kdk, 32, md, nullptr) <= 0) {
+    if (HMAC_Init_ex(hmac, kdk, SHA256_DIGEST_LENGTH, md, nullptr) <= 0) {
         (ERR_new(),                                                           ERR_set_debug("rsa_pk1.c", 321, "ossl_rsa_prf"),          ERR_set_error)((4), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
         goto err;
     }
 
-    for (pos = 0; pos < tlen; pos += 32, iter++) {
+    for (pos = 0; pos < tlen; pos += SHA256_DIGEST_LENGTH, iter++) {
         if (HMAC_Init_ex(hmac, nullptr, 0, nullptr, nullptr) <= 0) {
             (ERR_new(),                                                           ERR_set_debug("rsa_pk1.c", 327, "ossl_rsa_prf"),          ERR_set_error)((4), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
             goto err;
@@ -333,8 +333,8 @@ private int ossl_rsa_prf(OSSL_LIB_CTX *ctx,
          * value, so we need to use the intermediate buffer for the last
          * unaligned block
          */
-        md_len = 32;
-        if (pos + 32 > tlen) {
+        md_len = SHA256_DIGEST_LENGTH;
+        if (pos + SHA256_DIGEST_LENGTH > tlen) {
             if (HMAC_Final(hmac, hmac_out, &md_len) <= 0) {
                 (ERR_new(),                                                           ERR_set_debug("rsa_pk1.c", 355, "ossl_rsa_prf"),          ERR_set_error)((4), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
                 goto err;
@@ -533,14 +533,14 @@ extern "C" int ossl_rsa_padding_check_PKCS1_type_2_TLS(OSSL_LIB_CTX *libctx,
                int alt_version)
 {
     unsigned int i, good, version_good;
-    unsigned char rand_premaster_secret[48];
+    unsigned char rand_premaster_secret[SSL_MAX_MASTER_KEY_LENGTH];
 
     /*
      * If these checks fail then either the message in publicly invalid, or
      * we've been called incorrectly. We can fail immediately.
      */
-    if (flen < 11 + 48
-        || tlen < 48) {
+    if (flen < RSA_PKCS1_PADDING_SIZE + SSL_MAX_MASTER_KEY_LENGTH
+        || tlen < SSL_MAX_MASTER_KEY_LENGTH) {
         (ERR_new(),                                                           ERR_set_debug("rsa_pk1.c", 561, "ossl_rsa_padding_check_PKCS1_type_2_TLS"),          ERR_set_error)((4), (159), nullptr);
         return -1;
     }
@@ -560,9 +560,9 @@ extern "C" int ossl_rsa_padding_check_PKCS1_type_2_TLS(OSSL_LIB_CTX *libctx,
     good &= constant_time_eq(from[1], 2);
 
     /* Check we have the expected padding data */
-    for (i = 2; i < flen - 48 - 1; i++)
+    for (i = 2; i < flen - SSL_MAX_MASTER_KEY_LENGTH - 1; i++)
         good &= ~constant_time_is_zero_8(from[i]);
-    good &= constant_time_is_zero_8(from[flen - 48 - 1]);
+    good &= constant_time_is_zero_8(from[flen - SSL_MAX_MASTER_KEY_LENGTH - 1]);
 
     /*
      * If the version in the decrypted pre-master secret is correct then
@@ -572,9 +572,9 @@ extern "C" int ossl_rsa_padding_check_PKCS1_type_2_TLS(OSSL_LIB_CTX *libctx,
      * check as a "bad version oracle". Thus version checks are done in
      * constant time and are treated like any other decryption error.
      */
-    version_good = constant_time_eq(from[flen - 48],
+    version_good = constant_time_eq(from[flen - SSL_MAX_MASTER_KEY_LENGTH],
         (client_version >> 8) & 0xff);
-    version_good &= constant_time_eq(from[flen - 48 + 1],
+    version_good &= constant_time_eq(from[flen - SSL_MAX_MASTER_KEY_LENGTH + 1],
         client_version & 0xff);
 
     /*
@@ -590,9 +590,9 @@ extern "C" int ossl_rsa_padding_check_PKCS1_type_2_TLS(OSSL_LIB_CTX *libctx,
     if (alt_version > 0) {
         unsigned int workaround_good;
 
-        workaround_good = constant_time_eq(from[flen - 48],
+        workaround_good = constant_time_eq(from[flen - SSL_MAX_MASTER_KEY_LENGTH],
             (alt_version >> 8) & 0xff);
-        workaround_good &= constant_time_eq(from[flen - 48 + 1],
+        workaround_good &= constant_time_eq(from[flen - SSL_MAX_MASTER_KEY_LENGTH + 1],
             alt_version & 0xff);
         version_good |= workaround_good;
     }
@@ -603,9 +603,9 @@ extern "C" int ossl_rsa_padding_check_PKCS1_type_2_TLS(OSSL_LIB_CTX *libctx,
      * Now copy the result over to the to buffer if good, or random data if
      * not good.
      */
-    for (i = 0; i < 48; i++) {
+    for (i = 0; i < SSL_MAX_MASTER_KEY_LENGTH; i++) {
         to[i] = constant_time_select_8(good,
-            from[flen - 48 + i],
+            from[flen - SSL_MAX_MASTER_KEY_LENGTH + i],
             rand_premaster_secret[i]);
     }
 
@@ -618,5 +618,5 @@ extern "C" int ossl_rsa_padding_check_PKCS1_type_2_TLS(OSSL_LIB_CTX *libctx,
      * So, whether we actually succeeded or not, return success.
      */
 
-    return 48;
+    return SSL_MAX_MASTER_KEY_LENGTH;
 }

@@ -77,9 +77,9 @@ extern "C" int X509_CRL_match(const X509_CRL *a, const X509_CRL *b)
 {
     int rv;
 
-    if ((a->flags & 0x100000) == 0
-        && (b->flags & 0x100000) == 0)
-        rv = memcmp(a->sha1_hash, b->sha1_hash, 20);
+    if ((a->flags & EXFLAG_NO_FINGERPRINT) == 0
+        && (b->flags & EXFLAG_NO_FINGERPRINT) == 0)
+        rv = memcmp(a->sha1_hash, b->sha1_hash, SHA_DIGEST_LENGTH);
     else
         return -2;
 
@@ -145,9 +145,9 @@ extern "C" int X509_cmp(const X509 *a, const X509 *b)
     (void)X509_check_purpose((X509 *)a, -1, 0);
     (void)X509_check_purpose((X509 *)b, -1, 0);
 
-    if ((a->ex_flags & 0x100000) == 0
-        && (b->ex_flags & 0x100000) == 0)
-        rv = memcmp(a->sha1_hash, b->sha1_hash, 20);
+    if ((a->ex_flags & EXFLAG_NO_FINGERPRINT) == 0
+        && (b->ex_flags & EXFLAG_NO_FINGERPRINT) == 0)
+        rv = memcmp(a->sha1_hash, b->sha1_hash, SHA_DIGEST_LENGTH);
     if (rv != 0)
         return rv < 0 ? -1 : 1;
 
@@ -181,7 +181,7 @@ extern "C" int X509_add_cert(struct stack_st_X509 *sk, X509 *cert, int flags)
     }
     if (cert == nullptr)
         return 0;
-    if ((flags & 0x4) != 0) {
+    if ((flags & X509_ADD_FLAG_NO_DUP) != 0) {
         /*
          * not using sk_X509_set_cmp_func() and sk_X509_find()
          * because this re-orders the certs on the stack
@@ -193,16 +193,16 @@ extern "C" int X509_add_cert(struct stack_st_X509 *sk, X509 *cert, int flags)
                 return 1;
         }
     }
-    if ((flags & 0x8) != 0) {
+    if ((flags & X509_ADD_FLAG_NO_SS) != 0) {
         int ret = X509_self_signed(cert, 0);
 
         if (ret != 0)
             return ret > 0 ? 1 : 0;
     }
-    if ((flags & 0x1) != 0 && !X509_up_ref(cert))
+    if ((flags & X509_ADD_FLAG_UP_REF) != 0 && !X509_up_ref(cert))
         return 0;
     if (!OPENSSL_sk_insert(ossl_check_X509_sk_type(sk), ossl_check_X509_type(cert), ((flags & 0x2) != 0 ? 0 : -1))) {
-        if ((flags & 0x1) != 0)
+        if ((flags & X509_ADD_FLAG_UP_REF) != 0)
             X509_free(cert);
         (ERR_new(),                                                           ERR_set_debug("x509_cmp.c", 222, "X509_add_cert"),          ERR_set_error)((11), ((15          | (0x2 << 18L))), nullptr);
         return 0;
@@ -228,7 +228,7 @@ extern "C" int ossl_x509_add_certs_new(struct stack_st_X509 **p_sk, struct stack
     int i;
 
     for (i = 0; i < n; i++) {
-        int j = (flags & 0x2) == 0 ? i : n - 1 - i;
+        int j = (flags & X509_ADD_FLAG_PREPEND) == 0 ? i : n - 1 - i;
         /* if prepend, add certs in reverse order to keep original order */
 
         if (!ossl_x509_add_cert_new(p_sk, ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(certs), (j))), flags))
@@ -276,7 +276,7 @@ extern "C" unsigned long X509_NAME_hash_ex(const X509_NAME *x, OSSL_LIB_CTX *lib
     const char *propq, int *ok)
 {
     unsigned long ret = 0;
-    unsigned char md[20];
+    unsigned char md[SHA_DIGEST_LENGTH];
     EVP_MD *sha1 = EVP_MD_fetch(libctx, "SHA1", propq);
     int i2d_ret;
 
@@ -420,33 +420,33 @@ private int check_suite_b(EVP_PKEY *pkey, int sign_nid, unsigned long *pflags)
     int curve_nid;
 
     if (pkey == nullptr || !EVP_PKEY_is_a(pkey, "EC"))
-        return 57;
+        return X509_V_ERR_SUITE_B_INVALID_ALGORITHM;
 
     if (!EVP_PKEY_get_group_name(pkey, curve_name, sizeof(curve_name),
             &curve_name_len))
-        return 58;
+        return X509_V_ERR_SUITE_B_INVALID_CURVE;
 
     curve_nid = OBJ_txt2nid(curve_name);
     /* Check curve is consistent with LOS */
-    if (curve_nid == 715) { /* P-384 */
+    if (curve_nid == NID_secp384r1) { /* P-384 */
         /*
          * Check signature algorithm is consistent with curve.
          */
-        if (sign_nid != -1 && sign_nid != 795)
-            return 59;
-        if (!(*pflags & 0x20000))
-            return 60;
+        if (sign_nid != -1 && sign_nid != NID_ecdsa_with_SHA384)
+            return X509_V_ERR_SUITE_B_INVALID_SIGNATURE_ALGORITHM;
+        if (!(*pflags & X509_V_FLAG_SUITEB_192_LOS))
+            return X509_V_ERR_SUITE_B_LOS_NOT_ALLOWED;
         /* If we encounter P-384 we cannot use P-256 later */
-        *pflags &= ~0x10000;
-    } else if (curve_nid == 415) { /* P-256 */
-        if (sign_nid != -1 && sign_nid != 794)
-            return 59;
-        if (!(*pflags & 0x10000))
-            return 60;
+        *pflags &= ~X509_V_FLAG_SUITEB_128_LOS_ONLY;
+    } else if (curve_nid == NID_X9_62_prime256v1) { /* P-256 */
+        if (sign_nid != -1 && sign_nid != NID_ecdsa_with_SHA256)
+            return X509_V_ERR_SUITE_B_INVALID_SIGNATURE_ALGORITHM;
+        if (!(*pflags & X509_V_FLAG_SUITEB_128_LOS_ONLY))
+            return X509_V_ERR_SUITE_B_LOS_NOT_ALLOWED;
     } else {
-        return 58;
+        return X509_V_ERR_SUITE_B_INVALID_CURVE;
     }
-    return 0;
+    return X509_V_OK;
 }
 
 extern "C" int X509_chain_check_suiteb(int *perror_depth, X509 *x, struct stack_st_X509 *chain,
@@ -456,8 +456,8 @@ extern "C" int X509_chain_check_suiteb(int *perror_depth, X509 *x, struct stack_
     EVP_PKEY *pk;
     unsigned long tflags = flags;
 
-    if (!(flags & 0x30000))
-        return 0;
+    if (!(flags & X509_V_FLAG_SUITEB_128_LOS))
+        return X509_V_OK;
 
     /* If no EE certificate passed in must be first in chain */
     if (x == nullptr) {
@@ -477,8 +477,8 @@ extern "C" int X509_chain_check_suiteb(int *perror_depth, X509 *x, struct stack_
     if (chain == nullptr)
         return check_suite_b(pk, -1, &tflags);
 
-    if (X509_get_version(x) != 2) {
-        rv = 56;
+    if (X509_get_version(x) != X509_VERSION_3) {
+        rv = X509_V_ERR_SUITE_B_INVALID_VERSION;
         /* Correct error depth */
         i = 0;
         goto end;
@@ -486,7 +486,7 @@ extern "C" int X509_chain_check_suiteb(int *perror_depth, X509 *x, struct stack_
 
     /* Check EE key only */
     rv = check_suite_b(pk, -1, &tflags);
-    if (rv != 0) {
+    if (rv != X509_V_OK) {
         /* Correct error depth */
         i = 0;
         goto end;
@@ -494,31 +494,31 @@ extern "C" int X509_chain_check_suiteb(int *perror_depth, X509 *x, struct stack_
     for (; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(chain)); i++) {
         sign_nid = X509_get_signature_nid(x);
         x = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(chain), (i)));
-        if (X509_get_version(x) != 2) {
-            rv = 56;
+        if (X509_get_version(x) != X509_VERSION_3) {
+            rv = X509_V_ERR_SUITE_B_INVALID_VERSION;
             goto end;
         }
         pk = X509_get0_pubkey(x);
         rv = check_suite_b(pk, sign_nid, &tflags);
-        if (rv != 0)
+        if (rv != X509_V_OK)
             goto end;
     }
 
     /* Final check: root CA signature */
     rv = check_suite_b(pk, X509_get_signature_nid(x), &tflags);
 end:
-    if (rv != 0) {
+    if (rv != X509_V_OK) {
         /* Invalid signature or LOS errors are for previous cert */
-        if ((rv == 59
-                || rv == 60)
+        if ((rv == X509_V_ERR_SUITE_B_INVALID_SIGNATURE_ALGORITHM
+                || rv == X509_V_ERR_SUITE_B_LOS_NOT_ALLOWED)
             && i)
             i--;
         /*
          * If we have LOS error and flags changed then we are signing P-384
          * with P-256. Use more meaningful error.
          */
-        if (rv == 60 && flags != tflags)
-            rv = 61;
+        if (rv == X509_V_ERR_SUITE_B_LOS_NOT_ALLOWED && flags != tflags)
+            rv = X509_V_ERR_SUITE_B_CANNOT_SIGN_P_384_WITH_P_256;
         if (perror_depth)
             *perror_depth = i;
     }
@@ -528,8 +528,8 @@ end:
 extern "C" int X509_CRL_check_suiteb(X509_CRL *crl, EVP_PKEY *pk, unsigned long flags)
 {
     int sign_nid;
-    if (!(flags & 0x30000))
-        return 0;
+    if (!(flags & X509_V_FLAG_SUITEB_128_LOS))
+        return X509_V_OK;
     sign_nid = OBJ_obj2nid(crl->crl.sig_alg.algorithm);
     return check_suite_b(pk, sign_nid, &flags);
 }

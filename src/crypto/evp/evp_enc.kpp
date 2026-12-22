@@ -457,8 +457,8 @@ nonlegacy:
 
     if (cipher->prov == nullptr) {
         EVP_CIPHER *provciph = EVP_CIPHER_fetch(nullptr,
-            cipher->nid == 0 ? "NULL"
-                             : OBJ_nid2sn(cipher->nid),
+            cipher->nid == NID_undef ? "NULL"
+                                     : OBJ_nid2sn(cipher->nid),
             "");
 
         if (provciph == nullptr)
@@ -498,7 +498,7 @@ nonlegacy:
         }
     }
 
-    if ((ctx->flags & 0x100) != 0) {
+    if ((ctx->flags & EVP_CIPH_NO_PADDING) != 0) {
         /*
          * If this ctx was already set up for no padding then we need to tell
          * the new cipher about it.
@@ -656,9 +656,9 @@ legacy:
         }
         ctx->key_len = cipher->key_len;
         /* Preserve wrap enable flag, zero everything else */
-        ctx->flags &= 0x1;
-        if (ctx->cipher->flags & 0x40) {
-            if (EVP_CIPHER_CTX_ctrl(ctx, 0x0, 0, nullptr) <= 0) {
+        ctx->flags &= EVP_CIPHER_CTX_FLAG_WRAP_ALLOW;
+        if (ctx->cipher->flags & EVP_CIPH_CTRL_INIT) {
+            if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_INIT, 0, nullptr) <= 0) {
                 ctx->cipher = nullptr;
                 (ERR_new(),                                                           ERR_set_debug("evp_enc.c", 401, "evp_cipher_init_internal"),          ERR_set_error)((6), (134), nullptr);
                 return 0;
@@ -674,25 +674,25 @@ skip_to_init:
         || ctx->cipher->block_size == 8
         || ctx->cipher->block_size == 16) ? 0 : (OPENSSL_die("assertion failed: " "ctx->cipher->block_size == 1 || ctx->cipher->block_size == 8 || ctx->cipher->block_size == 16", "evp_enc.c", 415), 1));
 
-    if (!(ctx->flags & 0x1)
-        && EVP_CIPHER_get_mode(EVP_CIPHER_CTX_get0_cipher(ctx)) == 0x10002) {
+    if (!(ctx->flags & EVP_CIPHER_CTX_FLAG_WRAP_ALLOW)
+        && EVP_CIPHER_get_mode(EVP_CIPHER_CTX_get0_cipher(ctx)) == EVP_CIPH_WRAP_MODE) {
         (ERR_new(),                                                           ERR_set_debug("evp_enc.c", 419, "evp_cipher_init_internal"),          ERR_set_error)((6), (170), nullptr);
         return 0;
     }
 
     if ((EVP_CIPHER_get_flags(EVP_CIPHER_CTX_get0_cipher(ctx))
-            & 0x10)
+            & EVP_CIPH_CUSTOM_IV)
         == 0) {
         switch (EVP_CIPHER_get_mode(EVP_CIPHER_CTX_get0_cipher(ctx))) {
-        case 0x0, 0x1:
+        case EVP_CIPH_STREAM_CIPHER, EVP_CIPH_ECB_MODE:
 
-        case 0x3, 0x4:
+        case EVP_CIPH_CFB_MODE, EVP_CIPH_OFB_MODE:
 
             ctx->num = 0;
             /* fall-through */
 
             fallthrough;
-        case 0x2:
+        case EVP_CIPH_CBC_MODE:
             n = EVP_CIPHER_CTX_get_iv_length(ctx);
             if (n < 0 || n > (int)sizeof(ctx->iv)) {
                 (ERR_new(),                                                           ERR_set_debug("evp_enc.c", 441, "evp_cipher_init_internal"),          ERR_set_error)((6), (194), nullptr);
@@ -702,7 +702,7 @@ skip_to_init:
                 memcpy(ctx->oiv, iv, n);
             memcpy(ctx->iv, ctx->oiv, n);
 
-        case 0x5:
+        case EVP_CIPH_CTR_MODE:
             ctx->num = 0;
             /* Don't reuse IV for CTR mode */
             if (iv != nullptr) {
@@ -719,7 +719,7 @@ skip_to_init:
         }
     }
 
-    if (key != nullptr || (ctx->cipher->flags & 0x20)) {
+    if (key != nullptr || (ctx->cipher->flags & EVP_CIPH_ALWAYS_CALL_INIT)) {
         if (!ctx->cipher->init(ctx, key, iv, enc))
             return 0;
     }
@@ -819,7 +819,7 @@ private int evp_cipher_init_skey_internal(EVP_CIPHER_CTX *ctx,
         return 0;
     }
 
-    if ((ctx->flags & 0x100) != 0) {
+    if ((ctx->flags & EVP_CIPH_NO_PADDING) != 0) {
         /*
          * If this ctx was already set up for no padding then we need to tell
          * the new cipher about it.
@@ -910,7 +910,7 @@ extern "C" int EVP_CipherPipelineEncryptInit(EVP_CIPHER_CTX *ctx, const EVP_CIPH
                size_t numpipes,
                const unsigned char **iv, size_t ivlen)
 {
-    if (numpipes > 32) {
+    if (numpipes > EVP_MAX_PIPES) {
         (ERR_new(),                                                           ERR_set_debug("evp_enc.c", 662, "EVP_CipherPipelineEncryptInit"),          ERR_set_error)((6), (231), nullptr);
         return 0;
     }
@@ -940,7 +940,7 @@ extern "C" int EVP_CipherPipelineDecryptInit(EVP_CIPHER_CTX *ctx, const EVP_CIPH
                size_t numpipes,
                const unsigned char **iv, size_t ivlen)
 {
-    if (numpipes > 32) {
+    if (numpipes > EVP_MAX_PIPES) {
         (ERR_new(),                                                           ERR_set_debug("evp_enc.c", 692, "EVP_CipherPipelineDecryptInit"),          ERR_set_error)((6), (231), nullptr);
         return 0;
     }
@@ -1107,12 +1107,12 @@ private int evp_EncryptDecryptUpdate(EVP_CIPHER_CTX *ctx,
 {
     int i, j, bl, cmpl = inl;
 
-    if (EVP_CIPHER_CTX_test_flags(ctx, 0x2000))
+    if (EVP_CIPHER_CTX_test_flags(ctx, EVP_CIPH_FLAG_LENGTH_BITS))
         cmpl = safe_div_round_up_int(cmpl, 8, nullptr);
 
     bl = ctx->cipher->block_size;
 
-    if (ctx->cipher->flags & 0x100000) {
+    if (ctx->cipher->flags & EVP_CIPH_FLAG_CUSTOM_CIPHER) {
         /* If block size > 1 then the cipher will have to do this check */
         if (bl == 1 && ossl_is_partially_overlapping(out, in, cmpl)) {
             (ERR_new(),                                                           ERR_set_debug("evp_enc.c", 899, "evp_EncryptDecryptUpdate"),          ERR_set_error)((6), (162), nullptr);
@@ -1308,7 +1308,7 @@ extern "C" int EVP_EncryptFinal_ex(EVP_CIPHER_CTX *ctx, unsigned char *out, int 
     /* Code below to be removed when legacy support is dropped. */
 legacy:
 
-    if (ctx->cipher->flags & 0x100000) {
+    if (ctx->cipher->flags & EVP_CIPH_FLAG_CUSTOM_CIPHER) {
         ret = ctx->cipher->do_cipher(ctx, out, nullptr, 0);
         if (ret < 0)
             return 0;
@@ -1324,7 +1324,7 @@ legacy:
         return 1;
     }
     bl = ctx->buf_len;
-    if (ctx->flags & 0x100) {
+    if (ctx->flags & EVP_CIPH_NO_PADDING) {
         if (bl) {
             (ERR_new(),                                                           ERR_set_debug("evp_enc.c", 1110, "EVP_EncryptFinal_ex"),          ERR_set_error)((6), (138), nullptr);
             return 0;
@@ -1402,10 +1402,10 @@ legacy:
 
     b = ctx->cipher->block_size;
 
-    if (EVP_CIPHER_CTX_test_flags(ctx, 0x2000))
+    if (EVP_CIPHER_CTX_test_flags(ctx, EVP_CIPH_FLAG_LENGTH_BITS))
         cmpl = safe_div_round_up_int(cmpl, 8, nullptr);
 
-    if (ctx->cipher->flags & 0x100000) {
+    if (ctx->cipher->flags & EVP_CIPH_FLAG_CUSTOM_CIPHER) {
         if (b == 1 && ossl_is_partially_overlapping(out, in, cmpl)) {
             (ERR_new(),                                                           ERR_set_debug("evp_enc.c", 1191, "EVP_DecryptUpdate"),          ERR_set_error)((6), (162), nullptr);
             return 0;
@@ -1425,7 +1425,7 @@ legacy:
         return inl == 0;
     }
 
-    if (ctx->flags & 0x100)
+    if (ctx->flags & EVP_CIPH_NO_PADDING)
         return evp_EncryptDecryptUpdate(ctx, out, outl, in, inl);
 
     (void)((b <= sizeof(ctx->final)) ? 0 : (OPENSSL_die("assertion failed: " "b <= sizeof(ctx->final)", "evp_enc.c", 1212), 1));
@@ -1536,7 +1536,7 @@ extern "C" int EVP_DecryptFinal_ex(EVP_CIPHER_CTX *ctx, unsigned char *out, int 
 legacy:
 
     *outl = 0;
-    if (ctx->cipher->flags & 0x100000) {
+    if (ctx->cipher->flags & EVP_CIPH_FLAG_CUSTOM_CIPHER) {
         i = ctx->cipher->do_cipher(ctx, out, nullptr, 0);
         if (i < 0)
             return 0;
@@ -1546,7 +1546,7 @@ legacy:
     }
 
     b = ctx->cipher->block_size;
-    if (ctx->flags & 0x100) {
+    if (ctx->flags & EVP_CIPH_NO_PADDING) {
         if (ctx->buf_len) {
             (ERR_new(),                                                           ERR_set_debug("evp_enc.c", 1332, "EVP_DecryptFinal_ex"),          ERR_set_error)((6), (138), nullptr);
             return 0;
@@ -1618,11 +1618,11 @@ extern "C" int EVP_CIPHER_CTX_set_key_length(EVP_CIPHER_CTX *c, int keylen)
      * Note there have never been any built-in ciphers that define this flag
      * since it was first introduced.
      */
-    if (c->cipher->flags & 0x80)
-        return EVP_CIPHER_CTX_ctrl(c, 0x1, keylen, nullptr);
+    if (c->cipher->flags & EVP_CIPH_CUSTOM_KEY_LENGTH)
+        return EVP_CIPHER_CTX_ctrl(c, EVP_CTRL_SET_KEY_LENGTH, keylen, nullptr);
     if (EVP_CIPHER_CTX_get_key_length(c) == keylen)
         return 1;
-    if ((keylen > 0) && (c->cipher->flags & 0x8)) {
+    if ((keylen > 0) && (c->cipher->flags & EVP_CIPH_VARIABLE_LENGTH)) {
         c->key_len = keylen;
         return 1;
     }
@@ -1637,9 +1637,9 @@ extern "C" int EVP_CIPHER_CTX_set_padding(EVP_CIPHER_CTX *ctx, int pad)
     unsigned int pd = pad;
 
     if (pad)
-        ctx->flags &= ~0x100;
+        ctx->flags &= ~EVP_CIPH_NO_PADDING;
     else
-        ctx->flags |= 0x100;
+        ctx->flags |= EVP_CIPH_NO_PADDING;
 
     if (ctx->cipher != nullptr && ctx->cipher->prov == nullptr)
         return 1;
@@ -1668,7 +1668,7 @@ extern "C" int EVP_CIPHER_CTX_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg, void 
         goto legacy;
 
     switch (type) {
-    case 0x1:
+    case EVP_CTRL_SET_KEY_LENGTH:
         if (arg < 0)
             return 0;
         if (ctx->key_len == arg)
@@ -1676,12 +1676,12 @@ extern "C" int EVP_CIPHER_CTX_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg, void 
             return 1;
         params[0] = OSSL_PARAM_construct_size_t("keylen", &sz);
         ctx->key_len = -1;
-    case 0x6: /* Used by DES */
+    case EVP_CTRL_RAND_KEY: /* Used by DES */
         set_params = 0;
         params[0] = OSSL_PARAM_construct_octet_string("randkey",
             ptr, sz);
 
-    case 0x0:
+    case EVP_CTRL_INIT:
         /*
          * EVP_CTRL_INIT is purely legacy, no provider counterpart.
          * As a matter of fact, this should be dead code, but some caller
@@ -1690,11 +1690,11 @@ extern "C" int EVP_CIPHER_CTX_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg, void 
          * we do the same here to not be disruptive.
          */
         return 1;
-    case 0x22: /* Used by DASYNC */
+    case EVP_CTRL_SET_PIPELINE_OUTPUT_BUFS: /* Used by DASYNC */
         fallthrough;
     default:
         goto end;
-    case 0x9:
+    case EVP_CTRL_AEAD_SET_IVLEN:
         if (arg < 0)
             return 0;
         if (ctx->iv_len == arg)
@@ -1702,46 +1702,46 @@ extern "C" int EVP_CIPHER_CTX_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg, void 
             return 1;
         params[0] = OSSL_PARAM_construct_size_t("ivlen", &sz);
         ctx->iv_len = -1;
-    case 0x14:
+    case EVP_CTRL_CCM_SET_L:
         if (arg < 2 || arg > 8)
             return 0;
         sz = 15 - arg;
         params[0] = OSSL_PARAM_construct_size_t("ivlen", &sz);
         ctx->iv_len = -1;
-    case 0x12:
+    case EVP_CTRL_AEAD_SET_IV_FIXED:
         params[0] = OSSL_PARAM_construct_octet_string(
             "tlsivfixed", ptr, sz);
-    case 0x13:
+    case EVP_CTRL_GCM_IV_GEN:
         set_params = 0;
         if (arg < 0)
             sz = 0; /* special case that uses the iv length */
         params[0] = OSSL_PARAM_construct_octet_string(
             "tlsivgen", ptr, sz);
-    case 0x18:
+    case EVP_CTRL_GCM_SET_IV_INV:
         if (arg < 0)
             return 0;
         params[0] = OSSL_PARAM_construct_octet_string(
             "tlsivinv", ptr, sz);
-    case 0x4:
+    case EVP_CTRL_GET_RC5_ROUNDS:
         set_params = 0; /* Fall thru */
         fallthrough;
-    case 0x5:
+    case EVP_CTRL_SET_RC5_ROUNDS:
         if (arg < 0)
             return 0;
         i = (unsigned int)arg;
         params[0] = OSSL_PARAM_construct_uint("rounds", &i);
-    case 0x27:
+    case EVP_CTRL_SET_SPEED:
         if (arg < 0)
             return 0;
         i = (unsigned int)arg;
         params[0] = OSSL_PARAM_construct_uint("speed", &i);
-    case 0x10:
+    case EVP_CTRL_AEAD_GET_TAG:
         set_params = 0; /* Fall thru */
         fallthrough;
-    case 0x11:
+    case EVP_CTRL_AEAD_SET_TAG:
         params[0] = OSSL_PARAM_construct_octet_string("tag",
             ptr, sz);
-    case 0x16:
+    case EVP_CTRL_AEAD_TLS1_AAD:
         /* This one does a set and a get - since it returns a size */
         params[0] = OSSL_PARAM_construct_octet_string("tlsaad",
             ptr, sz);
@@ -1753,12 +1753,12 @@ extern "C" int EVP_CIPHER_CTX_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg, void 
         if (ret <= 0)
             goto end;
         return sz;
-    case 0x2:
+    case EVP_CTRL_GET_RC2_KEY_BITS:
         set_params = 0; /* Fall thru */
         fallthrough;
-    case 0x3:
+    case EVP_CTRL_SET_RC2_KEY_BITS:
         params[0] = OSSL_PARAM_construct_size_t("keybits", &sz);
-    case 0x1c:
+    case EVP_CTRL_TLS1_1_MULTIBLOCK_MAX_BUFSIZE:
         params[0] = OSSL_PARAM_construct_size_t(
             "tls1multi_maxsndfrag", &sz);
         ret = evp_do_ciph_ctx_setparams(ctx->cipher, ctx->algctx, params);
@@ -1772,7 +1772,7 @@ extern "C" int EVP_CIPHER_CTX_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg, void 
         if (ret <= 0)
             return 0;
         return sz;
-    case 0x19: {
+    case EVP_CTRL_TLS1_1_MULTIBLOCK_AAD: {
         EVP_CTRL_TLS1_1_MULTIBLOCK_PARAM *p = (EVP_CTRL_TLS1_1_MULTIBLOCK_PARAM *)ptr;
 
         if (arg < (int)sizeof(EVP_CTRL_TLS1_1_MULTIBLOCK_PARAM))
@@ -1796,7 +1796,7 @@ extern "C" int EVP_CIPHER_CTX_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg, void 
             return 0;
         return sz;
     }
-    case 0x1a: {
+    case EVP_CTRL_TLS1_1_MULTIBLOCK_ENCRYPT: {
         EVP_CTRL_TLS1_1_MULTIBLOCK_PARAM *p = (EVP_CTRL_TLS1_1_MULTIBLOCK_PARAM *)ptr;
 
         params[0] = OSSL_PARAM_construct_octet_string(
@@ -1818,7 +1818,7 @@ extern "C" int EVP_CIPHER_CTX_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg, void 
             return 0;
         return sz;
     }
-    case 0x17:
+    case EVP_CTRL_AEAD_SET_MAC_KEY:
         if (arg < 0)
             return -1;
         params[0] = OSSL_PARAM_construct_octet_string(
@@ -1953,8 +1953,8 @@ private OSSL_LIB_CTX *EVP_CIPHER_CTX_get_libctx(EVP_CIPHER_CTX *ctx)
 
 extern "C" int EVP_CIPHER_CTX_rand_key(EVP_CIPHER_CTX *ctx, unsigned char *key)
 {
-    if (ctx->cipher->flags & 0x200)
-        return EVP_CIPHER_CTX_ctrl(ctx, 0x6, 0, key);
+    if (ctx->cipher->flags & EVP_CIPH_RAND_KEY)
+        return EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_RAND_KEY, 0, key);
 
     {
         int kl;
@@ -2032,8 +2032,8 @@ legacy:
         memcpy(out->cipher_data, in->cipher_data, in->cipher->ctx_size);
     }
 
-    if (in->cipher->flags & 0x400)
-        if (!in->cipher->ctrl((EVP_CIPHER_CTX *)in, 0x8, 0, out)) {
+    if (in->cipher->flags & EVP_CIPH_CUSTOM_COPY)
+        if (!in->cipher->ctrl((EVP_CIPHER_CTX *)in, EVP_CTRL_COPY, 0, out)) {
             out->cipher = nullptr;
             (ERR_new(),                                                           ERR_set_debug("evp_enc.c", 1839, "EVP_CIPHER_CTX_copy"),          ERR_set_error)((6), (134), nullptr);
             return 0;
@@ -2067,14 +2067,14 @@ private void set_legacy_nid(const char *name, void *vlegacy_nid)
      * higher level functions such as EVP_get_cipherbyname() have changed
      * to look at providers too.
      */
-    const void *legacy_method = OBJ_NAME_get(name, 0x02);
+    const void *legacy_method = OBJ_NAME_get(name, OBJ_NAME_TYPE_CIPHER_METH);
 
     if (*legacy_nid == -1) /* We found a clash already */
         return;
     if (legacy_method == nullptr)
         return;
     nid = EVP_CIPHER_get_nid((const EVP_CIPHER*)legacy_method);
-    if (*legacy_nid != 0 && *legacy_nid != nid) {
+    if (*legacy_nid != NID_undef && *legacy_nid != nid) {
         *legacy_nid = -1;
         return;
     }
@@ -2094,7 +2094,7 @@ private void *evp_cipher_from_algorithm(const int name_id,
         return nullptr;
     }
 
-    cipher->nid = 0;
+    cipher->nid = NID_undef;
     if (!evp_names_do_all(prov, name_id, set_legacy_nid, &cipher->nid)
         || cipher->nid == -1) {
         (ERR_new(),                                                           ERR_set_debug("evp_enc.c", 1904, "evp_cipher_from_algorithm"),          ERR_set_error)((6), ((259 | ((0x1 << 18L) | (0x2 << 18L)))), nullptr);
@@ -2109,95 +2109,95 @@ private void *evp_cipher_from_algorithm(const int name_id,
 
     for (; fns->function_id != 0; fns++) {
         switch (fns->function_id) {
-        case 1:
+        case OSSL_FUNC_CIPHER_NEWCTX:
             if (cipher->newctx != nullptr)
                 break;
             cipher->newctx = OSSL_FUNC_cipher_newctx(fns);
             fnctxcnt++;
-        case 2:
+        case OSSL_FUNC_CIPHER_ENCRYPT_INIT:
             if (cipher->einit != nullptr)
                 break;
             cipher->einit = OSSL_FUNC_cipher_encrypt_init(fns);
             encinit = 1;
-        case 3:
+        case OSSL_FUNC_CIPHER_DECRYPT_INIT:
             if (cipher->dinit != nullptr)
                 break;
             cipher->dinit = OSSL_FUNC_cipher_decrypt_init(fns);
             decinit = 1;
-        case 19:
+        case OSSL_FUNC_CIPHER_ENCRYPT_SKEY_INIT:
             if (cipher->einit_skey != nullptr)
                 break;
             cipher->einit_skey = OSSL_FUNC_cipher_encrypt_skey_init(fns);
             encinit = 1;
-        case 20:
+        case OSSL_FUNC_CIPHER_DECRYPT_SKEY_INIT:
             if (cipher->dinit_skey != nullptr)
                 break;
             cipher->dinit_skey = OSSL_FUNC_cipher_decrypt_skey_init(fns);
             decinit = 1;
-        case 4:
+        case OSSL_FUNC_CIPHER_UPDATE:
             if (cipher->cupdate != nullptr)
                 break;
             cipher->cupdate = OSSL_FUNC_cipher_update(fns);
             fnciphcnt++;
-        case 5:
+        case OSSL_FUNC_CIPHER_FINAL:
             if (cipher->cfinal != nullptr)
                 break;
             cipher->cfinal = OSSL_FUNC_cipher_final(fns);
             fnciphcnt++;
-        case 6:
+        case OSSL_FUNC_CIPHER_CIPHER:
             if (cipher->ccipher != nullptr)
                 break;
             cipher->ccipher = OSSL_FUNC_cipher_cipher(fns);
-        case 15:
+        case OSSL_FUNC_CIPHER_PIPELINE_ENCRYPT_INIT:
             if (cipher->p_einit != nullptr)
                 break;
             cipher->p_einit = OSSL_FUNC_cipher_pipeline_encrypt_init(fns);
             fnpipecnt++;
-        case 16:
+        case OSSL_FUNC_CIPHER_PIPELINE_DECRYPT_INIT:
             if (cipher->p_dinit != nullptr)
                 break;
             cipher->p_dinit = OSSL_FUNC_cipher_pipeline_decrypt_init(fns);
             fnpipecnt++;
-        case 17:
+        case OSSL_FUNC_CIPHER_PIPELINE_UPDATE:
             if (cipher->p_cupdate != nullptr)
                 break;
             cipher->p_cupdate = OSSL_FUNC_cipher_pipeline_update(fns);
             fnpipecnt++;
-        case 18:
+        case OSSL_FUNC_CIPHER_PIPELINE_FINAL:
             if (cipher->p_cfinal != nullptr)
                 break;
             cipher->p_cfinal = OSSL_FUNC_cipher_pipeline_final(fns);
             fnpipecnt++;
-        case 7:
+        case OSSL_FUNC_CIPHER_FREECTX:
             if (cipher->freectx != nullptr)
                 break;
             cipher->freectx = OSSL_FUNC_cipher_freectx(fns);
             fnctxcnt++;
-        case 8:
+        case OSSL_FUNC_CIPHER_DUPCTX:
             if (cipher->dupctx != nullptr)
                 break;
             cipher->dupctx = OSSL_FUNC_cipher_dupctx(fns);
-        case 9:
+        case OSSL_FUNC_CIPHER_GET_PARAMS:
             if (cipher->get_params != nullptr)
                 break;
             cipher->get_params = OSSL_FUNC_cipher_get_params(fns);
-        case 10:
+        case OSSL_FUNC_CIPHER_GET_CTX_PARAMS:
             if (cipher->get_ctx_params != nullptr)
                 break;
             cipher->get_ctx_params = OSSL_FUNC_cipher_get_ctx_params(fns);
-        case 11:
+        case OSSL_FUNC_CIPHER_SET_CTX_PARAMS:
             if (cipher->set_ctx_params != nullptr)
                 break;
             cipher->set_ctx_params = OSSL_FUNC_cipher_set_ctx_params(fns);
-        case 12:
+        case OSSL_FUNC_CIPHER_GETTABLE_PARAMS:
             if (cipher->gettable_params != nullptr)
                 break;
             cipher->gettable_params = OSSL_FUNC_cipher_gettable_params(fns);
-        case 13:
+        case OSSL_FUNC_CIPHER_GETTABLE_CTX_PARAMS:
             if (cipher->gettable_ctx_params != nullptr)
                 break;
             cipher->gettable_ctx_params = OSSL_FUNC_cipher_gettable_ctx_params(fns);
-        case 14:
+        case OSSL_FUNC_CIPHER_SETTABLE_CTX_PARAMS:
             if (cipher->settable_ctx_params != nullptr)
                 break;
             cipher->settable_ctx_params = OSSL_FUNC_cipher_settable_ctx_params(fns);
@@ -2240,7 +2240,7 @@ private void evp_cipher_free(void *cipher) { EVP_CIPHER_free((EVP_CIPHER*)cipher
 extern "C" EVP_CIPHER *EVP_CIPHER_fetch(OSSL_LIB_CTX *ctx, const char *algorithm,
     const char *properties)
 {
-    EVP_CIPHER *cipher = (EVP_CIPHER*)evp_generic_fetch(ctx, 2, algorithm, properties,
+    EVP_CIPHER *cipher = (EVP_CIPHER*)evp_generic_fetch(ctx, OSSL_OP_CIPHER, algorithm, properties,
         evp_cipher_from_algorithm, evp_cipher_up_ref,
         evp_cipher_free);
 
@@ -2251,7 +2251,7 @@ extern "C" EVP_CIPHER *evp_cipher_fetch_from_prov(OSSL_PROVIDER *prov,
     const char *algorithm,
     const char *properties)
 {
-    return (EVP_CIPHER*)evp_generic_fetch_from_prov(prov, 2,
+    return (EVP_CIPHER*)evp_generic_fetch_from_prov(prov, OSSL_OP_CIPHER,
         algorithm, properties,
         evp_cipher_from_algorithm,
         evp_cipher_up_ref,
@@ -2301,7 +2301,7 @@ extern "C" void EVP_CIPHER_do_all_provided(OSSL_LIB_CTX *libctx,
     void (*fn)(EVP_CIPHER *mac, void *arg),
     void *arg)
 {
-    evp_generic_do_all(libctx, 2,
+    evp_generic_do_all(libctx, OSSL_OP_CIPHER,
         (void (*)(void *, void *))fn, arg,
         evp_cipher_from_algorithm, evp_cipher_up_ref,
         evp_cipher_free);

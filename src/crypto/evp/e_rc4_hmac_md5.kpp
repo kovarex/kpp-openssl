@@ -51,7 +51,7 @@ private int rc4_hmac_md5_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
     EVP_RC4_HMAC_MD5 *key = ((EVP_RC4_HMAC_MD5 *)EVP_CIPHER_CTX_get_cipher_data(ctx));
     size_t plen = key->payload_length;
 
-    if (plen != ((size_t)-1) && len != (plen + 16))
+    if (plen != ((size_t)-1) && len != (plen + MD5_DIGEST_LENGTH))
         return 0;
 
     if (EVP_CIPHER_CTX_is_encrypting(ctx)) {
@@ -66,7 +66,7 @@ private int rc4_hmac_md5_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
             /* calculate HMAC and append it to payload */
             MD5_Final(out + plen, &key->md);
             key->md = key->tail;
-            MD5_Update(&key->md, out + plen, 16);
+            MD5_Update(&key->md, out + plen, MD5_DIGEST_LENGTH);
             MD5_Final(out + plen, &key->md);
             /* encrypt HMAC at once */
             RC4(&key->ks, len - rc4_off, out + rc4_off, out + rc4_off);
@@ -74,7 +74,7 @@ private int rc4_hmac_md5_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
             RC4(&key->ks, len - rc4_off, in + rc4_off, out + rc4_off);
         }
     } else {
-        unsigned char mac[16];
+        unsigned char mac[MD5_DIGEST_LENGTH];
         /* decrypt HMAC at once */
         RC4(&key->ks, len - rc4_off, in + rc4_off, out + rc4_off);
         if (plen != ((size_t)-1)) { /* "TLS" mode of operation */
@@ -83,10 +83,10 @@ private int rc4_hmac_md5_cipher(EVP_CIPHER_CTX *ctx, unsigned char *out,
             /* calculate HMAC and verify it */
             MD5_Final(mac, &key->md);
             key->md = key->tail;
-            MD5_Update(&key->md, mac, 16);
+            MD5_Update(&key->md, mac, MD5_DIGEST_LENGTH);
             MD5_Final(mac, &key->md);
 
-            if (CRYPTO_memcmp(out + plen, mac, 16))
+            if (CRYPTO_memcmp(out + plen, mac, MD5_DIGEST_LENGTH))
                 return 0;
         } else {
             MD5_Update(&key->md, out + md5_off, len - md5_off);
@@ -104,7 +104,7 @@ private int rc4_hmac_md5_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg,
     EVP_RC4_HMAC_MD5 *key = ((EVP_RC4_HMAC_MD5 *)EVP_CIPHER_CTX_get_cipher_data(ctx));
 
     switch (type) {
-    case 0x17: {
+    case EVP_CTRL_AEAD_SET_MAC_KEY: {
         unsigned int i;
         unsigned char hmac_key[64];
 
@@ -132,19 +132,19 @@ private int rc4_hmac_md5_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg,
 
         return 1;
     }
-    case 0x16: {
+    case EVP_CTRL_AEAD_TLS1_AAD: {
         unsigned char *p = (unsigned char*)ptr;
         unsigned int len;
 
-        if (arg != 13)
+        if (arg != EVP_AEAD_TLS1_AAD_LEN)
             return -1;
 
         len = p[arg - 2] << 8 | p[arg - 1];
 
         if (!EVP_CIPHER_CTX_is_encrypting(ctx)) {
-            if (len < 16)
+            if (len < MD5_DIGEST_LENGTH)
                 return -1;
-            len -= 16;
+            len -= MD5_DIGEST_LENGTH;
             p[arg - 2] = len >> 8;
             p[arg - 1] = len;
         }
@@ -152,7 +152,7 @@ private int rc4_hmac_md5_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg,
         key->md = key->head;
         MD5_Update(&key->md, p, arg);
 
-        return 16;
+        return MD5_DIGEST_LENGTH;
     }
     default:
         return -1;
@@ -160,9 +160,9 @@ private int rc4_hmac_md5_ctrl(EVP_CIPHER_CTX *ctx, int type, int arg,
 }
 
 private EVP_CIPHER r4_hmac_md5_cipher = {
-    915,
+    NID_rc4_hmac_md5,
     1, 16, 0,
-    0x0 | 0x8 | 0x200000,
+    EVP_CIPH_STREAM_CIPHER | EVP_CIPH_VARIABLE_LENGTH | EVP_CIPH_FLAG_AEAD_CIPHER,
     1,
     rc4_hmac_md5_init_key,
     rc4_hmac_md5_cipher,

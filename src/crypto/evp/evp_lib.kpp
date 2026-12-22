@@ -28,7 +28,7 @@ extern "C" int EVP_CIPHER_get_asn1_iv(EVP_CIPHER_CTX *ctx, ASN1_TYPE *type)
     unsigned int l;
 
     if (type != nullptr) {
-        unsigned char iv[16];
+        unsigned char iv[EVP_MAX_IV_LENGTH];
 
         l = EVP_CIPHER_CTX_get_iv_length(ctx);
         if (!__builtin_expect(!!((l <= sizeof(iv)) != 0), 1))
@@ -86,17 +86,17 @@ extern "C" int evp_cipher_param_to_asn1_ex(EVP_CIPHER_CTX *c, ASN1_TYPE *type,
      */
     if (cipher->set_asn1_parameters != nullptr) {
         ret = cipher->set_asn1_parameters(c, type);
-    } else if ((EVP_CIPHER_get_flags(cipher) & 0x1000000) == 0) {
+    } else if ((EVP_CIPHER_get_flags(cipher) & EVP_CIPH_FLAG_CUSTOM_ASN1) == 0) {
         switch (EVP_CIPHER_get_mode(cipher)) {
-        case 0x10002:
+        case EVP_CIPH_WRAP_MODE:
             if (EVP_CIPHER_is_a(cipher, "id-smime-alg-CMS3DESwrap"))
-                ASN1_TYPE_set(type, 5, nullptr);
+                ASN1_TYPE_set(type, V_ASN1_NULL, nullptr);
             ret = 1;
 
-        case 0x6:
+        case EVP_CIPH_GCM_MODE:
             ret = evp_cipher_set_asn1_aead_params(c, type, asn1_params);
 
-        case 0x7, 0x10001, 0x10003:
+        case EVP_CIPH_CCM_MODE, EVP_CIPH_XTS_MODE, EVP_CIPH_OCB_MODE:
             ret = -2;
 
         default:
@@ -152,15 +152,15 @@ extern "C" int evp_cipher_asn1_to_param_ex(EVP_CIPHER_CTX *c, ASN1_TYPE *type,
      */
     if (cipher->get_asn1_parameters != nullptr) {
         ret = cipher->get_asn1_parameters(c, type);
-    } else if ((EVP_CIPHER_get_flags(cipher) & 0x1000000) == 0) {
+    } else if ((EVP_CIPHER_get_flags(cipher) & EVP_CIPH_FLAG_CUSTOM_ASN1) == 0) {
         switch (EVP_CIPHER_get_mode(cipher)) {
-        case 0x10002:
+        case EVP_CIPH_WRAP_MODE:
             ret = 1;
 
-        case 0x6:
+        case EVP_CIPH_GCM_MODE:
             ret = evp_cipher_get_asn1_aead_params(c, type, asn1_params);
 
-        case 0x7, 0x10001, 0x10003:
+        case EVP_CIPH_CCM_MODE, EVP_CIPH_XTS_MODE, EVP_CIPH_OCB_MODE:
             ret = -2;
 
         default:
@@ -195,13 +195,13 @@ extern "C" int evp_cipher_get_asn1_aead_params([[maybe_unused]] EVP_CIPHER_CTX *
 {
     int i = 0;
     long tl;
-    unsigned char iv[16];
+    unsigned char iv[EVP_MAX_IV_LENGTH];
 
     if (type == nullptr || asn1_params == nullptr)
         return 0;
 
-    i = ossl_asn1_type_get_octetstring_int(type, &tl, iv, 16);
-    if (i <= 0 || i > 16)
+    i = ossl_asn1_type_get_octetstring_int(type, &tl, iv, EVP_MAX_IV_LENGTH);
+    if (i <= 0 || i > EVP_MAX_IV_LENGTH)
         return -1;
 
     memcpy(asn1_params->iv, iv, i);
@@ -228,33 +228,33 @@ extern "C" int EVP_CIPHER_get_type(const EVP_CIPHER *cipher)
     nid = EVP_CIPHER_get_nid(cipher);
 
     switch (nid) {
-    case 37, 166, 98:
+    case NID_rc2_cbc, NID_rc2_64_cbc, NID_rc2_40_cbc:
 
-        return 37;
+        return NID_rc2_cbc;
 
-    case 5, 97:
+    case NID_rc4, NID_rc4_40:
 
-        return 5;
+        return NID_rc4;
 
-    case 421, 653, 650:
+    case NID_aes_128_cfb128, NID_aes_128_cfb8, NID_aes_128_cfb1:
 
-        return 421;
+        return NID_aes_128_cfb128;
 
-    case 425, 654, 651:
+    case NID_aes_192_cfb128, NID_aes_192_cfb8, NID_aes_192_cfb1:
 
-        return 425;
+        return NID_aes_192_cfb128;
 
-    case 429, 655, 652:
+    case NID_aes_256_cfb128, NID_aes_256_cfb8, NID_aes_256_cfb1:
 
-        return 429;
+        return NID_aes_256_cfb128;
 
-    case 30, 657, 656:
+    case NID_des_cfb64, NID_des_cfb8, NID_des_cfb1:
 
-        return 30;
+        return NID_des_cfb64;
 
-    case 61, 659, 658:
+    case NID_des_ede3_cfb64, NID_des_ede3_cfb8, NID_des_ede3_cfb1:
 
-        return 61;
+        return NID_des_ede3_cfb64;
 
     default:
     {
@@ -262,7 +262,7 @@ extern "C" int EVP_CIPHER_get_type(const EVP_CIPHER *cipher)
         ASN1_OBJECT *otmp = OBJ_nid2obj(nid);
 
         if (OBJ_get0_data(otmp) == nullptr)
-            nid = 0;
+            nid = NID_undef;
         ASN1_OBJECT_free(otmp);
         return nid;
     }
@@ -298,20 +298,20 @@ extern "C" int evp_cipher_cache_constants(EVP_CIPHER *cipher)
         cipher->key_len = keylen;
         cipher->flags = mode;
         if (aead)
-            cipher->flags |= 0x200000;
+            cipher->flags |= EVP_CIPH_FLAG_AEAD_CIPHER;
         if (custom_iv)
-            cipher->flags |= 0x10;
+            cipher->flags |= EVP_CIPH_CUSTOM_IV;
         if (cts)
-            cipher->flags |= 0x4000;
+            cipher->flags |= EVP_CIPH_FLAG_CTS;
         if (multiblock)
-            cipher->flags |= 0x400000;
+            cipher->flags |= EVP_CIPH_FLAG_TLS1_1_MULTIBLOCK;
         if (cipher->ccipher != nullptr)
-            cipher->flags |= 0x100000;
+            cipher->flags |= EVP_CIPH_FLAG_CUSTOM_CIPHER;
         if (randkey)
-            cipher->flags |= 0x200;
+            cipher->flags |= EVP_CIPH_RAND_KEY;
         if (OSSL_PARAM_locate_const(EVP_CIPHER_gettable_ctx_params(cipher),
                 "algorithm-id-params"))
-            cipher->flags |= 0x1000000;
+            cipher->flags |= EVP_CIPH_FLAG_CUSTOM_ASN1;
     }
     return ok;
 }
@@ -462,9 +462,9 @@ extern "C" int EVP_CIPHER_CTX_get_iv_length(const EVP_CIPHER_CTX *ctx)
         }
         /* Code below to be removed when legacy support is dropped. */
         else if ((EVP_CIPHER_get_flags(ctx->cipher)
-                     & 0x800)
+                     & EVP_CIPH_CUSTOM_IV_LENGTH)
             != 0) {
-            rv = EVP_CIPHER_CTX_ctrl((EVP_CIPHER_CTX *)ctx, 0x25,
+            rv = EVP_CIPHER_CTX_ctrl((EVP_CIPHER_CTX *)ctx, EVP_CTRL_GET_IVLEN,
                 0, &len);
             if (rv <= 0)
                 return -1;
@@ -614,7 +614,7 @@ extern "C" int EVP_CIPHER_CTX_get_key_length(const EVP_CIPHER_CTX *ctx)
 
 extern "C" int EVP_CIPHER_get_nid(const EVP_CIPHER *cipher)
 {
-    return (cipher == nullptr) ? 0 : cipher->nid;
+    return (cipher == nullptr) ? NID_undef : cipher->nid;
 }
 
 extern "C" int EVP_CIPHER_CTX_get_nid(const EVP_CIPHER_CTX *ctx)
@@ -667,7 +667,7 @@ extern "C" const OSSL_PROVIDER *EVP_CIPHER_get0_provider(const EVP_CIPHER *ciphe
 
 extern "C" int EVP_CIPHER_get_mode(const EVP_CIPHER *cipher)
 {
-    return EVP_CIPHER_get_flags(cipher) & 0xF0007;
+    return EVP_CIPHER_get_flags(cipher) & EVP_CIPH_MODE;
 }
 
 extern "C" int EVP_MD_is_a(const EVP_MD *md, const char *name)
@@ -745,7 +745,7 @@ extern "C" int EVP_MD_get_size(const EVP_MD *md)
 
 extern "C" int EVP_MD_xof(const EVP_MD *md)
 {
-    return md != nullptr && ((EVP_MD_get_flags(md) & 0x0002) != 0);
+    return md != nullptr && ((EVP_MD_get_flags(md) & EVP_MD_FLAG_XOF) != 0);
 }
 
 extern "C" unsigned long EVP_MD_get_flags(const EVP_MD *md)
@@ -1053,7 +1053,7 @@ extern "C" void EVP_CIPHER_CTX_set_flags(EVP_CIPHER_CTX *ctx, int flags)
     int oldflags = ctx->flags;
 
     ctx->flags |= flags;
-    if (((oldflags ^ ctx->flags) & 0x2000) != 0)
+    if (((oldflags ^ ctx->flags) & EVP_CIPH_FLAG_LENGTH_BITS) != 0)
         evp_cipher_ctx_enable_use_bits(ctx, 1);
 }
 
@@ -1062,7 +1062,7 @@ extern "C" void EVP_CIPHER_CTX_clear_flags(EVP_CIPHER_CTX *ctx, int flags)
     int oldflags = ctx->flags;
 
     ctx->flags &= ~flags;
-    if (((oldflags ^ ctx->flags) & 0x2000) != 0)
+    if (((oldflags ^ ctx->flags) & EVP_CIPH_FLAG_LENGTH_BITS) != 0)
         evp_cipher_ctx_enable_use_bits(ctx, 0);
 }
 

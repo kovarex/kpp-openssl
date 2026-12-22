@@ -23,10 +23,10 @@ extern "C" PKCS7 *PKCS7_sign_ex(X509 *signcert, EVP_PKEY *pkey, struct stack_st_
         return nullptr;
     }
 
-    if (!PKCS7_set_type(p7, 22))
+    if (!PKCS7_set_type(p7, NID_pkcs7_signed))
         goto err;
 
-    if (!PKCS7_content_new(p7, 21))
+    if (!PKCS7_content_new(p7, NID_pkcs7_data))
         goto err;
 
     if (pkey && !PKCS7_sign_add_signer(p7, signcert, pkey, nullptr, flags)) {
@@ -34,17 +34,17 @@ extern "C" PKCS7 *PKCS7_sign_ex(X509 *signcert, EVP_PKEY *pkey, struct stack_st_
         goto err;
     }
 
-    if (!(flags & 0x2)) {
+    if (!(flags & PKCS7_NOCERTS)) {
         for (i = 0; i < OPENSSL_sk_num(ossl_check_const_X509_sk_type(certs)); i++) {
             if (!PKCS7_add_certificate(p7, ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(certs), (i)))))
                 goto err;
         }
     }
 
-    if (flags & 0x40)
+    if (flags & PKCS7_DETACHED)
         PKCS7_ctrl(p7, 1, 1, nullptr);
 
-    if (flags & (0x1000 | 0x4000))
+    if (flags & (PKCS7_STREAM | PKCS7_PARTIAL))
         return p7;
 
     if (PKCS7_final(p7, data, flags))
@@ -118,41 +118,41 @@ extern "C" PKCS7_SIGNER_INFO *PKCS7_sign_add_signer(PKCS7 *p7, X509 *signcert,
     }
 
     si->ctx = ossl_pkcs7_get0_ctx(p7);
-    if (!(flags & 0x2)) {
+    if (!(flags & PKCS7_NOCERTS)) {
         if (!PKCS7_add_certificate(p7, signcert))
             goto err;
     }
 
-    if (!(flags & 0x100)) {
+    if (!(flags & PKCS7_NOATTR)) {
         if (!PKCS7_add_attrib_content_type(si, nullptr))
             goto err;
         /* Add SMIMECapabilities */
-        if (!(flags & 0x200)) {
+        if (!(flags & PKCS7_NOSMIMECAP)) {
             if ((smcap = ((struct stack_st_X509_ALGOR *)OPENSSL_sk_new_null())) == nullptr) {
                 (ERR_new(),                                                           ERR_set_debug("pk7_smime.c", 145, "PKCS7_sign_add_signer"),          ERR_set_error)((33), ((15          | (0x2 << 18L))), nullptr);
                 goto err;
             }
-            if (!add_cipher_smcap(smcap, 427, -1)
-                || !add_digest_smcap(smcap, 982, -1)
-                || !add_digest_smcap(smcap, 983, -1)
-                || !add_digest_smcap(smcap, 809, -1)
-                || !add_cipher_smcap(smcap, 813, -1)
-                || !add_cipher_smcap(smcap, 423, -1)
-                || !add_cipher_smcap(smcap, 419, -1)
-                || !add_cipher_smcap(smcap, 44, -1)
-                || !add_cipher_smcap(smcap, 37, 128)
-                || !add_cipher_smcap(smcap, 37, 64)
-                || !add_cipher_smcap(smcap, 31, -1)
-                || !add_cipher_smcap(smcap, 37, 40)
+            if (!add_cipher_smcap(smcap, NID_aes_256_cbc, -1)
+                || !add_digest_smcap(smcap, NID_id_GostR3411_2012_256, -1)
+                || !add_digest_smcap(smcap, NID_id_GostR3411_2012_512, -1)
+                || !add_digest_smcap(smcap, NID_id_GostR3411_94, -1)
+                || !add_cipher_smcap(smcap, NID_id_Gost28147_89, -1)
+                || !add_cipher_smcap(smcap, NID_aes_192_cbc, -1)
+                || !add_cipher_smcap(smcap, NID_aes_128_cbc, -1)
+                || !add_cipher_smcap(smcap, NID_des_ede3_cbc, -1)
+                || !add_cipher_smcap(smcap, NID_rc2_cbc, 128)
+                || !add_cipher_smcap(smcap, NID_rc2_cbc, 64)
+                || !add_cipher_smcap(smcap, NID_des_cbc, -1)
+                || !add_cipher_smcap(smcap, NID_rc2_cbc, 40)
                 || !PKCS7_add_attrib_smimecap(si, smcap))
                 goto err;
             OPENSSL_sk_pop_free(ossl_check_X509_ALGOR_sk_type(smcap),ossl_check_X509_ALGOR_freefunc_type(X509_ALGOR_free));
             smcap = nullptr;
         }
-        if (flags & 0x8000) {
+        if (flags & PKCS7_REUSE_DIGEST) {
             if (!pkcs7_copy_existing_digest(p7, si))
                 goto err;
-            if (!(flags & 0x4000)
+            if (!(flags & PKCS7_PARTIAL)
                 && !PKCS7_SIGNER_INFO_sign(si))
                 goto err;
         }
@@ -228,7 +228,7 @@ extern "C" int PKCS7_verify(PKCS7 *p7, struct stack_st_X509 *certs, X509_STORE *
         return 0;
     }
 
-    if (flags & 0x10000) {
+    if (flags & PKCS7_NO_DUAL_CONTENT) {
         /*
          * This was originally "#if 0" because we thought that only old broken
          * Netscape did this.  It turns out that Authenticode uses this kind
@@ -259,13 +259,13 @@ extern "C" int PKCS7_verify(PKCS7 *p7, struct stack_st_X509 *certs, X509_STORE *
         ossl_pkcs7_ctx_get0_propq(p7_ctx));
     if (cert_ctx == nullptr)
         goto err;
-    if ((flags & 0x20) == 0) {
-        if (!ossl_x509_add_certs_new(&untrusted, certs, 0x4))
+    if ((flags & PKCS7_NOVERIFY) == 0) {
+        if (!ossl_x509_add_certs_new(&untrusted, certs, X509_ADD_FLAG_NO_DUP))
             goto err;
         included_certs = pkcs7_get0_certificates(p7);
-        if ((flags & 0x8) == 0
+        if ((flags & PKCS7_NOCHAIN) == 0
             && !ossl_x509_add_certs_new(&untrusted, included_certs,
-                0x4))
+                X509_ADD_FLAG_NO_DUP))
             goto err;
 
         for (k = 0; k < OPENSSL_sk_num(ossl_check_const_X509_sk_type(signers)); k++) {
@@ -274,15 +274,15 @@ extern "C" int PKCS7_verify(PKCS7 *p7, struct stack_st_X509 *certs, X509_STORE *
                 (ERR_new(),                                                           ERR_set_debug("pk7_smime.c", 287, "PKCS7_verify"),          ERR_set_error)((33), ((11          | (0x2 << 18L))), nullptr);
                 goto err;
             }
-            if ((flags & 0x8) == 0
+            if ((flags & PKCS7_NOCHAIN) == 0
                 && !X509_STORE_CTX_set_default(cert_ctx, "smime_sign"))
                 goto err;
-            if (!(flags & 0x2000))
+            if (!(flags & PKCS7_NOCRL))
                 X509_STORE_CTX_set0_crls(cert_ctx, p7->d.sign->crl);
             i = X509_verify_cert(cert_ctx);
             if (i <= 0) {
                 j = X509_STORE_CTX_get_error(cert_ctx);
-                (ERR_new(),                                                           ERR_set_debug("pk7_smime.c", 298, "PKCS7_verify"),          ERR_set_error)(33, 117,
+                (ERR_new(),                                                           ERR_set_debug("pk7_smime.c", 298, "PKCS7_verify"),          ERR_set_error)(ERR_LIB_PKCS7, PKCS7_R_CERTIFICATE_VERIFY_ERROR,
                     "Verify error: %s",
                     X509_verify_cert_error_string(j));
                 goto err;
@@ -294,7 +294,7 @@ extern "C" int PKCS7_verify(PKCS7 *p7, struct stack_st_X509 *certs, X509_STORE *
     if ((p7bio = PKCS7_dataInit(p7, indata)) == nullptr)
         goto err;
 
-    if (flags & 0x1) {
+    if (flags & PKCS7_TEXT) {
         if ((tmpout = BIO_new(BIO_s_mem())) == nullptr) {
             (ERR_new(),                                                           ERR_set_debug("pk7_smime.c", 312, "PKCS7_verify"),          ERR_set_error)((33), ((32          | (0x2 << 18L))), nullptr);
             goto err;
@@ -314,7 +314,7 @@ extern "C" int PKCS7_verify(PKCS7 *p7, struct stack_st_X509 *certs, X509_STORE *
             BIO_write(tmpout, buf, i);
     }
 
-    if (flags & 0x1) {
+    if (flags & PKCS7_TEXT) {
         if (!SMIME_text(tmpout, out)) {
             (ERR_new(),                                                           ERR_set_debug("pk7_smime.c", 332, "PKCS7_verify"),          ERR_set_error)((33), (129), nullptr);
             goto err;
@@ -322,7 +322,7 @@ extern "C" int PKCS7_verify(PKCS7 *p7, struct stack_st_X509 *certs, X509_STORE *
     }
 
     /* Now Verify All Signatures */
-    if (!(flags & 0x4))
+    if (!(flags & PKCS7_NOSIGS))
         for (i = 0; i < OPENSSL_sk_num(ossl_check_const_PKCS7_SIGNER_INFO_sk_type(sinfos)); i++) {
             si = ((PKCS7_SIGNER_INFO *)OPENSSL_sk_value(ossl_check_const_PKCS7_SIGNER_INFO_sk_type(sinfos), (i)));
             signer = ((X509 *)OPENSSL_sk_value(ossl_check_const_X509_sk_type(signers), (i)));
@@ -336,7 +336,7 @@ extern "C" int PKCS7_verify(PKCS7 *p7, struct stack_st_X509 *certs, X509_STORE *
     ret = 1;
 
 err:
-    if (flags & 0x1)
+    if (flags & PKCS7_TEXT)
         BIO_free(tmpout);
     X509_STORE_CTX_free(cert_ctx);
     CRYPTO_free(buf, "pk7_smime.c", 355);
@@ -392,7 +392,7 @@ extern "C" struct stack_st_X509 *PKCS7_get0_signers(PKCS7 *p7, struct stack_st_X
         /* If any certificates passed they take priority */
         signer = X509_find_by_issuer_and_serial(certs,
             ias->issuer, ias->serial);
-        if (signer == nullptr && (flags & 0x10) == 0)
+        if (signer == nullptr && (flags & PKCS7_NOINTERN) == 0)
             signer = X509_find_by_issuer_and_serial(included_certs,
                 ias->issuer, ias->serial);
         if (signer == nullptr) {
@@ -425,7 +425,7 @@ extern "C" PKCS7 *PKCS7_encrypt_ex(struct stack_st_X509 *certs, BIO *in,
         return nullptr;
     }
 
-    if (!PKCS7_set_type(p7, 23))
+    if (!PKCS7_set_type(p7, NID_pkcs7_enveloped))
         goto err;
     if (!PKCS7_set_cipher(p7, cipher)) {
         (ERR_new(),                                                           ERR_set_debug("pk7_smime.c", 444, "PKCS7_encrypt_ex"),          ERR_set_error)((33), (121), nullptr);
@@ -440,7 +440,7 @@ extern "C" PKCS7 *PKCS7_encrypt_ex(struct stack_st_X509 *certs, BIO *in,
         }
     }
 
-    if (flags & 0x1000)
+    if (flags & PKCS7_STREAM)
         return p7;
 
     if (PKCS7_final(p7, in, flags))
@@ -483,7 +483,7 @@ extern "C" int PKCS7_decrypt(PKCS7 *p7, EVP_PKEY *pkey, X509 *cert, BIO *data, i
         return 0;
     }
 
-    if (flags & 0x1) {
+    if (flags & PKCS7_TEXT) {
         BIO *tmpbuf, *bread;
         /* Encrypt BIOs can't do BIO_gets() so add a buffer BIO */
         if ((tmpbuf = BIO_new(BIO_f_buffer())) == nullptr) {
@@ -498,7 +498,7 @@ extern "C" int PKCS7_decrypt(PKCS7 *p7, EVP_PKEY *pkey, X509 *cert, BIO *data, i
             return 0;
         }
         ret = SMIME_text(bread, data);
-        if (ret > 0 && BIO_method_type(tmpmem) == (10 | 0x0200)) {
+        if (ret > 0 && BIO_method_type(tmpmem) == BIO_TYPE_CIPHER) {
             if (BIO_ctrl(tmpmem, 113, 0, nullptr) <= 0)
                 ret = 0;
         }
@@ -511,7 +511,7 @@ extern "C" int PKCS7_decrypt(PKCS7 *p7, EVP_PKEY *pkey, X509 *cert, BIO *data, i
         i = BIO_read(tmpmem, buf, BUFFERSIZE);
         if (i <= 0) {
             ret = 1;
-            if (BIO_method_type(tmpmem) == (10 | 0x0200)) {
+            if (BIO_method_type(tmpmem) == BIO_TYPE_CIPHER) {
                 if (BIO_ctrl(tmpmem, 113, 0, nullptr) <= 0)
                     ret = 0;
             }

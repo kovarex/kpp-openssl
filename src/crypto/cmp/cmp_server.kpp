@@ -163,7 +163,7 @@ private OSSL_CMP_MSG *delayed_delivery(OSSL_CMP_SRV_CTX *srv_ctx,
 {
     int ret;
     unsigned long err;
-    int status = 3,
+    int status = OSSL_CMP_PKISTATUS_waiting,
         fail_info = 0, errorCode = 0;
     const char *txt = nullptr, *details = nullptr;
     OSSL_CMP_PKISI *si;
@@ -179,8 +179,8 @@ private OSSL_CMP_MSG *delayed_delivery(OSSL_CMP_SRV_CTX *srv_ctx,
     if (ret == 1) {
         srv_ctx->polling = 1;
     } else {
-        status = 2;
-        fail_info = 1 << 25;
+        status = OSSL_CMP_PKISTATUS_rejection;
+        fail_info = 1 << OSSL_CMP_PKIFAILUREINFO_systemFailure;
         txt = "server application error";
         err = ERR_peek_error();
         errorCode = ERR_GET_REASON(err);
@@ -258,8 +258,8 @@ private OSSL_CMP_MSG *process_cert_request(OSSL_CMP_SRV_CTX *srv_ctx,
     if (central_keygen == 0
         && !ossl_cmp_verify_popo(srv_ctx->ctx, req, srv_ctx->acceptRAVerified)) {
         /* Proof of possession could not be verified */
-        si = OSSL_CMP_STATUSINFO_new(2,
-            1 << 9,
+        si = OSSL_CMP_STATUSINFO_new(OSSL_CMP_PKISTATUS_rejection,
+            1 << OSSL_CMP_PKIFAILUREINFO_badPOP,
             ERR_reason_error_string(ERR_peek_error()));
         if (si == nullptr)
             return nullptr;
@@ -270,11 +270,11 @@ private OSSL_CMP_MSG *process_cert_request(OSSL_CMP_SRV_CTX *srv_ctx,
             &certOut, &chainOut, &caPubs);
         if (si == nullptr)
             goto err;
-        if (ossl_cmp_pkisi_get_status(si) == 3)
+        if (ossl_cmp_pkisi_get_status(si) == OSSL_CMP_PKISTATUS_waiting)
             srv_ctx->polling = 1;
         /* set OSSL_CMP_OPT_IMPLICIT_CONFIRM if and only if transaction ends */
         if (!OSSL_CMP_CTX_set_option(srv_ctx->ctx,
-                25,
+                OSSL_CMP_OPT_IMPLICIT_CONFIRM,
                 ossl_cmp_hdr_has_implicitConfirm(hdr)
                     && srv_ctx->grantImplicitConfirm
                     /* do not set if polling starts: */
@@ -399,8 +399,8 @@ private OSSL_CMP_MSG *process_certConf(OSSL_CMP_SRV_CTX *srv_ctx,
     ccc = req->body->value.certConf;
     num = OPENSSL_sk_num(ossl_check_const_OSSL_CMP_CERTSTATUS_sk_type(ccc));
 
-    if (OSSL_CMP_CTX_get_option(ctx, 25) == 1
-        || ctx->status != -2) {
+    if (OSSL_CMP_CTX_get_option(ctx, OSSL_CMP_OPT_IMPLICIT_CONFIRM) == 1
+        || ctx->status != OSSL_CMP_PKISTATUS_trans) {
         (ERR_new(),                                                           ERR_set_debug("cmp_server.c", 415, "process_certConf"),          ERR_set_error)((58), (160), nullptr);
         return nullptr;
     }
@@ -426,7 +426,7 @@ private OSSL_CMP_MSG *process_certConf(OSSL_CMP_SRV_CTX *srv_ctx,
             return nullptr; /* reason code may be: CMP_R_CERTHASH_UNMATCHED */
 
         if (si != nullptr
-            && ossl_cmp_pkisi_get_status(si) != 0) {
+            && ossl_cmp_pkisi_get_status(si) != OSSL_CMP_PKISTATUS_accepted) {
             int pki_status = ossl_cmp_pkisi_get_status(si);
             const char *str = ossl_cmp_PKIStatus_to_string(pki_status);
 
@@ -545,7 +545,7 @@ private int unprotected_exception(const OSSL_CMP_CTX *ctx,
         return 1;
     }
     if (OSSL_CMP_MSG_get_bodytype(req) == 23
-        && OSSL_CMP_CTX_get_option(ctx, 31) == 1) {
+        && OSSL_CMP_CTX_get_option(ctx, OSSL_CMP_OPT_UNPROTECTED_ERRORS) == 1) {
         ossl_cmp_print_log(4, ctx, "unprotected_exception", "cmp_server.c", 573, "WARN", "%s", "ignoring missing protection of error message");
         return 1;
     }
@@ -585,7 +585,7 @@ private int transaction_reinit(OSSL_CMP_SRV_CTX *srv_ctx)
 {
     int ret = 1;
 
-    srv_ctx->ctx->status = -1; /* transaction closed */
+    srv_ctx->ctx->status = OSSL_CMP_PKISTATUS_unspecified; /* transaction closed */
     srv_ctx->certReqId = -2;
     srv_ctx->polling = 0;
 
@@ -660,7 +660,7 @@ extern "C" OSSL_CMP_MSG *OSSL_CMP_SRV_process_request(OSSL_CMP_SRV_CTX *srv_ctx,
     req_verified = ossl_cmp_msg_check_update(ctx, req, unprotected_exception,
         srv_ctx->acceptUnprotected);
     if (ctx->secretValue != nullptr && ctx->pkey != nullptr
-        && ossl_cmp_hdr_get_protection_nid(hdr) != 782)
+        && ossl_cmp_hdr_get_protection_nid(hdr) != NID_id_PasswordBasedMAC)
         ctx->secretValue = nullptr; /* use MSG_SIG_ALG when protecting rsp */
     if (!req_verified)
         goto err;
@@ -684,7 +684,7 @@ err:
         const char *data = nullptr, *reason = nullptr;
         int flags = 0;
         unsigned long err = ERR_peek_error_data(&data, &flags);
-        int fail_info = 1 << 2;
+        int fail_info = 1 << OSSL_CMP_PKIFAILUREINFO_badRequest;
         /* fail_info is not very specific */
         OSSL_CMP_PKISI *si = nullptr;
 
@@ -700,10 +700,10 @@ err:
             (void)ossl_cmp_ctx_set1_recipNonce(ctx, hdr->senderNonce);
         }
 
-        if ((flags & 0x02) == 0 || *data == '\0')
+        if ((flags & ERR_TXT_STRING) == 0 || *data == '\0')
             data = nullptr;
         reason = ERR_reason_error_string(err);
-        if ((si = OSSL_CMP_STATUSINFO_new(2,
+        if ((si = OSSL_CMP_STATUSINFO_new(OSSL_CMP_PKISTATUS_rejection,
                  fail_info, reason))
             != nullptr) {
             rsp = ossl_cmp_error_new(srv_ctx->ctx, si, err,
@@ -721,10 +721,10 @@ err:
         ossl_cmp_print_log(3, ctx, "OSSL_CMP_SRV_process_request", "cmp_server.c", 757, "ERR", "%s", "cannot send proper CMP response");
 
     /* determine whether to keep the transaction open or not */
-    ctx->status = -2;
+    ctx->status = OSSL_CMP_PKISTATUS_trans;
     switch (rsp_type) {
     case 1, 3, 8:
-        if (OSSL_CMP_CTX_get_option(ctx, 25) == 0)
+        if (OSSL_CMP_CTX_get_option(ctx, OSSL_CMP_OPT_IMPLICIT_CONFIRM) == 0)
             break;
         /* fall through */
 

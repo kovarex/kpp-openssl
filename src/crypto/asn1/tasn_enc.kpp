@@ -13,7 +13,7 @@
  */
 
 extern "C" int ASN1_item_ndef_i2d(const ASN1_VALUE *val, unsigned char **out,
-               const ASN1_ITEM *it) { return asn1_item_flags_i2d(val, out, it, (0x1 << 11)); }
+               const ASN1_ITEM *it) { return asn1_item_flags_i2d(val, out, it, ASN1_TFLG_NDEF); }
 
 extern "C" int ASN1_item_i2d(const ASN1_VALUE *val, unsigned char **out, const ASN1_ITEM *it)
 {
@@ -62,22 +62,22 @@ extern "C" int ASN1_item_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
     const ASN1_AUX *aux = (const ASN1_AUX*)it->funcs;
     ASN1_aux_const_cb *asn1_cb = nullptr;
 
-    if ((it->itype != 0x0) && *pval == nullptr)
+    if ((it->itype != ASN1_ITYPE_PRIMITIVE) && *pval == nullptr)
         return 0;
 
     if (aux != nullptr) {
-        asn1_cb = ((aux->flags & 8) != 0) ? aux->asn1_const_cb
+        asn1_cb = ((aux->flags & ASN1_AFLG_CONST_CB) != 0) ? aux->asn1_const_cb
                                                            : (ASN1_aux_const_cb *)aux->asn1_cb; /* backward compatibility */
     }
 
     switch (it->itype) {
-    case 0x0:
+    case ASN1_ITYPE_PRIMITIVE:
         if (it->templates)
             return asn1_template_ex_i2d(pval, out, it->templates,
                 tag, aclass);
         return asn1_i2d_ex_primitive(pval, out, it, tag, aclass);
 
-    case 0x5:
+    case ASN1_ITYPE_MSTRING:
         /*
          * It never makes sense for multi-strings to have implicit tagging, so
          * if tag != -1, then this looks like an error in the template.
@@ -88,7 +88,7 @@ extern "C" int ASN1_item_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
         }
         return asn1_i2d_ex_primitive(pval, out, it, -1, aclass);
 
-    case 0x2:
+    case ASN1_ITYPE_CHOICE:
         /*
          * It never makes sense for CHOICE types to have implicit tagging, so
          * if tag != -1, then this looks like an error in the template.
@@ -97,7 +97,7 @@ extern "C" int ASN1_item_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
             (ERR_new(),                                                           ERR_set_debug("tasn_enc.c", 123, "ASN1_item_ex_i2d"),          ERR_set_error)((13), (230), nullptr);
             return -1;
         }
-        if (asn1_cb && !asn1_cb(6, pval, it, nullptr))
+        if (asn1_cb && !asn1_cb(ASN1_OP_I2D_PRE, pval, it, nullptr))
             return 0;
         i = ossl_asn1_get_choice_selector_const(pval, it);
         if ((i >= 0) && (i < it->tcount)) {
@@ -108,22 +108,22 @@ extern "C" int ASN1_item_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
             return asn1_template_ex_i2d(pchval, out, chtt, -1, aclass);
         }
         /* Fixme: error condition if selector out of range */
-        if (asn1_cb && !asn1_cb(7, pval, it, nullptr))
+        if (asn1_cb && !asn1_cb(ASN1_OP_I2D_POST, pval, it, nullptr))
             return 0;
 
-    case 0x4:
+    case ASN1_ITYPE_EXTERN:
         /* If new style i2d it does all the work */
         ef = (const ASN1_EXTERN_FUNCS*)it->funcs;
         return ef->asn1_ex_i2d(pval, out, it, tag, aclass);
 
-    case 0x6:
+    case ASN1_ITYPE_NDEF_SEQUENCE:
         /* Use indefinite length constructed if requested */
-        if (aclass & (0x1 << 11))
+        if (aclass & ASN1_TFLG_NDEF)
             ndef = 2;
         /* fall through */
 
         fallthrough;
-    case 0x1:
+    case ASN1_ITYPE_SEQUENCE:
         i = ossl_asn1_enc_restore(&seqcontlen, out, pval, it);
         /* An error occurred */
         if (i < 0)
@@ -135,12 +135,12 @@ extern "C" int ASN1_item_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
         seqcontlen = 0;
         /* If no IMPLICIT tagging set to SEQUENCE, UNIVERSAL */
         if (tag == -1) {
-            tag = 16;
+            tag = V_ASN1_SEQUENCE;
             /* Retain any other flags in aclass */
-            aclass = (aclass & ~(0x3 << 6))
-                | 0x00;
+            aclass = (aclass & ~ASN1_TFLG_TAG_CLASS)
+                | V_ASN1_UNIVERSAL;
         }
-        if (asn1_cb && !asn1_cb(6, pval, it, nullptr))
+        if (asn1_cb && !asn1_cb(ASN1_OP_I2D_PRE, pval, it, nullptr))
             return 0;
         /* First work out sequence content length */
         for (i = 0, tt = it->templates; i < it->tcount; tt++, i++) {
@@ -174,7 +174,7 @@ extern "C" int ASN1_item_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
         }
         if (ndef == 2)
             ASN1_put_eoc(out);
-        if (asn1_cb && !asn1_cb(7, pval, it, nullptr))
+        if (asn1_cb && !asn1_cb(ASN1_OP_I2D_POST, pval, it, nullptr))
             return 0;
         return seqlen;
 
@@ -195,7 +195,7 @@ private int asn1_template_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
      * If field is embedded then val needs fixing so it is a pointer to
      * a pointer to a field.
      */
-    if (flags & (0x1 << 12)) {
+    if (flags & ASN1_TFLG_EMBED) {
         tval = (ASN1_VALUE *)pval;
         pval = &tval;
     }
@@ -206,18 +206,18 @@ private int asn1_template_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
      * additional flags which should be noted and passed down to other
      * levels.
      */
-    if (flags & (0x3 << 3)) {
+    if (flags & ASN1_TFLG_TAG_MASK) {
         /* Error if argument and template tagging */
         if (tag != -1)
             /* FIXME: error code here */
             return -1;
         /* Get tagging from template */
         ttag = tt->tag;
-        tclass = flags & (0x3 << 6);
+        tclass = flags & ASN1_TFLG_TAG_CLASS;
     } else if (tag != -1) {
         /* No template tagging, get from arguments */
         ttag = tag;
-        tclass = iclass & (0x3 << 6);
+        tclass = iclass & ASN1_TFLG_TAG_CLASS;
     } else {
         ttag = -1;
         tclass = 0;
@@ -225,7 +225,7 @@ private int asn1_template_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
     /*
      * Remove any class mask from iflag.
      */
-    iclass &= ~(0x3 << 6);
+    iclass &= ~ASN1_TFLG_TAG_CLASS;
 
     /*
      * At this point 'ttag' contains the outer tag to use, 'tclass' is the
@@ -233,12 +233,12 @@ private int asn1_template_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
      */
 
     /* if template and arguments require ndef, use it */
-    if ((flags & (0x1 << 11)) && (iclass & (0x1 << 11)))
+    if ((flags & ASN1_TFLG_NDEF) && (iclass & ASN1_TFLG_NDEF))
         ndef = 2;
     else
         ndef = 1;
 
-    if (flags & (0x3 << 1)) {
+    if (flags & ASN1_TFLG_SK_MASK) {
         /* SET OF, SEQUENCE OF */
         struct stack_st_const_ASN1_VALUE *sk = (struct stack_st_const_ASN1_VALUE *)*pval;
         int isset, sktag, skaclass;
@@ -248,10 +248,10 @@ private int asn1_template_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
         if (*pval == nullptr)
             return 0;
 
-        if (flags & (0x1 << 1)) {
+        if (flags & ASN1_TFLG_SET_OF) {
             isset = 1;
             /* 2 means we reorder */
-            if (flags & (0x2 << 1))
+            if (flags & ASN1_TFLG_SEQUENCE_OF)
                 isset = 2;
         } else
             isset = 0;
@@ -260,15 +260,15 @@ private int asn1_template_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
          * Work out inner tag value: if EXPLICIT or no tagging use underlying
          * type.
          */
-        if ((ttag != -1) && !(flags & (0x2 << 3))) {
+        if ((ttag != -1) && !(flags & ASN1_TFLG_EXPTAG)) {
             sktag = ttag;
             skaclass = tclass;
         } else {
-            skaclass = 0x00;
+            skaclass = V_ASN1_UNIVERSAL;
             if (isset)
-                sktag = 17;
+                sktag = V_ASN1_SET;
             else
-                sktag = 16;
+                sktag = V_ASN1_SEQUENCE;
         }
 
         /* Determine total length of items */
@@ -279,7 +279,7 @@ private int asn1_template_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
                 -1, iclass);
             if (len == -1 || (skcontlen > INT_MAX - len))
                 return -1;
-            if (len == 0 && (tt->flags & (0x1)) == 0) {
+            if (len == 0 && (tt->flags & ASN1_TFLG_OPTIONAL) == 0) {
                 (ERR_new(),                                                           ERR_set_debug("tasn_enc.c", 309, "asn1_template_ex_i2d"),          ERR_set_error)((13), (222), nullptr);
                 return -1;
             }
@@ -289,7 +289,7 @@ private int asn1_template_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
         if (sklen == -1)
             return -1;
         /* If EXPLICIT need length of surrounding tag */
-        if (flags & (0x2 << 3))
+        if (flags & ASN1_TFLG_EXPTAG)
             ret = ASN1_object_size(ndef, sklen, ttag);
         else
             ret = sklen;
@@ -299,7 +299,7 @@ private int asn1_template_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
 
         /* Now encode this lot... */
         /* EXPLICIT tag */
-        if (flags & (0x2 << 3))
+        if (flags & ASN1_TFLG_EXPTAG)
             ASN1_put_object(out, ndef, sklen, ttag, tclass);
         /* SET or SEQUENCE and IMPLICIT tag */
         ASN1_put_object(out, ndef, skcontlen, sktag, skaclass);
@@ -308,19 +308,19 @@ private int asn1_template_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
             isset, iclass);
         if (ndef == 2) {
             ASN1_put_eoc(out);
-            if (flags & (0x2 << 3))
+            if (flags & ASN1_TFLG_EXPTAG)
                 ASN1_put_eoc(out);
         }
 
         return ret;
     }
 
-    if (flags & (0x2 << 3)) {
+    if (flags & ASN1_TFLG_EXPTAG) {
         /* EXPLICIT tagging */
         /* Find length of tagged item */
         i = ASN1_item_ex_i2d(pval, nullptr, (tt->item()), -1, iclass);
         if (i == 0) {
-            if ((tt->flags & (0x1)) == 0) {
+            if ((tt->flags & ASN1_TFLG_OPTIONAL) == 0) {
                 (ERR_new(),                                                           ERR_set_debug("tasn_enc.c", 350, "asn1_template_ex_i2d"),          ERR_set_error)((13), (222), nullptr);
                 return -1;
             }
@@ -341,7 +341,7 @@ private int asn1_template_ex_i2d(const ASN1_VALUE **pval, unsigned char **out,
     /* Either normal or IMPLICIT tagging: combine class and flags */
     len = ASN1_item_ex_i2d(pval, out, (tt->item()),
         ttag, tclass | iclass);
-    if (len == 0 && (tt->flags & (0x1)) == 0) {
+    if (len == 0 && (tt->flags & ASN1_TFLG_OPTIONAL) == 0) {
         (ERR_new(),                                                           ERR_set_debug("tasn_enc.c", 371, "asn1_template_ex_i2d"),          ERR_set_error)((13), (222), nullptr);
         return -1;
     }
@@ -453,7 +453,7 @@ private int asn1_i2d_ex_primitive(const ASN1_VALUE **pval, unsigned char **out,
      * octets so don't include tag+length. We need to check here because the
      * call to asn1_ex_i2c() could change utype.
      */
-    if ((utype == 16) || (utype == 17) || (utype == -3))
+    if ((utype == V_ASN1_SEQUENCE) || (utype == V_ASN1_SET) || (utype == V_ASN1_OTHER))
         usetag = 0;
     else
         usetag = 1;
@@ -507,18 +507,18 @@ private int asn1_ex_i2c(const ASN1_VALUE **pval, unsigned char *cout, int *putyp
         return pf->prim_i2c(pval, cout, putype, it);
 
     /* Should type be omitted? */
-    if ((it->itype != 0x0)
-        || (it->utype != 1)) {
+    if ((it->itype != ASN1_ITYPE_PRIMITIVE)
+        || (it->utype != V_ASN1_BOOLEAN)) {
         if (*pval == nullptr)
             return -1;
     }
 
-    if (it->itype == 0x5) {
+    if (it->itype == ASN1_ITYPE_MSTRING) {
         /* If MSTRING type set the underlying type */
         strtmp = (ASN1_STRING *)*pval;
         utype = strtmp->type;
         *putype = utype;
-    } else if (it->utype == -4) {
+    } else if (it->utype == V_ASN1_ANY) {
         /* If ANY set type and pointer to value */
         ASN1_TYPE *typ;
         typ = (ASN1_TYPE *)*pval;
@@ -529,25 +529,25 @@ private int asn1_ex_i2c(const ASN1_VALUE **pval, unsigned char *cout, int *putyp
         utype = *putype;
 
     switch (utype) {
-    case 6:
+    case V_ASN1_OBJECT:
         otmp = (ASN1_OBJECT *)*pval;
         cont = otmp->data;
         len = otmp->length;
         if (cont == nullptr || len == 0)
             return -1;
 
-    case -1:
+    case V_ASN1_UNDEF:
         return -2;
 
-    case 5:
+    case V_ASN1_NULL:
         cont = nullptr;
         len = 0;
 
-    case 1:
+    case V_ASN1_BOOLEAN:
         tbool = (ASN1_BOOLEAN *)pval;
         if (*tbool == -1)
             return -1;
-        if (it->utype != -4) {
+        if (it->utype != V_ASN1_ANY) {
             /*
              * Default handling if value == size field then omit
              */
@@ -560,24 +560,26 @@ private int asn1_ex_i2c(const ASN1_VALUE **pval, unsigned char *cout, int *putyp
         cont = &c;
         len = 1;
 
-    case 3:
+    case V_ASN1_BIT_STRING:
         return ossl_i2c_ASN1_BIT_STRING((ASN1_BIT_STRING *)*pval,
             cout ? &cout : nullptr);
 
-    case 2, 10:
+    case V_ASN1_INTEGER, V_ASN1_ENUMERATED:
         /*
          * These are all have the same content format as ASN1_INTEGER
          */
         return ossl_i2c_ASN1_INTEGER((ASN1_INTEGER *)*pval, cout ? &cout : nullptr);
 
-    case 4, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 30, 12, 16, 17:
+    case V_ASN1_OCTET_STRING, V_ASN1_NUMERICSTRING, V_ASN1_PRINTABLESTRING, V_ASN1_T61STRING, V_ASN1_VIDEOTEXSTRING,
+         V_ASN1_IA5STRING, V_ASN1_UTCTIME, V_ASN1_GENERALIZEDTIME, V_ASN1_GRAPHICSTRING, V_ASN1_VISIBLESTRING,
+         V_ASN1_GENERALSTRING, V_ASN1_UNIVERSALSTRING, V_ASN1_BMPSTRING, V_ASN1_UTF8STRING, V_ASN1_SEQUENCE, V_ASN1_SET:
         fallthrough;
     default:
         /* All based on ASN1_STRING and handled the same */
         strtmp = (ASN1_STRING *)*pval;
         /* Special handling for NDEF */
-        if ((it->size == (0x1 << 11))
-            && (strtmp->flags & 0x010)) {
+        if ((it->size == ASN1_TFLG_NDEF)
+            && (strtmp->flags & ASN1_STRING_FLAG_NDEF)) {
             if (cout) {
                 strtmp->data = cout;
                 strtmp->length = 0;

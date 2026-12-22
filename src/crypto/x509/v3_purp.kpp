@@ -9,27 +9,27 @@
 
 /* note that the id must be unique and for the standard entries == idx + 1 */
 private X509_PURPOSE xstandard[] = {
-    { 1, 2, 0,
+    { X509_PURPOSE_SSL_CLIENT, X509_TRUST_SSL_CLIENT, 0,
         check_purpose_ssl_client, (char*)"SSL client", (char*)"sslclient", nullptr },
-    { 2, 3, 0,
+    { X509_PURPOSE_SSL_SERVER, X509_TRUST_SSL_SERVER, 0,
         check_purpose_ssl_server, (char*)"SSL server", (char*)"sslserver", nullptr },
-    { 3, 3, 0,
+    { X509_PURPOSE_NS_SSL_SERVER, X509_TRUST_SSL_SERVER, 0,
         check_purpose_ns_ssl_server, (char*)"Netscape SSL server", (char*)"nssslserver", nullptr },
-    { 4, 4, 0, check_purpose_smime_sign,
+    { X509_PURPOSE_SMIME_SIGN, X509_TRUST_EMAIL, 0, check_purpose_smime_sign,
         (char*)"S/MIME signing", (char*)"smimesign", nullptr },
-    { 5, 4, 0,
+    { X509_PURPOSE_SMIME_ENCRYPT, X509_TRUST_EMAIL, 0,
         check_purpose_smime_encrypt, (char*)"S/MIME encryption", (char*)"smimeencrypt", nullptr },
-    { 6, 1, 0, check_purpose_crl_sign,
+    { X509_PURPOSE_CRL_SIGN, X509_TRUST_COMPAT, 0, check_purpose_crl_sign,
         (char*)"CRL signing", (char*)"crlsign", nullptr },
-    { 7, 0, 0, no_check_purpose,
+    { X509_PURPOSE_ANY, X509_TRUST_DEFAULT, 0, no_check_purpose,
         (char*)"Any Purpose", (char*)"any",
         nullptr },
-    { 8, 1, 0, check_purpose_ocsp_helper,
+    { X509_PURPOSE_OCSP_HELPER, X509_TRUST_COMPAT, 0, check_purpose_ocsp_helper,
         (char*)"OCSP helper", (char*)"ocsphelper", nullptr },
-    { 9, 8, 0,
+    { X509_PURPOSE_TIMESTAMP_SIGN, X509_TRUST_TSA, 0,
         check_purpose_timestamp_sign, (char*)"Time Stamp signing", (char*)"timestampsign",
         nullptr },
-    { 10, 5, 0,
+    { X509_PURPOSE_CODE_SIGN, X509_TRUST_OBJECT_SIGN, 0,
         check_purpose_code_sign, (char*)"Code signing", (char*)"codesign",
         nullptr },
 };
@@ -65,7 +65,7 @@ extern "C" int X509_check_purpose(X509 *x, int id, int non_leaf)
 /* resets to default (any) purpose if purpose == X509_PURPOSE_DEFAULT_ANY (0) */
 extern "C" int X509_PURPOSE_set(int *p, int purpose)
 {
-    if (purpose != 0 && X509_PURPOSE_get_by_id(purpose) == -1) {
+    if (purpose != X509_PURPOSE_DEFAULT_ANY && X509_PURPOSE_get_by_id(purpose) == -1) {
         (ERR_new(),                                                           ERR_set_debug("v3_purp.c", 109, "X509_PURPOSE_set"),          ERR_set_error)((34), (146), nullptr);
         return 0;
     }
@@ -83,7 +83,7 @@ extern "C" int X509_PURPOSE_get_count(void)
 /* find smallest identifier not yet taken - note there might be gaps */
 extern "C" int X509_PURPOSE_get_unused_id( [[maybe_unused]] OSSL_LIB_CTX *libctx)
 {
-    int id = 10 + 1;
+    int id = X509_PURPOSE_MAX + 1;
 
     while (X509_PURPOSE_get_by_id(id) != -1)
         id++;
@@ -118,8 +118,8 @@ extern "C" int X509_PURPOSE_get_by_id(int purpose)
     X509_PURPOSE tmp;
     int idx;
 
-    if (purpose >= 1 && purpose <= 10)
-        return purpose - 1;
+    if (purpose >= X509_PURPOSE_MIN && purpose <= X509_PURPOSE_MAX)
+        return purpose - X509_PURPOSE_MIN;
     if (xptable == nullptr)
         return -1;
     tmp.purpose = purpose;
@@ -141,19 +141,19 @@ extern "C" int X509_PURPOSE_add(int id, int trust, int flags,
     int idx;
     X509_PURPOSE *ptmp;
 
-    if (id < 1) {
+    if (id < X509_PURPOSE_MIN) {
         (ERR_new(),                                                           ERR_set_debug("v3_purp.c", 185, "X509_PURPOSE_add"),          ERR_set_error)((34), (146), nullptr);
         return 0;
     }
-    if (trust < 0 || name == nullptr || sname == nullptr || ck == nullptr) {
+    if (trust < X509_TRUST_DEFAULT || name == nullptr || sname == nullptr || ck == nullptr) {
         (ERR_new(),                                                           ERR_set_debug("v3_purp.c", 189, "X509_PURPOSE_add"),          ERR_set_error)((34), ((262 | (0x2 << 18L))), nullptr);
         return 0;
     }
 
     /* This is set according to what we change: application can't set it */
-    flags &= ~0x1;
+    flags &= ~X509_PURPOSE_DYNAMIC;
     /* This will always be set for application modified trust entries */
-    flags |= 0x2;
+    flags |= X509_PURPOSE_DYNAMIC_NAME;
 
     /* Get existing entry if any */
     idx = X509_PURPOSE_get_by_sname(sname);
@@ -164,7 +164,7 @@ extern "C" int X509_PURPOSE_add(int id, int trust, int flags,
         }
         if ((ptmp = (X509_PURPOSE*)CRYPTO_malloc(sizeof(*ptmp), "v3_purp.c", 205)) == nullptr)
             return 0;
-        ptmp->flags = 0x1;
+        ptmp->flags = X509_PURPOSE_DYNAMIC;
     } else {
         ptmp = X509_PURPOSE_get0(idx);
         old_id = ptmp->purpose;
@@ -175,7 +175,7 @@ extern "C" int X509_PURPOSE_add(int id, int trust, int flags,
     }
 
     /* OPENSSL_free existing name if dynamic */
-    if ((ptmp->flags & 0x2) != 0) {
+    if ((ptmp->flags & X509_PURPOSE_DYNAMIC_NAME) != 0) {
         CRYPTO_free(ptmp->name, "v3_purp.c", 219);
         CRYPTO_free(ptmp->sname, "v3_purp.c", 220);
     }
@@ -185,7 +185,7 @@ extern "C" int X509_PURPOSE_add(int id, int trust, int flags,
     if (ptmp->name == nullptr || ptmp->sname == nullptr)
         goto err;
     /* Keep the dynamic flag of existing entry */
-    ptmp->flags &= 0x1;
+    ptmp->flags &= X509_PURPOSE_DYNAMIC;
     /* Set all other flags */
     ptmp->flags |= flags;
 
@@ -223,8 +223,8 @@ private void xptable_free(X509_PURPOSE *p)
 {
     if (p == nullptr)
         return;
-    if ((p->flags & 0x1) != 0) {
-        if ((p->flags & 0x2) != 0) {
+    if ((p->flags & X509_PURPOSE_DYNAMIC) != 0) {
+        if ((p->flags & X509_PURPOSE_DYNAMIC_NAME) != 0) {
             CRYPTO_free(p->name, "v3_purp.c", 268);
             CRYPTO_free(p->sname, "v3_purp.c", 269);
         }
@@ -282,26 +282,26 @@ extern "C" int X509_supported_extension(X509_EXTENSION *ex)
      * order because it will be searched using bsearch.
      */
     static const int supported_nids[] = {
-        71, /* 71 */
-        83, /* 83 */
-        85, /* 85 */
-        87, /* 87 */
-        89, /* 89 */
-        103, /* 103 */
-        126, /* 126 */
-        290, /* 290 */
-        291, /* 291 */
-        369, /* 369 */
-        401, /* 401 */
-        663, /* 663 */
-        666, /* 666 */
-        747, /* 747 */
-        748 /* 748 */
+        NID_netscape_cert_type, /* 71 */
+        NID_key_usage, /* 83 */
+        NID_subject_alt_name, /* 85 */
+        NID_basic_constraints, /* 87 */
+        NID_certificate_policies, /* 89 */
+        NID_crl_distribution_points, /* 103 */
+        NID_ext_key_usage, /* 126 */
+        NID_sbgp_ipAddrBlock, /* 290 */
+        NID_sbgp_autonomousSysNum, /* 291 */
+        NID_id_pkix_OCSP_noCheck, /* 369 */
+        NID_policy_constraints, /* 401 */
+        NID_proxyCertInfo, /* 663 */
+        NID_name_constraints, /* 666 */
+        NID_policy_mappings, /* 747 */
+        NID_inhibit_any_policy /* 748 */
     };
 
     int ex_nid = OBJ_obj2nid(X509_EXTENSION_get_object(ex));
 
-    if (ex_nid == 0)
+    if (ex_nid == NID_undef)
         return 0;
 
     if (OBJ_bsearch_nid(&ex_nid, supported_nids, (sizeof(supported_nids) / sizeof((supported_nids)[0]))))
@@ -329,9 +329,9 @@ private int setup_dp(DIST_POINT *dp)
             dp->dp_reasons = dp->reasons->data[0];
         if (dp->reasons->length > 1)
             dp->dp_reasons |= (dp->reasons->data[1] << 8);
-        dp->dp_reasons &= 0x807f;
+        dp->dp_reasons &= CRLDP_ALL_REASONS;
     } else {
-        dp->dp_reasons = 0x807f;
+        dp->dp_reasons = CRLDP_ALL_REASONS;
     }
     return 1;
 }
@@ -341,7 +341,7 @@ private int setup_crldp(X509 *x)
 {
     int i;
 
-    x->crldp = (stack_st_DIST_POINT*)X509_get_ext_d2i(x, 103, &i, nullptr);
+    x->crldp = (stack_st_DIST_POINT*)X509_get_ext_d2i(x, NID_crl_distribution_points, &i, nullptr);
     if (x->crldp == nullptr && i != -1)
         return 0;
 
@@ -358,18 +358,18 @@ private int check_sig_alg_match(const EVP_PKEY *issuer_key, const X509 *subject)
     int subj_sig_nid;
 
     if (issuer_key == nullptr)
-        return 24;
+        return X509_V_ERR_NO_ISSUER_PUBLIC_KEY;
     if (OBJ_find_sigid_algs(OBJ_obj2nid(subject->cert_info.signature.algorithm),
             nullptr, &subj_sig_nid)
         == 0)
-        return 76;
+        return X509_V_ERR_UNSUPPORTED_SIGNATURE_ALGORITHM;
     if (EVP_PKEY_is_a(issuer_key, OBJ_nid2sn(subj_sig_nid))
-        || (EVP_PKEY_is_a(issuer_key, "RSA") && subj_sig_nid == 912))
-        return 0;
-    return 77;
+        || (EVP_PKEY_is_a(issuer_key, "RSA") && subj_sig_nid == NID_rsassaPss))
+        return X509_V_OK;
+    return X509_V_ERR_SIGNATURE_ALGORITHM_MISMATCH;
 }
 
-private const auto V1_ROOT = (0x40 | 0x2000);
+private const auto V1_ROOT = (EXFLAG_V1 | EXFLAG_SS);
 
 /*
  * Cache info on various X.509v3 extensions and further derived information,
@@ -392,195 +392,195 @@ extern "C" int ossl_x509v3_cache_extensions(X509 *x)
     if constexpr (config::platform == Platform::Windows)
     {
       if ((*((volatile int *)&x->ex_cached)))
-          return (x->ex_flags & 0x80) == 0;
+          return (x->ex_flags & EXFLAG_INVALID) == 0;
     }
 
     if constexpr (config::platform == Platform::Linux || config::platform == Platform::FreeBSD)
     {
       if (__atomic_load_n(((volatile int *)&x->ex_cached), __ATOMIC_ACQUIRE))
-          return (x->ex_flags & 0x80) == 0;
+          return (x->ex_flags & EXFLAG_INVALID) == 0;
     }
 
     if (!CRYPTO_THREAD_write_lock(x->lock))
         return 0;
-    if ((x->ex_flags & 0x100) != 0) { /* Cert has already been processed */
+    if ((x->ex_flags & EXFLAG_SET) != 0) { /* Cert has already been processed */
         CRYPTO_THREAD_unlock(x->lock);
-        return (x->ex_flags & 0x80) == 0;
+        return (x->ex_flags & EXFLAG_INVALID) == 0;
     }
 
     ERR_set_mark();
 
     /* Cache the SHA1 digest of the cert */
     if (!X509_digest(x, EVP_sha1(), x->sha1_hash, nullptr))
-        x->ex_flags |= 0x100000;
+        x->ex_flags |= EXFLAG_NO_FINGERPRINT;
 
     /* V1 should mean no extensions ... */
-    if (X509_get_version(x) == 0)
-        x->ex_flags |= 0x40;
+    if (X509_get_version(x) == X509_VERSION_1)
+        x->ex_flags |= EXFLAG_V1;
 
     /* Handle basic constraints */
     x->ex_pathlen = -1;
-    if ((bs = (BASIC_CONSTRAINTS*)X509_get_ext_d2i(x, 87, &i, nullptr)) != nullptr) {
+    if ((bs = (BASIC_CONSTRAINTS*)X509_get_ext_d2i(x, NID_basic_constraints, &i, nullptr)) != nullptr) {
         if (bs->ca)
-            x->ex_flags |= 0x10;
+            x->ex_flags |= EXFLAG_CA;
         if (bs->pathlen != nullptr) {
             /*
              * The error case !bs->ca is checked by check_chain()
              * in case ctx->param->flags & X509_V_FLAG_X509_STRICT
              */
-            if (bs->pathlen->type == (2 | 0x100)) {
+            if (bs->pathlen->type == V_ASN1_NEG_INTEGER) {
                 (ERR_new(),                                                           ERR_set_debug("v3_purp.c", 467, "ossl_x509v3_cache_extensions"),          ERR_set_error)((34), (168), nullptr);
-                x->ex_flags |= 0x80;
+                x->ex_flags |= EXFLAG_INVALID;
             } else {
                 x->ex_pathlen = ASN1_INTEGER_get(bs->pathlen);
             }
         }
         BASIC_CONSTRAINTS_free(bs);
-        x->ex_flags |= 0x1;
+        x->ex_flags |= EXFLAG_BCONS;
     } else if (i != -1) {
-        x->ex_flags |= 0x80;
+        x->ex_flags |= EXFLAG_INVALID;
     }
 
     /* Handle proxy certificates */
-    if ((pci = (PROXY_CERT_INFO_EXTENSION*)X509_get_ext_d2i(x, 663, &i, nullptr)) != nullptr) {
-        if ((x->ex_flags & 0x10) != 0
-            || X509_get_ext_by_NID(x, 85, -1) >= 0
-            || X509_get_ext_by_NID(x, 86, -1) >= 0) {
-            x->ex_flags |= 0x80;
+    if ((pci = (PROXY_CERT_INFO_EXTENSION*)X509_get_ext_d2i(x, NID_proxyCertInfo, &i, nullptr)) != nullptr) {
+        if ((x->ex_flags & EXFLAG_CA) != 0
+            || X509_get_ext_by_NID(x, NID_subject_alt_name, -1) >= 0
+            || X509_get_ext_by_NID(x, NID_issuer_alt_name, -1) >= 0) {
+            x->ex_flags |= EXFLAG_INVALID;
         }
         if (pci->pcPathLengthConstraint != nullptr)
             x->ex_pcpathlen = ASN1_INTEGER_get(pci->pcPathLengthConstraint);
         else
             x->ex_pcpathlen = -1;
         PROXY_CERT_INFO_EXTENSION_free(pci);
-        x->ex_flags |= 0x400;
+        x->ex_flags |= EXFLAG_PROXY;
     } else if (i != -1) {
-        x->ex_flags |= 0x80;
+        x->ex_flags |= EXFLAG_INVALID;
     }
 
     /* Handle (basic) key usage */
-    if ((usage = (ASN1_BIT_STRING*)X509_get_ext_d2i(x, 83, &i, nullptr)) != nullptr) {
+    if ((usage = (ASN1_BIT_STRING*)X509_get_ext_d2i(x, NID_key_usage, &i, nullptr)) != nullptr) {
         x->ex_kusage = 0;
         if (usage->length > 0) {
             x->ex_kusage = usage->data[0];
             if (usage->length > 1)
                 x->ex_kusage |= usage->data[1] << 8;
         }
-        x->ex_flags |= 0x2;
+        x->ex_flags |= EXFLAG_KUSAGE;
         ASN1_BIT_STRING_free(usage);
         /* Check for empty key usage according to RFC 5280 section 4.2.1.3 */
         if (x->ex_kusage == 0) {
             (ERR_new(),                                                           ERR_set_debug("v3_purp.c", 508, "ossl_x509v3_cache_extensions"),          ERR_set_error)((34), (169), nullptr);
-            x->ex_flags |= 0x80;
+            x->ex_flags |= EXFLAG_INVALID;
         }
     } else if (i != -1) {
-        x->ex_flags |= 0x80;
+        x->ex_flags |= EXFLAG_INVALID;
     }
 
     /* Handle extended key usage */
     x->ex_xkusage = 0;
-    if ((extusage = (EXTENDED_KEY_USAGE*)X509_get_ext_d2i(x, 126, &i, nullptr)) != nullptr) {
-        x->ex_flags |= 0x4;
+    if ((extusage = (EXTENDED_KEY_USAGE*)X509_get_ext_d2i(x, NID_ext_key_usage, &i, nullptr)) != nullptr) {
+        x->ex_flags |= EXFLAG_XKUSAGE;
         for (i = 0; i < OPENSSL_sk_num(ossl_check_const_ASN1_OBJECT_sk_type(extusage)); i++) {
             switch (OBJ_obj2nid(((ASN1_OBJECT *)OPENSSL_sk_value(ossl_check_const_ASN1_OBJECT_sk_type(extusage), (i))))) {
-            case 129:
-                x->ex_xkusage |= 0x1;
-            case 130:
-                x->ex_xkusage |= 0x2;
-            case 132:
-                x->ex_xkusage |= 0x4;
-            case 131:
-                x->ex_xkusage |= 0x8;
-            case 137, 139:
-                x->ex_xkusage |= 0x10;
-            case 180:
-                x->ex_xkusage |= 0x20;
-            case 133:
-                x->ex_xkusage |= 0x40;
-            case 297:
-                x->ex_xkusage |= 0x80;
-            case 910:
-                x->ex_xkusage |= 0x100;
+            case NID_server_auth:
+                x->ex_xkusage |= XKU_SSL_SERVER;
+            case NID_client_auth:
+                x->ex_xkusage |= XKU_SSL_CLIENT;
+            case NID_email_protect:
+                x->ex_xkusage |= XKU_SMIME;
+            case NID_code_sign:
+                x->ex_xkusage |= XKU_CODE_SIGN;
+            case NID_ms_sgc, NID_ns_sgc:
+                x->ex_xkusage |= XKU_SGC;
+            case NID_OCSP_sign:
+                x->ex_xkusage |= XKU_OCSP_SIGN;
+            case NID_time_stamp:
+                x->ex_xkusage |= XKU_TIMESTAMP;
+            case NID_dvcs:
+                x->ex_xkusage |= XKU_DVCS;
+            case NID_anyExtendedKeyUsage:
+                x->ex_xkusage |= XKU_ANYEKU;
             default:
                 /* Ignore unknown extended key usage */
             }
         }
         OPENSSL_sk_pop_free(ossl_check_ASN1_OBJECT_sk_type(extusage),ossl_check_ASN1_OBJECT_freefunc_type(ASN1_OBJECT_free));
     } else if (i != -1) {
-        x->ex_flags |= 0x80;
+        x->ex_flags |= EXFLAG_INVALID;
     }
 
     /* Handle legacy Netscape extension */
-    if ((ns = (ASN1_BIT_STRING*)X509_get_ext_d2i(x, 71, &i, nullptr)) != nullptr) {
+    if ((ns = (ASN1_BIT_STRING*)X509_get_ext_d2i(x, NID_netscape_cert_type, &i, nullptr)) != nullptr) {
         if (ns->length > 0)
             x->ex_nscert = ns->data[0];
         else
             x->ex_nscert = 0;
-        x->ex_flags |= 0x8;
+        x->ex_flags |= EXFLAG_NSCERT;
         ASN1_BIT_STRING_free(ns);
     } else if (i != -1) {
-        x->ex_flags |= 0x80;
+        x->ex_flags |= EXFLAG_INVALID;
     }
 
     /* Handle subject key identifier and issuer/authority key identifier */
-    x->skid = (ASN1_OCTET_STRING*)X509_get_ext_d2i(x, 82, &i, nullptr);
+    x->skid = (ASN1_OCTET_STRING*)X509_get_ext_d2i(x, NID_subject_key_identifier, &i, nullptr);
     if (x->skid == nullptr && i != -1)
-        x->ex_flags |= 0x80;
+        x->ex_flags |= EXFLAG_INVALID;
 
-    x->akid = (AUTHORITY_KEYID*)X509_get_ext_d2i(x, 90, &i, nullptr);
+    x->akid = (AUTHORITY_KEYID*)X509_get_ext_d2i(x, NID_authority_key_identifier, &i, nullptr);
     if (x->akid == nullptr && i != -1)
-        x->ex_flags |= 0x80;
+        x->ex_flags |= EXFLAG_INVALID;
 
     /* Check if subject name matches issuer */
     if (X509_NAME_cmp(X509_get_subject_name(x), X509_get_issuer_name(x)) == 0) {
-        x->ex_flags |= 0x20; /* Cert is self-issued */
-        if (X509_check_akid(x, x->akid) == 0 /* SKID matches AKID */
+        x->ex_flags |= EXFLAG_SI; /* Cert is self-issued */
+        if (X509_check_akid(x, x->akid) == X509_V_OK /* SKID matches AKID */
             /* .. and the signature alg matches the PUBKEY alg: */
-            && check_sig_alg_match(X509_get0_pubkey(x), x) == 0)
-            x->ex_flags |= 0x2000; /* indicate self-signed */
+            && check_sig_alg_match(X509_get0_pubkey(x), x) == X509_V_OK)
+            x->ex_flags |= EXFLAG_SS; /* indicate self-signed */
         /* This is very related to ossl_x509_likely_issued(x, x) == X509_V_OK */
     }
 
     /* Handle subject alternative names and various other extensions */
-    x->altname = (stack_st_GENERAL_NAME*)X509_get_ext_d2i(x, 85, &i, nullptr);
+    x->altname = (stack_st_GENERAL_NAME*)X509_get_ext_d2i(x, NID_subject_alt_name, &i, nullptr);
     if (x->altname == nullptr && i != -1)
-        x->ex_flags |= 0x80;
-    x->nc = (NAME_CONSTRAINTS*)X509_get_ext_d2i(x, 666, &i, nullptr);
+        x->ex_flags |= EXFLAG_INVALID;
+    x->nc = (NAME_CONSTRAINTS*)X509_get_ext_d2i(x, NID_name_constraints, &i, nullptr);
     if (x->nc == nullptr && i != -1)
-        x->ex_flags |= 0x80;
+        x->ex_flags |= EXFLAG_INVALID;
 
     /* Handle CRL distribution point entries */
     res = setup_crldp(x);
     if (res == 0)
-        x->ex_flags |= 0x80;
+        x->ex_flags |= EXFLAG_INVALID;
 
-    x->rfc3779_addr = (stack_st_IPAddressFamily*)X509_get_ext_d2i(x, 290, &i, nullptr);
+    x->rfc3779_addr = (stack_st_IPAddressFamily*)X509_get_ext_d2i(x, NID_sbgp_ipAddrBlock, &i, nullptr);
     if (x->rfc3779_addr == nullptr && i != -1)
-        x->ex_flags |= 0x80;
-    x->rfc3779_asid = (ASIdentifiers_st*)X509_get_ext_d2i(x, 291, &i, nullptr);
+        x->ex_flags |= EXFLAG_INVALID;
+    x->rfc3779_asid = (ASIdentifiers_st*)X509_get_ext_d2i(x, NID_sbgp_autonomousSysNum, &i, nullptr);
     if (x->rfc3779_asid == nullptr && i != -1)
-        x->ex_flags |= 0x80;
+        x->ex_flags |= EXFLAG_INVALID;
     for (i = 0; i < X509_get_ext_count(x); i++) {
         X509_EXTENSION *ex = X509_get_ext(x, i);
         int nid = OBJ_obj2nid(X509_EXTENSION_get_object(ex));
 
-        if (nid == 857)
-            x->ex_flags |= 0x1000;
+        if (nid == NID_freshest_crl)
+            x->ex_flags |= EXFLAG_FRESHEST;
         if (!X509_EXTENSION_get_critical(ex))
             continue;
         if (!X509_supported_extension(ex)) {
-            x->ex_flags |= 0x200;
+            x->ex_flags |= EXFLAG_CRITICAL;
             break;
         }
         switch (nid) {
-        case 87:
-            x->ex_flags |= 0x10000;
-        case 90:
-            x->ex_flags |= 0x20000;
-        case 82:
-            x->ex_flags |= 0x40000;
-        case 85:
-            x->ex_flags |= 0x80000;
+        case NID_basic_constraints:
+            x->ex_flags |= EXFLAG_BCONS_CRITICAL;
+        case NID_authority_key_identifier:
+            x->ex_flags |= EXFLAG_AKID_CRITICAL;
+        case NID_subject_key_identifier:
+            x->ex_flags |= EXFLAG_SKID_CRITICAL;
+        case NID_subject_alt_name:
+            x->ex_flags |= EXFLAG_SAN_CRITICAL;
         default:
         }
     }
@@ -588,7 +588,7 @@ extern "C" int ossl_x509v3_cache_extensions(X509 *x)
     /* Set x->siginf, ignoring errors due to unsupported algos */
     (void)ossl_x509_init_sig_info(x);
 
-    x->ex_flags |= 0x100; /* Indicate that cert has been processed */
+    x->ex_flags |= EXFLAG_SET; /* Indicate that cert has been processed */
     if constexpr (config::platform == Platform::Windows) { (*((volatile int *)&x->ex_cached) = (1)); } else { __atomic_store_n(((volatile int *)&x->ex_cached), (1), __ATOMIC_RELEASE); }
     /*
      * Above store triggers fast lock-free check in the beginning of the
@@ -597,7 +597,7 @@ extern "C" int ossl_x509v3_cache_extensions(X509 *x)
      */
     ERR_pop_to_mark();
 
-    if ((x->ex_flags & 0x80) == 0) {
+    if ((x->ex_flags & EXFLAG_INVALID) == 0) {
         CRYPTO_THREAD_unlock(x->lock);
         return 1;
     }
@@ -623,9 +623,9 @@ private int check_ca(const X509 *x)
     /* keyUsage if present should allow cert signing */
     if ((((x)->ex_flags & 0x2) != 0 && ((x)->ex_kusage & (0x0004)) == 0))
         return 0;
-    if ((x->ex_flags & 0x1) != 0) {
+    if ((x->ex_flags & EXFLAG_BCONS) != 0) {
         /* If basicConstraints says not a CA then say so */
-        return (x->ex_flags & 0x10) != 0;
+        return (x->ex_flags & EXFLAG_CA) != 0;
     } else {
         /* We support V1 roots for...  uh, I don't really know why. */
         if ((x->ex_flags & V1_ROOT) == V1_ROOT)
@@ -633,11 +633,11 @@ private int check_ca(const X509 *x)
         /*
          * If key usage present it must have certSign so tolerate it
          */
-        else if ((x->ex_flags & 0x2) != 0)
+        else if ((x->ex_flags & EXFLAG_KUSAGE) != 0)
             return 4;
         /* Older certificates could have Netscape-specific CA types */
-        else if ((x->ex_flags & 0x8) != 0
-            && (x->ex_nscert & (0x04 | 0x02 | 0x01)) != 0)
+        else if ((x->ex_flags & EXFLAG_NSCERT) != 0
+            && (x->ex_nscert & NS_ANY_CA) != 0)
             return 5;
         /* Can this still be regarded a CA certificate?  I doubt it. */
         return 0;
@@ -647,7 +647,7 @@ private int check_ca(const X509 *x)
 extern "C" void X509_set_proxy_flag(X509 *x)
 {
     if (CRYPTO_THREAD_write_lock(x->lock)) {
-        x->ex_flags |= 0x400;
+        x->ex_flags |= EXFLAG_PROXY;
         CRYPTO_THREAD_unlock(x->lock);
     }
 }
@@ -674,7 +674,7 @@ private int check_ssl_ca(const X509 *x)
     if (ca_ret == 0)
         return 0;
     /* Check nsCertType if present */
-    return ca_ret != 5 || (x->ex_nscert & 0x04) != 0;
+    return ca_ret != 5 || (x->ex_nscert & NS_SSL_CA) != 0;
 }
 
 private int check_purpose_ssl_client([[maybe_unused]] const X509_PURPOSE *xp, const X509 *x,
@@ -737,16 +737,16 @@ private int purpose_smime(const X509 *x, int non_leaf)
         if (ca_ret == 0)
             return 0;
         /* Check nsCertType if present */
-        if (ca_ret != 5 || (x->ex_nscert & 0x02) != 0)
+        if (ca_ret != 5 || (x->ex_nscert & NS_SMIME_CA) != 0)
             return ca_ret;
         else
             return 0;
     }
-    if ((x->ex_flags & 0x8) != 0) {
-        if ((x->ex_nscert & 0x20) != 0)
+    if ((x->ex_flags & EXFLAG_NSCERT) != 0) {
+        if ((x->ex_nscert & NS_SMIME) != 0)
             return 1;
         /* Workaround for some buggy certificates */
-        return (x->ex_nscert & 0x80) != 0 ? 2 : 0;
+        return (x->ex_nscert & NS_SSL_CLIENT) != 0 ? 2 : 0;
     }
     return 1;
 }
@@ -825,16 +825,16 @@ private int check_purpose_timestamp_sign([[maybe_unused]] const X509_PURPOSE *xp
      * and/or nonRepudiation (other values are not consistent and shall
      * be rejected).
      */
-    if ((x->ex_flags & 0x2) != 0
-        && ((x->ex_kusage & ~(0x0040 | 0x0080)) || !(x->ex_kusage & (0x0040 | 0x0080))))
+    if ((x->ex_flags & EXFLAG_KUSAGE) != 0
+        && ((x->ex_kusage & ~(KU_NON_REPUDIATION | KU_DIGITAL_SIGNATURE)) || !(x->ex_kusage & (KU_NON_REPUDIATION | KU_DIGITAL_SIGNATURE))))
         return 0;
 
     /* Only timestamp key usage is permitted and it's required. */
-    if ((x->ex_flags & 0x4) == 0 || x->ex_xkusage != 0x40)
+    if ((x->ex_flags & EXFLAG_XKUSAGE) == 0 || x->ex_xkusage != XKU_TIMESTAMP)
         return 0;
 
     /* Extended Key Usage MUST be critical */
-    i_ext = X509_get_ext_by_NID(x, 126, -1);
+    i_ext = X509_get_ext_by_NID(x, NID_ext_key_usage, -1);
     if (i_ext >= 0
         && !X509_EXTENSION_get_critical(X509_get_ext((X509 *)x, i_ext)))
         return 0;
@@ -866,15 +866,15 @@ private int check_purpose_code_sign([[maybe_unused]] const X509_PURPOSE *xp, con
      * authorityInformationAccess (AIA) extensions are so far not checked.
      */
     /* Key Usage */
-    if ((x->ex_flags & 0x2) == 0)
+    if ((x->ex_flags & EXFLAG_KUSAGE) == 0)
         return 0;
-    if ((x->ex_kusage & 0x0080) == 0)
+    if ((x->ex_kusage & KU_DIGITAL_SIGNATURE) == 0)
         return 0;
-    if ((x->ex_kusage & (0x0004 | 0x0002)) != 0)
+    if ((x->ex_kusage & (KU_KEY_CERT_SIGN | KU_CRL_SIGN)) != 0)
         return 0;
 
     /* Key Usage MUST be critical */
-    i_ext = X509_get_ext_by_NID(x, 83, -1);
+    i_ext = X509_get_ext_by_NID(x, NID_key_usage, -1);
     if (i_ext < 0)
         return 0;
     if (i_ext >= 0) {
@@ -884,11 +884,11 @@ private int check_purpose_code_sign([[maybe_unused]] const X509_PURPOSE *xp, con
     }
 
     /* Extended Key Usage */
-    if ((x->ex_flags & 0x4) == 0)
+    if ((x->ex_flags & EXFLAG_XKUSAGE) == 0)
         return 0;
-    if ((x->ex_xkusage & 0x8) == 0)
+    if ((x->ex_xkusage & XKU_CODE_SIGN) == 0)
         return 0;
-    if ((x->ex_xkusage & (0x100 | 0x1)) != 0)
+    if ((x->ex_xkusage & (XKU_ANYEKU | XKU_SSL_SERVER)) != 0)
         return 0;
 
     return 1;
@@ -914,7 +914,7 @@ extern "C" int X509_check_issued(X509 *issuer, X509 *subject)
 {
     int ret;
 
-    if ((ret = ossl_x509_likely_issued(issuer, subject)) != 0)
+    if ((ret = ossl_x509_likely_issued(issuer, subject)) != X509_V_OK)
         return ret;
     return ossl_x509_signing_allowed(issuer, subject);
 }
@@ -927,15 +927,15 @@ extern "C" int ossl_x509_likely_issued(X509 *issuer, X509 *subject)
     if (X509_NAME_cmp(X509_get_subject_name(issuer),
             X509_get_issuer_name(subject))
         != 0)
-        return 29;
+        return X509_V_ERR_SUBJECT_ISSUER_MISMATCH;
 
     /* set issuer->skid and subject->akid */
     if (!ossl_x509v3_cache_extensions(issuer)
         || !ossl_x509v3_cache_extensions(subject))
-        return 1;
+        return X509_V_ERR_UNSPECIFIED;
 
     ret = X509_check_akid(issuer, subject->akid);
-    if (ret != 0)
+    if (ret != X509_V_OK)
         return ret;
 
     /* Check if the subject signature alg matches the issuer's PUBKEY alg */
@@ -951,26 +951,26 @@ extern "C" int ossl_x509_likely_issued(X509 *issuer, X509 *subject)
  */
 extern "C" int ossl_x509_signing_allowed(const X509 *issuer, const X509 *subject)
 {
-    if ((subject->ex_flags & 0x400) != 0) {
+    if ((subject->ex_flags & EXFLAG_PROXY) != 0) {
         if ((((issuer)->ex_flags & 0x2) != 0 && ((issuer)->ex_kusage & (0x0080)) == 0))
-            return 39;
+            return X509_V_ERR_KEYUSAGE_NO_DIGITAL_SIGNATURE;
     } else if ((((issuer)->ex_flags & 0x2) != 0 && ((issuer)->ex_kusage & (0x0004)) == 0)) {
-        return 32;
+        return X509_V_ERR_KEYUSAGE_NO_CERTSIGN;
     }
-    return 0;
+    return X509_V_OK;
 }
 
 extern "C" int X509_check_akid(const X509 *issuer, const AUTHORITY_KEYID *akid)
 {
     if (akid == nullptr)
-        return 0;
+        return X509_V_OK;
 
     /* Check key ids (if present) */
     if (akid->keyid && issuer->skid && ASN1_OCTET_STRING_cmp(akid->keyid, issuer->skid))
-        return 30;
+        return X509_V_ERR_AKID_SKID_MISMATCH;
     /* Check serial number */
     if (akid->serial && ASN1_INTEGER_cmp(X509_get0_serialNumber(issuer), akid->serial))
-        return 31;
+        return X509_V_ERR_AKID_ISSUER_SERIAL_MISMATCH;
     /* Check issuer name */
     if (akid->issuer) {
         /*
@@ -991,9 +991,9 @@ extern "C" int X509_check_akid(const X509 *issuer, const AUTHORITY_KEYID *akid)
             }
         }
         if (nm != nullptr && X509_NAME_cmp(nm, X509_get_issuer_name(issuer)) != 0)
-            return 31;
+            return X509_V_ERR_AKID_ISSUER_SERIAL_MISMATCH;
     }
-    return 0;
+    return X509_V_OK;
 }
 
 extern "C" uint32_t X509_get_extension_flags(X509 *x)
@@ -1008,7 +1008,7 @@ extern "C" uint32_t X509_get_key_usage(X509 *x)
     /* Call for side-effect of computing hash and caching extensions */
     if (X509_check_purpose(x, -1, 0) != 1)
         return 0;
-    return (x->ex_flags & 0x2) != 0 ? x->ex_kusage : UINT32_MAX;
+    return (x->ex_flags & EXFLAG_KUSAGE) != 0 ? x->ex_kusage : UINT32_MAX;
 }
 
 extern "C" uint32_t X509_get_extended_key_usage(X509 *x)
@@ -1016,7 +1016,7 @@ extern "C" uint32_t X509_get_extended_key_usage(X509 *x)
     /* Call for side-effect of computing hash and caching extensions */
     if (X509_check_purpose(x, -1, 0) != 1)
         return 0;
-    return (x->ex_flags & 0x4) != 0 ? x->ex_xkusage : UINT32_MAX;
+    return (x->ex_flags & EXFLAG_XKUSAGE) != 0 ? x->ex_xkusage : UINT32_MAX;
 }
 
 extern "C" const ASN1_OCTET_STRING *X509_get0_subject_key_id(X509 *x)
@@ -1055,7 +1055,7 @@ extern "C" long X509_get_pathlen(X509 *x)
 {
     /* Called for side effect of caching extensions */
     if (X509_check_purpose(x, -1, 0) != 1
-        || (x->ex_flags & 0x1) == 0)
+        || (x->ex_flags & EXFLAG_BCONS) == 0)
         return -1;
     return x->ex_pathlen;
 }
@@ -1064,7 +1064,7 @@ extern "C" long X509_get_proxy_pathlen(X509 *x)
 {
     /* Called for side effect of caching extensions */
     if (X509_check_purpose(x, -1, 0) != 1
-        || (x->ex_flags & 0x400) == 0)
+        || (x->ex_flags & EXFLAG_PROXY) == 0)
         return -1;
     return x->ex_pcpathlen;
 }
