@@ -11,6 +11,9 @@ that a program that uses it builds for each of its targets, but there only its o
 each platform's where OpenSSL's `#if` lines choose by platform. On Windows a program that uses it links bcrypt
 (build.kpp's `systemLibrary`), whose BCryptGenRandom gives OpenSSL its entropy there, as C's build links it.
 
+**It is OpenSSL's C code, without its assembly**: as fast as the same C built by clang, but much slower than an OpenSSL
+with its assembly (AES 100 times), and how long AES takes depends on its key ([Speed and timing](#speed-and-timing)).
+
 ```kpp
 // build.kpp
 project.use("openssl", "3.5.10");
@@ -43,6 +46,30 @@ OpenSSL's headers: a number's or a string's is a constant (`openssl::SSL_VERIFY_
 ([Known gaps](#known-gaps)). Its C functions keep their C names, which C code built with the program calls through
 `include/openssl/` (the library's C include directory, `cInclude("include")`), as C code calls C OpenSSL.
 
+## Speed and timing
+
+| | the port | C, the same build | C with its assembly |
+|---|---|---|---|
+| SHA-256 | 253 MB/s | 236 MB/s | 1329 MB/s |
+| AES-128-GCM | 127 MB/s | 126 MB/s | 13081 MB/s |
+| ChaCha20-Poly1305 | 360 MB/s | 333 MB/s | 1605 MB/s |
+| X25519 | 8864 /s | 21484 /s | 26318 /s |
+| ECDSA P-256, sign | 1733 /s | 1406 /s | 37221 /s |
+| ECDSA P-256, verify | 2165 /s | 1722 /s | 12016 /s |
+| RSA-2048, sign | 362 /s | 359 /s | 2561 /s |
+| TLS 1.3 handshake | 463 /s | 505 /s | 1208 /s |
+
+`speed/run.sh` makes this table: one thread, blocks of 16 KB, a handshake's client and server together; here on a cloud
+machine's Xeon at 2.1 GHz, with kpp 0.2.3284 (`--release`) and clang 19. The C columns are upstream's C, built as the
+port's is ([below](#the-c-build-it-mirrors)) and as Configure builds it by default.
+
+- The port is as fast as the same C, but for X25519, whose C code uses 128-bit integers, which kpp does not have yet.
+- **How long AES takes depends on its key and data**, as in OpenSSL's default build without assembly: it reads tables,
+  and another program on the same processor can learn of the key from what they leave in the cache. OpenSSL's C code
+  without tables (`OPENSSL_AES_CONST_TIME`, which the port does not have) is slower still, 16 MB/s for AES-128-GCM.
+  ChaCha20-Poly1305 has no tables and is faster here: a TLS 1.3 program offers it first with
+  `openssl::SSL_CTX_set_ciphersuites`, naming `TLS_CHACHA20_POLY1305_SHA256` before the AES ones.
+
 ## What a release holds, and this repository
 
 A release (`kpp publish`) holds build.kpp, `src/` (the converted kpp), `include/openssl/` (OpenSSL's 142 public
@@ -60,6 +87,7 @@ recipe](#the-recipe-convert)), this README, LICENSE and LICENSE-kpp. The reposit
   own in `convert/generated-linux/`, `convert/generated-freebsd/` and `convert/generated-windows/`), and
   `convert/tests/`, the recipe of the tests' conversion.
 - `tests/`: the port's tests (`kpp --test` here, below), OpenSSL's own converted into `tests/converted/`.
+- `speed/`: the program that measures the port and C's OpenSSL, above.
 
 ## How src/ was made
 
@@ -100,7 +128,7 @@ for Linux, for FreeBSD 14.3 (clang for x86_64-unknown-freebsd14 with kpp's FreeB
 with MinGW-w64's headers: no Windows C library is built), with `-DPEDANTIC -D__STDC_NO_ATOMICS__` added:
 
 - `no-asm`: OpenSSL's C code everywhere, none of its assembly (AES-NI, its SHA and bignum assembly): slower than an
-  `openssl` built with its assembly, the same results.
+  `openssl` built with its assembly ([Speed and timing](#speed-and-timing)), the same results.
 - `no-shared no-dso no-module`: one static library, the legacy provider built in (`STATIC_LEGACY`), no engines or
   providers loaded from files.
 - `PEDANTIC`: no GNU inline assembly and no unaligned-access shortcuts (kpp has no type aligned below its members).

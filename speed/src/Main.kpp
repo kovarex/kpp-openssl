@@ -1,0 +1,148 @@
+// How fast a few of OpenSSL's operations are with the port: speed.c's operations, by the same calls.
+extern "C" import "stdlib.h";
+extern "C" import "time.h";
+
+private constexpr usize BLOCK_SIZE = 16384;
+private u8 block[BLOCK_SIZE];
+private u8 sealed[BLOCK_SIZE + 64];
+
+private f64 now()
+{
+  timespec time;
+  clock_gettime(CLOCK_MONOTONIC, &time);
+  return f64(time.tv_sec) + f64(time.tv_nsec) / 1e9;
+}
+
+private void need(bool good, std::StringView what)
+{
+  if (good)
+    return;
+  std::println(what, " failed: ", openssl::ERR_error_string(openssl::ERR_peek_last_error(), nullptr));
+  exit(1);
+}
+
+// The best of five rounds of 0.3 s or more, in MB/s of the block (`blocks`) or in operations per second.
+private template <typename Operation>
+void measure(std::StringView name, bool blocks, Operation operation)
+{
+  f64 best = 0;
+  for (i32 round = 0; round < 5; ++round)
+  {
+    const f64 start = now();
+    f64 took = 0;
+    i64 count = 0;
+    while (took < 0.3)
+    {
+      for (i32 i = 0; i < 8; ++i)
+        operation();
+      count += 8;
+      took = now() - start;
+    }
+    best = std::max(best, f64(count) / took);
+  }
+  std::println(name, ": ", std::fixed(blocks ? best * f64(BLOCK_SIZE) / 1e6 : best, 1), blocks ? " MB/s" : " /s");
+}
+
+private void seal(openssl::EVP_CIPHER_CTX* context)
+{
+  const u8 iv[12] = {};
+  i32 length = 0;
+  need(openssl::EVP_EncryptInit_ex(context, nullptr, nullptr, nullptr, iv) == 1 &&
+       openssl::EVP_EncryptUpdate(context, sealed, &length, block, i32(BLOCK_SIZE)) == 1 &&
+       openssl::EVP_EncryptFinal_ex(context, sealed + length, &length) == 1, "encryption");
+}
+
+private void derive(openssl::EVP_PKEY* ours, openssl::EVP_PKEY* theirs)
+{
+  openssl::EVP_PKEY_CTX* context = openssl::EVP_PKEY_CTX_new(ours, nullptr);
+  u8 secret[32];
+  usize length = sizeof(secret);
+  need(openssl::EVP_PKEY_derive_init(context) == 1 && openssl::EVP_PKEY_derive_set_peer(context, theirs) == 1 &&
+       openssl::EVP_PKEY_derive(context, secret, &length) == 1, "a shared secret");
+  openssl::EVP_PKEY_CTX_free(context);
+}
+
+private usize sign(openssl::EVP_PKEY* key, u8* signature, usize length)
+{
+  openssl::EVP_MD_CTX* context = openssl::EVP_MD_CTX_new();
+  need(openssl::EVP_DigestSignInit(context, nullptr, openssl::EVP_sha256(), nullptr, key) == 1 &&
+       openssl::EVP_DigestSign(context, signature, &length, block, 32) == 1, "a signature");
+  openssl::EVP_MD_CTX_free(context);
+  return length;
+}
+
+private void verify(openssl::EVP_PKEY* key, const u8* signature, usize length)
+{
+  openssl::EVP_MD_CTX* context = openssl::EVP_MD_CTX_new();
+  need(openssl::EVP_DigestVerifyInit(context, nullptr, openssl::EVP_sha256(), nullptr, key) == 1 &&
+       openssl::EVP_DigestVerify(context, signature, length, block, 32) == 1, "a signature's check");
+  openssl::EVP_MD_CTX_free(context);
+}
+
+private openssl::X509* selfSigned(openssl::EVP_PKEY* key)
+{
+  openssl::X509* certificate = openssl::X509_new();
+  openssl::X509_gmtime_adj(openssl::X509_getm_notBefore(certificate), 0);
+  openssl::X509_gmtime_adj(openssl::X509_getm_notAfter(certificate), 86400);
+  openssl::X509_set_pubkey(certificate, key);
+  need(openssl::X509_sign(certificate, key, openssl::EVP_sha256()) > 0, "a certificate");
+  return certificate;
+}
+
+// A client and a server in this thread, each with a memory end of one connection.
+private void handshake(openssl::SSL_CTX* serverContext, openssl::SSL_CTX* clientContext)
+{
+  openssl::SSL* server = openssl::SSL_new(serverContext);
+  openssl::SSL* client = openssl::SSL_new(clientContext);
+  openssl::BIO* serverEnd = nullptr;
+  openssl::BIO* clientEnd = nullptr;
+  need(openssl::BIO_new_bio_pair(&serverEnd, 0, &clientEnd, 0) == 1, "a connection");
+  openssl::SSL_set_bio(server, serverEnd, serverEnd);
+  openssl::SSL_set_bio(client, clientEnd, clientEnd);
+  openssl::SSL_set_accept_state(server);
+  openssl::SSL_set_connect_state(client);
+  for (i32 i = 0; i < 4; ++i)
+  {
+    openssl::SSL_do_handshake(client);
+    openssl::SSL_do_handshake(server);
+  }
+  need(openssl::SSL_is_init_finished(server) == 1 && openssl::SSL_is_init_finished(client) == 1 &&
+       openssl::SSL_version(client) == openssl::TLS1_3_VERSION, "a handshake");
+  openssl::SSL_free(server);
+  openssl::SSL_free(client);
+}
+
+i32 main()
+{
+  const u8 key[32] = {1, 2, 3};
+  openssl::EVP_CIPHER_CTX* aes = openssl::EVP_CIPHER_CTX_new();
+  openssl::EVP_CIPHER_CTX* chacha = openssl::EVP_CIPHER_CTX_new();
+  need(openssl::EVP_EncryptInit_ex(aes, openssl::EVP_aes_128_gcm(), nullptr, key, nullptr) == 1 &&
+       openssl::EVP_EncryptInit_ex(chacha, openssl::EVP_chacha20_poly1305(), nullptr, key, nullptr) == 1, "a cipher");
+  openssl::EVP_PKEY* ours = openssl::EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519");
+  openssl::EVP_PKEY* theirs = openssl::EVP_PKEY_Q_keygen(nullptr, nullptr, "X25519");
+  openssl::EVP_PKEY* p256 = openssl::EVP_EC_gen("P-256");
+  openssl::EVP_PKEY* rsa = openssl::EVP_RSA_gen(2048);
+  need(ours && theirs && p256 && rsa, "a key");
+  u8 digest[32];
+  u8 signature[512];
+  u8 p256Signature[512];
+  const usize p256Length = sign(p256, p256Signature, sizeof(p256Signature));
+  openssl::SSL_CTX* server = openssl::SSL_CTX_new(openssl::TLS_server_method());
+  openssl::SSL_CTX* client = openssl::SSL_CTX_new(openssl::TLS_client_method());
+  need(openssl::SSL_CTX_use_certificate(server, selfSigned(p256)) == 1 && openssl::SSL_CTX_use_PrivateKey(server, p256) == 1,
+       "a server");
+
+  measure("SHA-256", true, [&]()
+  {
+    need(openssl::EVP_Digest(block, BLOCK_SIZE, digest, nullptr, openssl::EVP_sha256(), nullptr) == 1, "a digest");
+  });
+  measure("AES-128-GCM", true, [&]() { seal(aes); });
+  measure("ChaCha20-Poly1305", true, [&]() { seal(chacha); });
+  measure("X25519", false, [&]() { derive(ours, theirs); });
+  measure("ECDSA P-256, sign", false, [&]() { sign(p256, signature, sizeof(signature)); });
+  measure("ECDSA P-256, verify", false, [&]() { verify(p256, p256Signature, p256Length); });
+  measure("RSA-2048, sign", false, [&]() { sign(rsa, signature, sizeof(signature)); });
+  measure("TLS 1.3 handshake", false, [&]() { handshake(server, client); });
+  return 0;
+}
