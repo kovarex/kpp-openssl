@@ -5,11 +5,12 @@ OpenSSL Project, converted to [kpp](https://github.com/kovarex/kpp) by kpp's con
 version of OpenSSL, not the original: its C sources were converted to kpp, as described below. OpenSSL's licence is in
 [LICENSE](LICENSE), the port's own files' in [LICENSE-kpp](LICENSE-kpp).
 
-**The port is meant for Linux and FreeBSD** (x86-64), where programs use OpenSSL. It builds for Windows (x86-64) too, so
-that a program that uses it builds for each of its targets, but there only its own known-answer tests run, not OpenSSL's
-([Known gaps](#known-gaps)). Its conversion is made for the three (build.kpp's `targets()`): one `src/`, whose code is
-each platform's where OpenSSL's `#if` lines choose by platform. On Windows a program that uses it links bcrypt
-(build.kpp's `systemLibrary`), whose BCryptGenRandom gives OpenSSL its entropy there, as C's build links it.
+**The port is meant for Linux and FreeBSD** (x86-64, and arm64 on Linux), where programs use OpenSSL. It builds for
+Windows (x86-64) too, so that a program that uses it builds for each of its targets, but there only its own
+known-answer tests run, not OpenSSL's ([Known gaps](#known-gaps)). Its conversion is made for the three (build.kpp's
+`targets()`): one `src/`, whose code is each platform's where OpenSSL's `#if` lines choose by platform. On Windows a
+program that uses it links bcrypt (build.kpp's `systemLibrary`), whose BCryptGenRandom gives OpenSSL its entropy there,
+as C's build links it.
 
 **It is OpenSSL's C code, without its assembly.** For AES, AES-GCM and SHA-256 the port has code of its own in the
 assembly's place, by the instructions that processors have for them ([instructions/](#instructions)): SHA-256 is as fast
@@ -164,8 +165,8 @@ which the key wrap and the low-level interface (`AES_encrypt`) call, use the ins
 make these calls, under a define of the port's own, `KPP_INSTRUCTIONS`, which no C build has: the
 [harness](#the-differential-harness)'s C is OpenSSL's C.
 
-`OtherProcessors.kpp` has the same functions for a processor that is not x86-64, for which the library builds
-(linux-arm64), untested: OpenSSL's C code, as no such processor has the instructions.
+`OtherProcessors.kpp` has the same functions for arm64, which has none of these instructions: OpenSSL's C code runs
+there. Its own ones for AES, GCM and SHA-256 are not used.
 
 ### The recipe, `convert/`
 
@@ -255,9 +256,9 @@ make these calls, under a define of the port's own, `KPP_INSTRUCTIONS`, which no
   `test/recipes/30-test_evp_data/` files, with the environment their recipe gives them (`TEST_CERTS_DIR`, an
   `OPENSSL_CONF` of their own).
 
-They pass on Linux and on FreeBSD 14.3, debug and release: 2,431 tests. The repository's CI runs them with kpp's latest
-release. On Linux (`.github/workflows/linux.yml`) the release build runs them a second time without the processor's
-instructions, and `kpp publish` writes the release into a store of the run's own. For FreeBSD
+They pass on Linux, x86-64 and arm64, and on FreeBSD 14.3, debug and release: 2,431 tests. The repository's CI runs them
+with kpp's latest release. On x86-64 Linux (`.github/workflows/linux.yml`) the release build runs them a second time
+without the processor's instructions, and `kpp publish` writes the release into a store of the run's own. For FreeBSD
 (`.github/workflows/freebsd.yml`) kpp builds them on Linux and a FreeBSD 14.3 virtual machine runs them from the
 checkout, as kpp's own CI runs its libraries' tests there.
 
