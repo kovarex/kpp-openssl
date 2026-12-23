@@ -258,9 +258,10 @@ there. Its own ones for AES, GCM and SHA-256 are not used.
 
 They pass on Linux, x86-64 and arm64, and on FreeBSD 14.3, debug and release: 2,431 tests. The repository's CI runs them
 with kpp's latest release. On x86-64 Linux (`.github/workflows/linux.yml`) the release build runs them a second time
-without the processor's instructions, and `kpp publish` writes the release into a store of the run's own. For FreeBSD
-(`.github/workflows/freebsd.yml`) kpp builds them on Linux and a FreeBSD 14.3 virtual machine runs them from the
-checkout, as kpp's own CI runs its libraries' tests there.
+without the processor's instructions, a build with the address, leak and undefined behaviour sanitizers runs them once
+more, and `kpp publish` writes the release into a store of the run's own. For FreeBSD (`.github/workflows/freebsd.yml`)
+kpp builds them on Linux and a FreeBSD 14.3 virtual machine runs them from the checkout, as kpp's own CI runs its
+libraries' tests there.
 
 On Windows the tests are KnownAnswers.kpp's and Instructions.kpp's: OpenSSL's tests' runner starts its runs' processes
 with fork and execv and talks to them through pipes, and tests/OpenSSLTests.kpp and tests/Programs.kpp are Linux's and
