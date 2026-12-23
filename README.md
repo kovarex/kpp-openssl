@@ -242,8 +242,8 @@ make these calls, under a define of the port's own, `KPP_INSTRUCTIONS`, which no
 
 - `tests/KnownAnswers.kpp`: the interface as a program calls it, each result against a published check value: SHA-1,
   SHA-256 and SHA-512 of "abc" (FIPS 180-2), HMAC-SHA-256 (RFC 4231's test case 2) and AES-128 (FIPS-197's appendix
-  C.1); and its headers' macros by their names: constants, a TLS context's settings, a memory BIO, a raised error's
-  place and a stack of names.
+  C.1); an address as text; and its headers' macros by their names: constants, a TLS context's settings, a memory BIO,
+  a raised error's place and a stack of names.
 - `tests/Instructions.kpp`: the code of [instructions/](#instructions) beside OpenSSL's C code for the same, which it
   runs by taking the instructions away: AES in ECB, CBC, CTR and GCM, with keys of the three sizes and every length up
   to 300 bytes, SHA-256 of every length up to 700, and the schedules of AES's keys. On a processor without the
@@ -255,7 +255,7 @@ make these calls, under a define of the port's own, `KPP_INSTRUCTIONS`, which no
   `test/recipes/30-test_evp_data/` files, with the environment their recipe gives them (`TEST_CERTS_DIR`, an
   `OPENSSL_CONF` of their own).
 
-They pass on Linux and on FreeBSD 14.3, debug and release: 2,430 tests. The repository's CI runs them with kpp's latest
+They pass on Linux and on FreeBSD 14.3, debug and release: 2,431 tests. The repository's CI runs them with kpp's latest
 release. On Linux (`.github/workflows/linux.yml`) the release build runs them a second time without the processor's
 instructions, and `kpp publish` writes the release into a store of the run's own. For FreeBSD
 (`.github/workflows/freebsd.yml`) kpp builds them on Linux and a FreeBSD 14.3 virtual machine runs them from the
