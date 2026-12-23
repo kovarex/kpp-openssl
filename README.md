@@ -101,7 +101,7 @@ platform: [the recipe](#the-recipe-convert)), this README, LICENSE and LICENSE-k
 ## How src/ was made
 
 kpp's [tools/ports/convert.py](https://github.com/kovarex/kpp/blob/master/tools/ports/README.md) made it from
-`upstream/` and `convert/`, with kpp 0.2.3289 (the version build.kpp's `converter` names), run in kpp's repository
+`upstream/` and `convert/`, with kpp 0.2.3296 (the version build.kpp's `converter` names), run in kpp's repository
 on Linux, for build.kpp's targets, Linux, FreeBSD and Windows (FreeBSD's builds with kpp's FreeBSD sysroot, Windows'
 for windows-gnu with llvm-mingw's clang, `MINGW` the root that kpp's `sh tools/sysroot/llvm-mingw.sh` prints):
 
@@ -265,7 +265,7 @@ checkout, as kpp's own CI runs its libraries' tests there.
 On Windows the tests are KnownAnswers.kpp's and Instructions.kpp's: OpenSSL's tests' runner starts its runs' processes
 with fork and execv and talks to them through pipes, and tests/OpenSSLTests.kpp and tests/Programs.kpp are Linux's and
 FreeBSD's (their `requires`). They build for windows-gnu (llvm-mingw, on Linux), debug and release, and the repository's
-CI runs them on Windows (`.github/workflows/windows.yml`, with kpp's latest release, which must be kpp 0.2.3289 or
+CI runs them on Windows (`.github/workflows/windows.yml`, with kpp's latest release, which must be kpp 0.2.3296 or
 later: build.kpp's `minimumKpp`).
 
 ### OpenSSL's tests
