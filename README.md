@@ -204,8 +204,11 @@ there. Its own ones for AES, GCM and SHA-256 are not used.
   `import-differences-linux.txt` and `import-differences-windows.txt`, the calls of functions kpp's C import declares
   otherwise than the platform's build (it reads glibc with `_GNU_SOURCE`; Windows' memcpy and memmove name a
   parameter otherwise), each with what the converted code does.
-- `source-edits.txt`: 85 hand edits of upstream's C before the converter reads it, each with its reason. In short:
+- `source-edits.txt`: 94 hand edits of upstream's C before the converter reads it, each with its reason. In short:
   - the 11 that call [instructions/](#instructions), under `KPP_INSTRUCTIONS`;
+  - names for three types of callbacks that give or take an `OSSL_TIME` (internal/time.h's `OSSL_TIME_NOW_FN` and the
+    two beside it), which eight functions of QUIC take: a function type written in an `extern "C"` function's
+    parameters is a C function's, to which no kpp function converts that gives or takes a struct by value;
   - the AF_ALG engine (e_afalg.c and its header, e_afalg.h, which names Linux's AIO types), Linux's, and the
     /dev/crypto engine (e_devcrypto.c), FreeBSD's, each empty on the other platform, whose configuration.h has its
     `OPENSSL_NO_` macro, and include/crypto/engine.h's declarations of their functions under the same `#if` lines as
