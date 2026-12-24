@@ -280,7 +280,7 @@ later: build.kpp's `minimumKpp`).
   functions each program defines (`setup_tests`, `cleanup_tests`, `global_init`, `test_get_options`), renamed with its
   file's name, so that the 214 programs are one kpp program; `written-out-macros.txt`, testutil's `TEST_` macros, which
   stringize their arguments, and the tests' macros whose expansions the conversion reads (tables' braces, switches,
-  functions' heads, and the strings radix's scripts give as a `void*`); `source-edits.txt`, 28 edits, each with its
+  functions' heads, and the strings radix's scripts give as a `void*`); `source-edits.txt`, 29 edits, each with its
   reason (testutil's driver.c gains the functions the kpp tests run one program's tests with, GCC's format checks go, a
   few lines that C never reads or reads otherwise, three for Windows' build: driver.c's arguments as the run's own, not
   the process's command line again, helper.c's `_timezone` through the C runtime's function, and opt.c's wide name to
