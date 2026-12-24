@@ -204,8 +204,11 @@ there. Its own ones for AES, GCM and SHA-256 are not used.
   `import-differences-linux.txt` and `import-differences-windows.txt`, the calls of functions kpp's C import declares
   otherwise than the platform's build (it reads glibc with `_GNU_SOURCE`; Windows' memcpy and memmove name a
   parameter otherwise), each with what the converted code does.
-- `source-edits.txt`: 85 hand edits of upstream's C before the converter reads it, each with its reason. In short:
+- `source-edits.txt`: 95 hand edits of upstream's C before the converter reads it, each with its reason. In short:
   - the 11 that call [instructions/](#instructions), under `KPP_INSTRUCTIONS`;
+  - names for three types of callbacks that give or take an `OSSL_TIME` (internal/time.h's `OSSL_TIME_NOW_FN` and the
+    two beside it), which eight functions of QUIC take: a function type written in an `extern "C"` function's
+    parameters is a C function's, to which no kpp function converts that gives or takes a struct by value;
   - the AF_ALG engine (e_afalg.c and its header, e_afalg.h, which names Linux's AIO types), Linux's, and the
     /dev/crypto engine (e_devcrypto.c), FreeBSD's, each empty on the other platform, whose configuration.h has its
     `OPENSSL_NO_` macro, and include/crypto/engine.h's declarations of their functions under the same `#if` lines as
@@ -227,9 +230,10 @@ there. Its own ones for AES, GCM and SHA-256 are not used.
     `RAND_event`, bio_sock.c's winsock.h after winsock2.h), and e_os.h's MSVC names of POSIX's file functions
     (`_open`, `_stat`), which the code calls by their POSIX names, as OpenSSL's MinGW build does (MinGW-w64's headers,
     which kpp's C import reads, declare them so); MSVC's `__int64` and `UI64` as the generic `long long` and `ULL`;
-    the CryptoAPI engine's windows.h and wincrypt.h for the engine alone; two casts that C makes and kpp asks for
-    (ioctlsocket's `u_long*`, InterlockedExchange64's `LONG64 volatile*`); LPdir_win.c's struct, as LPdir_unix.c's;
-    and quic_reactor.c's `SIO_UDP_NETRESET`, which MinGW-w64's headers have not;
+    the CryptoAPI engine's windows.h and wincrypt.h for the engine alone; the casts that C makes and kpp asks for
+    (ioctlsocket's `u_long*`, InterlockedExchange64's `LONG64 volatile*`, and in tsan_assist.h's `tsan_add` those to
+    the pointers of `_InterlockedExchangeAdd` and `_InterlockedExchangeAdd64`); LPdir_win.c's struct, as
+    LPdir_unix.c's; and quic_reactor.c's `SIO_UDP_NETRESET`, which MinGW-w64's headers have not;
   - where Windows' text and Linux's and FreeBSD's are made one: a name that is OpenSSL's macro on one platform and a
     function or a system header's macro on another (async's fibre operations, quic_reactor.c's `INVALID_SOCKET`), or a
     macro of a string (info.c's `DSO_EXTENSION`), made one name or an `#if` group on every platform; hashtable.c's
@@ -277,7 +281,7 @@ later: build.kpp's `minimumKpp`).
   functions each program defines (`setup_tests`, `cleanup_tests`, `global_init`, `test_get_options`), renamed with its
   file's name, so that the 214 programs are one kpp program; `written-out-macros.txt`, testutil's `TEST_` macros, which
   stringize their arguments, and the tests' macros whose expansions the conversion reads (tables' braces, switches,
-  functions' heads, and the strings radix's scripts give as a `void*`); `source-edits.txt`, 28 edits, each with its
+  functions' heads, and the strings radix's scripts give as a `void*`); `source-edits.txt`, 29 edits, each with its
   reason (testutil's driver.c gains the functions the kpp tests run one program's tests with, GCC's format checks go, a
   few lines that C never reads or reads otherwise, three for Windows' build: driver.c's arguments as the run's own, not
   the process's command line again, helper.c's `_timezone` through the C runtime's function, and opt.c's wide name to
